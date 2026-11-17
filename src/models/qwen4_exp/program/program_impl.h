@@ -70,6 +70,7 @@
 #include <functional>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -4721,24 +4722,29 @@ private:
         // The ring's copies queue on the copy engine behind the io upload above. A call the CPU can
         // share (design §19.3.12) gates the stream on each layer's routing.
         split_call_ = streamed && split_policy_ && batch * width <= split_columns();
-        if (streamed) {
-            expert_stream_->begin(ring_span(), residency_->host_table(), s, split_call_);
-            tier_losses_at_span_ = tier_losses();
-        }
-        const WideWork wide(*this, batch * width);
+        bool begun  = false;
+        // Lives to the end of the call (after the stream's end and the route download), as before; built inside
+        // the try, since its fallback allocation can fail the call (RecoverableExecutionError).
+        std::optional<WideWork> wide;
         const auto* staged_slots = reinterpret_cast<const std::uint32_t*>(host_io() + io_layout_.slots);
         const bool screened =
             logit_columns > 0 &&
             screened_round(std::span<const std::uint32_t>(staged_slots, static_cast<std::size_t>(batch)),
                            logit_columns);
         try {
+            if (streamed) {
+                expert_stream_->begin(ring_span(), residency_->host_table(), s, split_call_);
+                begun                = true;
+                tier_losses_at_span_ = tier_losses();
+            }
+            wide.emplace(*this, batch * width);
             forward_call(batch, width, logit_columns, nullptr, chunk, vision, gate, streamed,
                          /*decode_round=*/false, screened);
             if (dflash2_) { dflash2_call_context(batch, width); }
         } catch (...) {
-            // A failed call (an unreadable record, say) still returns the stream's slots: left
-            // active, the next streamed chunk could never begin and the release would refuse.
-            if (streamed) { expert_stream_->end(); }
+            // A failed call (an unreadable record, the wide workspace's allocation, say) still returns the
+            // stream's slots: left active, the next streamed chunk could never begin and the release would refuse.
+            if (begun) { expert_stream_->end(); }
             split_call_ = false;
             throw;
         }
