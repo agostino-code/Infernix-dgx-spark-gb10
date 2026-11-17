@@ -3231,6 +3231,7 @@ public:
                 if (lanes_[i].phase != Phase::Free) { release(i); }
             }
             transaction_lane_.reset();
+            pause_.reset(); // an open Pause the failure kept poll_context from collecting: in_transaction() would stay true
             pending_transaction_ = 0;
             deferred_.pending    = false; // the failed round's cache update
             device_.synchronize();
@@ -3253,6 +3254,7 @@ public:
             if (lanes_[i].phase != Phase::Free) { release(i); }
         }
         transaction_lane_.reset();
+        pause_.reset(); // likewise an open Pause
         pending_transaction_ = 0;
         try { device_.synchronize(); } catch (...) {}
         if (clear_prefix_on_release_) { // a failed round may have published state it never computed
