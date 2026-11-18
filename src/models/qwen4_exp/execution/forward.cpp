@@ -976,7 +976,9 @@ Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, const A
     const std::int32_t QW = dim(a.query_width()), KW = dim(a.key_width()), D = dim(a.head_dim);
     const std::int32_t IH = dim(config_.qsa.index_heads), ID = dim(config_.qsa.index_head_dim);
     const std::int32_t index_rows = IH * ID + ID;
-    scan_input(x, scan_layer_, ActivationScan::Site::QsaInput);
+    // The MTP block's K/V-only chunk (in a prefill chunk, after the last layer) is no layer's attention
+    // input: scan_layer_ still names the last layer.
+    if (!call.kv_only) { scan_input(x, scan_layer_, ActivationScan::Site::QsaInput); }
     const bool ggml = p.projection.is_ggml() && p.projection.input_perm == nullptr &&
                       (!p.index_projection || (p.index_projection->is_ggml() && p.index_projection->input_perm == nullptr));
     Tensor q, gate, k, v, iq, ik;
