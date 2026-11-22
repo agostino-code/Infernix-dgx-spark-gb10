@@ -61,6 +61,10 @@ struct ServeOptions {
     std::uint32_t max_concurrency      = 4;
     std::uint32_t max_pending_requests = 16;
     std::uint32_t pending_timeout_ms   = 30000;
+    // --decode-share S: EngineOptions::decode_share, the clock share a long prompt's prefill gives
+    // the other lanes' decode. Unset: 0.5 when max_concurrency > 1 (measured on GB10: a 22k-token
+    // prompt otherwise freezes resident decoders for its whole prefill), 0 otherwise.
+    std::optional<double> decode_share;
     std::uint32_t prefill_chunk        = 0; // 0: the model's default (EngineOptions)
     bool original_int8_prefill_kernel  = false;
     std::uint32_t prefill_split_workspace_mib = kDefaultPrefillSplitWorkspaceMiB;

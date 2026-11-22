@@ -155,6 +155,24 @@ int main() {
     failures += check(parse({"infernix-serve", "model.ninfer", "--expert-tail-skip", "7"}).expert_tail_skip == 7 &&
                           parse({"infernix-serve", "model.ninfer"}).expert_tail_skip == 0,
                       "--expert-tail-skip did not parse (default off)");
+    // --decode-share: serve default 0.5 with more than one lane, 0 for a single lane; explicit wins.
+    failures += check(parse({"infernix-serve", "model.ninfer"}).decode_share.value_or(-1.0) == 0.5,
+                      "serve decode share did not default to 0.5 with multiple lanes");
+    failures += check(parse({"infernix-serve", "model.ninfer", "--max-concurrency", "1"})
+                              .decode_share.value_or(-1.0) == 0.0,
+                      "serve decode share did not default to 0 for one lane");
+    failures += check(parse({"infernix-serve", "model.ninfer", "--decode-share", "0"}).decode_share == 0.0 &&
+                          parse({"infernix-serve", "model.ninfer", "--decode-share", "1"}).decode_share == 1.0 &&
+                          parse({"infernix-serve", "model.ninfer", "--max-concurrency", "1",
+                                 "--decode-share", "0.25"}).decode_share == 0.25,
+                      "--decode-share did not parse (0-1, explicit wins over the default)");
+    failures += check(parse_error({"infernix-serve", "model.ninfer", "--decode-share", "1.5"})
+                              .find("decode-share") != std::string::npos,
+                      "--decode-share above 1 was admitted");
+    failures += check(parse({"infernix-serve", "model.ninfer", "--config",
+                             write_config("decode-share = 0.25\n")})
+                              .decode_share.value_or(-1.0) == 0.25,
+                      "--config did not accept decode-share");
     failures += check(parse({"infernix-serve", "model.ninfer", "--expert-a4-activations"}).expert_a4_activations &&
                           !parse({"infernix-serve", "model.ninfer"}).expert_a4_activations,
                       "--expert-a4-activations did not parse (default off)");

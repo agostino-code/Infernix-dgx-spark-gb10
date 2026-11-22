@@ -44,6 +44,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--vram-headroom-mib"},
     ServeOptionArity{"--expert-tail-skip"},
     ServeOptionArity{"--max-concurrency"},
+    ServeOptionArity{"--decode-share"},
     ServeOptionArity{"--max-pending-requests"},
     ServeOptionArity{"--pending-timeout-ms"},
     ServeOptionArity{"--prefill-chunk"},
@@ -286,7 +287,11 @@ std::string serve_usage_text(const char* argv0) {
            "\n"
            "MODEL & CONTEXT\n"
            "  --max-context N            max context tokens per request (default 8192)\n"
-           "  --max-concurrency N        max concurrent sequences, 1-8 (default 1)\n"
+           "  --max-concurrency N        max concurrent sequences, 1-8 (default 4)\n"
+           "  --decode-share S           while another lane decodes, a long prompt's prefill\n"
+           "                             gives decode S times its unit time (0-1; default 0.5\n"
+           "                             when max-concurrency > 1, else 0). Units stay whole,\n"
+           "                             so outputs are unchanged; 0 keeps one batch per unit\n"
            "  --prefill-chunk N          prefill chunk size in tokens, multiple of 128\n"
            "                             (default 16384 with offloaded experts, 1024 otherwise)\n"
            "  --use-original-int8-prefill-kernel\n"
@@ -757,6 +762,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--max-concurrency") {
             options.max_concurrency = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--max-concurrency"), "max-concurrency"));
+        } else if (arg == "--decode-share") {
+            options.decode_share = static_cast<double>(
+                parse_float_in(require_value("--decode-share"), "decode-share", 0.0F, 1.0F));
         } else if (arg == "--max-pending-requests") {
             options.max_pending_requests = static_cast<std::uint32_t>(parse_nonnegative_int(
                 require_value("--max-pending-requests"), "max-pending-requests"));
@@ -1174,6 +1182,13 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
         throw std::invalid_argument("--max-concurrency must be in [1,8]");
+    }
+    // Serve default: with more than one lane, keep resident decoders alive while a long prompt
+    // prefills (GB10 measurement: a 22k-token prompt otherwise freezes every other stream for its
+    // whole prefill). A single-lane server has nothing to share with. Only whole execution units
+    // interleave, so the output is unchanged either way.
+    if (!options.decode_share) {
+        options.decode_share = options.max_concurrency > 1 ? 0.5 : 0.0;
     }
     if (options.max_pending_requests == 0) {
         throw std::invalid_argument("--max-pending-requests must be positive");

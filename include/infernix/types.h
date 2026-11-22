@@ -769,6 +769,16 @@ struct EngineOptions {
     std::uint32_t max_concurrency      = 1;
     std::uint32_t max_pending_requests = 16;
     std::uint32_t pending_timeout_ms   = 30000;
+    // Decode share between a long prompt's prefill units and the other lanes' decode (runtime/engine/
+    // scheduler.h): after an ordinary prefill unit of wall time P that leaves at least
+    // decode_share_min_remaining_tokens of its prompt while another lane waits to decode, prefill
+    // turns yield until Control/Decode work has had decode_share * P of wall time, so decode keeps
+    // decode_share / (1 + decode_share) of the clock. Only whole units interleave, so every output
+    // bit is unchanged. 0 keeps one Control/Decode batch per prefill unit; [0, 1]. infernix-serve
+    // exposes it as --decode-share and defaults it to 0.5 when max_concurrency > 1.
+    double decode_share = 0.0;
+    // A prefill unit earns no decode share once its prompt has fewer tokens than this left.
+    std::uint32_t decode_share_min_remaining_tokens = 0;
     // Prompt tokens per prefill call, a multiple of 128; 0 takes the model's default: 16,384 for
     // Qwen3.8-Flash-Next (its exact-route prefill measured identical across chunks), 1,024
     // otherwise.

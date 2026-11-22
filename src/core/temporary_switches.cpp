@@ -28,10 +28,6 @@ constexpr Registration kSwitches[] = {
     // extents and a per-round draft log path. Draft-only.
     {"INFERNIX_TMP_QWEN35_MTP_CALIBRATED", Scope::Qwen3_5, Kind::Flag},
     {"INFERNIX_TMP_QWEN35_MTP_DRAFT_LOG", Scope::Qwen3_5, Kind::Value},
-    // The scheduler's decode share (runtime/engine/engine_core.h, decode_share_from_environment): a
-    // prefill unit's share of decode batches and the remaining tokens below which it stops. Same bits.
-    {"INFERNIX_TMP_DECODE_SHARE", Scope::All, Kind::Value},
-    {"INFERNIX_TMP_DECODE_SHARE_MIN_TOKENS", Scope::All, Kind::Value},
     // Flash-Next's prefill walk step while another lane decodes (models/qwen4_exp/program/prefill_walk.cpp).
     {"INFERNIX_TMP_DECODE_SHARE_WALK_TOKENS", Scope::Qwen4Exp, Kind::Value},
     // Diagnostic: the CPU team's rates on 32 records in three memories, logged at startup

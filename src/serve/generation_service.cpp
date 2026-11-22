@@ -380,6 +380,7 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     engine_options.a8_activations           = options_.a8_activations;
     engine_options.embedding_host           = options_.embedding_host;
     engine_options.max_concurrency          = options_.max_concurrency;
+    engine_options.decode_share             = options_.decode_share.value_or(0.0);
     engine_options.max_pending_requests     = options_.max_pending_requests;
     engine_options.pending_timeout_ms       = options_.pending_timeout_ms;
     engine_options.prefill_chunk            = options_.prefill_chunk;
