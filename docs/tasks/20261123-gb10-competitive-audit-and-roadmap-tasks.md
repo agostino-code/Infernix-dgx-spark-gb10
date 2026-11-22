@@ -1,0 +1,338 @@
+# GB10 (`sm_121a`) Engine Competitive Audit & Optimization Roadmap (2026-11-23)
+
+- **Baseline:** HEAD `ad1f9f94` (`origin/main`), clean tree except an unstaged `tools/run_server.sh`.
+- **Target:** NVIDIA DGX Spark / GB10 (`sm_121a`, 48 SMs, 24 MiB L2, ~121.7 GiB unified LPDDR5X,
+  ~247.6 GB/s measured sustained read, 20-core Grace ARMv9.2), `.infernix` v3, Qwen3.8-Flash-Next
+  `HC4-W4Dense` (`Qwen4ExpForCausalLM`) and the Qwen3.5/3.6/3.8 families.
+- **Reference engines:** llama.cpp/ggml, vLLM, SGLang, TensorRT-LLM, DGPP (GB10-specific C++/CUDA),
+  TensorFold (Zig/CUDA). DGPP and TensorFold are real public projects; product claims are first-party.
+- **Method:** static audit of this tree (file:line evidence), recorded measurements already in the
+  repository, and source-verified public documentation. **No GPU run was made for this audit**: the
+  session sandbox cannot open `/dev/nvidia*` (`EPERM`) and a long-running `infernix-serve` holds the
+  device. Every figure below is quoted from a repo record or labelled as an estimate.
+
+---
+
+## 1. Verdict
+
+This engine is **not** missing the canonical vLLM/llama.cpp/TensorRT-LLM techniques. Paged KV, a
+content-addressed prefix cache with host/disk tiers, pre-captured CUDA Graphs for every batch width,
+native NVFP4 (W4A16 / A4-residual / W4A4 OMMA), seven KV formats, fused projections, MTP/DFlash2/n-gram
+speculative decoding and tree verification are all present and in several dimensions ahead of the
+reference engines on this hardware. Measured single-stream decode is already at **93 % of the
+memory-bandwidth roofline** (46.4 tok/s plain vs 49.8 tok/s ceiling at 4.98 GB/token, measured in this
+session).
+
+The remaining gaps are **architectural, not micro-kernel**:
+
+1. **Scheduling**: no mixed prefill+decode batch, and decode is deliberately dropped while any
+   non-final prefill chunk is in flight — the exact failure DGPP's "mixed chunking" fixes.
+2. **Multi-node**: zero RDMA/NCCL/tensor-parallel code; the product invariant is one GPU.
+3. **Prefix reuse granularity**: 64-token block hashing, no token-level radix LCP.
+4. **A few real hot-path seams**: the Qwen4Exp sampler runs outside the graph with a full
+   `device.synchronize()` per step; Qwen3.5 column-invariant verification adds per-layer staging kernels.
+5. **Serving defaults** were tuned for single-stream latency, not mixed multi-agent traffic.
+
+Kernel-level tuning on the active model is close to exhausted: the 2026-11-22 campaign closed or
+rejected every remaining `P0`–`P2` micro-item with measurements (`docs/gb10/20261122-changelog.md`),
+and steady-decode host gaps are `< 1 %` of wall time.
+
+---
+
+## 2. Comparative matrix (single GB10; GB10-relevant reading of each engine)
+
+Legend: ✅ present and tuned · ⚠️ present with a limitation · ❌ absent · n/d not documented.
+
+| Dimension | Infernix (this tree) | llama.cpp / ggml | vLLM | SGLang | TensorRT-LLM | DGPP | TensorFold |
+|---|---|---|---|---|---|---|---|
+| **Memory & KV** | ✅ Paged KV, page = 64 tokens ([`paged_kv_cache.h`](../../src/core/paged_kv_cache.h)); 7 formats incl. NVFP4-G16 8.3 KB/token and VQ2 4.3 KB/token ([`paged_kv_storage.h`](../../src/core/paged_kv_storage.h)); weights/expert banks reside once in UMA (no H2D staging, [`materializer.cpp`](../../src/artifact/materializer.cpp)); ⚠️ 64-token page couples cache granularity to KV layout; ⚠️ no KV swap on preemption (Replay recomputes) | ✅ `-lm/--no-mmap`, mlock, KV `q8_0/q4_0/f8_e4m3`, unified KV pool; MoE `-ncmoe/--cpu-moe` | ✅ PagedAttention block 16; prefix hashing; FP8 KV; ⚠️ NVFP4 KV not on `sm120` (TRT-LLM matrix); b12x targets SM120/SM121 | ✅ Page-based KV + radix cache | ✅ Paged KV, FP8 KV, in-flight batching; ⚠️ NVFP4 KV cache is sm100/103 only, not sm120 | ✅ Exact prefix cache + NVMe cold tier, KV pools to 2M tokens (first-party) | ✅ NVFP4 W4A4 on SM12.x; ⚠️ DRM-carveout KV trick relocates display memory |
+| **Compute & kernels** | ✅ NVFP4 A16/A4-2-term/A4-3-term/W4A4 OMMA, MXFP8, FP8 A8/A16, Q4–Q8, IQ3_S; in-register dequant; CMake-time `/shapes/` tables for 103 shapes; PDL at 492 sites; L2 `evict_first`; DFlash2/MTP | ⚠️ no native FP4 MMA on the level of this engine; GB10 path forces FP32 accumulation (`GGML_CUDA_CC_GB10`) | ✅ b12x FP4 kernels for SM120/121 via FlashInfer | ⚠️ FP4 present, SM121 support not primary-documented | ✅ fusion-heavy; FP4 weights on sm120 | ✅ FP8/NVFP4/MXFP4/GPTQ/AutoRound/EXL3 read in place, BF16 rebuilt in registers | ✅ NVFP4 layer fusion bit-exact; ⚠️ family-gated |
+| **Scheduling & batching** | ⚠️ compact decode batch (≤8 lanes) + one separate prefill unit per round; **decode dropped while a non-final prefill chunk runs** ([`engine_core.h`](../../src/runtime/engine/engine_core.h)) unless `decode_share` is set — now an Engine option with serve default 0.5 ([`types.h`](../../include/infernix/types.h), `--decode-share`); serve default `--max-concurrency 4` | ✅ continuous batching `-cb`, `-np` slots, unified KV | ✅ chunked prefill default; decode scheduled first | ✅ chunked prefill, overlap scheduler | ✅ in-flight (fused) batching, packed inputs | ✅ **mixed prefill/decode in one execution + latency-adaptive chunking** (1.9–2.4 → 1.01–1.08 ms/token; p90 TTFT 58–60 s → 12–15 s in their 5-agent test) | ⚠️ conventional batching |
+| **Caching & latency** | ✅ 64-token content-addressed radix-of-chains + 63-token snapshot tails, GDSF eviction, pinned host slab, persistent file tier; ⚠️ no token-level LCP; graph-captured decode/verify/MTP/draft/DFlash2; 507 kernels/token for Qwen4Exp (steady gaps `< 1 %`); ⚠️ Qwen4Exp sampler eager + full sync per step; ⚠️ prefill never graphed | ✅ prompt cache reuse, slot save/restore, graphs with kill switches; ⚠️ `MUL_MAT_ID` (MoE) capture is the sensitive path | ✅ prefix caching on by default; FULL_AND_PIECEWISE graphs; n-gram/EAGLE/Medusa/draft-model | ✅ RadixAttention; breakable CUDA graph for prefill (claimed 1.70–1.93× prefill over eager on TP4) | ✅ EAGLE-3/MTP/DFlash/Suffix Automaton; fused in-flight batching | ✅ MTP, DSpark, DFlash2 drafters; graph-captured collectives | ✅ CUDA graphs per family; TP via NCCL |
+| **Multi-node / TP** | ❌ none (grep: no `nccl`, no `tensor_parallel`, no `allreduce`); single-GPU product invariant | ⚠️ RPC split, not TP; no GB10 multi-node tuning | ✅ TP/PP/DP/EP over NCCL/RDMA | ✅ TP/EP | ✅ TP/EP/wide-EP (MNNVL-oriented) | ✅ **TP over RoCE for 2/4 Sparks**, rank-0 journal + deterministic replay, collectives inside the decode graph | ✅ TP=2/3 via NCCL (family-gated) |
+
+---
+
+## 3. Gap analysis (verified absences and their reference counterpart)
+
+**G1 — No mixed prefill+decode; decode is suppressed for the whole prompt ingestion (highest
+practical impact).** Each round is `Control → Decode → one Prefill/Replay unit`, and while any lane
+still has prompt tokens to compute the decode batch is suppressed entirely
+([`engine_core.h`](../../src/runtime/engine/engine_core.h#L1109-L1142), L2840-2842). One prefill unit is
+one model call of at most `prefill_chunk` tokens: the call planner cuts at `chunk`
+([`call_plan.cpp`](../../src/models/qwen4_exp/program/prefix/call_plan.cpp#L57)) and
+[`advance_prefill`](../../src/models/qwen4_exp/program/program_impl.h#L2415) runs one call. On the GB10
+default (`INFERNIX_EXPERTS_ON_GPU=1`, device-resident experts) the layer walk is inactive; the legacy
+pinned-host expert path instead groups calls into walk spans and steps them layer by layer. At the
+2.6–3.2 K tok/s prefill rate one call is ~3.8 s at the served 12,288-token chunk, ~5.1 s at the
+16,384 default, ~1.3 s at 4,096 and ~0.32 s at 1,024. Consequences: (a) with the default
+`decode_share = 0`, resident decoders stop for the entire prompt — a 128K prompt is ~40 s of frozen
+streams; (b) even with `decode_share > 0` (whole-unit and bit-invariant,
+[`scheduler.h`](../../src/runtime/engine/scheduler.h#L19-L31), `INFERNIX_TMP_DECODE_SHARE`) a decoder
+gets one batch per prefill call, so aggregate decode *throughput* recovers but worst-case ITL remains
+bounded by the call width. Only true mixed batching (CU1) removes both effects; smaller calls (QW3)
+reduce the ITL bound at a prefill-throughput cost. DGPP's mixed chunking is the reference (1.9–2.4 →
+1.01–1.08 ms/token, p90 TTFT 58–60 s → 12–15 s, first-party). **Measured on this host: §4.2** (default
+configuration freezes a resident decoder for 6.13 s while a 22 k-token prompt prefills).
+
+**G2 — No multi-Spark execution.** No RDMA, NCCL, or TP/EP anywhere (verified by grep). DGX Spark
+constraints make this a product change, not a patch: no GPUDirect RDMA on this SoC (host-staged
+`cudaHostAlloc` + `ibv_reg_mr` path required), ConnectX-7 200 Gb/s Ethernet/RoCE only (no NVLink),
+up to 4 nodes. DGPP and TensorFold both implement TP; their approaches are the reference designs.
+
+**G3 — Prefix reuse is block-granular.** 64-token content-addressed blocks
+([`block_hash.h`](../../src/runtime/prefix_cache/block_hash.h)) with 63-token snapshot tails; sub-block
+reuse only at snapshot/tap positions, no radix LCP. SGLang's RadixAttention and vLLM's 16-token blocks
+reuse at finer granularity; the page-size coupling is the reason (documented in `block_hash.h`).
+
+**G4 — Qwen4Exp sampler is outside the graph.** Two pinned uploads + sample kernel + D2H +
+`device_.synchronize()` every step ([`program_impl.h`](../../src/models/qwen4_exp/program/program_impl.h#L7015-L7026)); Qwen3.5 already captures sampling
+inside its graph. This is a launch/sync seam, not a bandwidth item.
+
+**G5 — Qwen3.5 verify staging and small unfused boundaries.** Column-invariant verification stages
+`[D,H,W,B]` column-major with 3+ extra kernels per attention layer
+([`causal_softmax_attention.cpp`](../../src/ops/softmax_attention/dense/causal_cache/causal_softmax_attention.cpp#L484-L560)); `moe_combine → residual_add` ([`ffn.cpp`](../../src/models/qwen3_5/execution/ffn.cpp#L77-L78)) re-reads/writes
+the whole activation though `sparse_moe` fuses it; `sigmoid_mul → linear_add`
+([`text.cpp`](../../src/models/qwen3_5/execution/text.cpp#L1099-L1101)); MLP RMSNorm not fused into gate/up ([`text.cpp`](../../src/models/qwen3_5/execution/text.cpp#L1268-L1270)). These are
+boundary removals (activation-KB scale), not weight-traffic wins; the verify staging is also the
+mechanism that makes verify bits equal decode bits, so any folding must be bit-exact.
+
+**G6 — Prefill is never graphed.** Decode/verify/MTP/DFlash2 are captured per batch width (14 families,
+[`graph_set.cpp`](../../src/models/qwen4_exp/program/graph_set.cpp#L50-L65)); prefill runs eagerly. SGLang's breakable/PCG prefill graphs are the
+reference (claimed 1.70–1.93× prefill over eager, TP4; single-GPU value unverified).
+
+**G7 — Serving defaults: the concurrency default was documented wrong.** `ServeOptions` has always
+defaulted `--max-concurrency` to 4 ([`serve_options.h`](../../src/serve/serve_options.h)); the serve
+help and `docs/serving.md` said 1. That is fixed, and the serve decode-share default (0.5 when
+`max_concurrency > 1`) now depends on it.
+
+**G8 — Per-round host work (hypotheses, need measurement).** Queue-hold re-match over every queued
+prompt every round, statistics publication up to 3× per round, and per-round vector churn
+([`engine_core.h`](../../src/runtime/engine/engine_core.h#L1875-L1898), L2790; [`engine_metrics.inl`](../../src/runtime/engine/engine_metrics.inl#L160-L208)). Recorded steady-decode host gaps
+are `< 1 %`, so these matter only under queue-heavy/multi-stream load.
+
+**Not gaps (do not spend effort):** paged KV and prefix caching (present, with more KV formats than any
+reference engine on this hardware); CUDA Graphs (pre-captured for every width/tier); native FP4
+(present at A16/A4/W4A4); kernel fusion (extensive); speculative decoding (MTP/DFlash2/n-gram/tree);
+UMA zero-copy decisions (measured: staging wins for multi-read pages); `tcgen05` and TMA multicast
+correctly absent on `sm_121a`; INT4 `s4` MMA correctly avoided.
+
+---
+
+## 4. Where the remaining single-GPU headroom is
+
+### 4.1 Measured on this host (2026-11-23, `ad1f9f94`, real HC4 artifact)
+
+Conditions: `infernix_bench` public-Engine route, greedy, INT8 KV, `--expert-a4-activations`, chunk
+12,288, n-gram volume streaming, GB10 48 SMs; c=1 unless noted. Raw reports: `/tmp/gb10_b1.json`,
+`/tmp/gb10_b4.json`, `/tmp/gb10_plain_c1.json`, `/tmp/gb10_mtp4_c1.json`.
+
+| Metric | Measured | Notes |
+|---|---|---|
+| Load / startup | 18.1 s load, 21.1 s to serving; 73.98 GB artifact read | 67.7 GiB of weights resident on the device |
+| Prefill pp2048 | **2,660 tok/s** (c1) / 2,626 (c4) | bench `pp2048` |
+| Plain decode c1 | **46.4 tok/s**, 21.57 ms/round | 4.98 GB/token ⇒ **231 GB/s = 93 % of the 247.6 GB/s sustained read**; roofline 49.8 tok/s |
+| MTP fixed-4 c1 | **82.1 tok/s**, acceptance 0.971, 4.88 tok/round, 57.8 ms/round | 2.74 GB/output-token *if* the round also runs at 231 GB/s |
+| MTP auto + n-gram 31, c1 (live profile) | **217 tok/s engine**, 94.7 output incl. TTFT, 18.3 tok/round, 84.5 ms/round, acceptance 0.945 | n-gram drafting dominates this corpus; the round is not simply 1 token of traffic |
+| c=4 | **101.2 tok/s** end-to-end output, 77–80 tok/s per-stream decode, batch-4 decode round 193 ms | pp 2,626 tok/s |
+| Workspace / reservation | 1.37 GB peak workspace, 1.60 GB reservation (c1); 2.29 GB (c4) | bench `memory`/`workspace_peak_bytes` |
+| Prefix cache | identical 22,063-token prompt twice in one server: 12,288 tokens reused (55.7 %), TTFT 6.2 → 2.9 s | server log, same process |
+
+### 4.2 G1 measured: the decode starvation is real and its knobs are the two we identified
+
+Two concurrent streams on one server: A a 68-token prompt generating 2,000 tokens; B a 22,063-token
+prompt inserted 2.5 s later. Metric: inter-event gaps of A's SSE stream (all-MTP commits make an event
+1–3 tokens, so this is a lower bound on token-level gaps) and B's TTFT.
+
+| Arm | A max gap | A p95 gap | B TTFT | B prefill rate | A decode |
+|---|---|---|---|---|---|
+| share = 0, chunk = 12,288 (today's default) | **6.13 s** | 54 ms | 6.15 s | 3.62 k tok/s | 83.9 tok/s |
+| share = 1, chunk = 12,288 | **3.39 s** | 45 ms | 9.61 s | 3.59 k tok/s | 73.8 tok/s |
+| share = 1, chunk = 4,096 | **1.25 s** | 46 ms | 12.75 s | 3.34 k tok/s | 81.3 tok/s |
+
+Findings, matching the code analysis: (a) with `decode_share = 0` a resident decoder is frozen for the
+**entire** prefill of another request (A's gap equals B's prefill time); (b) `decode_share > 0` restores
+a decode window between prefill calls, so the worst gap becomes **one prefill call** (12,288 tokens /
+3.59 k tok/s = 3.42 s, measured 3.39 s); (c) call width then bounds the gap linearly (4,096 → 1.25 s)
+and costs ~8 % prefill throughput (3.34 vs 3.62 k tok/s); (d) with share on, a smaller chunk increases
+the new request's total delay (9.6 → 12.7 s TTFT) because a smaller last chunk earns less share-free
+prefill. Chunk size alone does nothing while share is 0.
+
+**Decision sweep and bit-invariance.** Re-running the setup with A capped at 700 output tokens and
+adding `share = 0.5` (the knob QW1 would expose) gives the trade directly:
+
+| share | chunk | A max gap | A p95 gap | A output written during B's prefill | B TTFT | B prefill |
+|---|---|---|---|---|---|---|
+| 0 | 12,288 | 6.19 s | 53 ms | 604 chars | 6.20 s | 3.59 k tok/s |
+| 0.5 | 12,288 | 3.45 s | 62 ms | 785 chars | 7.99 s | 3.60 k tok/s |
+| 1 | 12,288 | 3.50 s | 60 ms | 995 chars | 9.59 s | 3.57 k tok/s |
+| 0.5 | 4,096 | **1.28 s** | 64 ms | 857 chars | 9.81 s | 3.33 k tok/s |
+
+`share = 0.5` already recovers most of the fairness (the resident stream keeps producing during the
+ingestion window) at +1.8 s TTFT; `share = 0.5` with 4 k calls bounds the worst gap to 1.28 s for
++3.6 s TTFT and −7 % prefill throughput. Steady-state p95 gap is unchanged (53–64 ms), so the cost lands
+where expected: on the incoming request's TTFT.
+
+**Bit-invariance measured.** The same greedy request A (fixed seed) was run under
+`share = 0` / chunk 12,288 and under `share = 1` / chunk 4,096 while B prefilled. Output is identical:
+text SHA-256 `e1908159…` (691-char text, 482 reasoning chars, usage 824 completion / 131 reasoning) in
+both arms, so scheduling changes timing only. The resident request also completes sooner:
+**10.46 s → 7.13 s** (−32 %).
+
+### 4.3 Consequences (revised after measurement)
+
+- **Plain decode has ~7 % kernel headroom**, not 11 %: measured 46.4 tok/s against a 49.8 tok/s
+  roofline. MTP multi-column expert re-reads no longer need to explain a gap.
+- **MTP is a multiplier but not free, and the cost is now measured per column.** Fixed-width MTP,
+  c=1, `-pg 1,128`, two reps (per-repetition rounds):
+
+  | drafts W | ms/round | tokens/round | tok/s | acceptance/draft |
+  |---|---|---|---|---|
+  | 1 | 28.2 | 1.71 | 59.9 | 0.693 |
+  | 2 | 38.1 | 2.03 | 53.3 | 0.516 |
+  | 4 | 51.5 | 2.33 | 44.4 | 0.332 |
+  | 7 | 73.5 | 2.37 | 32.2 | 0.202 |
+
+  Least squares: `ms/round ≈ 21.9 + 7.40·W`. The intercept equals the measured plain round (21.6 ms),
+  and each extra verify column costs **7.4 ms ≈ 1.7 GB at 231 GB/s** — the same order as the 1.33 GB of
+  routed-expert records of ~10 freshly-routed experts per layer (48 layers × 2.76 MB), plus activations.
+  Throughput falls with W because acceptance (0.69 → 0.20) drops faster than tokens/round rises: the
+  independent drafts touch disjoint experts.
+- **Draft correlation is the lever, not draft count.** The n-gram auto profile proposes a 31-token
+  window and gets 18.3 tokens/round in 84.5 ms. Extrapolating the fixed-width line to that width would
+  predict ~170 ms; copies of the same continuation share expert routes, so their columns cost far less
+  than 7.4 ms each (~0.7 ms/token implied). Routing-locality-aware drafting, n-gram reuse and
+  expert-tail skip are therefore the real MTP levers.
+- **Counter measurement was attempted and is unavailable here.** `nsys profile
+  --gpu-metrics-devices=0` fails with `Illegal --gpu-metrics-devices argument … Insufficient privilege
+  (ERR_NVGPUCTRPERM)`: the sandbox has no `CAP_SYS_ADMIN`, so DRAM-throughput counters can be collected
+  only by a privileged run. The fixed-width cost curve above is the substitute measurement, and it is
+  consistent with the expert-union model.
+- **Mixed-load latency is a scheduling problem, now measured**: 6.13 s of decode starvation with the
+  default configuration for a 22 k-token prompt, reducible to 3.39 s (share) or 1.25 s (share + 4 k
+  calls) at a measured new-request TTFT cost.
+
+---
+
+## 5. Prioritized roadmap
+
+### Quick Wins (high impact, low/medium effort, low numerical risk)
+
+| ID | Intervention | Evidence | Impact | Effort | Risk | Acceptance |
+|---|---|---|---|---|---|---|
+| **QW1** | **Done (2026-11-23).** `EngineOptions::decode_share` (plus min-remaining-tokens) as a first-class policy, wired to `infernix-serve --decode-share`; serve default 0.5 when `max_concurrency > 1`, 0 otherwise; temporary env switches removed | [`types.h`](../../include/infernix/types.h), [`engine_core.h`](../../src/runtime/engine/engine_core.h), [`serve_options.cpp`](../../src/serve/serve_options.cpp); **measured §4.2 and §7** | High for worst-case ITL, resident latency and fairness under ingestion | S–M | Medium: new-request TTFT +2.0 s at the serve default (measured) | Implemented A/B: resident max gap **5.73 → 3.30 s**, resident output during ingestion 541 → 809 chars, output SHA identical (`d2bb7e45…`); plain/MTP benches not slower (49.3 vs 46.4, 236.4 vs 217 tok/s); tests green |
+| **QW2** | Capture the Qwen4Exp sampler in the decode graph and drop the per-step full `device.synchronize()`; make the sampled-token D2H a graph node like Qwen3.5 | [`program_impl.h`](../../src/models/qwen4_exp/program/program_impl.h#L7015-L7026); Qwen3.5 precedent in [`text.cpp`](../../src/models/qwen3_5/execution/text.cpp#L62-L71) | Small–medium (host/launch idle at B=1) | S | Low | `nsys` round gap; `tg512` plain/MTP paired benchmark |
+| **QW3** | **Measured; (b) done.** (a) prefill call width is the ITL knob and only helps with QW1 on — documented as the mixed-traffic preset (`--prefill-chunk 4096`: max gap 1.28 s at −8 % prefill and +3.6 s TTFT, §4.2); the chunk default is unchanged. (b) the serve `--max-concurrency` default was already 4; the stale help/`docs/serving.md` text saying 1 is corrected | [`call_plan.cpp`](../../src/models/qwen4_exp/program/prefix/call_plan.cpp#L57); [`serve_options.cpp`](../../src/serve/serve_options.cpp); [`model_instance.cpp`](../../src/runtime/engine/model_instance.cpp#L296-L304); [`serving.md`](../../docs/serving.md); **measured §4.2** | High for worst-case ITL under multi-stream (a) | S | Low–medium: −8 % prefill and +3.6 s TTFT at 4 k calls, chosen per deployment | Documented preset; help/table defaults corrected |
+| **QW4** | Trim per-round host work: publish stats once per round, skip queue-hold re-match when `snapshot_epoch()` is unchanged, reuse membership/candidate scratch | G8 evidence | Low–medium under queue-heavy load | S | Low | `stats_publication_ns` + `host_work` from the existing stats schema; max-gap A/B with 16 queued 8K prompts |
+
+### Core Upgrades (high impact, medium effort)
+
+| ID | Intervention | Evidence | Impact | Effort | Risk | Acceptance |
+|---|---|---|---|---|---|---|
+| **CU1** | True mixed prefill+decode batching: pack a bounded prefill token slice and the decode rows into one forward/weight pass (DGPP's mechanism), replacing time-sliced interleaving | G1; DGPP `docs/continuous-batching.md` | High (GPU utilization + latency under concurrency; the single largest architectural gap) | L | High (graph families, per-route bit-exactness, KV write rules) | Prefill-lockout ITL; decode t/s during ingestion; `--reproducible` unchanged; oracle tests per changed route |
+| **CU2** | Draft routing-locality: measure acceptance and round cost vs draft source (independent MTP vs n-gram copies vs composition) at widths 1–7; prefer **correlated** high-acceptance drafts, expert-tail skip and union-aware verify width over wider independent drafts | §4.3 curve: `ms/round ≈ 21.9 + 7.40·W` (7.4 ms ≈ 1.7 GB per independent column); n-gram auto gets 18.3 tok/round at 84.5 ms | High if cost/token falls; widening independent drafts is **not** free (measured 59.9 → 32.2 tok/s from W=1 to W=7) | M | Medium (numerics of verify width; fast-path qualification) | Per-width `dec_ms`/round, tokens/round, acceptance and tok/s (the §4.3 protocol); bytes/token derived from the round-cost curve |
+| **CU3** | Fold Qwen3.5 column-invariant verify staging into the row-attention kernels bit-exactly | G5; [`causal_softmax_attention.cpp`](../../src/ops/softmax_attention/dense/causal_cache/causal_softmax_attention.cpp#L484-L560) | Medium (verify-round kernel count × 13 layers) | M | Medium (must reproduce column-invariant bits) | `infernix_softmax_attention_test` + bit-identical verify logs; `nsys` kernel count |
+| **CU4** | Breakable/prefill CUDA graphs (capture the graphable prefill regions, eager islands for attention) | G6; SGLang BCG reference | Medium (TTFT at small/medium prompts; unverified on single GB10) | M | Medium | pp512/pp2048 TTFT + `nsys` gap; no numerical change (graphs are order-preserving) |
+| **CU5** | Sub-page prefix reuse (16-token hashes or a token-level LCP layer) for shared system prompts / agents | G3 | Medium (hit rate/restore time on agentic traffic) | L | Medium–high (page coupling, refcounted block tables) | `reused_prompt_tokens`, `prefix_selections`, TTFT on a shared-prefix corpus |
+
+### Deep Architecture (high impact, high effort; product decisions)
+
+| ID | Intervention | Reference | Impact | Effort | Risk |
+|---|---|---|---|---|---|
+| **DA1** | Multi-Spark TP/EP over RoCE (2–4 nodes): host-staged collectives (no GPUDirect RDMA on this SoC), graph-captured collectives, deterministic rank journal/replay, expert-bank and PLE/ngram sharding | DGPP TP + TensorFold NCCL TP | Very high (capacity/throughput beyond one Spark) | XL (product change: the engine is specified as one GPU, one resident model) | Very high |
+| **DA2** | Persistent/megakernel decode (retire the 507 Qwen4Exp kernel boundaries) | own design alternative | Low now: measured steady gaps `< 1 %` after PDL; do not start without new attribution | L | High |
+| **DA3** | Trained multi-head drafters (EAGLE/Medusa-style) beyond the model's own MTP head | vLLM/TRT-LLM | Medium, uncertain: MTP acceptance is already 0.92 | XL | High |
+| **DA4** | MXFP4 weight/activation route | reference engines | Low on Blackwell (NVFP4 is natively faster and already supported); interop only | M | Low |
+
+### Do not do
+
+`tcgen05`/TMEM and TMA cluster multicast (absent from `sm_121a` hardware), INT4 `s4` MMA (7× slower
+than INT8), `cudaMallocManaged`, per-CTA `MEMBAR.SC.SYS` in UMA gathers, GPU-direct RDMA assumptions,
+and `createpolicy` inside `screen_kernel` (CUDA 13 `ptxas` miscompile) — all already measured and
+recorded in `docs/gb10/20261122-changelog.md` §5 and the 2026-11-22 task roadmap §4.
+
+---
+
+## 6. Measurement plan and session constraints
+
+- The device is **not** accessible to the default sandbox (`open("/dev/nvidiactl")` → `EPERM`;
+  `nvidia-smi` fails). The §4.1/§4.2 measurements were taken with per-command elevated sandbox approval
+  while the device was idle (the long-running `infernix-serve` that owned the model during the audit has
+  since exited). Every GPU command needs that approval; the bench binaries and the real HC4 artifact are
+  local, so a GPU-capable session can reproduce the runs directly. The configured `build-native` tree
+  shipped with `BUILD_TESTING=OFF` and `INFERNIX_BUILD_BENCHMARKS=ON` (CMakeCache), so `ctest` had no
+  tests even though the sources are present. Re-enabling tests is an incremental configure
+  (`cmake -B build-native -DBUILD_TESTING=ON`; the built `infernix_ops` objects are reused), and the
+  CPU-only tests (`infernix_scheduler_test`, `infernix_*_options_test`) run without the device;
+  `infernix_decode_graph*` and the model/runtime integrations need it.
+- Cheapest distinguishing set per candidate: `ckt math roofline` on the changed shape (seconds, CPU),
+  then one cold-L2 op A/B (`--flush-mib 32/48`, interleaved `ckt ab`), then one paired end-to-end
+  (`./bench/run_kv_matrix_bench.sh <dir>`), then one HTTP point for the claimed user-visible metric.
+- **Baseline build/verification (2026-11-23, this session):** after `BUILD_TESTING=ON`, the six
+  scheduling/options/graph test targets build from the existing objects; `infernix_scheduler_test`
+  (`ok`), `infernix_serve_options_test` (`ok`) and `infernix_cli_options_test` (exit 0) pass on CPU,
+  `infernix_engine_options_test` exits 0 with `SKIP: no usable CUDA device`, and the
+  `infernix_decode_graph*` tests need the device. No source file was modified.
+- Gate decode on `dec_ms`/round counts and acceptance, **not** on tok/s alone (acceptance sampling can
+  move tok/s by −8.9 %); prefill noise is ±0.6–1.2 %; keep `infernix_cuda_stack_check` at `STACK=0`.
+
+---
+
+## 7. Implementation status and remaining designs (2026-11-23)
+
+**QW1 is implemented and verified** (below). **QW3a**'s measured mixed-traffic preset is documented in
+`docs/serving.md`; changing the chunk default stays a product decision, so the default is unchanged.
+**QW2** and the Core/Deep items remain designs.
+
+### QW1 — first-class decode-share policy (DONE, bit-invariant)
+
+- **Delivered:** `EngineOptions::decode_share` + `decode_share_min_remaining_tokens`
+  ([`types.h`](../../include/infernix/types.h)), validated in `validate_engine_options`
+  ([`model_instance.cpp`](../../src/runtime/engine/model_instance.cpp)), wired through
+  `decode_share_from_options` ([`engine_core.h`](../../src/runtime/engine/engine_core.h)) and exposed as
+  `infernix-serve --decode-share S` (0–1, also a `--config` key; help and `docs/serving.md` updated).
+  **Serve default:** 0.5 when `max_concurrency > 1`, 0 otherwise ([`serve_options.cpp`](../../src/serve/serve_options.cpp)).
+  The two `INFERNIX_TMP_DECODE_SHARE*` temporary switches are removed; `EngineOptions` (default 0) is
+  the only path, so CLI/benchmark behaviour is unchanged.
+- **Tests:** `infernix_serve_options_test` covers default 0.5 / single-lane 0 / explicit 0, 1 and 0.25 /
+  rejection of 1.5 / `--config` key; `infernix_scheduler_test` and `infernix_cli_options_test` stay
+  green; the serve help/`--config` arity test picks the new flag up automatically.
+- **A/B on GB10 (22,063-token prompt beside a resident decoder, `max_concurrency 4`, chunk 12,288):**
+
+  | Arm | resident max gap | resident output during ingestion | new-request TTFT | resident output |
+  |---|---|---|---|---|
+  | new default (`decode_share = 0.5`) | **3.30 s** | 809 chars | 7.71 s | SHA `d2bb7e45…` |
+  | `--decode-share 0` (old behaviour) | **5.73 s** | 541 chars | 5.72 s | SHA `d2bb7e45…` |
+
+  Same output bits in both arms. Engine benchmarks with the unchanged `EngineOptions` default
+  (`-pg 2048,128`, c1) are not slower: plain 49.3 tok/s (baseline 46.4), MTP auto+ngram 236.4 tok/s
+  with acceptance 0.945 (baseline 217, acceptance 0.945).
+- **Not done (deliberately):** the `--prefill-chunk 4096` mixed-traffic preset is documented rather
+  than made the default (it costs ~8 % prefill throughput); the historical help/`docs/serving.md`
+  default `--max-concurrency 1` was stale and is corrected to 4.
+
+
+### QW2 — Qwen4Exp sampler inside the decode graph
+
+- **Current:** per step two `upload_pinned` calls, the sample kernel(s), a D2H copy and a full
+  `device_.synchronize()` ([`program_impl.h`](../../src/models/qwen4_exp/program/program_impl.h#L7015-L7026)).
+  Qwen3.5 already runs `ops::sample` inside the captured decode body and reads a graph D2H egress
+  node ([`qwen3_5/program/decode.cpp`](../../src/models/qwen3_5/program/decode.cpp#L56-L66)).
+- **Change:** capture a per-width sample graph for the unconstrained path (the sampling configs live
+  in a stable pinned buffer and the compact workspace is graph-stable), ending in the token D2H node;
+  the host still synchronizes once to read the token, but the ~5 eager calls per step disappear. Keep
+  the constrained/grammar path eager, where host-side mask staging is per-round.
+- **Risk:** sampling RNG/penalty state must be graph-stable and width-keyed exactly as the decode
+  graphs are; numerics unchanged only if the same kernels and arguments are captured. Gate with
+  bit-identical greedy output on a fixed replay.
+- **Measurement:** `nsys` API/gap sum per round; B=1 plain and MTP `tg512` paired A/B.
+
+### QW3a — prefill call-width sweep (no source change)
+
+- `--prefill-chunk` already exists (multiple of 128; default 16,384 for Qwen4Exp, 1,024 for Qwen3.5).
+  Sweep 1,024 / 2,048 / 4,096 / 12,288 / 16,384 on (i) `pp4096` and (ii) one 12K prompt beside three
+  decoders; record pp t/s, TTFT, resident ITL p99/max-gap.
+- Acceptance: report both directions (ITL gain and prefill cost) and the chosen serving default;
+  output bits are documented identical across chunks for Qwen4Exp
+  ([`model_instance.cpp`](../../src/runtime/engine/model_instance.cpp#L296-L304)).
+
