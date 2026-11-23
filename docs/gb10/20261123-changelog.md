@@ -229,3 +229,14 @@ reproducible route in this build is already schedule-dependent (its output chang
   output) even though it costs part of the prefill overhead.
 - Keep the serve default 0 until the reproducible route is scheduling-invariant; re-measure the
   default decision then.
+
+
+### 6. Final status (2026-11-23)
+
+CU1b is delivered as an opt-in option (`--prefill-layer-steps`, default 0): the dominant cross-lane
+defect is fixed and the measured mixed-load win is −82 % resident gap with bit-identical output in the
+five-run set, at a 14–16 % lone-request prefill cost. A rare resident-output divergence (captured under
+debug logging, identical step trace, outliers `66a92a9f…`/`f9f2da3f…`, ~1/5 at normal logging) remains
+unexplained and keeps the default at 0; the next investigation is per-round hashing of the resident
+lane's KV/GDN state in a captured outlier. KV-depth and draft-correlation campaigns are documented in
+roadmap §4.4/§4.6 with their default decisions, and shared-prefix reuse (§4.5) needs no work.

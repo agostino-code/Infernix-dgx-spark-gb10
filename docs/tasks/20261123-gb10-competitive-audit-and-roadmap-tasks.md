@@ -274,6 +274,36 @@ is within noise of MTP-only (its higher acceptance is offset by the extra draft 
 n-gram win measured on repeated/structured text (217 tok/s) does not generalise to prose. The
 defaults stay, and the workload-class dependence is documented rather than tuned blind.
 
+
+### 4.7 Campaign final status (2026-11-23)
+
+- **(1) CU1b layer-stepped prefill — delivered as an opt-in option, default-on blocked.** The dominant
+  cross-lane defect is fixed: the step batch now pins its host GDN slot to its lane, partial units
+  report real execution timing so `decode_share` actually yields between steps, and prefix-cache waits
+  no longer force a whole-call fallback. Five-run reproducible A/B: resident max gap 4,181–4,222 ms →
+  **752–782 ms (−82%)** with the resident output bit-identical (`09d4bd79…`), newcomer TTFT 9.7 → 9.0 s;
+  lone-request cost prefill 2.74–2.82 → 2.32–2.38 k tok/s (−14…−16%), TTFT +0.1 s. Shipped as
+  `EngineOptions::prefill_layer_steps` / `infernix-serve --prefill-layer-steps N` (opt-in, default 0)
+  with serve-option tests, `docs/serving.md`, and the GB10 changelog Addendum 2. A **rare, unexplained
+  resident-output divergence** remains (captured debug run: identical step trace, text diverges at char
+  504; outliers `66a92a9f…`/`f9f2da3f…`, rate ~1/5 at normal logging) and keeps the default at 0.
+- **(2) Skip the intermediate prefill head projection — evaluated, not implemented:** a prefill call
+  stages `logit_columns = 1`, so the saving is one head GEMV; not a measurable prefill win.
+- **(3) KV depth and draft correlation — measured with documented decisions:** at 32K the decode rate is
+  45.4–46.2 tok/s across bf16/int8/fp8/nvfp4/k8v4/vq2 (≤1.5% spread) and at 128K bf16 43.5 vs int8
+  43.8 tok/s, so KV dtype is a capacity/quality decision, not a decode-speed one; on prose at c=1 n-gram
+  drafts gave 71.8 vs MTP-only 70.5 tok/s (permutation p=0.60), so no serving default changed.
+- **(4) Shared system-prompt prefix reuse — measured, no work needed:** 98.5% of a 1,140-token prompt
+  and 99.5% of a 3,300-token prompt are reused (TTFT 552→72 ms and 1.1 s→76 ms); the block cache
+  already reuses at the first divergent token.
+- QW2 (sampler in the graph), QW4 (host work) and persistent kernels were not reintroduced: measured
+  out in §7 (≤0.5%, ~0.1%, <1% respectively).
+
+**Remaining work to unblock the CU1b default:** find the first buffer that diverges in the captured
+outlier (per-round hashes of the resident lane's KV pages and GDN state between a whole-call and a
+stepped run, a repro is ~1/5 of eight-run loops), fix it, then re-run the 5-run A/B and the prefill/TTFT
+cost before changing the serve default.
+
 ---
 
 ## 5. Prioritized roadmap
