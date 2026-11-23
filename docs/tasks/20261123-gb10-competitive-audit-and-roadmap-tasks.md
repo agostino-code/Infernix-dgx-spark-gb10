@@ -212,6 +212,32 @@ both arms, so scheduling changes timing only. The resident request also complete
   default configuration for a 22 k-token prompt, reducible to 3.39 s (share) or 1.25 s (share + 4 k
   calls) at a measured new-request TTFT cost.
 
+
+### 4.4 KV format vs context depth (measured 2026-11-23)
+
+`infernix_bench`, HC4 artifact, `--expert-a4-activations`, chunk 12,288, plain decode (no
+speculation), c=1, two measured reps at 32K and one at 128K (generated prompt ids):
+
+| 32,768-token context | bf16 | int8 | fp8 | nvfp4 | k8v4 | vq2 |
+|---|---|---|---|---|---|---|
+| prefill tok/s | 3,436 | 3,477 | 3,579 | 3,655 | 3,516 | 3,238 |
+| decode engine tok/s | 45.4 | 45.7 | 45.8 | 45.6 | 46.2 | 45.5 |
+| decode ms/round | 22.02 | 21.87 | 21.82 | 21.95 | 21.65 | 21.96 |
+
+| 131,072-token context | bf16 | int8 |
+|---|---|---|
+| prefill tok/s / seconds | 3,439 / 38.1 | 3,438 / 38.1 |
+| decode engine tok/s | 43.5 | 43.8 |
+| decode ms/round | 23.0 | 22.81 |
+
+**Conclusion (measured, not assumed):** on this model at 32K and 128K the decode rate is flat across
+KV formats (≤1.5 % spread from bf16 to vq2), even though int8 stores 14.6 KB/token against bf16's
+27.5 KB. Weight reads dominate the round and the attention KV read is not the limiter at these
+depths, so **KV dtype is a capacity/quality decision, not a decode-speed one**: quantized formats buy
+resident-token capacity (and can hold longer contexts in the same VRAM) without a measured decode
+penalty here. No serving-default speed change is justified by this campaign; any default change stays
+subject to the quality gate (different KV changes output bits).
+
 ---
 
 ## 5. Prioritized roadmap
@@ -520,7 +546,21 @@ other (`5ed66a36…`, `b871c1b8…`, 429 vs 409 chars). Remaining candidates are
 that a single-request run cannot exercise: the shared workspace arena and captured decode graphs, the
 paged-KV/execution-table writes, and the prefix/state-image copies performed at a call boundary while
 the other lane decodes. Next step would be a `compute-sanitizer` memcheck of a short two-lane scenario
-(model load cost makes this a dedicated run) before any further code change. (2) expose the step granularity as
+(model load cost makes this a dedicated run) before any further code change.
+
+**Debug round 4 (2026-11-23): sanitizer found no illegal access; CUDA graphs are not the cause.**
+`compute-sanitizer --tool memcheck` on the short two-lane stepped scenario is blocked with CUDA graphs
+enabled: it trips the intentional `trap` in `wait_pinned_word_kernel` (the kernel's 1 s pinned-gate
+timeout under instrumented/serialized execution; a tool-timing incompatibility, not the race). With
+`--no-cuda-graph` the sanitized load and both requests complete with **0 memcheck errors** (no
+out-of-bounds, no uninitialized device reads). The race, however, persists without graphs: reproducible
+A/B with eager decode gives a deterministic baseline (`09d4bd79…`) against stepped arms that differ
+from it and from each other (`20259cba…` 365 chars vs `db1322f9…` 361 chars). So the defect is a
+**logical cross-lane reuse** rather than an illegal access, and the captured decode graphs are
+exonerated. Next: review the engine boundary for partial prefill units (KV reclaim/shrink and permit
+settlement at the extra boundaries, prefix/state-image copies, shared Program buffers); making the
+sanitizer usable with graphs would need `direct_ple` (no pinned gate) or a debug-only gate-timeout
+override. (2) expose the step granularity as
 an Engine option and a serve flag, with the measured ITL/prefill/TTFT A/B; (3) only if it wins, make it
 the default for `max_concurrency > 1`. Cost estimate: **M–L** (one to two focused sessions), much
 smaller than full heterogeneous-row CU1 and additive to QW1.
