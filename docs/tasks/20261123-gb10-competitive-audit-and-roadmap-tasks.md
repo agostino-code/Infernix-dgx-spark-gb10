@@ -238,6 +238,22 @@ resident-token capacity (and can hold longer contexts in the same VRAM) without 
 penalty here. No serving-default speed change is justified by this campaign; any default change stays
 subject to the quality gate (different KV changes output bits).
 
+
+### 4.5 Shared system-prompt prefix reuse (measured 2026-11-23)
+
+Agentic shape: identical system prompt, different user turn, three sequential requests per size
+(`infernix-serve`, default prefix cache, INT8 KV, chunk 12,288):
+
+| System+user prompt | cold TTFT | shared-prefix TTFT | reused tokens |
+|---|---|---|---|
+| 1,140 tokens | 552 ms | **72 ms** | 1,123 (98.5 %) |
+| 3,300 tokens | 1.1 s | **76 ms** | 3,283 (99.5 %) |
+
+**Conclusion:** the content-addressed block cache already reuses a shared system prompt at ~token
+granularity (the divergence point is the first differing user token), with a 7–15× TTFT win; the
+"tap granularity" concern does not materialise on this workload. No token-level/radix work is
+justified by this evidence.
+
 ---
 
 ## 5. Prioritized roadmap
@@ -560,7 +576,19 @@ from it and from each other (`20259cba…` 365 chars vs `db1322f9…` 361 chars)
 exonerated. Next: review the engine boundary for partial prefill units (KV reclaim/shrink and permit
 settlement at the extra boundaries, prefix/state-image copies, shared Program buffers); making the
 sanitizer usable with graphs would need `direct_ple` (no pinned gate) or a debug-only gate-timeout
-override. (2) expose the step granularity as
+override.
+
+**Debug round 5 (2026-11-23): the prefix cache is exonerated, and the stepped arms are partly
+repeatable.** With `--no-prefix-reuse` the reproducible A/B still fails the same way (baseline
+`09d4bd79…`; stepped arms differing from it and from each other), so the prefix/state-image copies at
+call boundaries are not the culprit. The same arm reproduced its earlier output exactly
+(`5ed66a36…` twice), while the other arm varies (`b871c1b8…`/`d1f8679f…`), which is consistent with a
+timing-dependent reuse of *shared device buffers* rather than a random memory corruption. Remaining
+suspects: the shared Program workspace/`io_host_` staging across the extra engine boundaries, KV
+reclaim/shrink and permit settlement at partial units, and the adaptive expert/L2 targets applied at
+each chunk end. Next: hash the resident lane's KV pages and GDN state per round between a whole-call
+and a stepped run (instrumented temporary switch), which turns the black-box A/B into a first-diverging
+buffer. (2) expose the step granularity as
 an Engine option and a serve flag, with the measured ITL/prefill/TTFT A/B; (3) only if it wins, make it
 the default for `max_concurrency > 1`. Cost estimate: **M–L** (one to two focused sessions), much
 smaller than full heterogeneous-row CU1 and additive to QW1.
