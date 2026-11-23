@@ -226,6 +226,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     program_options.max_concurrency = options.max_concurrency;
     program_options.causal_scoring  = options.purpose == EnginePurpose::CausalScoring;
     program_options.prefill_chunk   = options.prefill_chunk;
+    program_options.prefill_layer_steps = options.prefill_layer_steps;
     // The lossless route reads its experts through serial staging passes: no prefill stream, layer
     // walk or CPU split.
     if (options.lossless) {

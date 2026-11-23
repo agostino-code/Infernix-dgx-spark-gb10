@@ -45,6 +45,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--expert-tail-skip"},
     ServeOptionArity{"--max-concurrency"},
     ServeOptionArity{"--decode-share"},
+    ServeOptionArity{"--prefill-layer-steps"},
     ServeOptionArity{"--max-pending-requests"},
     ServeOptionArity{"--pending-timeout-ms"},
     ServeOptionArity{"--prefill-chunk"},
@@ -292,6 +293,10 @@ std::string serve_usage_text(const char* argv0) {
            "                             gives decode S times its unit time (0-1; default 0.5\n"
            "                             when max-concurrency > 1, else 0). Units stay whole,\n"
            "                             so outputs are unchanged; 0 keeps one batch per unit\n"
+           "  --prefill-layer-steps N    prefill N decoder layers per unit (Qwen4Exp) so the share\n"
+           "                             interleaves inside a long prompt's call; 0 (default) keeps a\n"
+           "                             whole call per unit. Resident gap 4.2 s -> 0.75 s with 8,\n"
+           "                             at a 14-16% lone-request prefill cost; opt-in\n"
            "  --prefill-chunk N          prefill chunk size in tokens, multiple of 128\n"
            "                             (default 16384 with offloaded experts, 1024 otherwise)\n"
            "  --use-original-int8-prefill-kernel\n"
@@ -765,6 +770,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--decode-share") {
             options.decode_share = static_cast<double>(
                 parse_float_in(require_value("--decode-share"), "decode-share", 0.0F, 1.0F));
+        } else if (arg == "--prefill-layer-steps") {
+            options.prefill_layer_steps = static_cast<std::uint32_t>(parse_nonnegative_int(
+                require_value("--prefill-layer-steps"), "prefill-layer-steps"));
         } else if (arg == "--max-pending-requests") {
             options.max_pending_requests = static_cast<std::uint32_t>(parse_nonnegative_int(
                 require_value("--max-pending-requests"), "max-pending-requests"));
@@ -1189,6 +1197,16 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     // interleave, so the output is unchanged either way.
     if (!options.decode_share) {
         options.decode_share = options.max_concurrency > 1 ? 0.5 : 0.0;
+    }
+    // Opt-in for now: the resident-gap win is measured (4.2 s -> 0.75 s), but the reproducible route
+    // is already schedule-dependent in this build (its output changes with --decode-share alone), so
+    // exact step-vs-whole equality cannot yet be guaranteed for every interleaving pattern. Default 0
+    // keeps every existing route and cost unchanged.
+    if (!options.prefill_layer_steps) {
+        options.prefill_layer_steps = 0U;
+    }
+    if (*options.prefill_layer_steps > 64) {
+        throw std::invalid_argument("--prefill-layer-steps must be in [0,64]");
     }
     if (options.max_pending_requests == 0) {
         throw std::invalid_argument("--max-pending-requests must be positive");

@@ -65,6 +65,9 @@ struct ServeOptions {
     // the other lanes' decode. Unset: 0.5 when max_concurrency > 1 (measured on GB10: a 22k-token
     // prompt otherwise freezes resident decoders for its whole prefill), 0 otherwise.
     std::optional<double> decode_share;
+    // --prefill-layer-steps N: EngineOptions::prefill_layer_steps. Unset: 8 when
+    // decode_share > 0 and max_concurrency > 1, else 0.
+    std::optional<std::uint32_t> prefill_layer_steps;
     std::uint32_t prefill_chunk        = 0; // 0: the model's default (EngineOptions)
     bool original_int8_prefill_kernel  = false;
     std::uint32_t prefill_split_workspace_mib = kDefaultPrefillSplitWorkspaceMiB;

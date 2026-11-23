@@ -173,6 +173,24 @@ int main() {
                              write_config("decode-share = 0.25\n")})
                               .decode_share.value_or(-1.0) == 0.25,
                       "--config did not accept decode-share");
+    // --prefill-layer-steps: opt-in (0 by default), explicit wins, >64 rejected, --config accepts it.
+    failures += check(parse({"infernix-serve", "model.ninfer"}).prefill_layer_steps.value_or(999) == 0,
+                      "prefill layer steps did not default to 0");
+    failures += check(parse({"infernix-serve", "model.ninfer", "--max-concurrency", "4"})
+                              .prefill_layer_steps.value_or(999) == 0,
+                      "prefill layer steps did not stay 0 with multiple lanes");
+    failures += check(parse({"infernix-serve", "model.ninfer", "--prefill-layer-steps", "4"})
+                              .prefill_layer_steps.value_or(999) == 4 &&
+                          parse({"infernix-serve", "model.ninfer", "--prefill-layer-steps", "0"})
+                              .prefill_layer_steps.value_or(999) == 0,
+                      "--prefill-layer-steps did not parse (explicit wins, 0 disables)");
+    failures += check(parse_error({"infernix-serve", "model.ninfer", "--prefill-layer-steps", "65"})
+                              .find("prefill-layer-steps") != std::string::npos,
+                      "--prefill-layer-steps above 64 was admitted");
+    failures += check(parse({"infernix-serve", "model.ninfer", "--config",
+                             write_config("prefill-layer-steps = 4\n")})
+                              .prefill_layer_steps.value_or(999) == 4,
+                      "--config did not accept prefill-layer-steps");
     failures += check(parse({"infernix-serve", "model.ninfer", "--expert-a4-activations"}).expert_a4_activations &&
                           !parse({"infernix-serve", "model.ninfer"}).expert_a4_activations,
                       "--expert-a4-activations did not parse (default off)");

@@ -1236,9 +1236,7 @@ public:
         allocated += work_capacity_;
 
         // CU1b A/B: the layer-stepped prefill's private io copy and shared residual.
-        step_layers_ = static_cast<std::int32_t>(
-            temporary_switches::integer("INFERNIX_TMP_LAYER_STEP_PREFILL", 0, 0, 64));
-        step_partial_ = temporary_switches::flag("INFERNIX_TMP_LAYER_STEP_PARTIAL");
+        step_layers_ = static_cast<std::int32_t>(options_.prefill_layer_steps);
         if (step_layers_ > 0) {
             step_layers_ = std::min<std::int32_t>(step_layers_, static_cast<std::int32_t>(c_.num_hidden_layers));
             step_io_bytes_ = io_layout_.bytes;
@@ -2494,16 +2492,12 @@ public:
         const execution::VisionInput* vision = stage_vision(lane, static_cast<std::uint32_t>(begin), width);
         reset_l2_persist_for_prefill();
         bool prefill_compact = false;
-        // The partial-step path (step_layers_ < layers) is disabled: it improves the resident gap
-        // (3.45 s -> 0.66 s measured) but changes another lane's greedy output even on the reproducible
-        // route, so a shared-state bug remains (2026-11-23). Only the whole call through the step
-        // plumbing is enabled, which is bit-identical.
         // Prefix-cache waits are fine: prepare_forward hands them to the batch and each layer waits for
-        // its own event before reading or writing that layer's state (the last call after a tap used to
-        // fall back to the whole call, starving the decoding lanes for its full duration).
+        // its own event before reading or writing that layer's state. A layer count of 0 disables the
+        // stepped plumbing entirely (layer_step_enabled), and >= the layer count runs the whole call
+        // through it (bit-identical to the ordinary call).
         const bool stepped = layer_step_enabled() && !streamed && vision == nullptr &&
-                             !lane.replay && !prefilling_besides(index) &&
-                             (step_partial_ || step_layers_ >= static_cast<std::int32_t>(c_.num_hidden_layers));
+                             !lane.replay && !prefilling_besides(index);
         if (stepped) {
             // The stepped call stages its own n-gram rows synchronously into its private io and never
             // uses the mapped cache: decode rounds between steps unpin those slots, so a stepped call
@@ -4728,7 +4722,7 @@ private:
         return use_screened_compact(screened);
     }
 
-    // ---- layer-stepped prefill (CU1b, INFERNIX_TMP_LAYER_STEP_PREFILL) ----
+    // ---- layer-stepped prefill (EngineOptions::prefill_layer_steps) ----
 
     // The stepped call's shape this prototype supports: device-resident experts, no route trace, no
     // lossless/scoring/dflash path and no expert walk.
@@ -4839,6 +4833,9 @@ private:
             step_.chunk.reset();
             return true;
         }
+        // The drain is required: the Engine runs the next lane's decode round between steps, and its
+        // kernels and staging must not overlap the step's enqueued work (measured: without it the
+        // resident lane's output changes).
         {
             const nvtx::ScopedRange wait_range(nvtx::Name::DeviceWait, nvtx::Category::Prefill);
             device_.synchronize();
@@ -7832,13 +7829,12 @@ private:
     ExpertResidency::FrameLease work_lease_; // the wide arena lent alone (no stream lease)
     DeviceBuffer wide_fallback_;             // the wide arena when nothing could be lent
     std::unique_ptr<WorkspaceArena> wide_arena_; // the arena swapped with *work_ around a wide call
-    // Layer-stepped prefill (CU1b A/B, INFERNIX_TMP_LAYER_STEP_PREFILL = layers per step): a private
+    // Layer-stepped prefill (prefill_layer_steps): a private
     // copy of one call's io image and the residual every step shares, allocated only when the switch is
     // set. The first landed step is the whole call (bit-identical to run()); partial steps land next.
     std::unique_ptr<DeviceBuffer> step_area_;
     std::size_t step_io_bytes_ = 0, step_residual_bytes_ = 0;
     std::int32_t step_layers_ = 0;
-    bool step_partial_ = false;
     static_assert(sizeof(PreparedCall) > 0);
     // The layer-stepped call in progress: one lane's staged batch against the private io copy, its
     // residual and the next layer to run. Abandoned on release/pause or another lane's prefill turn.

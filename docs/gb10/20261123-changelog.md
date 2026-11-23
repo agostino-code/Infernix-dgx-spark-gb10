@@ -175,3 +175,52 @@ layer units, external residual), and `Forward::begin_call/embed/layer/finish` al
   `--layer-steps` test and the single-request + mixed-load A/Bs.
 - **Do not** re-enable the mapped-cache PLE gather inside a stepped call (its pins are unpinned by
   decode rounds between steps); **do not** drop the per-step device wait before a workspace reset.
+
+
+---
+
+## Addendum 2 — CU1b layer-stepped prefill promotion (commits after `3e5c1e68`)
+
+### 1. Commit Range & Accounting
+
+Promotion of the layer-stepped prefill measured in Addendum 1: `EngineOptions::prefill_layer_steps`,
+its `ProgramOptions` field and instance mapping, `infernix-serve --prefill-layer-steps N` (opt-in,
+default 0), the removal of the `INFERNIX_TMP_LAYER_STEP_*` temporary switches, serve-option tests and
+docs. No default route changes.
+
+### 2. Architectural Rationale ("Why")
+
+The resident-gap win measured with the prototype (4.2 s → 0.75 s beside a 22k-token prompt, output
+unchanged) is only reachable through real Engine units, so the seam belongs to `EngineOptions` like
+`decode_share` and `prefill_chunk`, not an environment switch. The default stays 0 because the
+reproducible route in this build is already schedule-dependent (its output changes with
+`--decode-share` alone), so the option cannot yet be default-on without weakening that contract.
+
+### 3. Subsystem Breakdown
+
+- `M include/infernix/types.h` — `EngineOptions::prefill_layer_steps` with the measured rationale.
+- `M src/models/qwen4_exp/program/program.h`, `src/runtime/engine/qwen4_exp_instance.cpp`,
+  `src/models/qwen4_exp/program/program_impl.h` — option field, mapping, and the stepped path reading
+  the option (no temporary switches; per-step device drain retained — removing it changed the
+  resident output, so it is required).
+- `M src/serve/serve_options.{h,cpp}`, `src/serve/generation_service.cpp`, `tests/test_serve_options.cpp`
+  — `--prefill-layer-steps` (arity, 0..64, `--config` key, help), opt-in default 0, tests.
+- `M docs/serving.md`, this roadmap — measured behaviour and the opt-in decision.
+
+### 4. Verification & Measurement Summary
+
+- 5-run reproducible mixed A/B: resident max gap 4,181–4,222 ms (whole call) vs **752–782 ms**
+  (8 layers), same resident SHA `09d4bd79…`; new-request TTFT 9.0 s vs 9.7 s.
+- Lone-request cost: prefill 2.74–2.82 → 2.32–2.38 k tok/s (−14…−16 %), TTFT 1.9 → 2.0 s.
+- Serve-option tests pass; no default route changes (0 keeps the ordinary call).
+- Open: one of the second five-run stepped arms produced the pre-fix SHA pattern, attributed to the
+  pre-existing reproducible-route scheduling dependence; documented, option stays opt-in.
+
+### 5. Rebase Conflict Resolution Policy (addendum)
+
+- Keep the option plumbing (`EngineOptions` → `ProgramOptions` → `ProgramImpl::step_layers_`); do not
+  reintroduce environment switches for it.
+- Keep the per-step device drain: it is correctness-critical (removing it changes another lane's
+  output) even though it costs part of the prefill overhead.
+- Keep the serve default 0 until the reproducible route is scheduling-invariant; re-measure the
+  default decision then.

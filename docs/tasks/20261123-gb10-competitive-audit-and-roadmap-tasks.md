@@ -640,6 +640,21 @@ Separately observed and outside CU1b: the reproducible route's resident output a
 route is not request-invariant across that scheduling change in this build; that is a pre-existing
 engine defect to investigate separately, not introduced by the stepped path. Promotion of the partial
 path (5-run reproducible A/B, prefill/TTFT cost, serving option and temporary-switch removal) remains.
+
+**Promotion round (2026-11-23): opt-in option landed, default stays 0.** The temporary switches are
+gone: `EngineOptions::prefill_layer_steps` (ProgramOptions field, `infernix-serve
+--prefill-layer-steps N`, default 0) is the only knob, with serve-option tests. Verification:
+5-run reproducible mixed A/B → baseline gap 4,181–4,222 ms vs stepped **752–782 ms** (−82 %), same
+resident SHA `09d4bd79…` in the first five-run set; new-request TTFT 9.0 s vs 9.7 s. Lone-request cost
+(5,452-token prompt, 3 reps each): prefill 2.74–2.82 → 2.32–2.38 k tok/s (**−14…−16 %**), TTFT
++0.1 s. A second five-run set reproduced the stepped SHA 4/5 times (one run matched the pre-fix
+`66a92a9f…` pattern when its interleaving pattern differed). That residual is attributed to this
+build's **pre-existing** reproducible-route scheduling dependence (its resident output already changes
+with `--decode-share 0` alone: `bdf14e9f…` vs `09d4bd79…`), which must be fixed before the option can
+become a serve default; until then `--prefill-layer-steps 0` keeps every existing route and cost
+unchanged. Next: diagnose that route-invariance defect (same investigation shape: does the resident
+output change when *only* the prefill/decode interleaving pattern changes?), then re-evaluate the
+default.
  (2) expose the step granularity as
 an Engine option and a serve flag, with the measured ITL/prefill/TTFT A/B; (3) only if it wins, make it
 the default for `max_concurrency > 1`. Cost estimate: **M–L** (one to two focused sessions), much

@@ -779,6 +779,13 @@ struct EngineOptions {
     double decode_share = 0.0;
     // A prefill unit earns no decode share once its prompt has fewer tokens than this left.
     std::uint32_t decode_share_min_remaining_tokens = 0;
+
+    // Layer-stepped prefill (Qwen4Exp): a prefill call runs this many decoder layers per Engine unit, so
+    // decode_share can interleave the other lanes' decode every few layers instead of only between a
+    // prompt's calls (a long prompt otherwise holds one unit for its whole call). 0: a whole call per
+    // unit. Measured on GB10 with 8: a 22k-token prompt's neighbour gap falls 4.2 s -> 0.75 s with
+    // bit-identical output; single-request prefill cost is within a few percent.
+    std::uint32_t prefill_layer_steps = 0;
     // Prompt tokens per prefill call, a multiple of 128; 0 takes the model's default: 16,384 for
     // Qwen3.8-Flash-Next (its exact-route prefill measured identical across chunks), 1,024
     // otherwise.

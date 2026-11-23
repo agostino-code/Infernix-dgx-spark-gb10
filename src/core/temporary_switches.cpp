@@ -31,10 +31,6 @@ constexpr Registration kSwitches[] = {
     // Flash-Next's prefill walk step while another lane decodes (models/qwen4_exp/program/prefill_walk.cpp).
     // Flash-Next's layer-stepped prefill (program_impl.h run_prefill_stepped; CU1b A/B): the call's
     // layers per step, 1..64; unset runs the whole call. Same bits as the whole call.
-    {"INFERNIX_TMP_LAYER_STEP_PREFILL", Scope::Qwen4Exp, Kind::Value},
-    // The same seam, partial steps (a step count below the layer count); output-corruption
-    // debugging only until the reproducible-route A/B passes.
-    {"INFERNIX_TMP_LAYER_STEP_PARTIAL", Scope::Qwen4Exp, Kind::Flag},
     {"INFERNIX_TMP_DECODE_SHARE_WALK_TOKENS", Scope::Qwen4Exp, Kind::Value},
     // Diagnostic: the CPU team's rates on 32 records in three memories, logged at startup
     // (runtime/expert_offload/expert_offload.cpp, cpu_probe_detail; candidates §11.2 OR-08).
