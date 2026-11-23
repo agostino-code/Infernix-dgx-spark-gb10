@@ -45,6 +45,33 @@ runs short of the 262,144 a lane may ask for. `subagents-8x262144-nvfp4.toml` ex
 guarantee to eight lanes (8 × 262,144 = 2,097,152 tokens; KV capacity 2,097,664 = 8 × 262,208) and is
 the only one of these that needs a quantized KV, because INT8 at that size does not fit.
 
+## Maximum decode speed (single stream)
+
+Decode is bandwidth-bound on the weights (plain greedy measured 46.4 tok/s = 231 GB/s, 93 % of the
+GB10 roofline), so the fastest configuration is the one that lets speculative decoding buy the most
+tokens per weight pass:
+
+- **one lane** (`max-concurrency = 1`): every extra lane splits the same bandwidth, so the per-request
+  rate falls (plain decode at c=4: 116.7 tok/s MTP aggregate = ~29 tok/s per request against 71.8 tok/s
+  for one lane);
+- **MTP + n-gram drafts, adaptive width** (`spec = "mtp"`, `draft-tokens = "auto"`,
+  `ngram-draft-tokens = 31`, `ngram-min-match = 8`, `lm-head-draft`): fixed draft widths measured worse
+  (W1 59.9 → W7 32.2 tok/s against 66.3 with `auto`), and n-gram drafting is what turns repeated or
+  structured text into long accepted runs (measured 217 tok/s on repeated text against 46.4 plain);
+- **fast paths on** (do not pass `--reproducible`): the qualified fast paths are where the speed is;
+- **INT8 KV**: measured decode rates are flat across KV formats (45.4–46.2 tok/s at 32K, bf16 43.5 vs
+  int8 43.8 at 128K), so a quantized KV gains no decode speed and INT8 keeps the quality;
+- **stay at the native window**: with the extended 1M preset decode measured 33.9 tok/s against 42.0
+  tok/s with the native 262,144-token preset (both with MTP), because a deeper context means more KV
+  per token.
+
+That is exactly [`max-context-single-262144.toml`](max-context-single-262144.toml) — no extra decode
+preset is needed. Measured with that profile: **71.8 tok/s** on real prose (5-run mean, MTP + n-gram,
+single lane), **217 tok/s** on repeated/structured text, **42.0 tok/s** with a session at the full
+262,144-token window. For several simultaneous users, `serving-balanced.toml` or
+`subagents-4x262144.toml` give the best aggregate (MTP at c=4: 116.7 tok/s aggregate vs 93.6 plain),
+each stream slower than the single-lane case.
+
 ## Other presets
 
 | File | Window per lane | Lanes | KV dtype | KV capacity | Use for |
