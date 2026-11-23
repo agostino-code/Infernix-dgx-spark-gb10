@@ -308,21 +308,28 @@ cost before changing the serve default.
 ### 4.8 Context presets (measured 2026-11-23)
 
 `presets/` ships six `--config` files for the HC4/G4 artifact on GB10 (README there has usage and
-caveats). Startup capacity was validated through `--config` for every preset; the full-window runs used
-`infernix_bench --prompt-ids` with the same options:
+caveats). The two requested configurations are named after the guarantee they make, and every session
+window is the whole request window (`max-context`, prompt + generated tokens shared):
 
-- native single session, 262,144 tokens, one lane INT8 (capacity 262,208; KV 3.28 GiB): a 262,000-token
-  prompt prefills in **81.9 s (3,198 tok/s)** and decodes at 40.7 tok/s;
-- extended single session, 1,048,576 tokens with `--rope-yarn-factor 4`, one lane INT8 (capacity
-  1,048,640; KV 13.13 GiB): a 1,048,000-token prompt prefills in **438.6 s (2,390 tok/s)** and decodes
-  at 33.9 tok/s (quality beyond the native window is not qualified);
-- four full 256K windows, four lanes INT8 (capacity 1,048,832; KV 13.13 GiB, 17.0 GiB free after
-  startup): four concurrent 262,000-token prefills complete in 358 s wall (84.4 s each, 3,103 tok/s);
-- eight full 256K windows need NVFP4 KV (capacity 2,097,664): the same layout with INT8 asks for
-  100,732 MiB and does not fit (97,414 MiB allocatable after the Host-side claim); the NVFP4 variant
-  starts and reserves its full capacity, and full 8×256K occupancy was not run.
+- **`max-context-single-262144.toml`** — one session at the full native 262,144-token context (2^18):
+  KV capacity 262,208 tokens (3.28 GiB). Full-window run: a session of exactly 262,144 tokens
+  (262,000-token prompt + 144 generated) completes; the prefill takes **80.9 s (3,238 tok/s)**, decode
+  42.0 tok/s.
+- **`subagents-4x262144.toml`** — four subagent sessions, each at the full native 262,144 tokens at
+  the same time (4 × 262,144 = 1,048,576 resident; capacity 1,048,832 = 4 × 262,208; KV 13.13 GiB).
+  Full-window run: four concurrent sessions of exactly 262,144 tokens each complete (352 s wall;
+  81.8 s prefill each at 3,204 tok/s), decode 31.0 tok/s.
+- **`subagents-8x262144-nvfp4.toml`** — the same guarantee for eight lanes (8 × 262,144 = 2,097,152;
+  capacity 2,097,664; NVFP4 KV 15.00 GiB because INT8 needs 100,732 MiB and does not fit). Full-window
+  run: eight concurrent sessions of exactly 262,144 tokens each complete (661 s wall; 79.2 s prefill
+  each at 3,310 tok/s), decode 23.0 tok/s. NVFP4 KV changes output bits, so it needs the quality gate
+  for scored work; the KV-depth campaign (§4.4) measured decode throughput flat across formats.
+- **`max-context-single-1048576.toml`** — explicitly marked extended, not native: 1,048,576 tokens via
+  `--rope-yarn-factor 4` (capacity 1,048,640; KV 13.13 GiB); a 1,048,000-token prompt prefills in
+  438.6 s (2,390 tok/s) and decodes at 33.9 tok/s. Quality beyond the native window is not qualified.
 - `serving-balanced` (four lanes, 512K shared tokens, capacity 524,544) and `exact-reproducible`
-  (BF16 KV, no fast paths, no speculation) were startup-validated only.
+  (BF16 KV, no fast paths/speculation, capacity 262,208) were startup-validated only.
+
 The campaign also found and fixed a documentation error: `docs/serving.md` called the config format
 JSON while the reader parses TOML; the presets and the example are TOML now.
 

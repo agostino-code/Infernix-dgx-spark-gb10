@@ -1,0 +1,23 @@
+# EXTENDED (NOT NATIVE) single session: 1,048,576 tokens (2^20) via rope-yarn-factor 4, one lane,
+# INT8 KV. Use this only when the native 262,144-token window is not enough; the native
+# single-session preset is max-context-single-262144.toml.
+# Measured 2026-11-23: capacity 1,048,640 tokens; a 1,048,000-token prompt prefills in 438.6 s
+# (2,390 tok/s), then decodes at 33.9 tok/s; KV 13.13 GiB. Context beyond the model's native window is
+# YaRN-extended: quality there is not qualified by the artifact's acceptance policy, and the first
+# token of a full window costs several minutes.
+max-context = 1048576
+rope-yarn-factor = 4
+max-concurrency = 1
+kv-capacity = "auto"
+kv-dtype = "int8"
+prefill-chunk = 12288
+default-max-tokens = 8192
+decode-share = 0
+spec = "mtp"
+draft-tokens = "auto"
+ngram-draft-tokens = 31
+ngram-min-match = 8
+lm-head-draft = true
+ngram-residency = "volume"
+ngram-cache-mib = 2048
+host-context-mib = 4096
