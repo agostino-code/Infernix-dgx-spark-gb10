@@ -221,9 +221,9 @@ both arms, so scheduling changes timing only. The resident request also complete
 | ID | Intervention | Evidence | Impact | Effort | Risk | Acceptance |
 |---|---|---|---|---|---|---|
 | **QW1** | **Done (2026-11-23).** `EngineOptions::decode_share` (plus min-remaining-tokens) as a first-class policy, wired to `infernix-serve --decode-share`; serve default 0.5 when `max_concurrency > 1`, 0 otherwise; temporary env switches removed | [`types.h`](../../include/infernix/types.h), [`engine_core.h`](../../src/runtime/engine/engine_core.h), [`serve_options.cpp`](../../src/serve/serve_options.cpp); **measured §4.2 and §7** | High for worst-case ITL, resident latency and fairness under ingestion | S–M | Medium: new-request TTFT +2.0 s at the serve default (measured) | Implemented A/B: resident max gap **5.73 → 3.30 s**, resident output during ingestion 541 → 809 chars, output SHA identical (`d2bb7e45…`); plain/MTP benches not slower (49.3 vs 46.4, 236.4 vs 217 tok/s); tests green |
-| **QW2** | Capture the Qwen4Exp sampler in the decode graph and drop the per-step full `device.synchronize()`; make the sampled-token D2H a graph node like Qwen3.5 | [`program_impl.h`](../../src/models/qwen4_exp/program/program_impl.h#L7015-L7026); Qwen3.5 precedent in [`text.cpp`](../../src/models/qwen3_5/execution/text.cpp#L62-L71) | Small–medium (host/launch idle at B=1) | S | Low | `nsys` round gap; `tg512` plain/MTP paired benchmark |
+| **QW2** | **Deferred (measured 2026-11-23; ≤0.5 % ceiling).** The sampler's eager calls are enqueued under the running decode graph; only the 111 µs graph launch is host-visible while the GPU is idle, and the sampler does not own it. Capturing a sample family would add graph budget and a graph-stable-config contract for a fraction of a percent. Design kept in §7 | [`program_impl.h`](../../src/models/qwen4_exp/program/program_impl.h#L7015-L7026); Qwen3.5 precedent in [`text.cpp`](../../src/models/qwen3_5/execution/text.cpp#L62-L71); `nsys` API/kernel trace of a measured decode rep | Small (≤0.5 %) | S | Low | Attribution re-check before any work |
 | **QW3** | **Measured; (b) done.** (a) prefill call width is the ITL knob and only helps with QW1 on — documented as the mixed-traffic preset (`--prefill-chunk 4096`: max gap 1.28 s at −8 % prefill and +3.6 s TTFT, §4.2); the chunk default is unchanged. (b) the serve `--max-concurrency` default was already 4; the stale help/`docs/serving.md` text saying 1 is corrected | [`call_plan.cpp`](../../src/models/qwen4_exp/program/prefix/call_plan.cpp#L57); [`serve_options.cpp`](../../src/serve/serve_options.cpp); [`model_instance.cpp`](../../src/runtime/engine/model_instance.cpp#L296-L304); [`serving.md`](../../docs/serving.md); **measured §4.2** | High for worst-case ITL under multi-stream (a) | S | Low–medium: −8 % prefill and +3.6 s TTFT at 4 k calls, chosen per deployment | Documented preset; help/table defaults corrected |
-| **QW4** | Trim per-round host work: publish stats once per round, skip queue-hold re-match when `snapshot_epoch()` is unchanged, reuse membership/candidate scratch | G8 evidence | Low–medium under queue-heavy load | S | Low | `stats_publication_ns` + `host_work` from the existing stats schema; max-gap A/B with 16 queued 8K prompts |
+| **QW4** | **Measured, not worth it (2026-11-23).** Under 4-stream serving the JSONL host breakdown puts 99.9 % of host-active in `program_submit` (which is the device wait inside the Program call) with `device_wait = 0`; boundary/commit/maintenance are ~0.1 % of the interval. No host bottleneck at c=4 (MTP +25 % over plain there: 116.7 vs 93.6 tok/s aggregate) | Server JSONL throughput records, 4×400-token prose at c=4 | Very low | S | Low | — |
 
 ### Core Upgrades (high impact, medium effort)
 
@@ -314,6 +314,15 @@ recorded in `docs/gb10/20261122-changelog.md` §5 and the 2026-11-22 task roadma
 
 ### QW2 — Qwen4Exp sampler inside the decode graph
 
+**Status: measured and rejected for now (2026-11-23).** An `nsys` trace of a measured decode repetition
+(`-pg 1,128`, c1) shows the per-round host API sum is dominated by the wait, not by the sampler: one
+`cudaGraphLaunch` (avg 111 µs) is the only host step the round does while the GPU is idle, while the two
+`upload_pinned` launches, the sample kernel and the token D2H are enqueued *while the decode graph is
+still running* and are therefore hidden. The sampler's eager calls are not on the critical path of a
+round, so capturing them in a graph family would save at most ~0.1–0.5 % end-to-end while adding a
+capture family, startup graph budget and a graph-stable-config contract. Deferred until the attribution
+changes; the design below is kept for that case.
+
 - **Current:** per step two `upload_pinned` calls, the sample kernel(s), a D2H copy and a full
   `device_.synchronize()` ([`program_impl.h`](../../src/models/qwen4_exp/program/program_impl.h#L7015-L7026)).
   Qwen3.5 already runs `ops::sample` inside the captured decode body and reads a graph D2H egress
@@ -325,7 +334,18 @@ recorded in `docs/gb10/20261122-changelog.md` §5 and the 2026-11-22 task roadma
 - **Risk:** sampling RNG/penalty state must be graph-stable and width-keyed exactly as the decode
   graphs are; numerics unchanged only if the same kernels and arguments are captured. Gate with
   bit-identical greedy output on a fixed replay.
-- **Measurement:** `nsys` API/gap sum per round; B=1 plain and MTP `tg512` paired A/B.
+
+### QW4 — measured and rejected
+
+**Status: measured, not worth it (2026-11-23).** The server's JSONL throughput record splits the
+"host active" time; under 4-stream serving (4 × 400-token prose requests, c=4) the 5 s interval shows
+`program_submit` = 99.9 % of host-active and `device_wait` = 0, i.e. that phase *is* the device wait
+inside the Program call, not CPU work. `engine_boundary`, `engine_commit_output` and
+`engine_maintenance` together are ~0.1 % of the interval. Consolidating stats publication or the
+queue-hold scan would therefore save a fraction of a fraction of a percent; the single host thread is
+not the bottleneck at c=4 (the decode rate there is set by decode bytes, and MTP at c=4 measured
++25 % over plain: 116.7 vs 93.6 tok/s aggregate, 4×300-token prose).
+
 
 ### QW3a — prefill call-width sweep (no source change)
 
@@ -336,3 +356,44 @@ recorded in `docs/gb10/20261122-changelog.md` §5 and the 2026-11-22 task roadma
   output bits are documented identical across chunks for Qwen4Exp
   ([`model_instance.cpp`](../../src/runtime/engine/model_instance.cpp#L296-L304)).
 
+
+---
+
+## 8. Next campaign — CU1 mixed prefill + decode batching (design, not started)
+
+**Why this is the next substantive item.** After QW1 the worst-case resident gap is one prefill call:
+3.30 s at the served 12,288-token chunk (share 0.5 + chunk 4,096 reaches 1.28 s at −8 % prefill, §4.2),
+while DGPP reports 1.01–1.08 ms/token with true mixed execution. Every other remaining Quick Win was
+measured out (§7): QW2 ≤0.5 %, QW4 ~0.1 %. No kernel-level lever remains on plain decode (93 % of the
+bandwidth roofline, §4.1).
+
+**Design space.**
+
+- **A. Heterogeneous row packing (DGPP's mechanism).** One execution unit holds up to D decode rows
+  (1 query token each over their KV history) and up to P prefill tokens (chunked causal attention, KV
+  append per layer). Trunk GEMMs, MoE routing and the LM head batch over all rows unchanged; attention
+  and GDN must branch per row kind. Graphs keyed by (D, P bucket). This is the design that removes both
+  the gap bound and the separate weight pass.
+- **B. Layer-sliced overlap on two streams.** Keep the current per-kind kernels but run a prefill's
+  layers on one stream beside a decode round on another, double-buffering the io image and workspace
+  arena and coordinating the expert/L2 phase. Avoids heterogeneous kernels but still needs a second
+  copy of the large per-call state, and the two bandwidth-bound streams would contend for the same
+  ~247 GB/s.
+- **C. Current time-slicing (implemented: QW1).** No new kernels; gap bounded by the call width.
+
+Recommendation: A, staged, with C as the shipped fallback.
+
+**Staged plan (each stage lands only with its own evidence).**
+
+| Stage | Work | Files / owners | Exit criterion |
+|---|---|---|---|
+| 0 | Spike: one mixed attention layer (QSA decode rows + prefill chunk) and one GDN mixed step, op-level | `src/ops/softmax_attention`, `src/ops/linear_attention`; oracle tests | Mixed kernel within 5 % of the sum of separate kernels at D=1..4, P=512..2048; bit-identical per row on the exact route |
+| 1 | Forward plumbing: `ExecutionUnit` mixed kind, per-row kind masks, KV append and GDN state transitions per kind | `src/models/qwen4_exp/program`, `execution`; `docs/maintainer/engine-architecture.md` | model-level oracle: a mixed unit's per-row tokens equal the separate prefill/decode units on the exact route |
+| 2 | Scheduler + permits: form a mixed unit when a prefill chunk and a decode batch are both ready; commit split per row kind; preemption paths refuse to split a mixed unit | `src/runtime/engine` (scheduler, engine_core, permits) | A/B: resident max gap ≤250 ms during a 22 k-token prefill at c=4; prefill throughput within 1 % of today |
+| 3 | Graph families keyed by (D, P bucket) and startup budget; mixed rounds capture only for qualified kernels | `graph_set.cpp`, program graph profiles | No startup graph-memory failures; first-token latency unchanged |
+| 4 | Qualification + E2E: exact route stays unmixed (request-invariant bits preserved bit-for-bit), fast-path configurations only; `run_kv_matrix_bench.sh` A/B | `docs/maintainer/model-quality.md` fast-path registry, benches | Resident ITL p99/max-gap, TTFT of the incoming request, decode aggregate and prefill t/s reported against QW1; acceptance and `--reproducible` parity unchanged |
+
+**Risks.** Heterogeneous attention/GDN kernels are the hard part; graphs multiply by (D, P) and must
+stay inside the startup budget; expert-union bytes grow with rows × columns (the §4.3 curve measured
+7.4 ms per independent verify column); a mixed unit changes the scheduling unit for preemption, Replay
+and prefix-cache taps. Cost estimate: L–XL, a dedicated campaign; not a one-session change.
