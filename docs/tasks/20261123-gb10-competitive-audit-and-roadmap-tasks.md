@@ -659,6 +659,19 @@ divergence is therefore real but rare and schedule-correlated, not understood; u
 Next: rerun the probe with `--log-level debug` until it diverges and compare the step/scheduling trace
 of the diverging run with a normal one (e.g. did every call take the stepped path, how many yields per
 chunk), then capture the resident's full text to locate the first differing token.
+
+**Round-2 investigation (2026-11-23): the residual divergence is captured, still unexplained.** A
+diverging stepped run was captured under `--log-level debug` (2nd of 8 attempts at normal settings; the
+rate rises under logging). The good and the diverging run have **identical step traces** (6 step
+starts, 25 advances, 1 abandon) and comparable gaps (757 vs 789 ms), and the resident text diverges at
+**character 504 of the reasoning** with the same prefix and a different continuation, so this is not a
+fallback or scheduling-pattern difference. Isolating the prefix-cache publication: skipping it for
+stepped calls produced one 8/8-clean set, but the shipped policy then diverged on its first run (and the
+restored-publication build diverges again within a 2-run check), so publication is not a sufficient
+cause and the experiment was reverted (it would have cost all prefix reuse on stepped prompts). The
+outlier trajectories seen are `66a92a9f…` (1,105 chars) and `f9f2da3f…` (1,261). `--prefill-layer-steps`
+therefore stays **opt-in with default 0**; next: per-round hashing of the resident lane's KV pages and
+GDN state (a repro is now ~1/2–1/5 per eight-run loop) to find the first buffer that diverges.
  (2) expose the step granularity as
 an Engine option and a serve flag, with the measured ITL/prefill/TTFT A/B; (3) only if it wins, make it
 the default for `max_concurrency > 1`. Cost estimate: **M–L** (one to two focused sessions), much

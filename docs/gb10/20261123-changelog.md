@@ -213,8 +213,10 @@ reproducible route in this build is already schedule-dependent (its output chang
   (8 layers), same resident SHA `09d4bd79…`; new-request TTFT 9.0 s vs 9.7 s.
 - Lone-request cost: prefill 2.74–2.82 → 2.32–2.38 k tok/s (−14…−16 %), TTFT 1.9 → 2.0 s.
 - Serve-option tests pass; no default route changes (0 keeps the ordinary call).
-- Open: one of the second five-run stepped arms produced the pre-fix SHA pattern (1,105 vs 1,109
-  chars) in the run whose newcomer TTFT differed (8.51 s vs 9.0 s). A dedicated invariance probe gives
+- Open: a captured diverging run (debug logging) shows identical step traces to a good run and an
+  identical text prefix up to char 504, i.e. a content divergence, not a scheduling pattern; skipping
+  the prefix-cache publication was not a sufficient cause (one 8/8-clean set, then a divergence) and
+  was reverted. Outliers seen: `66a92a9f…` (1,105 chars), `f9f2da3f…` (1,261). A dedicated invariance probe gives
   the same resident output alone, beside the neighbour, across `--decode-share 0/0.5/1`, and streamed
   with/without the steps, so the earlier "route is already schedule-dependent" suspicion did not
   reproduce; the rare divergence stays unexplained and the option stays opt-in.
