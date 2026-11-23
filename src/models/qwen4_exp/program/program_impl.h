@@ -2437,9 +2437,10 @@ public:
         if (step_.active) {
             if (step_.lane == index) {
                 bool compact = false;
+                const auto step_begin = step_.step_started;
                 if (!step_advance(compact)) { return step_partial_progress(lane); }
                 return complete_prefill_call(lane, index, step_.begin, step_.width, step_.last, step_.promotions,
-                                             step_.started, compact, nullptr);
+                                             step_begin, compact, nullptr);
             }
             step_abandon(); // the step state is one lane's: another lane's turn restarts this call
         }
@@ -2497,9 +2498,11 @@ public:
         // (3.45 s -> 0.66 s measured) but changes another lane's greedy output even on the reproducible
         // route, so a shared-state bug remains (2026-11-23). Only the whole call through the step
         // plumbing is enabled, which is bit-identical.
+        // Prefix-cache waits are fine: prepare_forward hands them to the batch and each layer waits for
+        // its own event before reading or writing that layer's state (the last call after a tap used to
+        // fall back to the whole call, starving the decoding lanes for its full duration).
         const bool stepped = layer_step_enabled() && !streamed && vision == nullptr &&
-                             next_waits_[0].empty() && next_waits_[1].empty() && !lane.replay &&
-                             !prefilling_besides(index) &&
+                             !lane.replay && !prefilling_besides(index) &&
                              (step_partial_ || step_layers_ >= static_cast<std::int32_t>(c_.num_hidden_layers));
         if (stepped) {
             // The stepped call stages its own n-gram rows synchronously into its private io and never
@@ -4764,7 +4767,10 @@ private:
         out.processed_prompt_tokens = 0;
         out.complete                = false;
         out.capacity_released       = false;
-        out.timing.submit_host_ns   = 0;
+        // The Engine's decode-share accounting reads this timing: a partial unit that reports zero
+        // time starves the decoding lanes for the whole chunk.
+        out.timing.submit_host_ns = elapsed_ns(step_.step_started);
+        lane.prefill_ns += out.timing.submit_host_ns;
         return out;
     }
 
@@ -4787,6 +4793,7 @@ private:
         step_.last           = last;
         step_.promotions     = promotions;
         step_.started        = start;
+        step_.step_started   = start;
         diagnostic("layer step start: lane " + std::to_string(index) + ", begin " + std::to_string(begin) +
                        ", width " + std::to_string(width) + (last ? " (last)" : "") + ", " +
                        std::to_string(step_layers_) + " layers a step",
@@ -4809,6 +4816,9 @@ private:
         prepare_forward(*step_.call, slot, 1, width, 1, nullptr, step_.chunk ? &*step_.chunk : nullptr, nullptr,
                         nullptr, /*streamed=*/false, /*decode_round=*/false, screened,
                         /*allow_mapped_cache=*/false);
+        step_.host_slot             = static_cast<std::int32_t>(index);
+        step_.call->batch.host_slots       = std::span<const std::int32_t>(&step_.host_slot, 1);
+        step_.call->batch.host_table_rows  = step_.call->batch.host_slots;
         Tensor residual = step_residual(width);
         // Intermediate calls never read the head: skip its projection (and its shared-logit writes) by
         // leaving logits null.
@@ -4842,6 +4852,7 @@ private:
     // (begin_call) and the next layer range. False while layers remain.
     bool step_advance(bool& compact) {
         const cudaStream_t s = device_.stream;
+        step_.step_started = Clock::now();
         {
             const nvtx::ScopedRange wait_range(nvtx::Name::DeviceWait, nvtx::Category::Prefill);
             device_.synchronize();
@@ -7840,6 +7851,11 @@ private:
         std::size_t promotions  = 0;
         bool last               = false;
         Clock::time_point started{};
+        Clock::time_point step_started{};
+        // The batch's host slot/table row must stay this lane's for the call's lifetime: host_lanes_
+        // (which io_batch points the batch at) is rewritten by other lanes' staging between steps, and
+        // the prefill GDN path reads host_slots[0] host-side to pick the recurrent state slot.
+        std::int32_t host_slot = 0;
         std::unique_ptr<PreparedCall> call;
         std::optional<execution::MtpChunk> chunk;
     };

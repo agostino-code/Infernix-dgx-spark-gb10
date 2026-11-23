@@ -608,7 +608,39 @@ suspects: the shared Program workspace/`io_host_` staging across the extra engin
 reclaim/shrink and permit settlement at partial units, and the adaptive expert/L2 targets applied at
 each chunk end. Next: hash the resident lane's KV pages and GDN state per round between a whole-call
 and a stepped run (instrumented temporary switch), which turns the black-box A/B into a first-diverging
-buffer. (2) expose the step granularity as
+buffer.
+
+**Debug round 6 (2026-11-23): the race is fixed and the feature now delivers its measured win.**
+Three defects, all in the stepped call's cross-round state:
+1. the batch's **host state slot** (`ForwardBatch::host_slots`) pointed at `host_lanes_`, which other
+   lanes' staging rewrites between steps; the prefill GDN path reads `host_slots[0]` host-side to pick
+   the recurrent slot, so later steps of a stepped call touched another lane's GDN state. The step
+   state now pins the batch's host slot/row to its own lane for the call's lifetime (`StepCall::
+   host_slot`). This alone turned a pre-fix truncation (resident stream 429 vs 1,109 chars, arms
+   differing from each other) into deterministic arms of 1,105 chars;
+2. partial units reported **zero execution timing**, so the Engine's decode-share accounting saw no
+   prefill time and never yielded between steps; each step now reports its own wall time (`step_started`)
+   and the completing call reports only its final step, so the share engages at every step boundary;
+3. stepped calls were rejected when `next_waits_` was non-empty (the prefix-cache copy-in events of the
+   call after a tap), so a long prompt's last call fell back to the whole call and starved the
+   decoding lanes for its full duration (~3.5 s). `prepare_forward` already hands those waits to the
+   batch and each layer waits for its own event, so the restriction was removed.
+
+Verified A/B (`--reproducible`, 22,063-token prompt beside a 700-token resident decoder, 4 arms):
+
+| Arm | resident max gap | resident output | SHA |
+|---|---|---|---|
+| baseline (no switch) x2 | 4,212 / 4,233 ms | 1,109 chars | `09d4bd79…` |
+| 8-layer steps x2 | **754 / 744 ms** | 1,109 chars | `09d4bd79…` |
+
+Resident output is **bit-identical to the baseline and deterministic across runs**, the resident max
+gap is down **82 %**, and the new-request TTFT is not worse (9.06/8.98 s vs 9.75/9.80 s in these runs).
+Separately observed and outside CU1b: the reproducible route's resident output already changes with
+`--decode-share` alone (share 0: `bdf14e9f…` 980 chars vs share 0.5: `09d4bd79…` 1,109 chars), i.e. the
+route is not request-invariant across that scheduling change in this build; that is a pre-existing
+engine defect to investigate separately, not introduced by the stepped path. Promotion of the partial
+path (5-run reproducible A/B, prefill/TTFT cost, serving option and temporary-switch removal) remains.
+ (2) expose the step granularity as
 an Engine option and a serve flag, with the measured ITL/prefill/TTFT A/B; (3) only if it wins, make it
 the default for `max_concurrency > 1`. Cost estimate: **M–L** (one to two focused sessions), much
 smaller than full heterogeneous-row CU1 and additive to QW1.
