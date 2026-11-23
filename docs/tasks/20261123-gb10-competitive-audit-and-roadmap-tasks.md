@@ -490,7 +490,23 @@ decode rounds between steps, so later prefill layers would gather rows from a re
 (3) workspace-arena reuse across steps versus the resident lane's captured decode graphs. Next
 debugging: force the stepped call's PLE rows into its private io (`allow_mapped_cache=false`), then
 rerun the reproducible A/B several times; if still divergent, hash KV/GDN state per layer between the
-stepped and whole-call runs to localise the write. Partial steps stay off until that passes. (2) expose the step granularity as
+stepped and whole-call runs to localise the write. Partial steps stay off until that passes.
+
+**Debug round 2 (2026-11-23): the PLE hypothesis is refuted, the race is real.** The stepped call now
+stages its n-gram rows with `allow_mapped_cache=false` and uploads them into its private io (no
+dependency on the mapped-cache pins that decode rounds unpin), yet the reproducible-route A/B still
+diverges. New evidence from four arms on that route: the baseline is **deterministic across runs**
+(`09d4bd79…` twice) while the stepped arms differ **from the baseline and from each other**
+(`0acc06bb…` vs `d1f8679f…`, 419 vs 423 chars), so the failure is a timing-dependent shared-state race,
+not a deterministic numerical difference. The resident stream stops early (~420 of 1,109 characters)
+during the stepped prefill. Remaining suspects: the intermediate call's `Forward::finish` writing
+Program-shared head/compact/MTP buffers that the resident lane's decode reads, and the workspace arena
+being reset by each step while the resident lane's captured decode graph still references it. Next:
+(1) test the stepped path with the long prompt alone (no resident lane) to separate a self-contained
+bug from a cross-lane race; (2) pass `logits = nullptr` for non-final calls so intermediate steps write
+no head/compact buffers at all; (3) if still racy, compare per-layer KV/GDN state hashes between stepped
+and whole-call runs of the same request. `INFERNIX_TMP_LAYER_STEP_PARTIAL=1` (with
+`..._PREFILL=<layers>`) is the debug-only arm; it must not be enabled in a serving configuration. (2) expose the step granularity as
 an Engine option and a serve flag, with the measured ITL/prefill/TTFT A/B; (3) only if it wins, make it
 the default for `max_concurrency > 1`. Cost estimate: **M–L** (one to two focused sessions), much
 smaller than full heterogeneous-row CU1 and additive to QW1.

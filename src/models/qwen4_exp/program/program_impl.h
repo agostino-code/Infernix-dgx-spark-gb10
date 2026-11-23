@@ -1238,6 +1238,7 @@ public:
         // CU1b A/B: the layer-stepped prefill's private io copy and shared residual.
         step_layers_ = static_cast<std::int32_t>(
             temporary_switches::integer("INFERNIX_TMP_LAYER_STEP_PREFILL", 0, 0, 64));
+        step_partial_ = temporary_switches::flag("INFERNIX_TMP_LAYER_STEP_PARTIAL");
         if (step_layers_ > 0) {
             step_layers_ = std::min<std::int32_t>(step_layers_, static_cast<std::int32_t>(c_.num_hidden_layers));
             step_io_bytes_ = io_layout_.bytes;
@@ -2499,14 +2500,15 @@ public:
         const bool stepped = layer_step_enabled() && !streamed && vision == nullptr &&
                              next_waits_[0].empty() && next_waits_[1].empty() && !lane.replay &&
                              !prefilling_besides(index) &&
-                             step_layers_ >= static_cast<std::int32_t>(c_.num_hidden_layers);
+                             (step_partial_ || step_layers_ >= static_cast<std::int32_t>(c_.num_hidden_layers));
         if (stepped) {
-            // The stepped call stages its n-gram rows synchronously (the row-behind reader belongs to
-            // the whole-call path); those rows are the same and the call uploads them into its private io.
-            if (rows_behind) {
+            // The stepped call stages its own n-gram rows synchronously into its private io and never
+            // uses the mapped cache: decode rounds between steps unpin those slots, so a stepped call
+            // must not depend on them.
+            {
                 const nvtx::ScopedRange rows_range(nvtx::Name::PrefillPleRows, nvtx::Category::Prefill,
                                                    static_cast<std::uint64_t>(width));
-                stage_ngram(lane, lane.history, begin, width, 0);
+                stage_ngram(lane, lane.history, begin, width, 0, /*allow_mapped_cache=*/false);
             }
             bool compact = false;
             if (!step_start(lane, index, begin, width, last, chunk ? &*chunk : nullptr, promotions, start, compact)) {
@@ -4791,7 +4793,7 @@ private:
                    DiagnosticLevel::Debug);
         auto* slot           = static_cast<std::byte*>(step_area_->p);
         if (chunk != nullptr) { step_.chunk = step_chunk(*chunk); }
-        const std::size_t prefix = io_prefix(width);
+        const std::size_t prefix = io_prefix(width, /*allow_mapped_cache=*/false);
         if ((chunk != nullptr) && prefix == io_layout_.mtp_ids) {
             upload_pinned(slot, io_host_.data(), io_layout_.bytes, s);
         } else {
@@ -4805,7 +4807,8 @@ private:
         const bool screened      = screened_round(std::span<const std::uint32_t>(staged_slots, 1), 1);
         step_.call               = std::make_unique<PreparedCall>();
         prepare_forward(*step_.call, slot, 1, width, 1, nullptr, step_.chunk ? &*step_.chunk : nullptr, nullptr,
-                        nullptr, /*streamed=*/false, /*decode_round=*/false, screened);
+                        nullptr, /*streamed=*/false, /*decode_round=*/false, screened,
+                        /*allow_mapped_cache=*/false);
         Tensor residual = step_residual(width);
         forward_->begin_call(step_.call->batch, &step_.call->logits);
         forward_->embed(step_.call->batch, residual);
@@ -5653,7 +5656,7 @@ private:
                          std::int32_t logit_columns, const execution::ForwardVerify* verify,
                          const execution::MtpChunk* chunk, const execution::VisionInput* vision,
                          const execution::NgramRowGate* gate, bool streamed, bool decode_round,
-                         bool screened_head) {
+                         bool screened_head, bool allow_mapped_cache = true) {
         require_tier_round();
         out = PreparedCall{};
         execution::ForwardBatch& fb = out.batch;
@@ -5661,7 +5664,7 @@ private:
         fb.decode_round  = decode_round;
         fb.screened_head = screened_head;
         fb.ngram_gate    = gate;
-        if (use_mapped_cache_ple()) {
+        if (use_mapped_cache_ple() && allow_mapped_cache) {
             out.ple_cache_gather.cache_base    = volume_.cache_device_ptr();
             out.ple_cache_gather.fallback_rows = io_host_.device_data() != nullptr
                                                      ? static_cast<std::byte*>(io_host_.device_data()) + io_layout_.ngram
@@ -7820,6 +7823,7 @@ private:
     std::unique_ptr<DeviceBuffer> step_area_;
     std::size_t step_io_bytes_ = 0, step_residual_bytes_ = 0;
     std::int32_t step_layers_ = 0;
+    bool step_partial_ = false;
     static_assert(sizeof(PreparedCall) > 0);
     // The layer-stepped call in progress: one lane's staged batch against the private io copy, its
     // residual and the next layer to run. Abandoned on release/pause or another lane's prefill turn.
