@@ -304,6 +304,28 @@ outlier (per-round hashes of the resident lane's KV pages and GDN state between 
 stepped run, a repro is ~1/5 of eight-run loops), fix it, then re-run the 5-run A/B and the prefill/TTFT
 cost before changing the serve default.
 
+
+### 4.8 Context presets (measured 2026-11-23)
+
+`presets/` ships six `--config` files for the HC4/G4 artifact on GB10 (README there has usage and
+caveats). Startup capacity was validated through `--config` for every preset; the full-window runs used
+`infernix_bench --prompt-ids` with the same options:
+
+- native single session, 262,144 tokens, one lane INT8 (capacity 262,208; KV 3.28 GiB): a 262,000-token
+  prompt prefills in **81.9 s (3,198 tok/s)** and decodes at 40.7 tok/s;
+- extended single session, 1,048,576 tokens with `--rope-yarn-factor 4`, one lane INT8 (capacity
+  1,048,640; KV 13.13 GiB): a 1,048,000-token prompt prefills in **438.6 s (2,390 tok/s)** and decodes
+  at 33.9 tok/s (quality beyond the native window is not qualified);
+- four full 256K windows, four lanes INT8 (capacity 1,048,832; KV 13.13 GiB, 17.0 GiB free after
+  startup): four concurrent 262,000-token prefills complete in 358 s wall (84.4 s each, 3,103 tok/s);
+- eight full 256K windows need NVFP4 KV (capacity 2,097,664): the same layout with INT8 asks for
+  100,732 MiB and does not fit (97,414 MiB allocatable after the Host-side claim); the NVFP4 variant
+  starts and reserves its full capacity, and full 8×256K occupancy was not run.
+- `serving-balanced` (four lanes, 512K shared tokens, capacity 524,544) and `exact-reproducible`
+  (BF16 KV, no fast paths, no speculation) were startup-validated only.
+The campaign also found and fixed a documentation error: `docs/serving.md` called the config format
+JSON while the reader parses TOML; the presets and the example are TOML now.
+
 ---
 
 ## 5. Prioritized roadmap

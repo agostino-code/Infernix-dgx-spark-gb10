@@ -1,0 +1,16 @@
+# Deterministic reference route: fast paths off, BF16 KV, no speculation, one lane. Use for regression
+# comparisons and for requests whose output must not depend on neighbours; it trades speed for that
+# contract. Same output on any engine build only within the exact route's documented guarantee.
+max-context = 262144
+max-concurrency = 1
+kv-capacity = "auto"
+kv-dtype = "bf16"
+prefill-chunk = 12288
+default-max-tokens = 8192
+decode-share = 0
+reproducible = true
+draft-tokens = 0
+ngram-draft-tokens = 0
+ngram-residency = "volume"
+ngram-cache-mib = 2048
+host-context-mib = 4096

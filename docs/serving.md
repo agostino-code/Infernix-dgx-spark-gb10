@@ -1389,21 +1389,21 @@ call can be diagnosed from the console. The request JSONL records only the class
 
 ### Configuration file
 
-`--config FILE` reads options from a JSON object whose keys are the long option names without the
+`--config FILE` reads options from a TOML object whose keys are the long option names without the
 leading dashes. The artifact path stays the first command-line argument:
 
-```json
-{
-  "max-context": 240000,
-  "max-concurrency": 2,
-  "kv-dtype": "int8",
-  "spec": "dflash2",
-  "draft-tokens": 7,
-  "lm-head-draft": true,
-  "prefix-cache-file": "qwen3_8_27b.cache",
-  "api-key": "local-secret"
-}
+```toml
+max-context = 240000
+max-concurrency = 2
+kv-dtype = "int8"
+spec = "dflash2"
+draft-tokens = 7
+lm-head-draft = true
+prefix-cache-file = "qwen3_8_27b.cache"
+api-key = "local-secret"
 ```
+
+Ready-to-use files for this artifact ship in [`presets/`](../presets/README.md).
 
 ```bash
 ./build/apps/infernix-serve models/qwen3_8_27b_nvfp4.ninfer --config serve.json --port 8081
@@ -1414,7 +1414,7 @@ number, which reaches the option exactly as its command-line text would (`"auto"
 Each value is validated as on the command line, and relative paths resolve against the launch
 directory, not the file's. Options on the command line override the file wherever `--config`
 appears, and the file overrides the defaults; a flag the file sets cannot be turned off from the
-command line, since flags have no negative form. Startup refuses a file that is not a JSON object,
+command line, since flags have no negative form. Startup refuses a file that is not a TOML object,
 names an unknown option (including a dashed name or `config`), repeats a key, or gives a value of
 another type, naming the key. `--config` may be given once. The `server_start` record's `argv` shows
 the `--config FILE` argument, not the file's contents, so keep the file with the log when its

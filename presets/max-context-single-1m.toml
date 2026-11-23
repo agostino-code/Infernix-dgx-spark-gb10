@@ -1,0 +1,21 @@
+# One long session with the runtime YaRN extension: 1,048,576-token window (rope-yarn-factor 4), one
+# lane, INT8 KV. Measured 2026-11-23: capacity 1,048,640 tokens; a 1,048,000-token prompt prefills in
+# 438.6 s (2,390 tok/s), then decodes at 33.9 tok/s; KV 13.13 GiB. Context beyond the model's native
+# 256K is YaRN-extended: quality there is not qualified by the artifact's acceptance policy, and the
+# first token costs several minutes on a full window.
+max-context = 1048576
+rope-yarn-factor = 4
+max-concurrency = 1
+kv-capacity = "auto"
+kv-dtype = "int8"
+prefill-chunk = 12288
+default-max-tokens = 8192
+decode-share = 0
+spec = "mtp"
+draft-tokens = "auto"
+ngram-draft-tokens = 31
+ngram-min-match = 8
+lm-head-draft = true
+ngram-residency = "volume"
+ngram-cache-mib = 2048
+host-context-mib = 4096

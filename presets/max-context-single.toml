@@ -1,0 +1,18 @@
+# One long session on the whole card: the model's native 256K window, one lane, INT8 KV.
+# Measured 2026-11-23 (HC4/G4 artifact, GB10): capacity 262,208 tokens; a 262,000-token prompt
+# prefills in 81.9 s (3,198 tok/s), then decodes at 40.7 tok/s; KV 3.28 GiB.
+max-context = 262144
+max-concurrency = 1
+kv-capacity = "auto"
+kv-dtype = "int8"
+prefill-chunk = 12288
+default-max-tokens = 8192
+decode-share = 0
+spec = "mtp"
+draft-tokens = "auto"
+ngram-draft-tokens = 31
+ngram-min-match = 8
+lm-head-draft = true
+ngram-residency = "volume"
+ngram-cache-mib = 2048
+host-context-mib = 4096
