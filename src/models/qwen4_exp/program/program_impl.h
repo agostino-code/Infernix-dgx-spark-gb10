@@ -10,6 +10,7 @@
 #include "core/round_clock.h"
 #include "core/device.h"
 #include "core/gdn_replay_records.h"
+#include "core/temporary_switches.h"
 #include "core/layout.h"
 #include "core/link_probe.h"
 #include "core/linear_attention_state.h"
@@ -1233,6 +1234,16 @@ public:
         wide_work_     = plan_.wide_work;
         work_          = std::make_unique<WorkspaceArena>(work_capacity_);
         allocated += work_capacity_;
+
+        // CU1b A/B: the layer-stepped prefill's private io copy and shared residual.
+        step_layers_ = static_cast<std::int32_t>(
+            temporary_switches::integer("INFERNIX_TMP_LAYER_STEP_PREFILL", 0, 0, 64));
+        if (step_layers_ > 0) {
+            step_layers_ = std::min<std::int32_t>(step_layers_, static_cast<std::int32_t>(c_.num_hidden_layers));
+            step_io_bytes_ = io_layout_.bytes;
+            step_residual_bytes_ = static_cast<std::size_t>(width_) * static_cast<std::size_t>(chunk_) * 2;
+            step_area_ = std::make_unique<DeviceBuffer>(step_io_bytes_ + step_residual_bytes_);
+        }
 
         // The promotions' copy sources: the banks where the device reads them (cudaMemcpyBatchAsync
         // faults on a registered block's host address where the device maps it elsewhere: WDDM).
@@ -2472,7 +2483,11 @@ public:
         const execution::VisionInput* vision = stage_vision(lane, static_cast<std::uint32_t>(begin), width);
         reset_l2_persist_for_prefill();
         bool prefill_compact = false;
-        if (rows_behind && (streamed || options_.device_experts)) {
+        const bool stepped = layer_step_enabled() && !rows_behind && !streamed && vision == nullptr &&
+                             next_waits_[0].empty() && next_waits_[1].empty() && !lane.replay;
+        if (stepped) {
+            prefill_compact = run_prefill_stepped(width, chunk ? &*chunk : nullptr, vision);
+        } else if (rows_behind && (streamed || options_.device_experts)) {
             prefill_compact = run_rows_behind(lane, begin, width, chunk ? &*chunk : nullptr, vision, streamed);
         } else {
             if (rows_behind) {
@@ -4705,6 +4720,75 @@ private:
         split_call_ = false;
         if (track_routes()) { residency_->enqueue_route_download(s, batch * width); }
         return use_screened_compact(screened);
+    }
+
+    // ---- layer-stepped prefill (CU1b, INFERNIX_TMP_LAYER_STEP_PREFILL) ----
+
+    // The stepped call's shape this prototype supports: device-resident experts, no route trace, no
+    // lossless/scoring/dflash path and no expert walk. The whole call runs in one step for now.
+    [[nodiscard]] bool layer_step_enabled() const noexcept {
+        return step_area_ != nullptr && options_.device_experts && !track_routes() && !c_.lossless &&
+               !options_.causal_scoring && !dflash2_ && !scoring_ &&
+               step_layers_ >= static_cast<std::int32_t>(c_.num_hidden_layers);
+    }
+
+    // The staged MTP chunk with its device tensors moved from the Program io to the step's private copy.
+    [[nodiscard]] execution::MtpChunk step_chunk(const execution::MtpChunk& chunk) const {
+        execution::MtpChunk out = chunk;
+        auto* base   = static_cast<std::byte*>(step_area_->p);
+        auto* origin = static_cast<std::byte*>(io_device_.p);
+        const auto rebase = [&](Tensor& t) {
+            if (t.data == nullptr) { return; }
+            const auto offset = static_cast<std::size_t>(static_cast<std::byte*>(t.data) - origin);
+            t.data = base + offset;
+        };
+        rebase(out.ids);
+        rebase(out.positions);
+        if (out.rope_positions != nullptr) {
+            out.rope_positions = reinterpret_cast<std::int32_t*>(
+                base + (reinterpret_cast<std::byte*>(out.rope_positions) - origin));
+        }
+        if (out.block_start_rope != nullptr) {
+            out.block_start_rope = reinterpret_cast<std::int32_t*>(
+                base + (reinterpret_cast<std::byte*>(out.block_start_rope) - origin));
+        }
+        return out;
+    }
+
+    // One staged prefill call through the step plumbing: upload the staged io into the private copy,
+    // assemble the Forward batch against it, then run the call's layers and finish. Returns the
+    // screened-compact result run() would return.
+    bool run_prefill_stepped(std::int32_t width, const execution::MtpChunk* chunk,
+                             const execution::VisionInput* vision) {
+        const cudaStream_t s = device_.stream;
+        auto* slot            = static_cast<std::byte*>(step_area_->p);
+        std::optional<execution::MtpChunk> rebased;
+        if (chunk != nullptr) { rebased = step_chunk(*chunk); }
+        const std::size_t prefix = io_prefix(width);
+        if ((chunk != nullptr || vision != nullptr) && prefix == io_layout_.mtp_ids) {
+            upload_pinned(slot, io_host_.data(), io_layout_.bytes, s);
+        } else {
+            upload_pinned(slot, io_host_.data(), prefix, s);
+            if (chunk != nullptr || vision != nullptr) {
+                upload_pinned(slot + io_layout_.mtp_ids, host_io() + io_layout_.mtp_ids,
+                              io_layout_.bytes - io_layout_.mtp_ids, s);
+            }
+        }
+        const WideWork wide(*this, width);
+        const auto* staged_slots = reinterpret_cast<const std::uint32_t*>(host_io() + io_layout_.slots);
+        const bool screened      = screened_round(std::span<const std::uint32_t>(staged_slots, 1), 1);
+        PreparedCall call;
+        prepare_forward(call, slot, 1, width, 1, nullptr, rebased ? &*rebased : nullptr, vision, nullptr,
+                        /*streamed=*/false, /*decode_round=*/false, screened);
+        Tensor residual(static_cast<std::byte*>(step_area_->p) + step_io_bytes_, DType::BF16, {width_, width});
+        forward_->begin_call(call.batch, &call.logits);
+        forward_->embed(call.batch, residual);
+        for (std::uint32_t l = 0; l < c_.num_hidden_layers; ++l) {
+            forward_->layer(l, call.batch, residual, nullptr);
+        }
+        forward_->finish(call.batch, residual, &call.logits);
+        if (!call.compact) { round_logits(1, s); }
+        return call.compact;
     }
 
     // run() for a streamed prefill call staged without its n-gram rows: a helper thread reads them into the io
@@ -7608,6 +7692,12 @@ private:
     ExpertResidency::FrameLease work_lease_; // the wide arena lent alone (no stream lease)
     DeviceBuffer wide_fallback_;             // the wide arena when nothing could be lent
     std::unique_ptr<WorkspaceArena> wide_arena_; // the arena swapped with *work_ around a wide call
+    // Layer-stepped prefill (CU1b A/B, INFERNIX_TMP_LAYER_STEP_PREFILL = layers per step): a private
+    // copy of one call's io image and the residual every step shares, allocated only when the switch is
+    // set. The first landed step is the whole call (bit-identical to run()); partial steps land next.
+    std::unique_ptr<DeviceBuffer> step_area_;
+    std::size_t step_io_bytes_ = 0, step_residual_bytes_ = 0;
+    std::int32_t step_layers_ = 0;
     ExpertStream::Stats stream_at_lease_;
     execution::Forward::SplitStats split_at_lease_;
 
