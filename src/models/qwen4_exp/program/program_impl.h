@@ -5429,35 +5429,51 @@ private:
         }
     }
 
-    void forward_call(std::int32_t batch, std::int32_t width, std::int32_t logit_columns,
-                      const execution::ForwardVerify* verify = nullptr, const execution::MtpChunk* chunk = nullptr,
-                      const execution::VisionInput* vision = nullptr, const execution::NgramRowGate* gate = nullptr,
-                      bool streamed = false, bool decode_round = false, bool screened_head = false) {
+    // A staged call's Forward inputs and launch buffers. The batch may point into any io image (the
+    // Program's, or a private copy); the gather/compact structures it borrows live beside it, so a
+    // caller that keeps the call across engine steps keeps them alive too.
+    struct PreparedCall {
+        execution::ForwardBatch batch;
+        ops::PleCacheGather ple_cache_gather;
+        execution::ForwardBatch::ScreenedCompactOut compact_out;
+        Tensor logits;
+        bool compact = false;
+    };
+
+    // Assembles a call's Forward batch from the staged io image at `base` (the Program's io, or a
+    // private copy for a call that spans engine steps) and the lane's pending waits. Consumes
+    // next_waits_; the caller then runs the whole call with Forward::run, or layer by layer.
+    void prepare_forward(PreparedCall& out, std::byte* base, std::int32_t batch, std::int32_t width,
+                         std::int32_t logit_columns, const execution::ForwardVerify* verify,
+                         const execution::MtpChunk* chunk, const execution::VisionInput* vision,
+                         const execution::NgramRowGate* gate, bool streamed, bool decode_round,
+                         bool screened_head) {
         require_tier_round();
-        execution::ForwardBatch fb = io_batch(static_cast<std::byte*>(io_device_.p), batch, width, logit_columns);
+        out = PreparedCall{};
+        execution::ForwardBatch& fb = out.batch;
+        fb = io_batch(base, batch, width, logit_columns);
         fb.decode_round  = decode_round;
         fb.screened_head = screened_head;
         fb.ngram_gate    = gate;
-        ops::PleCacheGather cache_gather;
         if (use_mapped_cache_ple()) {
-            cache_gather.cache_base    = volume_.cache_device_ptr();
-            cache_gather.fallback_rows = io_host_.device_data() != nullptr
-                                             ? static_cast<std::byte*>(io_host_.device_data()) + io_layout_.ngram
-                                             : host_io() + io_layout_.ngram;
-            cache_gather.slots         = reinterpret_cast<const std::uint32_t*>(
+            out.ple_cache_gather.cache_base    = volume_.cache_device_ptr();
+            out.ple_cache_gather.fallback_rows = io_host_.device_data() != nullptr
+                                                     ? static_cast<std::byte*>(io_host_.device_data()) + io_layout_.ngram
+                                                     : host_io() + io_layout_.ngram;
+            out.ple_cache_gather.slots         = reinterpret_cast<const std::uint32_t*>(
                 ngram_slots_host_.device_data() != nullptr ? ngram_slots_host_.device_data()
                                                            : ngram_slots_host_.data());
-            cache_gather.cache_slots   = volume_.cache_slot_count();
-            cache_gather.heads         = dim(hash_.heads());
-            cache_gather.head_width    = dim(c_.ple.head_width());
-            cache_gather.row_bytes     = dim(ngram_table().row_bytes);
+            out.ple_cache_gather.cache_slots   = volume_.cache_slot_count();
+            out.ple_cache_gather.heads         = dim(hash_.heads());
+            out.ple_cache_gather.head_width    = dim(c_.ple.head_width());
+            out.ple_cache_gather.row_bytes     = dim(ngram_table().row_bytes);
             if (gate != nullptr) {
-                cache_gather.ready      = gate->ready;
-                cache_gather.expected   = gate->expected;
-                cache_gather.wait_stats = gate->wait_stats;
-                cache_gather.wait_row   = gate->wait_row;
+                out.ple_cache_gather.ready      = gate->ready;
+                out.ple_cache_gather.expected   = gate->expected;
+                out.ple_cache_gather.wait_stats = gate->wait_stats;
+                out.ple_cache_gather.wait_row   = gate->wait_row;
             }
-            fb.ple_cache_gather = &cache_gather;
+            fb.ple_cache_gather = &out.ple_cache_gather;
             fb.ngram_gate       = nullptr;
         }
         fb.verify        = verify;
@@ -5484,18 +5500,26 @@ private:
             const auto* positions = reinterpret_cast<const std::int32_t*>(host_io() + io_layout_.positions);
             fb.lossless_keys      = *std::max_element(positions, positions + cols) + 1;
         }
-        execution::ForwardBatch::ScreenedCompactOut compact_out;
         const bool is_tree = verify != nullptr && verify->tree_rows.data != nullptr;
-        const bool compact = !is_tree && use_screened_compact(screened_head) && logit_columns > 0;
-        if (compact) {
-            compact_out.ids     = Tensor(compact_ids_.p, DType::I32, {kCompactCap, logit_columns});
-            compact_out.logits  = Tensor(compact_logits_.p, DType::FP32, {kCompactCap, logit_columns});
-            compact_out.counts  = Tensor(compact_counts_.p, DType::I32, {logit_columns});
-            fb.screened_compact = &compact_out;
+        out.compact        = !is_tree && use_screened_compact(screened_head) && logit_columns > 0;
+        if (out.compact) {
+            out.compact_out.ids    = Tensor(compact_ids_.p, DType::I32, {kCompactCap, logit_columns});
+            out.compact_out.logits = Tensor(compact_logits_.p, DType::FP32, {kCompactCap, logit_columns});
+            out.compact_out.counts = Tensor(compact_counts_.p, DType::I32, {logit_columns});
+            fb.screened_compact    = &out.compact_out;
         }
-        Tensor logits = head_logits(logit_columns);
-        forward_->run(fb, logits);
-        if (!compact) { round_logits(logit_columns, device_.stream); }
+        out.logits = head_logits(logit_columns);
+    }
+
+    void forward_call(std::int32_t batch, std::int32_t width, std::int32_t logit_columns,
+                      const execution::ForwardVerify* verify = nullptr, const execution::MtpChunk* chunk = nullptr,
+                      const execution::VisionInput* vision = nullptr, const execution::NgramRowGate* gate = nullptr,
+                      bool streamed = false, bool decode_round = false, bool screened_head = false) {
+        PreparedCall call;
+        prepare_forward(call, static_cast<std::byte*>(io_device_.p), batch, width, logit_columns, verify, chunk,
+                        vision, gate, streamed, decode_round, screened_head);
+        forward_->run(call.batch, call.logits);
+        if (!call.compact) { round_logits(logit_columns, device_.stream); }
     }
 
     // The head's logits of `columns` columns as the Forward writes them: FP32 (logits32_), or with BF16 logits on
