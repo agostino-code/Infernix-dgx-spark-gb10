@@ -397,3 +397,44 @@ Recommendation: A, staged, with C as the shipped fallback.
 stay inside the startup budget; expert-union bytes grow with rows × columns (the §4.3 curve measured
 7.4 ms per independent verify column); a mixed unit changes the scheduling unit for preemption, Replay
 and prefix-cache taps. Cost estimate: L–XL, a dedicated campaign; not a one-session change.
+
+### Preferred scoped CU1 step — layer-stepped prefill (CU1b), measured feasibility
+
+An `nsys` trace of a measured `pp4096+tg1` repetition (2,377 kernels, 1.3295 s GPU) gives the missing
+number: one prefill layer of a 4,096-token call is **27.7 ms** of GPU work (≈ **83 ms** at the served
+12,288-token chunk), and the host enqueue of the whole call is ~17 ms (2,377 launches, median 5–9 µs
+each), i.e. ~1.2 % of GPU time and overlapped. That makes a cheaper scoped variant of CU1 possible
+without heterogeneous kernels:
+
+**Run the prefill as layer steps and let the existing `decode_share` interleave decode rounds between
+steps.** With `P` layers per step, the resident worst-case gap becomes `P × 83 ms` plus the share
+window instead of a whole prefill call (3.30 s today at chunk 12,288), while the chunk keeps its
+12,288-column weight amortization; the measured per-layer cost says the added per-step sync bubble is
+1–2 % of prefill, far below the −8 % of shrinking the chunk (§4.2). The knob trades ITL against
+prefill completion the same way `decode_share` does, per step instead of per call.
+
+Identified requirements (from the code, not yet implemented):
+
+1. **Persistent residual across Program calls**: `Forward::run` allocates its residual from the
+   per-call workspace (`work_.reset()` in `begin_call`), so a stepped call needs a Program-owned
+   residual `[W, T]` (≈63 MiB at 12,288 bf16) and a stepped Forward API
+   (`begin_chunk_into`, `prepare_step`, `run_layer_range`, `finish_chunk`) that disables the
+   cross-layer `pre_norm` pipelining (which owns a workspace buffer across layers).
+2. **Private per-chunk io**: decode rounds reuse `io_device_`, so the chunk's staged batch must be
+   rebased into a private slot exactly as the expert-walk path does with `walk_host_`/`walk_area`
+   (`prefill_walk.cpp: rebase`). The walk path is the template, but it currently starts only with
+   `expert_stream_` and residency frames; the stepped device-expert path must not create them.
+3. **Engine continuation**: the walk path already returns `processed_prompt_tokens = 0,
+   complete = false` per layer step, and the Engine already treats that as a non-committing prefill
+   unit with decode share between units; no scheduler change is expected, but pause/cancel mid-chunk
+   must be treated as an abort (partial KV is private and Replay recomputes it).
+4. **Phase switches**: `reset_l2_persist_for_prefill` per step plus the decode persist window per
+   interleaved round; measured switch cost is ~9–11 µs, so ≤1 ms per 12,288 chunk.
+5. **Taps/vision/MTP chunk staging** stay at the chunk boundary (one chunk = one full call's staging),
+   so prefix taps and MTP cells are unchanged.
+
+Stages: (1) stepped Forward API + Program single-chunk stepped prefill behind a temporary A/B switch,
+bit-identical outputs against the current call on the exact route; (2) expose the step granularity as
+an Engine option and a serve flag, with the measured ITL/prefill/TTFT A/B; (3) only if it wins, make it
+the default for `max_concurrency > 1`. Cost estimate: **M–L** (one to two focused sessions), much
+smaller than full heterogeneous-row CU1 and additive to QW1.
