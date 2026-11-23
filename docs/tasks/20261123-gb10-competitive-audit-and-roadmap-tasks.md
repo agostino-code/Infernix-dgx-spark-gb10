@@ -254,6 +254,26 @@ granularity (the divergence point is the first differing user token), with a 7�
 "tap granularity" concern does not materialise on this workload. No token-level/radix work is
 justified by this evidence.
 
+
+### 4.6 Draft-correlation campaign on the serving workload (measured 2026-11-23)
+
+`infernix-serve`, c=1, fast paths, MTP auto, greedy, 300-token prose answer, five identical requests
+per arm after warm-up (the earlier two-request run's apparent +16 % for n-gram drafts was a
+single-run artifact):
+
+| Arm | decode tok/s mean ± sd (95 % CI) | draft acceptance |
+|---|---|---|
+| live (`--ngram-draft-tokens 31 --ngram-min-match 8`) | 71.8 ± 4.2 (±5.2) | 76.2 % (869/1140) |
+| MTP only (`--ngram-draft-tokens 0`) | 70.5 ± 2.6 (±3.2) | 81.4 % (836/1027) |
+| n-gram 15, match 8 | 70.3 ± 4.6 (±5.7) | 76.1 % (846/1112) |
+
+Permutation tests on the five samples: live vs MTP-only +1.3 tok/s (p=0.60), live vs n-gram-15
++1.5 tok/s (p=0.63). `--ngram-draft-tokens 63` is rejected by validation (range 0..31 with minimum
+match 4..64). **Decision: no serving-default change is justified** — on prose at c=1 n-gram drafting
+is within noise of MTP-only (its higher acceptance is offset by the extra draft work); the large
+n-gram win measured on repeated/structured text (217 tok/s) does not generalise to prose. The
+defaults stay, and the workload-class dependence is documented rather than tuned blind.
+
 ---
 
 ## 5. Prioritized roadmap
