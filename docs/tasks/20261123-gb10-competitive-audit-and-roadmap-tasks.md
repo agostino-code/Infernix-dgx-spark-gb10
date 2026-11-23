@@ -460,7 +460,18 @@ and the option/A-B switch.
 `next_waits_`) and the launch, without behaviour change. A stepped path can therefore prepare once
 against a private io copy and keep the batch and its borrowed buffers alive across `advance_prefill`
 calls. Remaining: persistent residual + private io allocation, the Program step state machine, and the
-`INFERNIX_TMP_LAYER_STEP_PREFILL` A/B switch. (2) expose the step granularity as
+`INFERNIX_TMP_LAYER_STEP_PREFILL` A/B switch.
+
+**Stage-2a landed and verified (2026-11-23).** Behind `INFERNIX_TMP_LAYER_STEP_PREFILL=layers` (unset:
+unchanged), a supported prefill call now runs through the step plumbing: the staged io is uploaded into
+a Program-owned private copy (so an interleaved decode round cannot overwrite it), a shared residual
+lives beside it, the Forward batch is assembled against the private copy with `prepare_forward`, the
+MTP chunk's device tensors are rebased, and the call runs through
+`begin_call → embed → layer → finish`. Verified on the HC4 artifact, same greedy requests, whole call
+vs step path: **identical 96-token outputs and usage**, with and without MTP (acceptance 75/80 and
+ngram 9/10 identical); TTFT 167 vs 169 ms (plain) and 166 vs 160 ms (MTP). A steps value below the
+layer count is explicitly left on the whole call for now. Remaining: the partial-step path (K < layers)
+with `advance_prefill` continuation and the ITL/prefill/TTFT A/B. (2) expose the step granularity as
 an Engine option and a serve flag, with the measured ITL/prefill/TTFT A/B; (3) only if it wins, make it
 the default for `max_concurrency > 1`. Cost estimate: **M–L** (one to two focused sessions), much
 smaller than full heterogeneous-row CU1 and additive to QW1.
