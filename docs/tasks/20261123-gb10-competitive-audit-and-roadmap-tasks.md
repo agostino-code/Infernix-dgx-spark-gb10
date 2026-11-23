@@ -471,7 +471,26 @@ MTP chunk's device tensors are rebased, and the call runs through
 vs step path: **identical 96-token outputs and usage**, with and without MTP (acceptance 75/80 and
 ngram 9/10 identical); TTFT 167 vs 169 ms (plain) and 166 vs 160 ms (MTP). A steps value below the
 layer count is explicitly left on the whole call for now. Remaining: the partial-step path (K < layers)
-with `advance_prefill` continuation and the ITL/prefill/TTFT A/B. (2) expose the step granularity as
+with `advance_prefill` continuation and the ITL/prefill/TTFT A/B.
+
+**Stage-2b implemented, partial path gated off (2026-11-23).** The step state machine now exists
+(`step_start` / `step_advance`, private io copy, shared residual, prepared batch held across calls,
+`complete_prefill_call` shared with the whole-call path, abandon rewinds the consumed call cursor).
+A null dereference at a completed call's next step was found with a gdb backtrace and fixed. Measured
+on the 22k-prompt A/B: the resident stream's maximum gap fell from **3.45 s to 0.66 s** (−81 %) with
+the new-request TTFT unchanged (7.2–8.4 s across runs). However the partial path is **not enabled**:
+one reproducible-route A/B showed the resident stream's greedy output diverge (it emitted a stop token
+after 117 of 700 tokens), so a shared-state bug remains. A separate finding from the same session keeps
+the picture honest: that A/B also produced **different resident outputs run-to-run on the fast-path
+route with identical code** (`d2bb7e45…` vs `3cd3436d…` for the baseline arm), which the fast-path
+contract allows but means only the reproducible route can judge correctness. Suspects, in order:
+(1) intermediate `Forward::finish` of a stepped call writes Program-shared head/compact buffers while
+the resident lane's decode rounds run between steps; (2) mapped-cache PLE pins are unpinned by those
+decode rounds between steps, so later prefill layers would gather rows from a repopulated host cache;
+(3) workspace-arena reuse across steps versus the resident lane's captured decode graphs. Next
+debugging: force the stepped call's PLE rows into its private io (`allow_mapped_cache=false`), then
+rerun the reproducible A/B several times; if still divergent, hash KV/GDN state per layer between the
+stepped and whole-call runs to localise the write. Partial steps stay off until that passes. (2) expose the step granularity as
 an Engine option and a serve flag, with the measured ITL/prefill/TTFT A/B; (3) only if it wins, make it
 the default for `max_concurrency > 1`. Cost estimate: **M–L** (one to two focused sessions), much
 smaller than full heterogeneous-row CU1 and additive to QW1.
