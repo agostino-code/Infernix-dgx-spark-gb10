@@ -108,3 +108,70 @@ The GB10 target determines why this belongs in the engine rather than in a deplo
   `--max-concurrency` default (4) in help and docs over stale text.
 - **Keep** `--prefill-chunk` at the model default; a deployment that wants the 1.28 s worst case uses
   the documented `--prefill-chunk 4096` preset.
+
+---
+
+## Addendum — CU1b layer-stepped prefill prototype (commits `ab826d68`..`6dff3d27`)
+
+### 1. Commit Range & Accounting
+
+- **Commit range:** `ab826d68` (`test(qwen4_exp): verify layer-stepped prefill matches the whole
+  call`) through `6dff3d27` (`perf(qwen4_exp): skip head projection on intermediate layer-steps`), on
+  top of the QW1 commits above.
+- **Delta:** `4` files, `+512 / -61` (excluding `cuda-kernel-toolkit/`):
+  `src/models/qwen4_exp/program/program_impl.h` (+378/-61 effective), `tests/models/qwen4_exp/
+  test_forward_real.cpp` (+101), `src/core/temporary_switches.cpp` (+6), and the audit/roadmap doc
+  (+88). No default, CLI, serving or artifact behaviour changes; the prototype is behind
+  `INFERNIX_TMP_LAYER_STEP_PREFILL` (layer count) and `INFERNIX_TMP_LAYER_STEP_PARTIAL` (debug only).
+
+### 2. Architectural Rationale ("Why")
+
+Decode on GB10 is bandwidth-bound and the mixed-load gap is bounded by the prefill call width
+(§4.2 of the roadmap). Layer-stepped prefill keeps the chunk's weight amortization but yields between
+layer groups, so the existing `decode_share` can interleave decode rounds at ~83 ms per layer step
+instead of a whole 12,288-token call (~3.45 s). The step decomposition must be bit-identical (whole
+layer units, external residual), and `Forward::begin_call/embed/layer/finish` already composes
+`run()` bit for bit (the streamed-expert harness uses the same composition).
+
+### 3. Subsystem Breakdown
+
+- `M tests/models/qwen4_exp/test_forward_real.cpp` — `TOKENS --layer-steps K`: same prefill as one
+  `Forward::run` and as K-layer steps on separate state/KV harnesses, logits compared bit for bit;
+  warm-up call so the printed times are not first-use cost.
+- `M src/models/qwen4_exp/program/program_impl.h` — `forward_call` split into `prepare_forward`
+  (batch assembly from any io image, consuming `next_waits_`) + launch; `PreparedCall`/`StepCall`
+  state, private io copy + shared residual allocation (only when the switch is set), `step_chunk`
+  rebasing of the MTP chunk, `step_start`/`step_advance`/`step_abandon`, shared
+  `complete_prefill_call` tail, PLE rows staged without the mapped cache, `logits = nullptr` on
+  intermediate calls, debug diagnostics; `B`+`T` free path unchanged.
+- `M src/core/temporary_switches.cpp` — the two debug switches, registered.
+- `M docs/tasks/20261123-gb10-competitive-audit-and-roadmap-tasks.md` — feasibility, stage results,
+  isolation evidence, open defect, next steps.
+
+### 4. Verification & Measurement Summary
+
+- Forward-level: 64 tokens K=1/K=4, 256 tokens K=8, 512 tokens K=4 → **0 differing logits**, same
+  top-1; warm 512-token prefill 422.9 ms whole vs 430.7 ms in 4-layer steps (**+1.8 %** at 12
+  boundaries). The default prefill/decode checks still pass.
+- Program-level, whole call through the step plumbing (`steps >= 48`): identical 96-token output and
+  usage with and without MTP (acceptance 75/80, ngram 9/10 identical), TTFT within noise.
+- Single-request reproducible route, 8-layer steps (`PARTIAL=1`): one-chunk and two-chunk prompts
+  deliver the identical full message (reasoning 245/245 and 238/238); prefill −1.5…−6.4 %.
+- Mixed load (22k prompt beside a resident decoder): resident max gap **3.45 s → 0.66–0.78 s**
+  (−81 %), new-request TTFT unchanged.
+- **Open defect, hence not enabled:** with the resident decoder, the reproducible-route A/B shows the
+  baseline deterministic twice but the stepped arms differing from it and from each other
+  (`5ed66a36…` vs `b871c1b8…`), i.e. a timing-dependent cross-lane shared-state race. The debug arm
+  `INFERNIX_TMP_LAYER_STEP_PARTIAL=1` must not be used in serving.
+- CPU: `infernix_serve_options_test`, `infernix_scheduler_test` pass; `infernix-serve` builds.
+
+### 5. Rebase Conflict Resolution Policy (CU1b)
+
+- **Preserve** the `prepare_forward`/`forward_call` split and the `PreparedCall` borrow contract (the
+  batch points into the caller's io image; gather/compact structures live beside it).
+- **Preserve** whole-call layer stepping (`steps >= layers`) and its bit-identity; keep the partial
+  path gated until the cross-lane race is fixed and re-measured.
+- **Accept** upstream Forward/scheduler refactors around these call sites, re-running the
+  `--layer-steps` test and the single-request + mixed-load A/Bs.
+- **Do not** re-enable the mapped-cache PLE gather inside a stepped call (its pins are unpinned by
+  decode rounds between steps); **do not** drop the per-step device wait before a workspace reset.
