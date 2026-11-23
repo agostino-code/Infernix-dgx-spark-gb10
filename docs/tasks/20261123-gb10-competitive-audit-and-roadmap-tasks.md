@@ -648,13 +648,17 @@ gone: `EngineOptions::prefill_layer_steps` (ProgramOptions field, `infernix-serv
 resident SHA `09d4bd79…` in the first five-run set; new-request TTFT 9.0 s vs 9.7 s. Lone-request cost
 (5,452-token prompt, 3 reps each): prefill 2.74–2.82 → 2.32–2.38 k tok/s (**−14…−16 %**), TTFT
 +0.1 s. A second five-run set reproduced the stepped SHA 4/5 times (one run matched the pre-fix
-`66a92a9f…` pattern when its interleaving pattern differed). That residual is attributed to this
-build's **pre-existing** reproducible-route scheduling dependence (its resident output already changes
-with `--decode-share 0` alone: `bdf14e9f…` vs `09d4bd79…`), which must be fixed before the option can
-become a serve default; until then `--prefill-layer-steps 0` keeps every existing route and cost
-unchanged. Next: diagnose that route-invariance defect (same investigation shape: does the resident
-output change when *only* the prefill/decode interleaving pattern changes?), then re-evaluate the
-default.
+`66a92a9f…` pattern when its interleaving pattern differed). That residual is **not yet explained**, and the earlier suspicion that the route is already
+scheduling-dependent did not hold up: a dedicated probe (resident 700-token greedy request, same
+prompt/seed) gives the **same** resident SHA alone, beside the 22k neighbour, and with
+`--decode-share 0`, `0.5` and `1`, and the same streamed text with and without `--prefill-layer-steps 8`.
+A rerun of the five-run probe reproduced the anomaly once (`66a92a9f…`, 1,105 chars) in the run whose
+newcomer TTFT was 8.51 s instead of the usual 9.0 s, i.e. a different interleaving pattern. The
+divergence is therefore real but rare and schedule-correlated, not understood; until it is explained
+`--prefill-layer-steps` stays **opt-in (default 0)**, keeping every existing route and cost unchanged.
+Next: rerun the probe with `--log-level debug` until it diverges and compare the step/scheduling trace
+of the diverging run with a normal one (e.g. did every call take the stepped path, how many yields per
+chunk), then capture the resident's full text to locate the first differing token.
  (2) expose the step granularity as
 an Engine option and a serve flag, with the measured ITL/prefill/TTFT A/B; (3) only if it wins, make it
 the default for `max_concurrency > 1`. Cost estimate: **M–L** (one to two focused sessions), much
