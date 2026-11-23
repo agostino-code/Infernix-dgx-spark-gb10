@@ -1,5 +1,6 @@
 # FOUR SUBAGENT SESSIONS, EACH AT THE FULL NATIVE WINDOW: 4 x 262,144 = 1,048,576 tokens resident
-# together (four lanes, INT8 KV). max-context = 262,144 per lane is the whole request window (prompt +
+# together (four lanes, INT8 KV). chat-template = "tools/chat_templates/qwen3_8.jinja"
+max-context = 262,144 per lane is the whole request window (prompt +
 # generated tokens share it); capacity is sized to 1,048,832 tokens (4 x 262,208), so no lane is short.
 # Measured 2026-11-23: four concurrent sessions of exactly 262,144 tokens each (262,000 prompt + 144
 # generated per lane) complete; the four 262,000-token prefills take 358 s wall (84.4 s each,

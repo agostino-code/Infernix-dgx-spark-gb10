@@ -5,6 +5,7 @@
 # (2,390 tok/s), then decodes at 33.9 tok/s; KV 13.13 GiB. Context beyond the model's native window is
 # YaRN-extended: quality there is not qualified by the artifact's acceptance policy, and the first
 # token of a full window costs several minutes.
+chat-template = "tools/chat_templates/qwen3_8.jinja"
 max-context = 1048576
 rope-yarn-factor = 4
 max-concurrency = 1

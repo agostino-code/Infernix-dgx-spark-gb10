@@ -1,5 +1,6 @@
 # ONE SESSION AT THE FULL NATIVE WINDOW: 262,144 tokens (2^18), one lane, INT8 KV.
-# max-context = 262,144 is the whole request window (prompt + generated tokens share it); the KV
+# chat-template = "tools/chat_templates/qwen3_8.jinja"
+max-context = 262,144 is the whole request window (prompt + generated tokens share it); the KV
 # capacity is sized to 262,208 tokens, so a session can fill all 262,144 of them.
 # Measured 2026-11-23 (HC4/G4 artifact, GB10): a session using exactly 262,144 tokens (262,000 prompt
 # + 144 generated) completes; the 262,000-token prefill takes 81.9 s (3,198 tok/s), decode 40.7 tok/s;

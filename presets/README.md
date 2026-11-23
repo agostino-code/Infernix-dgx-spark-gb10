@@ -13,9 +13,24 @@ VOLUME=models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram
     --config presets/subagents-4x262144.toml
 ```
 
-Set `--host`/`--port` on the command line (or add them to a copy of a preset). Command-line options
+The binary listens on `127.0.0.1:8080` by default (`tools/run_server.sh` passes `--port 8000`); pass
+`--host`/`--port` on the command line (or add them to a copy of a preset) to choose. Command-line options
 override the file; relative paths in the file resolve against the launch directory. A flag set in the
 file cannot be turned off from the command line.
+
+Check that it is exposed before sending work:
+
+```bash
+curl -s http://127.0.0.1:8080/v1/models           # 200 + max_model_len (e.g. 262144)
+curl -s -X POST http://127.0.0.1:8080/v1/chat/completions \
+    -H 'Content-Type: application/json' \
+    -d '{"model":"Qwen4ExpForCausalLM","messages":[{"role":"user","content":"hi"}],"max_tokens":8}'
+```
+
+A 404 on `/` is normal: only the API routes (`/v1/...`, `/health`, `/metrics`) are served. If the port
+was never printed as `listening on http://127.0.0.1:<port>` the server did not start; if it says
+`listening on` but connections are refused, check the `--host`/`--port` you launched with and any
+firewall between the client and the host.
 
 ## The two requested configurations
 
@@ -78,6 +93,9 @@ presets also start cleanly through `--config` and report their capacity at start
   `--max-context` per lane.
 - Prefill at these window sizes is minutes: size client timeouts accordingly (the measured numbers
   above include the full 262,000-token prefill).
+- The presets set `chat-template` to the repository's `tools/chat_templates/qwen3_8.jinja` (relative to
+  the launch directory) so system/developer messages keep their roles; add the same `--chat-template`
+  if you launch from another directory.
 - Presets are starting points, not a benchmark harness: `--context-cost-presets`, `--vram-headroom-mib`
   and `--ram-free-mib` still describe your machine, and the launcher script `tools/run_server.sh` keeps
   its own argument set (add `--config presets/<file>.toml` to a direct binary invocation instead).

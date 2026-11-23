@@ -331,7 +331,12 @@ window is the whole request window (`max-context`, prompt + generated tokens sha
   (BF16 KV, no fast paths/speculation, capacity 262,208) were startup-validated only.
 
 The campaign also found and fixed a documentation error: `docs/serving.md` called the config format
-JSON while the reader parses TOML; the presets and the example are TOML now.
+JSON while the reader parses TOML; the presets and the example are TOML now. Presets also set
+`chat-template = "tools/chat_templates/qwen3_8.jinja"` (relative to the launch directory) so system and
+developer messages keep their roles, and the README documents the default listen port: the binary uses
+`127.0.0.1:8080` unless `--host`/`--port` is passed (the launcher script passes `--port 8000`).
+`/v1/models` on the extended preset reports `max_model_len = 1048576` with `n_ctx_train = 262144`,
+matching the native/extended split.
 
 ---
 

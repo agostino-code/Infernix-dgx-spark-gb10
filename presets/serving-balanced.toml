@@ -2,6 +2,7 @@
 # QW1 decode share, a 12,288-token prefill chunk, and the MTP + n-gram draft profile that measured best
 # on real serving text (roadmap sections 4.1, 4.6). Use this when total demand fits 512K tokens and you
 # want more headroom for the resident decoder.
+chat-template = "tools/chat_templates/qwen3_8.jinja"
 max-context = 262144
 max-concurrency = 4
 kv-capacity = 524288

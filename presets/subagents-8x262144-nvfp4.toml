@@ -1,5 +1,6 @@
 # EIGHT SUBAGENT SESSIONS, EACH AT THE FULL NATIVE WINDOW: 8 x 262,144 = 2,097,152 tokens resident
-# together (eight lanes, NVFP4 KV; capacity 2,097,664 = 8 x 262,208). max-context = 262,144 per lane is
+# together (eight lanes, NVFP4 KV; capacity 2,097,664 = 8 x 262,208). chat-template = "tools/chat_templates/qwen3_8.jinja"
+max-context = 262,144 per lane is
 # the whole request window (prompt + generated tokens share it). NVFP4 KV is required at this size: the
 # same layout with INT8 KV asks for 100,732 MiB and does not fit (97,414 MiB allocatable after the
 # Host-side claim). Measured 2026-11-23: starts with capacity 2,097,664 tokens and the full-window
