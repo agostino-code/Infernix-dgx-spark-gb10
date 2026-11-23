@@ -2433,6 +2433,15 @@ public:
             if (walk_.lane != index) { throw std::logic_error("Qwen4Exp: another lane's prefill holds the layer walk"); }
             return walk_step(lane, index, start);
         }
+        if (step_.active) {
+            if (step_.lane == index) {
+                bool compact = false;
+                if (!step_advance(compact)) { return step_partial_progress(lane); }
+                return complete_prefill_call(lane, index, step_.begin, step_.width, step_.last, step_.promotions,
+                                             step_.started, compact, nullptr);
+            }
+            step_abandon(); // the step state is one lane's: another lane's turn restarts this call
+        }
         const std::int32_t begin = static_cast<std::int32_t>(lane.state_tokens);
         if (lane.next_call >= lane.calls.size() || lane.calls[lane.next_call] <= lane.state_tokens) {
             throw std::logic_error(
@@ -2483,10 +2492,27 @@ public:
         const execution::VisionInput* vision = stage_vision(lane, static_cast<std::uint32_t>(begin), width);
         reset_l2_persist_for_prefill();
         bool prefill_compact = false;
-        const bool stepped = layer_step_enabled() && !rows_behind && !streamed && vision == nullptr &&
-                             next_waits_[0].empty() && next_waits_[1].empty() && !lane.replay;
+        // The partial-step path (step_layers_ < layers) is disabled: it improves the resident gap
+        // (3.45 s -> 0.66 s measured) but changes another lane's greedy output even on the reproducible
+        // route, so a shared-state bug remains (2026-11-23). Only the whole call through the step
+        // plumbing is enabled, which is bit-identical.
+        const bool stepped = layer_step_enabled() && !streamed && vision == nullptr &&
+                             next_waits_[0].empty() && next_waits_[1].empty() && !lane.replay &&
+                             !prefilling_besides(index) &&
+                             step_layers_ >= static_cast<std::int32_t>(c_.num_hidden_layers);
         if (stepped) {
-            prefill_compact = run_prefill_stepped(width, chunk ? &*chunk : nullptr, vision);
+            // The stepped call stages its n-gram rows synchronously (the row-behind reader belongs to
+            // the whole-call path); those rows are the same and the call uploads them into its private io.
+            if (rows_behind) {
+                const nvtx::ScopedRange rows_range(nvtx::Name::PrefillPleRows, nvtx::Category::Prefill,
+                                                   static_cast<std::uint64_t>(width));
+                stage_ngram(lane, lane.history, begin, width, 0);
+            }
+            bool compact = false;
+            if (!step_start(lane, index, begin, width, last, chunk ? &*chunk : nullptr, promotions, start, compact)) {
+                return step_partial_progress(lane);
+            }
+            prefill_compact = compact;
         } else if (rows_behind && (streamed || options_.device_experts)) {
             prefill_compact = run_rows_behind(lane, begin, width, chunk ? &*chunk : nullptr, vision, streamed);
         } else {
@@ -2497,33 +2523,7 @@ public:
             }
             prefill_compact = run(1, width, 1, chunk ? &*chunk : nullptr, vision, streamed);
         }
-        if (last && !prefilling_besides(index)) {
-            return_stream_lease();
-            return_wide_work();
-        }
-        lane.state_tokens += static_cast<std::uint32_t>(width);
-        if (dflash2_) { lane.dflash_frontier = lane.state_tokens; }
-        prefix_after_prefill_call(lane, index, last);
-        // The handoff is read only by the prompt's calls: it returns once the last is enqueued.
-        if (last && lane.vision) { vision_release(lane); }
-        if (!last) {
-            {
-                const nvtx::ScopedRange wait_range(nvtx::Name::DeviceWait, nvtx::Category::Prefill);
-                device_.synchronize();
-            }
-            check_expert_error();
-            if (track_routes()) {
-                const nvtx::ScopedRange residency_range(nvtx::Name::PrefillResidency, nvtx::Category::Moe,
-                                                        static_cast<std::uint64_t>(width));
-                trace_round(RouteTraceKind::PrefillChunk, 1, width, static_cast<std::uint32_t>(width), promotions,
-                            static_cast<std::uint32_t>(begin));
-                apply_prompt_routes(lane, width, promotions);
-            }
-            apply_vram_target(false);
-        }
-
-        return prefill_progress(lane, index, begin, width, static_cast<std::uint32_t>(width), last, promotions, start,
-                                prefill_compact);
+        return complete_prefill_call(lane, index, begin, width, last, promotions, start, prefill_compact, vision);
     }
 
     // A prefill call's routes into the residency: the lane's prompt uses (note_prompt_routes), then the
@@ -4112,6 +4112,7 @@ private:
 
     void release(std::uint32_t index) noexcept {
         Lane& lane = lanes_[index];
+        if (step_.active && step_.lane == index) { step_abandon(); }
         if (continuing_calls_ != 0) {
             // TEMPORARY (INFERNIX_TMP_CONTINUING_PROMPT, CF-01): the positive control of the arm.
             try {
@@ -4725,11 +4726,10 @@ private:
     // ---- layer-stepped prefill (CU1b, INFERNIX_TMP_LAYER_STEP_PREFILL) ----
 
     // The stepped call's shape this prototype supports: device-resident experts, no route trace, no
-    // lossless/scoring/dflash path and no expert walk. The whole call runs in one step for now.
+    // lossless/scoring/dflash path and no expert walk.
     [[nodiscard]] bool layer_step_enabled() const noexcept {
         return step_area_ != nullptr && options_.device_experts && !track_routes() && !c_.lossless &&
-               !options_.causal_scoring && !dflash2_ && !scoring_ &&
-               step_layers_ >= static_cast<std::int32_t>(c_.num_hidden_layers);
+               !options_.causal_scoring && !dflash2_ && !scoring_ && step_layers_ > 0;
     }
 
     // The staged MTP chunk with its device tensors moved from the Program io to the step's private copy.
@@ -4755,40 +4755,162 @@ private:
         return out;
     }
 
-    // One staged prefill call through the step plumbing: upload the staged io into the private copy,
-    // assemble the Forward batch against it, then run the call's layers and finish. Returns the
-    // screened-compact result run() would return.
-    bool run_prefill_stepped(std::int32_t width, const execution::MtpChunk* chunk,
-                             const execution::VisionInput* vision) {
+    // A partial unit's progress: nothing committed, the reservation kept.
+    PrefillProgress step_partial_progress(Lane& lane) {
+        PrefillProgress out;
+        out.summary                 = prefill_summary(lane);
+        out.processed_prompt_tokens = 0;
+        out.complete                = false;
+        out.capacity_released       = false;
+        out.timing.submit_host_ns   = 0;
+        return out;
+    }
+
+    [[nodiscard]] Tensor step_residual(std::int32_t width) const {
+        return Tensor(static_cast<std::byte*>(step_area_->p) + step_io_bytes_, DType::BF16, {width_, width});
+    }
+
+    // First step of a call: upload the staged io into the private copy, assemble the Forward batch
+    // against it, embed, and run the first layer step. False while layers remain.
+    bool step_start(Lane& lane, std::uint32_t index, std::int32_t begin, std::int32_t width, bool last,
+                    const execution::MtpChunk* chunk, std::size_t promotions, Clock::time_point start,
+                    bool& compact) {
+        (void)lane;
         const cudaStream_t s = device_.stream;
-        auto* slot            = static_cast<std::byte*>(step_area_->p);
-        std::optional<execution::MtpChunk> rebased;
-        if (chunk != nullptr) { rebased = step_chunk(*chunk); }
+        step_                = StepCall{};
+        step_.lane           = index;
+        step_.call_index     = lane.next_call - 1U; // advance_prefill consumed this call
+        step_.begin          = begin;
+        step_.width          = width;
+        step_.last           = last;
+        step_.promotions     = promotions;
+        step_.started        = start;
+        diagnostic("layer step start: lane " + std::to_string(index) + ", begin " + std::to_string(begin) +
+                       ", width " + std::to_string(width) + (last ? " (last)" : "") + ", " +
+                       std::to_string(step_layers_) + " layers a step",
+                   DiagnosticLevel::Debug);
+        auto* slot           = static_cast<std::byte*>(step_area_->p);
+        if (chunk != nullptr) { step_.chunk = step_chunk(*chunk); }
         const std::size_t prefix = io_prefix(width);
-        if ((chunk != nullptr || vision != nullptr) && prefix == io_layout_.mtp_ids) {
+        if ((chunk != nullptr) && prefix == io_layout_.mtp_ids) {
             upload_pinned(slot, io_host_.data(), io_layout_.bytes, s);
         } else {
             upload_pinned(slot, io_host_.data(), prefix, s);
-            if (chunk != nullptr || vision != nullptr) {
+            if (chunk != nullptr) {
                 upload_pinned(slot + io_layout_.mtp_ids, host_io() + io_layout_.mtp_ids,
                               io_layout_.bytes - io_layout_.mtp_ids, s);
             }
         }
-        const WideWork wide(*this, width);
         const auto* staged_slots = reinterpret_cast<const std::uint32_t*>(host_io() + io_layout_.slots);
         const bool screened      = screened_round(std::span<const std::uint32_t>(staged_slots, 1), 1);
-        PreparedCall call;
-        prepare_forward(call, slot, 1, width, 1, nullptr, rebased ? &*rebased : nullptr, vision, nullptr,
-                        /*streamed=*/false, /*decode_round=*/false, screened);
-        Tensor residual(static_cast<std::byte*>(step_area_->p) + step_io_bytes_, DType::BF16, {width_, width});
-        forward_->begin_call(call.batch, &call.logits);
-        forward_->embed(call.batch, residual);
-        for (std::uint32_t l = 0; l < c_.num_hidden_layers; ++l) {
-            forward_->layer(l, call.batch, residual, nullptr);
+        step_.call               = std::make_unique<PreparedCall>();
+        prepare_forward(*step_.call, slot, 1, width, 1, nullptr, step_.chunk ? &*step_.chunk : nullptr, nullptr,
+                        nullptr, /*streamed=*/false, /*decode_round=*/false, screened);
+        Tensor residual = step_residual(width);
+        forward_->begin_call(step_.call->batch, &step_.call->logits);
+        forward_->embed(step_.call->batch, residual);
+        const std::uint32_t end = std::min<std::uint32_t>(c_.num_hidden_layers, static_cast<std::uint32_t>(step_layers_));
+        {
+            const WideWork wide(*this, width);
+            for (std::uint32_t l = 0; l < end; ++l) { forward_->layer(l, step_.call->batch, residual, nullptr); }
         }
-        forward_->finish(call.batch, residual, &call.logits);
-        if (!call.compact) { round_logits(1, s); }
-        return call.compact;
+        step_.next_layer = end;
+        compact          = step_.call->compact;
+        if (end >= c_.num_hidden_layers) {
+            forward_->finish(step_.call->batch, residual, &step_.call->logits);
+            if (!compact) { round_logits(1, s); }
+            step_.call.reset();
+            step_.chunk.reset();
+            return true;
+        }
+        {
+            const nvtx::ScopedRange wait_range(nvtx::Name::DeviceWait, nvtx::Category::Prefill);
+            device_.synchronize();
+        }
+        check_expert_error();
+        step_.active = true;
+        return false;
+    }
+
+    // A later step of the call held by step_: its own unit boundary (device wait), a fresh workspace
+    // (begin_call) and the next layer range. False while layers remain.
+    bool step_advance(bool& compact) {
+        const cudaStream_t s = device_.stream;
+        {
+            const nvtx::ScopedRange wait_range(nvtx::Name::DeviceWait, nvtx::Category::Prefill);
+            device_.synchronize();
+        }
+        check_expert_error();
+        reset_l2_persist_for_prefill();
+        const std::uint32_t end = std::min<std::uint32_t>(
+            c_.num_hidden_layers, static_cast<std::uint32_t>(step_.next_layer + step_layers_));
+        Tensor residual = step_residual(step_.width);
+        const WideWork wide(*this, step_.width);
+        forward_->begin_call(step_.call->batch, &step_.call->logits);
+        for (std::uint32_t l = static_cast<std::uint32_t>(step_.next_layer); l < end; ++l) {
+            forward_->layer(l, step_.call->batch, residual, nullptr);
+        }
+        diagnostic("layer step: lane " + std::to_string(step_.lane) + " layers " +
+                       std::to_string(step_.next_layer) + ".." + std::to_string(end),
+                   DiagnosticLevel::Debug);
+        step_.next_layer = static_cast<std::int32_t>(end);
+        compact          = step_.call->compact;
+        if (end >= c_.num_hidden_layers) { forward_->finish(step_.call->batch, residual, &step_.call->logits); }
+        if (!step_.call->compact && end >= c_.num_hidden_layers) { round_logits(1, s); }
+        if (end >= c_.num_hidden_layers) {
+            step_.call.reset();
+            step_.chunk.reset();
+            step_.active = false; // the caller completes the call from step_'s stored geometry
+            return true;
+        }
+        return false;
+    }
+
+    // Abandons a partial call (another lane's prefill turn, release, pause): its layers were enqueued
+    // against private state only, so the lane restarts the call from its committed frontier.
+    void step_abandon() noexcept {
+        if (!step_.active) { return; }
+        try { device_.synchronize(); } catch (...) {}
+        diagnostic("layer step abandoned: lane " + std::to_string(step_.lane), DiagnosticLevel::Warning);
+        // The call was consumed when the step began: rewind the cursor, or the lane would look for a
+        // next call from a state it never reached. Its partial KV writes are overwritten by the rerun.
+        if (step_.lane < options_.max_concurrency && lanes_[step_.lane].phase != Phase::Free) {
+            lanes_[step_.lane].next_call = step_.call_index;
+        }
+        step_ = StepCall{};
+    }
+
+    // The tail every completed prefill call runs: state advance, prefix publication, the call's waits
+    // and the progress the Engine consumes.
+    PrefillProgress complete_prefill_call(Lane& lane, std::uint32_t index, std::int32_t begin, std::int32_t width,
+                                          bool last, std::size_t promotions, Clock::time_point start,
+                                          bool prefill_compact, const execution::VisionInput* vision) {
+        if (last && !prefilling_besides(index)) {
+            return_stream_lease();
+            return_wide_work();
+        }
+        lane.state_tokens += static_cast<std::uint32_t>(width);
+        if (dflash2_) { lane.dflash_frontier = lane.state_tokens; }
+        prefix_after_prefill_call(lane, index, last);
+        // The handoff is read only by the prompt's calls: it returns once the last is enqueued.
+        if (last && lane.vision) { vision_release(lane); }
+        if (!last) {
+            {
+                const nvtx::ScopedRange wait_range(nvtx::Name::DeviceWait, nvtx::Category::Prefill);
+                device_.synchronize();
+            }
+            check_expert_error();
+            if (track_routes()) {
+                const nvtx::ScopedRange residency_range(nvtx::Name::PrefillResidency, nvtx::Category::Moe,
+                                                        static_cast<std::uint64_t>(width));
+                trace_round(RouteTraceKind::PrefillChunk, 1, width, static_cast<std::uint32_t>(width), promotions,
+                            static_cast<std::uint32_t>(begin));
+                apply_prompt_routes(lane, width, promotions);
+            }
+            apply_vram_target(false);
+        }
+        return prefill_progress(lane, index, begin, width, static_cast<std::uint32_t>(width), last, promotions, start,
+                                prefill_compact);
     }
 
     // run() for a streamed prefill call staged without its n-gram rows: a helper thread reads them into the io
@@ -7698,6 +7820,22 @@ private:
     std::unique_ptr<DeviceBuffer> step_area_;
     std::size_t step_io_bytes_ = 0, step_residual_bytes_ = 0;
     std::int32_t step_layers_ = 0;
+    static_assert(sizeof(PreparedCall) > 0);
+    // The layer-stepped call in progress: one lane's staged batch against the private io copy, its
+    // residual and the next layer to run. Abandoned on release/pause or another lane's prefill turn.
+    struct StepCall {
+        bool active      = false;
+        std::uint32_t lane = 0;
+        std::uint32_t call_index = 0;
+        std::int32_t begin = 0, width = 0;
+        std::int32_t next_layer = 0;
+        std::size_t promotions  = 0;
+        bool last               = false;
+        Clock::time_point started{};
+        std::unique_ptr<PreparedCall> call;
+        std::optional<execution::MtpChunk> chunk;
+    };
+    StepCall step_;
     ExpertStream::Stats stream_at_lease_;
     execution::Forward::SplitStats split_at_lease_;
 
