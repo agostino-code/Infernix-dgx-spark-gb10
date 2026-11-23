@@ -434,7 +434,26 @@ Identified requirements (from the code, not yet implemented):
    so prefix taps and MTP cells are unchanged.
 
 Stages: (1) stepped Forward API + Program single-chunk stepped prefill behind a temporary A/B switch,
-bit-identical outputs against the current call on the exact route; (2) expose the step granularity as
+bit-identical outputs against the current call on the exact route;
+
+**Stage-1 evidence, verified on the HC4 artifact (2026-11-23).** `test_forward_real.cpp` gained a
+`TOKENS --layer-steps K` mode that runs the same prefill twice on separate state/KV harnesses, once as
+one `Forward::run` and once as K-layer steps with a device synchronize and a workspace reset
+(`begin_call`) at every boundary, and compares the logits bit for bit. Results on the GB10 artifact:
+
+| Case | Layers/step | Logits differing | Top-1 | Warm time |
+|---|---|---|---|---|
+| 64 tokens | 1 | 0 | equal | — |
+| 64 tokens | 4 | 0 | equal | — |
+| 256 tokens | 8 | 0 | equal | — |
+| 512 tokens | 4 | 0 | equal | whole call 422.9 ms vs 430.7 ms stepped (**+1.8 %** at 12 boundaries) |
+
+The Forward composition needs **no new API**: `begin_call` + `embed` into a caller-owned residual +
+`layer` per layer + `finish` already reproduce `run()` bit for bit when the cross-layer `pre_norm`
+pipelining is skipped (the same composition the streamed-expert path uses). The +1.8 % matches the
+predicted 1–2 % step-boundary cost. What remains for the product path is Program-side state only:
+persistent residual, the per-chunk private io copy, the continuation across `advance_prefill` calls,
+and the option/A-B switch. (2) expose the step granularity as
 an Engine option and a serve flag, with the measured ITL/prefill/TTFT A/B; (3) only if it wins, make it
 the default for `max_concurrency > 1`. Cost estimate: **M–L** (one to two focused sessions), much
 smaller than full heterogeneous-row CU1 and additive to QW1.
