@@ -453,7 +453,14 @@ The Forward composition needs **no new API**: `begin_call` + `embed` into a call
 pipelining is skipped (the same composition the streamed-expert path uses). The +1.8 % matches the
 predicted 1–2 % step-boundary cost. What remains for the product path is Program-side state only:
 persistent residual, the per-chunk private io copy, the continuation across `advance_prefill` calls,
-and the option/A-B switch. (2) expose the step granularity as
+and the option/A-B switch.
+
+**Stage-2 prerequisite (2026-11-23):** `forward_call` was split into `prepare_forward(call, base, ...)`
+(fills a `PreparedCall`: batch, PLE gather, screened-compact buffers, logits tensor, consuming
+`next_waits_`) and the launch, without behaviour change. A stepped path can therefore prepare once
+against a private io copy and keep the batch and its borrowed buffers alive across `advance_prefill`
+calls. Remaining: persistent residual + private io allocation, the Program step state machine, and the
+`INFERNIX_TMP_LAYER_STEP_PREFILL` A/B switch. (2) expose the step granularity as
 an Engine option and a serve flag, with the measured ITL/prefill/TTFT A/B; (3) only if it wins, make it
 the default for `max_concurrency > 1`. Cost estimate: **M–L** (one to two focused sessions), much
 smaller than full heterogeneous-row CU1 and additive to QW1.
