@@ -506,7 +506,21 @@ being reset by each step while the resident lane's captured decode graph still r
 bug from a cross-lane race; (2) pass `logits = nullptr` for non-final calls so intermediate steps write
 no head/compact buffers at all; (3) if still racy, compare per-layer KV/GDN state hashes between stepped
 and whole-call runs of the same request. `INFERNIX_TMP_LAYER_STEP_PARTIAL=1` (with
-`..._PREFILL=<layers>`) is the debug-only arm; it must not be enabled in a serving configuration. (2) expose the step granularity as
+`..._PREFILL=<layers>`) is the debug-only arm; it must not be enabled in a serving configuration.
+
+**Debug round 3 (2026-11-23): self-contained stepping is correct; the race is cross-lane.** With the
+stepped path on a *single* request (reproducible route, no resident decoder) the one-chunk and
+two-chunk prompts both deliver the identical full message between the whole call and 8-layer steps:
+reasoning 245/245 and 238/238 characters, same usage; prefill time −1.5 %/−6.4 % (TTFT 2.3→2.4 s,
+4.8→4.9 s). So the step decomposition itself is correct and deterministic. It is the interaction with a
+concurrent decoding lane that breaks: after also skipping the head projection on intermediate calls
+(`logits = nullptr`; shared-logit writes removed), the four-arm reproducible A/B still gives a
+deterministic baseline (`09d4bd79…` twice) against two stepped arms that differ from it and from each
+other (`5ed66a36…`, `b871c1b8…`, 429 vs 409 chars). Remaining candidates are cross-lane shared state
+that a single-request run cannot exercise: the shared workspace arena and captured decode graphs, the
+paged-KV/execution-table writes, and the prefix/state-image copies performed at a call boundary while
+the other lane decodes. Next step would be a `compute-sanitizer` memcheck of a short two-lane scenario
+(model load cost makes this a dedicated run) before any further code change. (2) expose the step granularity as
 an Engine option and a serve flag, with the measured ITL/prefill/TTFT A/B; (3) only if it wins, make it
 the default for `max_concurrency > 1`. Cost estimate: **M–L** (one to two focused sessions), much
 smaller than full heterogeneous-row CU1 and additive to QW1.

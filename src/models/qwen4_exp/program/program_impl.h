@@ -4810,7 +4810,10 @@ private:
                         nullptr, /*streamed=*/false, /*decode_round=*/false, screened,
                         /*allow_mapped_cache=*/false);
         Tensor residual = step_residual(width);
-        forward_->begin_call(step_.call->batch, &step_.call->logits);
+        // Intermediate calls never read the head: skip its projection (and its shared-logit writes) by
+        // leaving logits null.
+        Tensor* const logits = last ? &step_.call->logits : nullptr;
+        forward_->begin_call(step_.call->batch, logits);
         forward_->embed(step_.call->batch, residual);
         const std::uint32_t end = std::min<std::uint32_t>(c_.num_hidden_layers, static_cast<std::uint32_t>(step_layers_));
         {
@@ -4818,10 +4821,10 @@ private:
             for (std::uint32_t l = 0; l < end; ++l) { forward_->layer(l, step_.call->batch, residual, nullptr); }
         }
         step_.next_layer = end;
-        compact          = step_.call->compact;
+        compact          = last && step_.call->compact;
         if (end >= c_.num_hidden_layers) {
-            forward_->finish(step_.call->batch, residual, &step_.call->logits);
-            if (!compact) { round_logits(1, s); }
+            forward_->finish(step_.call->batch, residual, logits);
+            if (compact) { round_logits(1, s); }
             step_.call.reset();
             step_.chunk.reset();
             return true;
@@ -4848,8 +4851,9 @@ private:
         const std::uint32_t end = std::min<std::uint32_t>(
             c_.num_hidden_layers, static_cast<std::uint32_t>(step_.next_layer + step_layers_));
         Tensor residual = step_residual(step_.width);
+        Tensor* const logits = step_.last ? &step_.call->logits : nullptr;
         const WideWork wide(*this, step_.width);
-        forward_->begin_call(step_.call->batch, &step_.call->logits);
+        forward_->begin_call(step_.call->batch, logits);
         for (std::uint32_t l = static_cast<std::uint32_t>(step_.next_layer); l < end; ++l) {
             forward_->layer(l, step_.call->batch, residual, nullptr);
         }
@@ -4857,9 +4861,9 @@ private:
                        std::to_string(step_.next_layer) + ".." + std::to_string(end),
                    DiagnosticLevel::Debug);
         step_.next_layer = static_cast<std::int32_t>(end);
-        compact          = step_.call->compact;
-        if (end >= c_.num_hidden_layers) { forward_->finish(step_.call->batch, residual, &step_.call->logits); }
-        if (!step_.call->compact && end >= c_.num_hidden_layers) { round_logits(1, s); }
+        compact          = step_.last && step_.call->compact;
+        if (end >= c_.num_hidden_layers) { forward_->finish(step_.call->batch, residual, logits); }
+        if (compact && end >= c_.num_hidden_layers) { round_logits(1, s); }
         if (end >= c_.num_hidden_layers) {
             step_.call.reset();
             step_.chunk.reset();
