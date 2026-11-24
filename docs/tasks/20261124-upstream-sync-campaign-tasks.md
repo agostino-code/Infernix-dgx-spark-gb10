@@ -73,14 +73,14 @@ it is not attempted here.
 | `201fbe12` | `01edf85a` | The experts' full RAM need is named when only the margin is short. Clean. |
 | `a398a1cd` | `a6f38e37` | An `ExpertStream` whose construction fails tears down what it created (`release()` called from the constructor). Adapted: this fork has no `drained_`/`expanded_` CSF events, so the event list is the fork's. |
 
-Verification (2026-11-24, round 8): `ninja -C build-native infernix-serve
+Verification (2026-11-24, round 9): `ninja -C build-native infernix-serve
 infernix_temporary_switches_test infernix_qwen4_exp_forward_real_test
 infernix_qwen4_exp_expert_activations_test infernix_qwen4_exp_call_plan_test
 infernix_qwen4_exp_fast_paths_test infernix_qwen4_exp_memory_plan_test
 infernix_qwen4_exp_ngram_volume_test infernix_decide_schema_test` succeeds. `ctest` on those
 targets plus the switch tests and `infernix_cuda_stack_check`: 12 passed,
 `infernix_qwen4_exp_forward_real_test` skipped (no artifact environment), 0 failed. The branch has 25
-fix commits plus six document commits. The offloaded-MoE layer tests are registered but their binaries
+fix commits plus the campaign documents. The offloaded-MoE layer tests are registered but their binaries
 are not built by this configuration, so the wait-bound change is covered by the compile and the CUDA
 stack check only. The fixes
 are compile- and plan-tested, not exercised on a real artifact yet.
@@ -141,6 +141,14 @@ are compile- and plan-tested, not exercised on a real artifact yet.
   conflicts across `prefix_program`, `test_taps`, `program`, `program_impl` and `engine_core`; the
   test needs `engine_host.h`, absent here.
 - `e5cbb57b` (CORS headers) was skipped outright: the fork has no `src/serve/cors_headers.h`.
+- `b72a4195` `fix(expert-offload): a grow stops when free memory no longer leaves its next chunk` and
+  `79dfdc03` `fix(vram): a device-only step reads its spill from this process's own use` — both land
+  in the newer `vram_budget`/`memory_plan`/`expert_residency` layer (9 and 7 conflicting sources).
+  This is a layer port, not a fix port.
+- `720976aa` `fix(qwen3_5): --no-fast-path of the draft-length policy beside --draft-tokens auto` —
+  the cherry-pick applies, but it reads `EngineOptions::fast_path_exclusions`, which this fork does
+  not have (the `--no-fast-path` per-path exclusion feature is upstream's). The commit was dropped;
+  the field and its CLI are a feature port.
 
 ## 5. Backlog (upstream fixes since the base)
 
@@ -160,7 +168,26 @@ candidates, in order:
 
 Do not bulk cherry-pick the 91: each must be checked against this fork's divergent implementation
 and against the features it actually has (no `trim_last_layer`, no `bf16p` KV, no citations, no
-Inkling 2). The twenty-five ports and seventeen abort/revert decisions above are the current hit rate.
+Inkling 2). The twenty-five ports and twenty abort/revert decisions above are the current hit rate.
+
+## 7. Campaign ceiling (2026-11-24)
+
+The selective fix port reached its natural ceiling after 25 fixes. The remaining upstream fixes
+fall into three classes that a cherry-pick cannot absorb:
+
+1. **Features this fork does not have**: the Host-tier/SSD prefix cache (`cbeac70b`, `26797f65`,
+   `ba194f17`), packed BF16 KV (`d443333c`), the trimmed last layer (`824d757c`, `1f53d4e5`), CSF
+   expansion streams (`7085667d`), per-path fast-path exclusions (`720976aa`), citations/launcher/
+   scoring (`6c8db709`, `fa8020ca`, `2331ca3a`), the wider sampling contract (`d2bc5aa7`).
+2. **Layer refactors**: the `vram_budget`/`memory_plan`/`expert_residency` offload planning layer
+   (`b72a4195`, `79dfdc03`), the `MemorySummary` graph block (`3a9c4f1b`), the multi-cycle binding
+   engine path (`efb67bc8`), the 2026-11-14 review sweep (`96201dc1`, 91 files).
+3. **Tests whose harness is upstream-only**: `engine_host.h`, `RestoreDelay`/`set_restore_delay`,
+   and the layer test binaries this configuration does not build.
+
+A layer port (especially the cache and offload planning layers) is the prerequisite for class 1 and
+2; the full merge (1.168 conflicts) is the other route. Until one of them is scheduled, this branch
+is the GB10 fix track: build-green, with the 25 ports listed in section 3 and the gates above.
 
 ## 6. Full-merge campaign (deferred)
 
