@@ -64,14 +64,16 @@ it is not attempted here.
 | `cf7a4e76` | `495a1825` | A layer walk that fails gives back its staged prefix captures (`walk_abandon_taps`). Adapted: no `ExpertStream::end(stream)` and no `prefix_write_through` in this fork. |
 | `843bd2c9` | `2c80dc83` | A streamed call runs eagerly at any width. Clean. |
 | `22d04b67` | `7b94edc3` | `INFERNIX_TMP_CONTINUING_PROMPT` is parsed at startup by `continuing_prompt()`, read by `describe()`, so a malformed value fails the start. Adapted: this fork's `apply_prompt_routes` has no `PairHead` argument. |
+| `59f903c8` | `1973144a` | `leases_returnable()`/`vision_lend` count all four frame leases (`returnable_frames()`), so a request short of KV binds at a walk-span boundary instead of waiting out the whole prompt. Adapted: kept the fork's `has_cache` guard; the upstream real test needs `engine_host.h`, absent here, so it is omitted. |
+| `ed860af8` | `e63b2d0c` | `stream_chunk` returns its wide and walk leases when the ring's lend fails. Clean. |
 
-Verification (2026-11-24, round 4): `ninja -C build-native infernix-serve
+Verification (2026-11-24, round 5): `ninja -C build-native infernix-serve
 infernix_temporary_switches_test infernix_qwen4_exp_forward_real_test
 infernix_qwen4_exp_expert_activations_test infernix_qwen4_exp_call_plan_test
 infernix_qwen4_exp_fast_paths_test infernix_qwen4_exp_memory_plan_test
 infernix_qwen4_exp_ngram_volume_test infernix_decide_schema_test` succeeds. `ctest` on those
-targets plus the new switch tests: 11 passed, `infernix_qwen4_exp_forward_real_test` skipped (no
-artifact environment), 0 failed. The branch has 17 fix commits plus four document commits. The fixes
+targets plus the switch tests: 11 passed, `infernix_qwen4_exp_forward_real_test` skipped (no
+artifact environment), 0 failed. The branch has 19 fix commits plus five document commits. The fixes
 are compile- and plan-tested, not exercised on a real artifact yet.
 
 ## 4. Aborted ports (structural conflicts)
@@ -84,6 +86,12 @@ are compile- and plan-tested, not exercised on a real artifact yet.
 - `26797f65` `fix(prefix-cache): a capture under SSD-tier pressure writes back before it evicts` —
   needs `SsdTier`/`host_lossless_slabs`/write-backs, absent here; only the SSD tier's own files would
   port and the calls would not compile.
+- `d2bc5aa7` `fix(sampling): withhold the tool-call opener while thinking is open` — all 10 files
+  conflict: it changes a sampling contract that spans `qwen3_5`, `qwen4_exp`, `src/ops` kernels and
+  `src/serve`, each diverged here. Needs a cross-cutting port, not a cherry-pick.
+- `7085667d` `fix(offload): an abandoned layer walk returns its stream ring after the stream's last
+  copy` — needs `ExpertStream::end(cudaStream_t)` and the CSF expansion streams
+  (`expand_stream_`, `set_csf`), which this fork does not have.
 - `6c8db709` `fix(serve): stream reasoning that follows answer content` — 3 conflicts; upstream's
   `anthropic_messages.h` carries `CitationRegistry`/`CiteParser` state this fork does not have,
   and the test conflict is a large block. Needs the citations feature first.
@@ -121,12 +129,13 @@ candidates, in order:
 3. `cbeac70b`, `26797f65` — the prefix-cache fixes need the newer Host-tier/SSD architecture; gated
    until that layer is ported (not a text port).
 4. `cda3dcae`, `da29fb52`, `6aee83ad`, `91182eab`, `7aa1b85a` (tail), `1a9532ba`, `ade2c49c`,
-   `6486e56c`, `8a6f55e0`, `3df63254` (stream), `886ea5db`, `495a1825`, `2c80dc83`, `7b94edc3` —
-   already ported; `d443333c`, `824d757c`, `1f53d4e5`, `e5cbb57b` are feature-gated.
+   `6486e56c`, `8a6f55e0`, `3df63254` (stream), `886ea5db`, `495a1825`, `2c80dc83`, `7b94edc3`, `1973144a`, `e63b2d0c` —
+   already ported; `d443333c`, `824d757c`, `1f53d4e5`, `e5cbb57b`, `d2bc5aa7`, `7085667d` are
+   feature-gated.
 
 Do not bulk cherry-pick the 91: each must be checked against this fork's divergent implementation
 and against the features it actually has (no `trim_last_layer`, no `bf16p` KV, no citations, no
-Inkling 2). The seventeen ports and twelve abort/revert decisions above are the current hit rate.
+Inkling 2). The nineteen ports and fourteen abort/revert decisions above are the current hit rate.
 
 ## 6. Full-merge campaign (deferred)
 
