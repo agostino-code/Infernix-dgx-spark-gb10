@@ -722,6 +722,12 @@ Tensor Forward::ple_embedding(const PleParameters& p, const ForwardBatch& batch)
         }
         return e;
     }
+    // BF16 rows are the embedding itself: rows [W, heads] of a column are e[h * W + j] (ple_embed's
+    // order). Checked before the gated upload is enqueued, so a refused call leaves nothing on the
+    // stream (upstream 7aa1b85a).
+    if (format == NgramRowFormat::Bf16 && batch.ngram_rows.ne[0] != 2 * dim(config_.ple.head_width())) {
+        throw std::invalid_argument("Qwen4Exp forward: BF16 n-gram rows must be 2 x head width bytes");
+    }
     if (const NgramRowGate* gate = batch.ngram_gate) {
         // The upload never triggers dependents early, so even where ple_embed is a programmatic
         // dependent it still starts only once the copy has completed.
@@ -732,9 +738,6 @@ Tensor Forward::ple_embedding(const PleParameters& p, const ForwardBatch& batch)
     if (format == NgramRowFormat::Bf16) {
         // BF16 rows are the embedding itself: rows [W, heads] of a column are e[h * W + j] (ple_embed's
         // order), so the rows are read in place.
-        if (batch.ngram_rows.ne[0] != 2 * dim(config_.ple.head_width())) {
-            throw std::invalid_argument("Qwen4Exp forward: BF16 n-gram rows must be 2 x head width bytes");
-        }
         e = Tensor(batch.ngram_rows.data, DType::BF16, {dim(config_.ple.embed_dim), T});
     } else {
         e = work_.alloc(DType::BF16, {dim(config_.ple.embed_dim), T});
@@ -1542,6 +1545,7 @@ void Forward::run_mtp(const MtpCall& call) {
         throw std::logic_error("Qwen4Exp forward: the MTP drafter is not loaded");
     }
     if (call.batch <= 0 || call.width <= 0 || call.ids.numel() != call.batch * call.width ||
+        call.residuals.ne[0] != dim(config_.residual_width()) ||
         call.residuals.ne[1] != call.batch * call.width || (!call.kv_only && call.width != 1) ||
         call.rope_positions.ne[0] != call.batch * call.width || call.rope_positions.ne[1] != 3 ||
         call.block_start_rope.ne[0] != call.batch || call.block_start_rope.ne[1] != 3) {
