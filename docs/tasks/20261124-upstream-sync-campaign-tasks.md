@@ -59,14 +59,17 @@ it is not attempted here.
 | `0629da9c` | `ade2c49c` | A zero-token request after `stop()` is `Unavailable`. Clean. |
 | `a6a45c88` | `6486e56c` | `grow_kv` refreshes the frame and pool counts when a lease stops its resize. Clean. |
 | `422e97ca` | `8a6f55e0` | A streamed call whose wide workspace fails ends its expert stream. Adapted: this fork's `ExpertStream::end()` takes no stream argument and `run()` keeps the screened path in the same call. |
+| `17d9884f` | `3df63254` (partial) | The CPU rate probe destroys its stream on a failure (`StreamGuard`). This fork does not pin the caller thread's CPUs, so only the stream cleanup applies. |
+| `d29bd12b` | `886ea5db` | A failed prefix capture returns its Host image and its anchor's retention. Adapted to this fork's `pin_node`/`unpin_node` (upstream: `retain_node`/`unretain_node`). |
+| `cf7a4e76` | `495a1825` | A layer walk that fails gives back its staged prefix captures (`walk_abandon_taps`). Adapted: no `ExpertStream::end(stream)` and no `prefix_write_through` in this fork. |
 
-Verification (2026-11-24, round 2): `ninja -C build-native infernix-serve
+Verification (2026-11-24, round 3): `ninja -C build-native infernix-serve
 infernix_qwen4_exp_forward_real_test infernix_qwen4_exp_expert_activations_test
 infernix_qwen4_exp_call_plan_test infernix_qwen4_exp_fast_paths_test
 infernix_qwen4_exp_memory_plan_test infernix_qwen4_exp_ngram_volume_test
 infernix_decide_schema_test` succeeds. `ctest` on those targets: 6 passed,
-`infernix_qwen4_exp_forward_real_test` skipped (no artifact environment), 0 failed. The branch has 12
-fix commits plus two document commits. The fixes are compile- and plan-tested, not exercised on a
+`infernix_qwen4_exp_forward_real_test` skipped (no artifact environment), 0 failed. The branch has 15
+fix commits plus four document commits. The fixes are compile- and plan-tested, not exercised on a
 real artifact yet.
 
 ## 4. Aborted ports (structural conflicts)
@@ -106,19 +109,18 @@ real artifact yet.
 candidates, in order:
 
 1. `cbeac70b` — prefix-cache resume state on a small Host tier (manual port; the largest single
-   correctness fix in the backlog).
-2. `3df63254` — CPU rate probe scoped restore (manual port, startup only).
-3. `28a44c52`, `b72a4195` — bounded GPU waits on a beating host, expert grow stopping at the free
+   correctness fix left).
+2. `28a44c52`, `b72a4195` — bounded GPU waits on a beating host, expert grow stopping at the free
    memory margin (manual ports across the offload paths).
-4. `1a9532ba`, `fa8020ca` — `/v1/decide` is ported; the scoring-server fix needs the launcher web
-   UI and score route this fork does not carry.
-5. `cda3dcae`, `da29fb52`, `6aee83ad`, `91182eab`, `7aa1b85a` (tail), `1a9532ba`, `ade2c49c`,
-   `6486e56c`, `8a6f55e0` — already ported; `d443333c`, `824d757c`, `1f53d4e5`, `e5cbb57b` are
-   feature-gated.
+3. `fa8020ca` — the scoring-server fix needs the launcher web UI and score route this fork does not
+   carry; defer until (or if) that surface is ported.
+4. `cda3dcae`, `da29fb52`, `6aee83ad`, `91182eab`, `7aa1b85a` (tail), `1a9532ba`, `ade2c49c`,
+   `6486e56c`, `8a6f55e0`, `3df63254` (stream), `886ea5db`, `495a1825` — already ported;
+   `d443333c`, `824d757c`, `1f53d4e5`, `e5cbb57b` are feature-gated.
 
 Do not bulk cherry-pick the 91: each must be checked against this fork's divergent implementation
 and against the features it actually has (no `trim_last_layer`, no `bf16p` KV, no citations, no
-Inkling 2). The twelve ports and eleven abort/revert decisions above are the current hit rate.
+Inkling 2). The fifteen ports and eleven abort/revert decisions above are the current hit rate.
 
 ## 6. Full-merge campaign (deferred)
 
