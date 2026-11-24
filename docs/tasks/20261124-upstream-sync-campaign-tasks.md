@@ -66,14 +66,17 @@ it is not attempted here.
 | `22d04b67` | `7b94edc3` | `INFERNIX_TMP_CONTINUING_PROMPT` is parsed at startup by `continuing_prompt()`, read by `describe()`, so a malformed value fails the start. Adapted: this fork's `apply_prompt_routes` has no `PairHead` argument. |
 | `59f903c8` | `1973144a` | `leases_returnable()`/`vision_lend` count all four frame leases (`returnable_frames()`), so a request short of KV binds at a walk-span boundary instead of waiting out the whole prompt. Adapted: kept the fork's `has_cache` guard; the upstream real test needs `engine_host.h`, absent here, so it is omitted. |
 | `ed860af8` | `e63b2d0c` | `stream_chunk` returns its wide and walk leases when the ring's lend fails. Clean. |
+| `3d9cd098` | `6c7c41a3` (partial) | A resume that decodes at once orders the compute stream after the whole Host restore in `bind_replay`, so its first round cannot read KV pages before they land. Product ordering only: the upstream `set_restore_delay` test seam and its preemption test are not ported. |
+| `dbcaa144` | `514e6045` | The 122B ring's wait for its job's `h` is bounded. Clean; the CUDA stack check stays green. |
 
-Verification (2026-11-24, round 5): `ninja -C build-native infernix-serve
+Verification (2026-11-24, round 6): `ninja -C build-native infernix-serve
 infernix_temporary_switches_test infernix_qwen4_exp_forward_real_test
 infernix_qwen4_exp_expert_activations_test infernix_qwen4_exp_call_plan_test
 infernix_qwen4_exp_fast_paths_test infernix_qwen4_exp_memory_plan_test
 infernix_qwen4_exp_ngram_volume_test infernix_decide_schema_test` succeeds. `ctest` on those
-targets plus the switch tests: 11 passed, `infernix_qwen4_exp_forward_real_test` skipped (no
-artifact environment), 0 failed. The branch has 19 fix commits plus five document commits. The fixes
+targets plus the switch tests and `infernix_cuda_stack_check`: 12 passed,
+`infernix_qwen4_exp_forward_real_test` skipped (no artifact environment), 0 failed. The branch has 21
+fix commits plus six document commits. The fixes
 are compile- and plan-tested, not exercised on a real artifact yet.
 
 ## 4. Aborted ports (structural conflicts)
@@ -92,6 +95,12 @@ are compile- and plan-tested, not exercised on a real artifact yet.
 - `7085667d` `fix(offload): an abandoned layer walk returns its stream ring after the stream's last
   copy` — needs `ExpertStream::end(cudaStream_t)` and the CSF expansion streams
   (`expand_stream_`, `set_csf`), which this fork does not have.
+- `a692769e` `fix(qwen4_exp): a narrow walk span keeps kWideSlack inside the static arena` — the
+  fork's walk-span code has no `span_need`/`kWideSlack` block (that grouping is upstream's newer
+  walk planner), so the one-line change has no site here.
+- `0ff17d5b` `fix(linux): raise the memlock soft limit before locking` — the memlock hunks are
+  small, but the cherry-pick also carries upstream's newer `RegisteredHostBuffer::pin(span, slice)`
+  API, which conflicts with this fork's `pin()`. Needs a targeted port of `lock_resident` only.
 - `6c8db709` `fix(serve): stream reasoning that follows answer content` — 3 conflicts; upstream's
   `anthropic_messages.h` carries `CitationRegistry`/`CiteParser` state this fork does not have,
   and the test conflict is a large block. Needs the citations feature first.
@@ -129,13 +138,13 @@ candidates, in order:
 3. `cbeac70b`, `26797f65` — the prefix-cache fixes need the newer Host-tier/SSD architecture; gated
    until that layer is ported (not a text port).
 4. `cda3dcae`, `da29fb52`, `6aee83ad`, `91182eab`, `7aa1b85a` (tail), `1a9532ba`, `ade2c49c`,
-   `6486e56c`, `8a6f55e0`, `3df63254` (stream), `886ea5db`, `495a1825`, `2c80dc83`, `7b94edc3`, `1973144a`, `e63b2d0c` —
-   already ported; `d443333c`, `824d757c`, `1f53d4e5`, `e5cbb57b`, `d2bc5aa7`, `7085667d` are
-   feature-gated.
+   `6486e56c`, `8a6f55e0`, `3df63254` (stream), `886ea5db`, `495a1825`, `2c80dc83`, `7b94edc3`, `1973144a`, `e63b2d0c`, `6c7c41a3` (product),
+   `514e6045` — already ported; `d443333c`, `824d757c`, `1f53d4e5`, `e5cbb57b`, `d2bc5aa7`,
+   `7085667d`, `a692769e`, `0ff17d5b` are feature-gated or need a targeted port.
 
 Do not bulk cherry-pick the 91: each must be checked against this fork's divergent implementation
 and against the features it actually has (no `trim_last_layer`, no `bf16p` KV, no citations, no
-Inkling 2). The nineteen ports and fourteen abort/revert decisions above are the current hit rate.
+Inkling 2). The twenty-one ports and sixteen abort/revert decisions above are the current hit rate.
 
 ## 6. Full-merge campaign (deferred)
 
