@@ -70,14 +70,16 @@ it is not attempted here.
 | `dbcaa144` | `514e6045` | The 122B ring's wait for its job's `h` is bounded. Clean; the CUDA stack check stays green. |
 | `e52b180c` | `0ff17d5b` (partial) | On Linux the memlock soft limit is raised to the hard one before the first lock, and a failing `mlock` names the size, both limits and the remedy. Targeted port: this fork's `host_memory.cpp` is Linux-only and has no `RegisteredHostBuffer::pin(span, slice)` API, so the upstream file's other hunks do not apply. |
 | `d2d54fce` | `28a44c52` (partial) | `fetch_wait` and `cpu_wait_kernel` end after `kHostAnswerBoundFactor` (6) heartbeat bounds and fail through `kErrorFetchStalled`/`kErrorHostStalled`, so a host that beats but never answers cannot spin the GPU forever. Product only: the upstream test changes (stalled fetch responder, CPU beating case) are not ported; the layer test binaries are not built by this configuration. |
+| `201fbe12` | `01edf85a` | The experts' full RAM need is named when only the margin is short. Clean. |
+| `a398a1cd` | `a6f38e37` | An `ExpertStream` whose construction fails tears down what it created (`release()` called from the constructor). Adapted: this fork has no `drained_`/`expanded_` CSF events, so the event list is the fork's. |
 
-Verification (2026-11-24, round 7): `ninja -C build-native infernix-serve
+Verification (2026-11-24, round 8): `ninja -C build-native infernix-serve
 infernix_temporary_switches_test infernix_qwen4_exp_forward_real_test
 infernix_qwen4_exp_expert_activations_test infernix_qwen4_exp_call_plan_test
 infernix_qwen4_exp_fast_paths_test infernix_qwen4_exp_memory_plan_test
 infernix_qwen4_exp_ngram_volume_test infernix_decide_schema_test` succeeds. `ctest` on those
 targets plus the switch tests and `infernix_cuda_stack_check`: 12 passed,
-`infernix_qwen4_exp_forward_real_test` skipped (no artifact environment), 0 failed. The branch has 23
+`infernix_qwen4_exp_forward_real_test` skipped (no artifact environment), 0 failed. The branch has 25
 fix commits plus six document commits. The offloaded-MoE layer tests are registered but their binaries
 are not built by this configuration, so the wait-bound change is covered by the compile and the CUDA
 stack check only. The fixes
@@ -127,6 +129,17 @@ are compile- and plan-tested, not exercised on a real artifact yet.
 - `b72a4195` `fix(expert-offload): a grow stops when free memory no longer leaves its next chunk` —
   seven conflicting sources across `vram_budget`, `expert_residency`, `memory_plan` and the
   qwen4 instance; same manual-port class.
+- `ba194f17` `fix(qwen4_exp): a binding no longer waits for unrelated device work` — the fix is
+  performance-only (drops a stream sync and replaces `drain()` with `settle_oldest_transfer()`), but
+  the cache side needs `device_transfer_held_blocks()` and upstream's transfer ordering, absent here;
+  the conflict interleaves the fork's `await_extended_endpoint`/`await_extended_capture`.
+- `3a9c4f1b` `fix(memory): no false CUDA Graph warning...` — the startup side re-calibrates the graph
+  allowance and the `qwen4_exp` side fills a `MemorySummary` block this fork's summary does not carry
+  (the `MemorySummary` refactor is upstream's); the constants depend on `column_invariant_decode`
+  figures measured upstream. Not a slice port.
+- `efb67bc8` `fix(engine): complete a request that finishes beside a multi-cycle binding` — 6
+  conflicts across `prefix_program`, `test_taps`, `program`, `program_impl` and `engine_core`; the
+  test needs `engine_host.h`, absent here.
 - `e5cbb57b` (CORS headers) was skipped outright: the fork has no `src/serve/cors_headers.h`.
 
 ## 5. Backlog (upstream fixes since the base)
@@ -147,7 +160,7 @@ candidates, in order:
 
 Do not bulk cherry-pick the 91: each must be checked against this fork's divergent implementation
 and against the features it actually has (no `trim_last_layer`, no `bf16p` KV, no citations, no
-Inkling 2). The twenty-three ports and fourteen abort/revert decisions above are the current hit rate.
+Inkling 2). The twenty-five ports and seventeen abort/revert decisions above are the current hit rate.
 
 ## 6. Full-merge campaign (deferred)
 
