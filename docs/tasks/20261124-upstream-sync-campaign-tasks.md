@@ -68,15 +68,19 @@ it is not attempted here.
 | `ed860af8` | `e63b2d0c` | `stream_chunk` returns its wide and walk leases when the ring's lend fails. Clean. |
 | `3d9cd098` | `6c7c41a3` (partial) | A resume that decodes at once orders the compute stream after the whole Host restore in `bind_replay`, so its first round cannot read KV pages before they land. Product ordering only: the upstream `set_restore_delay` test seam and its preemption test are not ported. |
 | `dbcaa144` | `514e6045` | The 122B ring's wait for its job's `h` is bounded. Clean; the CUDA stack check stays green. |
+| `e52b180c` | `0ff17d5b` (partial) | On Linux the memlock soft limit is raised to the hard one before the first lock, and a failing `mlock` names the size, both limits and the remedy. Targeted port: this fork's `host_memory.cpp` is Linux-only and has no `RegisteredHostBuffer::pin(span, slice)` API, so the upstream file's other hunks do not apply. |
+| `d2d54fce` | `28a44c52` (partial) | `fetch_wait` and `cpu_wait_kernel` end after `kHostAnswerBoundFactor` (6) heartbeat bounds and fail through `kErrorFetchStalled`/`kErrorHostStalled`, so a host that beats but never answers cannot spin the GPU forever. Product only: the upstream test changes (stalled fetch responder, CPU beating case) are not ported; the layer test binaries are not built by this configuration. |
 
-Verification (2026-11-24, round 6): `ninja -C build-native infernix-serve
+Verification (2026-11-24, round 7): `ninja -C build-native infernix-serve
 infernix_temporary_switches_test infernix_qwen4_exp_forward_real_test
 infernix_qwen4_exp_expert_activations_test infernix_qwen4_exp_call_plan_test
 infernix_qwen4_exp_fast_paths_test infernix_qwen4_exp_memory_plan_test
 infernix_qwen4_exp_ngram_volume_test infernix_decide_schema_test` succeeds. `ctest` on those
 targets plus the switch tests and `infernix_cuda_stack_check`: 12 passed,
-`infernix_qwen4_exp_forward_real_test` skipped (no artifact environment), 0 failed. The branch has 21
-fix commits plus six document commits. The fixes
+`infernix_qwen4_exp_forward_real_test` skipped (no artifact environment), 0 failed. The branch has 23
+fix commits plus six document commits. The offloaded-MoE layer tests are registered but their binaries
+are not built by this configuration, so the wait-bound change is covered by the compile and the CUDA
+stack check only. The fixes
 are compile- and plan-tested, not exercised on a real artifact yet.
 
 ## 4. Aborted ports (structural conflicts)
@@ -98,9 +102,9 @@ are compile- and plan-tested, not exercised on a real artifact yet.
 - `a692769e` `fix(qwen4_exp): a narrow walk span keeps kWideSlack inside the static arena` — the
   fork's walk-span code has no `span_need`/`kWideSlack` block (that grouping is upstream's newer
   walk planner), so the one-line change has no site here.
-- `0ff17d5b` `fix(linux): raise the memlock soft limit before locking` — the memlock hunks are
-  small, but the cherry-pick also carries upstream's newer `RegisteredHostBuffer::pin(span, slice)`
-  API, which conflicts with this fork's `pin()`. Needs a targeted port of `lock_resident` only.
+- `0ff17d5b` `fix(linux): raise the memlock soft limit before locking` — the cherry-pick also carries
+  upstream's newer `RegisteredHostBuffer::pin(span, slice)` API, which conflicts with this fork's
+  `pin()`. Ported as `e52b180c` with only the memlock changes.
 - `6c8db709` `fix(serve): stream reasoning that follows answer content` — 3 conflicts; upstream's
   `anthropic_messages.h` carries `CitationRegistry`/`CiteParser` state this fork does not have,
   and the test conflict is a large block. Needs the citations feature first.
@@ -112,15 +116,14 @@ are compile- and plan-tested, not exercised on a real artifact yet.
   routes. Both fix upstream's `ForwardBatch::trim_last_layer` / `Forward::last_layer_kept` feature,
   which this fork does not implement; the cherry-pick inserted the whole feature before the fixes.
 - `3df63254` `fix(qwen4_exp): the CPU rate probe restores the thread's CPUs and destroys its stream
-  on a failure` — the fork's `measure_cpu_rate` has a different structure (`if (measured) { ... }`
-  against upstream's `if (!measured) return std::nullopt`), so the conflict spans the whole team
-  construction. The scoped-restore change must be re-implemented by hand.
+  on a failure` — the fork's `measure_cpu_rate` has a different structure; ported in part as
+  `17d9884f` (stream cleanup only; the fork does not pin the caller's CPUs).
 - `fa8020ca` `fix(serve): a scoring server refuses generation` — needs the launcher web UI, the
   score route and `tools/launcher` sources this fork does not carry (several delete/modify
   conflicts).
-- `28a44c52` `fix(offloaded-moe): bound the GPU's waits on a host that keeps beating` — five
-  conflicting sources across `program_impl.h`, `fetch_request.h`, `moe_layer.cu` and
-  `expert_offload.cpp`; the CUDA wait loop needs a manual port.
+- `28a44c52` `fix(offloaded-moe): bound the GPU's waits on a host that keeps beating` — the
+  cherry-pick conflicted across `program_impl.h`, `fetch_request.h`, `moe_layer.cu` and
+  `expert_offload.cpp`; ported by hand as `d2d54fce`.
 - `b72a4195` `fix(expert-offload): a grow stops when free memory no longer leaves its next chunk` —
   seven conflicting sources across `vram_budget`, `expert_residency`, `memory_plan` and the
   qwen4 instance; same manual-port class.
@@ -131,8 +134,8 @@ are compile- and plan-tested, not exercised on a real artifact yet.
 `src/models/qwen4_exp` has 91 non-Inkling `fix` commits, `src/serve` 77, `src/runtime` 80. Priority
 candidates, in order:
 
-1. `28a44c52`, `b72a4195` — bounded GPU waits on a beating host, expert grow stopping at the free
-   memory margin (manual ports across the offload paths).
+1. `b72a4195` — expert grow stopping at the free memory margin (manual port across the offload
+   paths).
 2. `fa8020ca` — the scoring-server fix needs the launcher web UI and score route this fork does not
    carry; defer until (or if) that surface is ported.
 3. `cbeac70b`, `26797f65` — the prefix-cache fixes need the newer Host-tier/SSD architecture; gated
@@ -140,11 +143,11 @@ candidates, in order:
 4. `cda3dcae`, `da29fb52`, `6aee83ad`, `91182eab`, `7aa1b85a` (tail), `1a9532ba`, `ade2c49c`,
    `6486e56c`, `8a6f55e0`, `3df63254` (stream), `886ea5db`, `495a1825`, `2c80dc83`, `7b94edc3`, `1973144a`, `e63b2d0c`, `6c7c41a3` (product),
    `514e6045` — already ported; `d443333c`, `824d757c`, `1f53d4e5`, `e5cbb57b`, `d2bc5aa7`,
-   `7085667d`, `a692769e`, `0ff17d5b` are feature-gated or need a targeted port.
+   `7085667d`, `a692769e` are feature-gated.
 
 Do not bulk cherry-pick the 91: each must be checked against this fork's divergent implementation
 and against the features it actually has (no `trim_last_layer`, no `bf16p` KV, no citations, no
-Inkling 2). The twenty-one ports and sixteen abort/revert decisions above are the current hit rate.
+Inkling 2). The twenty-three ports and fourteen abort/revert decisions above are the current hit rate.
 
 ## 6. Full-merge campaign (deferred)
 
