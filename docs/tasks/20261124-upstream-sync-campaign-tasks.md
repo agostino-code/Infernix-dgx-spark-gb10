@@ -50,13 +50,19 @@ it is not attempted here.
 | `22452546` | `02e5bf06` | The activation scan skips the MTP block's K/V-only attention call. Adapted to this fork's `attention(...)` signature: the guard is `call.kv_only`, not upstream's `shape.kv_only`. |
 | `98fcf814` | `a88da128` | A replay lane reports every call's tokens; the prompt rule still applies to a prompt resumed below its counted frontier. Clean 3-way merge with one context hunk. |
 | `49fc52c1` | `7aa1b85a` (partial) | The two independent call-validation items: `run_mtp` checks `residuals.ne[0]` (the residual width), and `ple_embedding_impl` checks the BF16 n-gram rows' width before enqueuing the gated upload. The `begin_call`/`check_call`/`run_split` refactor and the `memoized` eager-scope change are not portable: this fork has no upstream `call_shape`/`memoized`/`plan_walk_*` layer. |
+| `7da00da2` | `cda3dcae` | An n-gram volume header of 0-byte rows is refused. Clean. |
+| `722ad746` | `6aee83ad` | A lane's release unpins its prefix path even when an ordering wait fails. Port note: this fork has no `order_page_reuse()`, so only the wait/`release_path` split is ported. |
+| `e7c532c5` | `91182eab` | Forced tokens count toward a request's presence and frequency penalties. Product hunk only: upstream's `--penalties` test needs the `RestoreDelay`/`set_restore_delay` test seam, which this fork does not have. |
+| `f0289612` | `5b11d080` | Recovery and release drop an open pause. Clean (2 lines). |
+| `5ce30d14` | `da29fb52` | `grow_kv` counts the chunks it will map, not a difference of totals. Clean. |
 
-Verification: `ninja -C build-native infernix-serve infernix_qwen4_exp_forward_real_test
-infernix_qwen4_exp_expert_activations_test infernix_qwen4_exp_call_plan_test
-infernix_qwen4_exp_fast_paths_test infernix_qwen4_exp_memory_plan_test
-infernix_qwen4_exp_ngram_volume_test` succeeds. `ctest` on those targets: 5 passed,
-`infernix_qwen4_exp_forward_real_test` skipped (no artifact environment), 0 failed. The fixes are
-therefore compile- and plan-tested, not exercised on a real artifact yet.
+Verification (2026-11-24, round 1): `ninja -C build-native infernix-serve
+infernix_qwen4_exp_forward_real_test infernix_qwen4_exp_expert_activations_test
+infernix_qwen4_exp_call_plan_test infernix_qwen4_exp_fast_paths_test
+infernix_qwen4_exp_memory_plan_test infernix_qwen4_exp_ngram_volume_test` succeeds. `ctest` on those
+targets: 5 passed, `infernix_qwen4_exp_forward_real_test` skipped (no artifact environment), 0
+failed. The branch has 8 fix commits plus this document. The fixes are compile- and plan-tested,
+not exercised on a real artifact yet.
 
 ## 4. Aborted ports (structural conflicts)
 
@@ -69,21 +75,32 @@ therefore compile- and plan-tested, not exercised on a real artifact yet.
   and the test conflict is a large block. Needs the citations feature first.
 - `7aa1b85a` as a whole — the cherry-pick inserted upstream's `CallShape`/`memoized`/`plan_*`
   layer into `forward.cpp`; reverted, its two tail items landed as `49fc52c1`.
+- `d443333c` `fix(qwen4_exp): unpackable-KV flags for every table row` — needs the packed BF16 KV
+  format (`bf16p`) and `PendingRowFailure::UnpackableKv`, both absent from this fork.
+- `824d757c` and `1f53d4e5` — a trimmed last layer keeps its dense shared expert's / its experts'
+  routes. Both fix upstream's `ForwardBatch::trim_last_layer` / `Forward::last_layer_kept` feature,
+  which this fork does not implement; the cherry-pick inserted the whole feature before the fixes.
+- `3df63254` `fix(qwen4_exp): the CPU rate probe restores the thread's CPUs and destroys its stream
+  on a failure` — the fork's `measure_cpu_rate` has a different structure (`if (measured) { ... }`
+  against upstream's `if (!measured) return std::nullopt`), so the conflict spans the whole team
+  construction. The scoped-restore change must be re-implemented by hand.
 
 ## 5. Backlog (upstream fixes since the base)
 
 `src/models/qwen4_exp` has 91 non-Inkling `fix` commits, `src/serve` 77, `src/runtime` 80. Priority
 candidates, in order:
 
-1. `1f53d4e5`, `824d757c` — a trimmed last layer runs its experts / keeps its dense shared
-   expert's routes (MTP/tree correctness).
-2. `cbeac70b` — prefix-cache resume state on a small Host tier (manual port).
-3. `91182eab` — forced tokens count toward a request's presence and frequency penalties (sampling).
-4. `1a9532ba`, `fa8020ca` — `/v1/decide` and scoring-server correctness.
-5. `cda3dcae`, `d443333c`, `da29fb52`, `6aee83ad` — n-gram volume, KV growth and lease recovery.
+1. `cbeac70b` — prefix-cache resume state on a small Host tier (manual port; the largest single
+   correctness fix in the backlog).
+2. `1a9532ba`, `fa8020ca` — `/v1/decide` and scoring-server correctness.
+3. `3df63254` — CPU rate probe scoped restore (manual port, startup only).
+4. `28a44c52`, `b72a4195` — bounded GPU waits on a beating host, expert grow stopping at the free
+   memory margin (offload paths).
+5. `cda3dcae`, `da29fb52`, `6aee83ad` — already ported; `d443333c` is feature-gated (no `bf16p` KV).
 
-Do not bulk cherry-pick the 91: each must be checked against this fork's divergent implementation;
-the three ports above show the hit rate and the failure mode.
+Do not bulk cherry-pick the 91: each must be checked against this fork's divergent implementation
+and against the features it actually has (no `trim_last_layer`, no `bf16p` KV, no citations, no
+Inkling 2). The eight ports and seven aborts/reverts above are the current hit rate.
 
 ## 6. Full-merge campaign (deferred)
 
