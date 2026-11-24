@@ -73,7 +73,7 @@ it is not attempted here.
 | `201fbe12` | `01edf85a` | The experts' full RAM need is named when only the margin is short. Clean. |
 | `a398a1cd` | `a6f38e37` | An `ExpertStream` whose construction fails tears down what it created (`release()` called from the constructor). Adapted: this fork has no `drained_`/`expanded_` CSF events, so the event list is the fork's. |
 
-Verification (2026-11-24, round 10): `ninja -C build-native infernix-serve
+Verification (2026-11-24, round 11): `ninja -C build-native infernix-serve
 infernix_temporary_switches_test infernix_qwen4_exp_forward_real_test
 infernix_qwen4_exp_expert_activations_test infernix_qwen4_exp_call_plan_test
 infernix_qwen4_exp_fast_paths_test infernix_qwen4_exp_memory_plan_test
@@ -85,7 +85,12 @@ Round 10 widens the regression set: the built non-real qwen4 tests (call plan, f
 n-gram volume/hash, expert activations/cache, host and host-expert tiers, prefix state, rope
 positions, speculative, vision window/rg16), the switch tests and `infernix_decide_schema_test` run
 **19 passed, 2 skipped** (`forward_real`, `prefix_state`), **0 failed**; `git diff --check main..HEAD`
-is clean. The branch has 25 fix commits plus 10 document commits. The offloaded-MoE layer tests are registered but their binaries
+is clean.
+
+Round 11 covers the other products: `infernix-perplexity` and `infernix-certify` build and link
+(`perplexity --help` exits 0; `certify` without a subcommand prints its usage and exits 2 by design),
+`infernix_public_api_test` passes and `infernix_expert_stream_test` skips (no environment). The branch
+has 25 fix commits plus 10 document commits. The offloaded-MoE layer tests are registered but their binaries
 are not built by this configuration, so the wait-bound change is covered by the compile and the CUDA
 stack check only. The fixes
 are compile- and plan-tested, not exercised on a real artifact yet.
