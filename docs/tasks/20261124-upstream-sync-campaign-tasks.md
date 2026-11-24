@@ -180,7 +180,7 @@ Do not bulk cherry-pick the 91: each must be checked against this fork's diverge
 and against the features it actually has (no `trim_last_layer`, no `bf16p` KV, no citations, no
 Inkling 2). The twenty-five ports and twenty abort/revert decisions above are the current hit rate.
 
-## 7. Campaign ceiling (2026-11-24)
+## 6. Campaign ceiling (2026-11-24)
 
 The selective fix port reached its natural ceiling after 25 fixes. The remaining upstream fixes
 fall into three classes that a cherry-pick cannot absorb:
@@ -199,9 +199,26 @@ A layer port (especially the cache and offload planning layers) is the prerequis
 2; the full merge (1.168 conflicts) is the other route. Until one of them is scheduled, this branch
 is the GB10 fix track: build-green, with the 25 ports listed in section 3 and the gates above.
 
-## 6. Full-merge campaign (deferred)
+## 7. Full-merge campaign (deferred)
 
 If the full merge is wanted, it needs: a feature freeze, a dedicated worktree, a per-subsystem
 triage (ours for `shapes/` and GB10 launch geometry, upstream for shared tests/tools/docs, manual
 for `src`), a build/test gate per subsystem, and the CUDA 13.0 (this host) vs 13.4 (upstream's
 minimum) reconciliation. The measured 1.168 conflicts bound the work; stage it over weeks.
+
+## 8. Outcome (2026-11-24)
+
+- **25 upstream fixes ported** on `sync/upstream-20261124`, each built and covered by the non-real
+  tests; the branch's diff is 29 files, +714/−120 over `main`.
+- **20 abort/revert decisions** recorded in section 4; the remaining fixes are classified in section 6.
+  No applicable cherry-pick remains: the rest needs a layer port or the full merge.
+- The full merge was measured (**1,168 conflicted files**; 796 in the first upstream week) and not
+  attempted: it is a re-port of this fork, not a sync step (section 1).
+- Verification: `infernix-serve`, `infernix-perplexity` and `infernix-certify` build; the non-real qwen4
+  tests, the switch tests, `infernix_decide_schema_test`, `infernix_public_api_test` and
+  `infernix_cuda_stack_check` pass (wide run: 19 passed, 2 skipped); `git diff --check` is clean. The
+  real-artifact tests skip without their environment and the fixes are not yet exercised on a real
+  artifact.
+- **Decision point**: continuing needs either (a) porting the newer prefix-cache Host/SSD layer and
+  the offload memory-planning layer (about a dozen gated fixes), or (b) the full-merge campaign. Both
+  are new scopes; they are not cherry-picks.
