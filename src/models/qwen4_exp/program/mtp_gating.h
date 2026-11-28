@@ -20,6 +20,7 @@
 
 #include "core/decode_graph.h"
 #include "infernix/ops/speculative_tree.h"
+#include "models/qwen3_5/ngram.h"
 
 #include <algorithm>
 #include <array>
@@ -376,6 +377,16 @@ struct RoundCostModel {
     return max_width;
 }
 
+// Columns already staged at stride `width` remain valid for row 0 when `bucketed_width != width`,
+// but rows b > 0 were written at `b * width + j` instead of `b * bucketed_width + j` and must be
+// re-staged from column 0 to prevent cross-row / stale PLE n-gram leaks.
+[[nodiscard]] inline constexpr std::int32_t effective_staged_columns(
+    std::int32_t staged, std::int32_t row, std::int32_t width, std::int32_t bucketed_width,
+    bool tree_row) noexcept {
+    const std::int32_t s = (bucketed_width != width && row > 0) ? 0 : staged;
+    return tree_row ? std::min(s, 1) : std::min(s, bucketed_width);
+}
+
 [[nodiscard]] inline constexpr std::int32_t floor_verify_width(std::int32_t width,
                                                                std::int32_t max_width) noexcept {
     if (width <= 8) { return width; }
@@ -398,15 +409,21 @@ struct RoundCostModel {
 
 // Eight-bucket confidence classifier combining SAM match length, occurrence multiplicity, recency,
 // and neural confirmation / post-neural stitching:
-//   0: short (<8)
-//   1: 8..11 single stale       2: 8..11 repeated (>=2 occ) or recent (<=2048 tok)
+//   0: short (<4, or 4..7 with occurrences < 3)
+//   1: 8..11 single stale (or 4..7 with occurrences >= 3)
+//   2: 8..11 repeated (>=2 occ) or recent (<=2048 tok) (or 6..7 with occurrences >= 6)
 //   3: 12..15 single stale      4: 12..15 repeated or recent
 //   5: 16+ single stale         6: 16+ repeated or recent
 //   7: neural-confirmed or post-neural stitched SAM suffix
 [[nodiscard]] inline int ngram_confidence_bucket(std::uint32_t matched, std::uint32_t occurrences,
                                                  std::uint32_t distance, bool mtp_confirmed = false) noexcept {
     if (mtp_confirmed) { return 7; }
-    if (matched < 8U) { return 0; }
+    if (matched < 8U) {
+        if (matched >= 4U && occurrences >= 3U) {
+            return (matched >= 6U && occurrences >= 6U) ? 2 : 1;
+        }
+        return 0;
+    }
     const bool strong = (occurrences >= 2U) || (distance <= 2048U);
     if (matched < 12U) { return strong ? 2 : 1; }
     if (matched < 16U) { return strong ? 4 : 3; }
@@ -487,16 +504,211 @@ struct RootForkDecision {
     return picked >= 0 ? RootForkDecision{.fork = true, .side_token = picked} : RootForkDecision{};
 }
 
-// Builds a depth-1 root-fork SpeculativeTreeRow (transport = 0, without-replacement):
-// path 0 is the main chain `0..main_depth`; when `has_side`, column `main_depth + 1` forks off
-// root column 0 at depth 1 and path 1 is `{0, main_depth + 1}`.
-inline void build_root_fork_tree_row(ops::SpeculativeTreeRow& row, std::int32_t main_depth, bool has_side) noexcept {
+inline constexpr std::int32_t kMaxRootForkSides = 3;
+
+struct RootForkSidesDecision {
+    std::int32_t count = 0;
+    std::array<std::int32_t, kMaxRootForkSides> side_tokens{};
+};
+
+// Selects 0..kMaxRootForkSides distinct alternative step-0 tokens without replacement based on
+// step-0 top-1 confidence tier (`max_p >= 0.90 -> 0`, `[0.65, 0.90) -> 1`, `[0.40, 0.65) -> 2`,
+// `< 0.40 -> 3`), independently of realized `main_token`.
+[[nodiscard]] inline RootForkSidesDecision choose_root_fork_sides(
+    std::int32_t main_token, std::span<const std::int32_t> candidates, std::span<const float> q,
+    std::int32_t position, std::int32_t ratio, std::uint64_t seed,
+    std::int32_t max_sides = kMaxRootForkSides) noexcept {
+    if (ratio > 1 && (position % ratio) == (ratio - 2)) { return {}; }
+    if (candidates.size() < 2 || candidates.size() != q.size() || max_sides <= 0) { return {}; }
+    float max_p = 0.0F;
+    for (const float p : q) {
+        if (std::isfinite(p) && p > max_p) { max_p = p; }
+    }
+    if (max_p >= 0.90F) { return {}; }
+    const std::int32_t tier = max_p >= 0.65F ? 1 : (max_p >= 0.40F ? 2 : 3);
+    const std::int32_t want = std::min({tier, max_sides, kMaxRootForkSides});
+    RootForkSidesDecision out{};
+    for (std::int32_t k = 0; k < want; ++k) {
+        const auto already = [&](std::int32_t tok) noexcept {
+            if (tok == main_token) { return true; }
+            for (std::int32_t j = 0; j < out.count; ++j) {
+                if (out.side_tokens[static_cast<std::size_t>(j)] == tok) { return true; }
+            }
+            return false;
+        };
+        double residual = 0.0;
+        for (std::size_t i = 0; i < candidates.size(); ++i) {
+            if (!already(candidates[i]) && std::isfinite(q[i]) && q[i] > 0.0F) { residual += q[i]; }
+        }
+        if (residual <= 1e-6) { break; }
+        std::uint64_t x = seed ^ (static_cast<std::uint64_t>(position) * 0x9E3779B97F4A7C15ULL) ^
+                          (static_cast<std::uint64_t>(k) * 0xBF58476D1CE4E5B9ULL);
+        x += 0x9E3779B97F4A7C15ULL;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+        x ^= (x >> 31);
+        const double u      = static_cast<double>(x >> 11) * (1.0 / static_cast<double>(std::uint64_t{1} << 53));
+        const double target = u * residual;
+        double accum        = 0.0;
+        std::int32_t picked = -1;
+        for (std::size_t i = 0; i < candidates.size(); ++i) {
+            if (already(candidates[i]) || !std::isfinite(q[i]) || q[i] <= 0.0F) { continue; }
+            picked = candidates[i];
+            accum += q[i];
+            if (accum >= target) { break; }
+        }
+        if (picked < 0) { break; }
+        out.side_tokens[static_cast<std::size_t>(out.count++)] = picked;
+    }
+    return out;
+}
+
+// Builds a depth-1 multi-branch root-fork SpeculativeTreeRow (transport = 0, without-replacement):
+// path 0 is the main chain `0..main_depth`; columns `main_depth + 1 .. main_depth + side_count`
+// fork off root column 0 at depth 1 and paths `1..side_count` are `{0, main_depth + k}`.
+inline void build_root_fork_tree_row(ops::SpeculativeTreeRow& row, std::int32_t main_depth,
+                                     std::int32_t side_count) noexcept {
     std::memset(&row, 0, sizeof(row));
     std::fill(std::begin(row.parent), std::end(row.parent), static_cast<std::int8_t>(-1));
     std::fill(std::begin(row.first_child), std::end(row.first_child), static_cast<std::int8_t>(-1));
     std::fill(std::begin(row.next_sibling), std::end(row.next_sibling), static_cast<std::int8_t>(-1));
+    const std::int32_t sides = std::clamp<std::int32_t>(side_count, 0, kMaxRootForkSides);
+    row.main_depth           = main_depth;
+    row.tree                 = sides > 0 ? 1 : 0;
+    row.transport            = 0;
+    row.sampled              = 0;
+    for (std::int32_t c = 1; c <= main_depth; ++c) {
+        row.parent[c]          = static_cast<std::int8_t>(c - 1);
+        row.depth[c]           = static_cast<std::int8_t>(c);
+        row.first_child[c - 1] = static_cast<std::int8_t>(c);
+        row.sibling_index[c]   = 0;
+        row.path_columns[0][c] = static_cast<std::int8_t>(c);
+    }
+    row.path_length[0] = static_cast<std::int8_t>(main_depth + 1);
+    row.owned_from[0]  = 0;
+    row.nodes          = main_depth + 1 + sides;
+    row.paths          = 1 + sides;
+    std::int32_t prev  = main_depth >= 1 ? 1 : -1;
+    for (std::int32_t k = 0; k < sides; ++k) {
+        const std::int32_t s = main_depth + 1 + k;
+        row.parent[s]        = 0;
+        row.depth[s]         = 1;
+        if (k == 0 && prev < 0) {
+            row.first_child[0] = static_cast<std::int8_t>(s);
+        } else if (prev >= 0) {
+            row.next_sibling[prev] = static_cast<std::int8_t>(s);
+        }
+        prev                               = s;
+        row.sibling_index[s]               = static_cast<std::int8_t>(1 + k);
+        row.path_length[1 + k]             = 2;
+        row.owned_from[1 + k]              = 1;
+        row.path_columns[1 + k][0]         = 0;
+        row.path_columns[1 + k][1]         = static_cast<std::int8_t>(s);
+    }
+}
+
+inline void build_root_fork_tree_row(ops::SpeculativeTreeRow& row, std::int32_t main_depth, bool has_side) noexcept {
+    build_root_fork_tree_row(row, main_depth, has_side ? 1 : 0);
+}
+
+// Calibrates a binned per-step acceptance rate for D-Cut. Greedy chains use the bin table
+// directly; sampled chains (T > 0) scale the bin prior by the lane's online observed/expected
+// ratio from MtpCumulative and blend with the lane's per-position EMA acceptance so D-Cut
+// prunes low-survival sampled tails instead of trusting optimistic static bin priors.
+[[nodiscard]] inline double calibrate_dcut_rate(
+    float bin_rate, double observed, double expected, double lane_pos_accept, bool sampled) noexcept {
+    const double base = std::clamp(static_cast<double>(bin_rate), 0.0, 1.0);
+    if (!sampled) { return base; }
+    const double ratio  = expected >= 0.5 ? std::clamp(observed / expected, 0.25, 1.25) : 1.0;
+    const double scaled = std::clamp(base * ratio, 0.0, 1.0);
+    const double ema    = std::clamp(lane_pos_accept, 0.0, 1.0);
+    return 0.5 * scaled + 0.5 * ema;
+}
+
+// D-Cut cross-request verification budget pruning: given per-row surviving neural extents
+// (`row_extents[b]`, 0 for copy or inactive rows), per-step calibrated acceptance rates
+// (`row_rates[b][j]`), and round verification cost `cost_fn(w)` at shared width `w`, return
+// the shared cap `best_k` in `[0, max_ext]` maximizing batch-wide expected committed tokens
+// per unit round time. Ties keep the smaller `w` to save verification compute.
+template <class CostFn>
+[[nodiscard]] inline std::int32_t choose_dcut_batch_cap(
+    std::int32_t batch, std::span<const std::int32_t> row_extents,
+    std::span<const std::array<double, 8>> row_rates, CostFn&& cost_fn) noexcept {
+    if (batch <= 0 || row_extents.size() < static_cast<std::size_t>(batch) ||
+        row_rates.size() < static_cast<std::size_t>(batch)) {
+        return 0;
+    }
+    std::int32_t max_ext = 0;
+    for (std::int32_t b = 0; b < batch; ++b) {
+        max_ext = std::max(max_ext, std::clamp(row_extents[b], 0, 8));
+    }
+    if (batch <= 1 || max_ext <= 1) { return max_ext; }
+    std::int32_t best = 0;
+    double best_score = static_cast<double>(batch) / std::max(static_cast<double>(cost_fn(0)), 1e-6);
+    for (std::int32_t w = 1; w <= max_ext; ++w) {
+        double expected_tokens = 0.0;
+        for (std::int32_t b = 0; b < batch; ++b) {
+            expected_tokens += 1.0;
+            const std::int32_t lim = std::min(std::clamp(row_extents[b], 0, 8), w);
+            double reach           = 1.0;
+            for (std::int32_t j = 0; j < lim; ++j) {
+                reach *= std::clamp(row_rates[b][static_cast<std::size_t>(j)], 0.0, 1.0);
+                expected_tokens += reach;
+            }
+        }
+        const double score = expected_tokens / std::max(static_cast<double>(cost_fn(w)), 1e-6);
+        if (score > best_score) {
+            best_score = score;
+            best       = w;
+        }
+    }
+    return best;
+}
+
+// Selects between an in-request suffix match and a cross-request suffix match: in-request takes
+// precedence unless empty or strictly outmatched in matched prefix length (or continuation
+// length on ties).
+[[nodiscard]] inline qwen3_5::NgramMatch select_ngram_proposal(
+    qwen3_5::NgramMatch local, qwen3_5::NgramMatch cross) noexcept {
+    if (local.tokens.empty()) { return cross; }
+    if (!cross.tokens.empty() &&
+        (cross.matched > local.matched ||
+         (cross.matched == local.matched && cross.tokens.size() > local.tokens.size()))) {
+        return cross;
+    }
+    return local;
+}
+
+inline constexpr std::int32_t kMaxDualChainSideLen = 8;
+
+// Maximum side-branch chain length starting at position (pos + 1) that does not cross a QSA
+// pooled-block boundary: qsa_prepare pools carried/completed blocks only on the main chain, so no
+// side-branch column may hit (p + 1) % ratio == 0.
+[[nodiscard]] inline std::int32_t max_qsa_safe_side_len(std::int32_t pos, std::int32_t ratio,
+                                                        std::int32_t max_side) noexcept {
+    if (max_side <= 0) { return 0; }
+    if (ratio <= 1) { return max_side; }
+    const std::int32_t rem = ((pos + 1) % ratio + ratio) % ratio;
+    return std::clamp<std::int32_t>((ratio - 1) - rem, 0, max_side);
+}
+
+// Builds a two-chain speculative verification tree rooted at column 0:
+// - path 0 (main): 0 -> 1 -> ... -> main_len
+// - path 1 (side): 0 -> (main_len + 1) -> ... -> (main_len + side_len)
+inline void build_dual_chain_tree_row(ops::SpeculativeTreeRow& row, std::int32_t main_len,
+                                      std::int32_t side_len) noexcept {
+    std::memset(&row, 0, sizeof(row));
+    std::fill(std::begin(row.parent), std::end(row.parent), static_cast<std::int8_t>(-1));
+    std::fill(std::begin(row.first_child), std::end(row.first_child), static_cast<std::int8_t>(-1));
+    std::fill(std::begin(row.next_sibling), std::end(row.next_sibling), static_cast<std::int8_t>(-1));
+    const std::int32_t main_depth =
+        std::clamp<std::int32_t>(main_len, 0, ops::kSpeculativeTreeMaxPathLength - 1);
+    const std::int32_t sides = std::clamp<std::int32_t>(
+        side_len, 0,
+        std::min<std::int32_t>({kMaxDualChainSideLen, main_depth, ops::kSpeculativeTreeMaxPathLength - 1,
+                                ops::kSpeculativeTreeMaxNodes - 1 - main_depth}));
     row.main_depth = main_depth;
-    row.tree       = has_side ? 1 : 0;
+    row.tree       = sides > 0 ? 1 : 0;
     row.transport  = 0;
     row.sampled    = 0;
     for (std::int32_t c = 1; c <= main_depth; ++c) {
@@ -508,22 +720,65 @@ inline void build_root_fork_tree_row(ops::SpeculativeTreeRow& row, std::int32_t 
     }
     row.path_length[0] = static_cast<std::int8_t>(main_depth + 1);
     row.owned_from[0]  = 0;
-    if (has_side) {
-        const std::int32_t s = main_depth + 1;
-        row.nodes            = main_depth + 2;
-        row.paths            = 2;
-        row.parent[s]        = 0;
-        row.depth[s]         = 1;
-        row.next_sibling[1]  = static_cast<std::int8_t>(s);
-        row.sibling_index[s] = 1;
-        row.path_length[1]   = 2;
-        row.owned_from[1]    = 1;
+    row.nodes          = main_depth + 1 + sides;
+    row.paths          = sides > 0 ? 2 : 1;
+    if (sides > 0) {
+        const std::int32_t side_root = main_depth + 1;
+        row.parent[side_root]        = 0;
+        row.depth[side_root]         = 1;
+        if (main_depth >= 1) {
+            row.next_sibling[1]          = static_cast<std::int8_t>(side_root);
+            row.sibling_index[side_root] = 1;
+        } else {
+            row.first_child[0]           = static_cast<std::int8_t>(side_root);
+            row.sibling_index[side_root] = 0;
+        }
         row.path_columns[1][0] = 0;
-        row.path_columns[1][1] = static_cast<std::int8_t>(s);
-    } else {
-        row.nodes = main_depth + 1;
-        row.paths = 1;
+        row.path_columns[1][1] = static_cast<std::int8_t>(side_root);
+        for (std::int32_t k = 1; k < sides; ++k) {
+            const std::int32_t col   = side_root + k;
+            row.parent[col]          = static_cast<std::int8_t>(col - 1);
+            row.depth[col]           = static_cast<std::int8_t>(1 + k);
+            row.first_child[col - 1] = static_cast<std::int8_t>(col);
+            row.sibling_index[col]   = 0;
+            row.path_columns[1][1 + k] = static_cast<std::int8_t>(col);
+        }
+        row.path_length[1] = static_cast<std::int8_t>(1 + sides);
+        row.owned_from[1]  = 1;
     }
+}
+
+// R1 MoE unique-expert-union cost gate: admits grafting a structural/SAM side branch only when its
+// expected committed tokens improve net expected tokens per unit verification time T(W) under
+// GB10's memory-bandwidth-bound MoE decode scaling.
+[[nodiscard]] inline bool should_graft_side_branch(std::int32_t main_len, std::int32_t side_len,
+                                                   double side_accept_prob,
+                                                   double main_first_accept_prob,
+                                                   std::int32_t extra_experts_budget) noexcept {
+    if (main_len <= 0 || side_len <= 0 || side_accept_prob <= 0.0) { return false; }
+    const double p_main = std::clamp(main_first_accept_prob, 0.0, 0.99);
+    const double p_side = std::clamp(side_accept_prob, 0.0, 0.99);
+    double expected_main = 1.0;
+    {
+        double reach = p_main;
+        for (std::int32_t j = 0; j < main_len; ++j) {
+            expected_main += reach;
+            reach *= 0.65;
+        }
+    }
+    const double miss_prob = std::clamp(1.0 - p_main, 0.05, 1.0);
+    double expected_side   = 0.0;
+    {
+        double reach = miss_prob;
+        for (std::int32_t k = 0; k < side_len; ++k) {
+            reach *= p_side;
+            expected_side += reach;
+        }
+    }
+    const double cost_main = 1.0 + 0.035 * static_cast<double>(main_len);
+    const double cost_tree = cost_main + 0.015 * static_cast<double>(side_len) +
+                             0.008 * static_cast<double>(std::max<std::int32_t>(0, extra_experts_budget));
+    return (expected_main + expected_side) / cost_tree > expected_main / cost_main;
 }
 
 } // namespace infernix::models::qwen4_exp

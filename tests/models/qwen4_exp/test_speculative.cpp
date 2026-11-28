@@ -8,6 +8,7 @@
 // the kept count stopping at the cut is itself a regression guard.
 
 #include "models/qwen4_exp/program/mtp_gating.h"
+#include "models/qwen3_5/program/ngram_proposer.h"
 
 #include <algorithm>
 #include <array>
@@ -15,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <iterator>
+#include <numeric>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -319,7 +321,12 @@ void check_ngram_buckets_and_moe_copy_stitch() {
     using infernix::models::qwen4_exp::ngram_confidence_bucket;
 
     require(ngram_confidence_bucket(0, 5, 10, false) == 0, "bucket 0 for matched 0");
-    require(ngram_confidence_bucket(7, 5, 10, false) == 0, "bucket 0 for matched 7");
+    require(ngram_confidence_bucket(3, 5, 10, false) == 0, "bucket 0 for matched 3");
+    require(ngram_confidence_bucket(5, 2, 10, false) == 0, "bucket 0 for matched 5 low occ");
+    require(ngram_confidence_bucket(7, 2, 10, false) == 0, "bucket 0 for matched 7 low occ");
+    require(ngram_confidence_bucket(5, 3, 10, false) == 1, "bucket 1 for matched 5 occ 3");
+    require(ngram_confidence_bucket(7, 5, 10, false) == 1, "bucket 1 for matched 7 occ 5");
+    require(ngram_confidence_bucket(6, 6, 10, false) == 2, "bucket 2 for matched 6 occ 6");
     require(ngram_confidence_bucket(8, 1, 4096, false) == 1, "bucket 1 for 8..11 single stale");
     require(ngram_confidence_bucket(11, 1, 2049, false) == 1, "bucket 1 just outside recency window");
     require(ngram_confidence_bucket(8, 2, 10000, false) == 2, "bucket 2 for 8..11 repeated");
@@ -528,17 +535,394 @@ void check_root_fork_trees() {
     require(chain_row.tree == 0 && chain_row.nodes == 4 && chain_row.paths == 1,
             "non-fork row builds chain tree metadata");
 
-    // floor_verify_width maps all widths in [1, 20] below max_width down to supported buckets.
-    for (std::int32_t w = 1; w <= 20; ++w) {
-        const std::int32_t f = floor_verify_width(w, 20);
-        require(f <= w && (f <= 8 || f == bucket_verify_width(f, 20)),
-                "floor_verify_width returns a valid bucket <= w");
+    // floor_verify_width maps all widths in [1, 32] below max_width down to supported buckets.
+    for (std::int32_t w = 2; w <= 32; ++w) {
+        const std::int32_t f = floor_verify_width(w, 32);
+        require(f >= 2 && f <= w && f == bucket_verify_width(f, 32),
+                "floor_verify_width returns a valid startup-captured bucket <= w");
     }
-    require(floor_verify_width(13, 16) == 12 && floor_verify_width(17, 16) == 16 &&
-                floor_verify_width(9, 16) == 8,
+    require(floor_verify_width(11, 32) == 10 && floor_verify_width(13, 16) == 12 &&
+                floor_verify_width(17, 16) == 16 && floor_verify_width(9, 16) == 8,
             "floor_verify_width handles exact boundary buckets");
+
+    // Multi-branch root-fork tiering and distinct without-replacement sibling draws.
+    using infernix::models::qwen4_exp::choose_root_fork_sides;
+    using infernix::models::qwen4_exp::kMaxRootForkSides;
+    auto tier_q = q;
+    // max_p >= 0.65 -> 1 side; [0.40, 0.65) -> 2 sides; < 0.40 -> 3 sides.
+    tier_q[0] = 0.70F;
+    for (std::size_t i = 1; i < 16; ++i) { tier_q[i] = 0.02F; }
+    require(choose_root_fork_sides(1000, cands, tier_q, 100, 4, 42).count == 1,
+            "max_p in [0.65, 0.90) opens 1 side branch");
+    require(choose_root_fork_sides(1000, cands, q, 100, 4, 42).count == 2,
+            "max_p in [0.40, 0.65) opens 2 side branches");
+    auto flat_q = q;
+    for (std::size_t i = 0; i < 16; ++i) { flat_q[i] = 0.0625F; }
+    const auto multi = choose_root_fork_sides(1000, cands, flat_q, 100, 4, 42);
+    require(multi.count == kMaxRootForkSides, "max_p < 0.40 opens kMaxRootForkSides=3 branches");
+    for (std::int32_t i = 0; i < multi.count; ++i) {
+        const std::int32_t tok = multi.side_tokens[static_cast<std::size_t>(i)];
+        require(tok != 1000 && tok >= 1001 && tok <= 1015, "multi-fork draws valid candidates");
+        for (std::int32_t j = 0; j < i; ++j) {
+            require(tok != multi.side_tokens[static_cast<std::size_t>(j)],
+                    "multi-fork siblings are pairwise distinct");
+        }
+    }
+
+    SpeculativeTreeRow multi_row{};
+    build_root_fork_tree_row(multi_row, /*main_depth=*/3, /*side_count=*/3);
+    require(multi_row.tree == 1 && multi_row.nodes == 7 && multi_row.paths == 4,
+            "3-side tree sets nodes=7 and paths=4");
+    require(multi_row.first_child[0] == 1 && multi_row.next_sibling[1] == 4 &&
+                multi_row.next_sibling[4] == 5 && multi_row.next_sibling[5] == 6 &&
+                multi_row.next_sibling[6] == -1,
+            "3-side sibling linked list matches draw order");
+    for (std::int32_t k = 0; k < 3; ++k) {
+        const std::int32_t col = 4 + k;
+        require(multi_row.parent[col] == 0 && multi_row.depth[col] == 1 &&
+                    multi_row.sibling_index[col] == 1 + k && multi_row.path_length[1 + k] == 2 &&
+                    multi_row.owned_from[1 + k] == 1 && multi_row.path_columns[1 + k][0] == 0 &&
+                    multi_row.path_columns[1 + k][1] == col,
+                "3-side branch metadata is exact");
+    }
     (void)kSpeculativeTreeMaxNodes;
     (void)kSpeculativeTreeMaxPathLength;
+}
+
+void check_concurrent_staged_width_bucketing() {
+    using infernix::models::qwen4_exp::bucket_verify_width;
+    using infernix::models::qwen4_exp::effective_staged_columns;
+
+    constexpr std::int32_t kMaxWidth = 32;
+
+    // For width <= 8, bucket_verify_width is identity so all rows retain staged columns.
+    for (std::int32_t width = 2; width <= 8; ++width) {
+        const std::int32_t W = bucket_verify_width(width, kMaxWidth);
+        require(W == width, "width <= 8 is unbucketed");
+        for (std::int32_t row = 0; row < 4; ++row) {
+            require(effective_staged_columns(1, row, width, W, false) == 1,
+                    "unbucketed neural row preserves anchor column");
+            require(effective_staged_columns(width, row, width, W, false) == width,
+                    "unbucketed ngram row preserves all staged columns");
+        }
+    }
+
+    // For width > 8 that widens (W > width), row 0 keeps staged columns while rows > 0 reset to 0.
+    for (const std::int32_t width : {9, 11, 13, 15, 17, 21, 25, 29, 31}) {
+        const std::int32_t W = bucket_verify_width(width, kMaxWidth);
+        require(W > width, "non-bucket width > 8 widens");
+        require(effective_staged_columns(1, 0, width, W, false) == 1,
+                "widened round preserves row 0 neural anchor");
+        require(effective_staged_columns(width, 0, width, W, false) == width,
+                "widened round preserves row 0 ngram columns");
+        require(effective_staged_columns(1, 0, width, W, true) == 1,
+                "widened tree round clamps row 0 to 1");
+        require(effective_staged_columns(width, 0, width, W, true) == 1,
+                "widened tree round clamps row 0 ngram to 1");
+        for (std::int32_t row = 1; row < 4; ++row) {
+            require(effective_staged_columns(1, row, width, W, false) == 0,
+                    "widened round resets row > 0 anchor staging to prevent stride leak");
+            require(effective_staged_columns(width, row, width, W, false) == 0,
+                    "widened round resets row > 0 ngram staging to prevent stride leak");
+            require(effective_staged_columns(width, row, width, W, true) == 0,
+                    "widened tree round resets row > 0 staging");
+        }
+    }
+
+    // Exact bucket widths keep W == width so rows > 0 retain staged columns.
+    for (const std::int32_t width : {10, 12, 16, 20, 24, 28, 32}) {
+        const std::int32_t W = bucket_verify_width(width, kMaxWidth);
+        require(W == width, "exact bucket width does not widen");
+        for (std::int32_t row = 0; row < 4; ++row) {
+            require(effective_staged_columns(1, row, width, W, false) == 1,
+                    "exact bucket preserves neural anchor");
+            require(effective_staged_columns(width, row, width, W, false) == width,
+                    "exact bucket preserves ngram columns");
+        }
+    }
+
+    // End-to-end stride simulation: batch = 2, pre-staged at width = 11 (row 0 neural anchor, row 1
+    // ngram copy), then verified at bucketed W = 12. Verify every slot (b, j) holds its own tag
+    // without stale or cross-row data.
+    constexpr std::int32_t kBatch = 2;
+    constexpr std::int32_t kWidth = 11;
+    const std::int32_t kBucketW   = bucket_verify_width(kWidth, kMaxWidth);
+    require(kBucketW == 12, "width 11 buckets to 12");
+
+    const auto tag = [](std::int32_t b, std::int32_t j) { return (b + 1) * 1000 + j; };
+    std::vector<std::int32_t> slots(static_cast<std::size_t>(kBatch * kBucketW), -1);
+    const std::array<std::int32_t, kBatch> staged{1, kWidth};
+
+    // Stage pre-verification at stride kWidth.
+    for (std::int32_t b = 0; b < kBatch; ++b) {
+        for (std::int32_t j = 0; j < staged[b]; ++j) {
+            slots[static_cast<std::size_t>(b * kWidth + j)] = tag(b, j);
+        }
+    }
+    // Complete staging for verification at stride kBucketW starting from effective_staged_columns.
+    for (std::int32_t b = 0; b < kBatch; ++b) {
+        const std::int32_t from = effective_staged_columns(staged[b], b, kWidth, kBucketW, false);
+        for (std::int32_t j = from; j < kBucketW; ++j) {
+            slots[static_cast<std::size_t>(b * kBucketW + j)] = tag(b, j);
+        }
+    }
+    for (std::int32_t b = 0; b < kBatch; ++b) {
+        for (std::int32_t j = 0; j < kBucketW; ++j) {
+            const std::int32_t got = slots[static_cast<std::size_t>(b * kBucketW + j)];
+            require(got == tag(b, j),
+                    "concurrent widened verify slot (" + std::to_string(b) + ", " + std::to_string(j) +
+                        ") must not leak across rows or keep stale staging");
+        }
+    }
+
+    // Upfront-bucketed pre-staging (staged_width == W == 12): row 1 preserves all 12 pre-staged
+    // columns (zero re-staging); if post-draft stitching widens W further (12 -> 16), row 1 resets.
+    require(effective_staged_columns(kBucketW, 1, kBucketW, kBucketW, false) == kBucketW,
+            "upfront-bucketed pre-staging preserves row > 0 columns when W == staged_width");
+    const std::int32_t kStitchedW = bucket_verify_width(13, kMaxWidth);
+    require(kStitchedW == 16, "stitched width 13 buckets to 16");
+    require(effective_staged_columns(kBucketW, 0, kBucketW, kStitchedW, false) == kBucketW,
+            "post-draft stitching preserves row 0 columns");
+    require(effective_staged_columns(kBucketW, 1, kBucketW, kStitchedW, false) == 0,
+            "post-draft stitching resets row > 0 columns when W > staged_width");
+}
+
+void check_dcut_batch_pruning() {
+    using infernix::models::qwen4_exp::calibrate_dcut_rate;
+    using infernix::models::qwen4_exp::choose_dcut_batch_cap;
+    using infernix::models::qwen4_exp::kMtpSampledCumulativeBins;
+    using infernix::models::qwen4_exp::select_ngram_proposal;
+
+    const auto multirow_cost = [](std::int32_t w) noexcept {
+        return w <= 0 ? 1.0 : (1.0 + 0.05 * static_cast<double>(w));
+    };
+
+    // 1. batch == 1 must never prune below its single-row extent.
+    {
+        const std::array<std::int32_t, 1> ext{5};
+        const std::array<std::array<double, 8>, 1> rates{{{{0.40, 0.35, 0.30, 0.25, 0.20, 0.0, 0.0, 0.0}}}};
+        require(choose_dcut_batch_cap(1, ext, rates, multirow_cost) == 5,
+                "D-Cut leaves batch=1 single-row extent unchanged");
+    }
+
+    // 2. Homogeneous high-confidence batch=4 keeps full extent 5.
+    {
+        const std::array<std::int32_t, 4> ext{5, 5, 5, 5};
+        const std::array<double, 8> high{0.96, 0.96, 0.96, 0.96, 0.96, 0.0, 0.0, 0.0};
+        const std::array<std::array<double, 8>, 4> rates{high, high, high, high};
+        require(choose_dcut_batch_cap(4, ext, rates, multirow_cost) == 5,
+                "D-Cut retains full width for homogeneous high-confidence batch=4");
+    }
+
+    // 3. Heterogeneous batch=4: one long lukewarm outlier (extent 5) while 3 rows stopped at 1
+    // gets pruned so verification width does not balloon for a single low-yield tail.
+    {
+        const std::array<std::int32_t, 4> ext{5, 1, 1, 1};
+        const std::array<std::array<double, 8>, 4> rates{{
+            {0.66, 0.59, 0.51, 0.43, 0.32, 0.0, 0.0, 0.0},
+            {0.51, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0},
+            {0.51, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0},
+            {0.51, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0},
+        }};
+        const std::int32_t cap = choose_dcut_batch_cap(4, ext, rates, multirow_cost);
+        require(cap >= 1 && cap < 3, "D-Cut prunes lukewarm outlier tail on heterogeneous batch=4");
+    }
+
+    // 4. All low-confidence neural rows: if zero marginal gain clears cost, prune down cleanly.
+    {
+        const std::array<std::int32_t, 4> ext{3, 3, 2, 2};
+        const std::array<double, 8> poor{0.10, 0.10, 0.10, 0.0, 0.0, 0.0, 0.0, 0.0};
+        const std::array<std::array<double, 8>, 4> rates{poor, poor, poor, poor};
+        require(choose_dcut_batch_cap(4, ext, rates, multirow_cost) <= 1,
+                "D-Cut prunes low-survival batch=4 chain");
+    }
+
+    // 5. Mixed copy+neural batch: an n-gram copy row already paying width=12 makes verification
+    // up to 12 columns free for neural rows, so neural drafts up to 5 are not trimmed.
+    {
+        const std::array<std::int32_t, 4> ext{5, 1, 0, 0}; // row 2 & 3 are n-gram copy rows (0 in dcut_extents)
+        const std::array<std::array<double, 8>, 4> rates{{
+            {0.51, 0.51, 0.43, 0.32, 0.26, 0.0, 0.0, 0.0},
+            {0.51, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0},
+            {0.0},
+            {0.0},
+        }};
+        const auto copy_cost_fn = [](std::int32_t w) noexcept {
+            const std::int32_t vw = std::max(12, w);
+            return 1.0 + 0.05 * static_cast<double>(vw);
+        };
+        require(choose_dcut_batch_cap(4, ext, rates, copy_cost_fn) == 5,
+                "D-Cut does not trim neural drafts when an n-gram copy already sets wider batch width");
+    }
+
+    // 6. Greedy invariance: sampled observed/expected scaling and EMA blending do not alter greedy rates.
+    {
+        require(std::abs(calibrate_dcut_rate(0.84F, 1.0, 5.0, 0.20, false) - static_cast<double>(0.84F)) < 1e-12,
+                "calibrate_dcut_rate leaves greedy rate unchanged regardless of sampled history");
+    }
+
+    // 7. Sampled online calibration triggers pruning where optimistic raw bin priors do not.
+    {
+        const std::array<std::int32_t, 4> ext{5, 5, 5, 5};
+        const std::array<float, 5> raw_bins{
+            kMtpSampledCumulativeBins.rates[6], // 0.91
+            kMtpSampledCumulativeBins.rates[5], // 0.84
+            kMtpSampledCumulativeBins.rates[5], // 0.84
+            kMtpSampledCumulativeBins.rates[4], // 0.76
+            kMtpSampledCumulativeBins.rates[4], // 0.76
+        };
+        std::array<std::array<double, 8>, 4> raw_rates{};
+        std::array<std::array<double, 8>, 4> cal_rates{};
+        const double observed = 2.2, expected = 5.0;
+        const std::array<double, 5> ema{0.70, 0.50, 0.35, 0.25, 0.20};
+        for (std::int32_t b = 0; b < 4; ++b) {
+            for (std::int32_t j = 0; j < ext[b]; ++j) {
+                raw_rates[b][static_cast<std::size_t>(j)] = static_cast<double>(raw_bins[static_cast<std::size_t>(j)]);
+                cal_rates[b][static_cast<std::size_t>(j)] =
+                    calibrate_dcut_rate(raw_bins[static_cast<std::size_t>(j)], observed, expected,
+                                        ema[static_cast<std::size_t>(j)], true);
+            }
+        }
+        const std::int32_t raw_cap = choose_dcut_batch_cap(4, ext, raw_rates, multirow_cost);
+        const std::int32_t cal_cap = choose_dcut_batch_cap(4, ext, cal_rates, multirow_cost);
+        require(raw_cap == 5, "raw sampled bin priors over-predict survival and fail to prune tail");
+        require(cal_cap < 5, "online-calibrated sampled rates trigger D-Cut pruning on low-survival tail");
+    }
+
+    // 8. DFlash2-style calibrated survival pruning with piecewise cost and n-gram floor.
+    {
+        const std::array<std::int32_t, 4> ext{6, 6, 3, 2};
+        const std::array<std::array<double, 8>, 4> df_rates{{
+            {0.85, 0.65, 0.50, 0.35, 0.25, 0.15, 0.0, 0.0},
+            {0.80, 0.60, 0.45, 0.30, 0.20, 0.10, 0.0, 0.0},
+            {0.75, 0.55, 0.40, 0.0, 0.0, 0.0, 0.0, 0.0},
+            {0.70, 0.50, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0},
+        }};
+        const auto df_cost_none = [](std::int32_t w) noexcept {
+            const double vc = w <= 0 ? 1.0 : (w <= 3 ? 1.0 + 0.05 * w : 1.15 + 0.05 * (w - 3));
+            return vc + 0.08;
+        };
+        const std::int32_t pruned = choose_dcut_batch_cap(4, ext, df_rates, df_cost_none);
+        require(pruned >= 2 && pruned < 6,
+                "DFlash2-style calibrated rates prune low-yield trailing steps across batch=4");
+
+        // When an n-gram copy sets width floor=4, cost is flat up to w=4 so cap >= 4.
+        const auto df_cost_ngram4 = [](std::int32_t w) noexcept {
+            const std::int32_t vw = std::max(4, w);
+            return 1.0 + (vw <= 3 ? 0.05 * vw : 0.15 + 0.05 * (vw - 3)) + 0.08;
+        };
+        const std::array<std::int32_t, 4> ext_with_copy{6, 3, 0, 2};
+        require(choose_dcut_batch_cap(4, ext_with_copy, df_rates, df_cost_ngram4) >= 4,
+                "DFlash2-style D-Cut honors n-gram copy floor in batch round cost");
+    }
+}
+
+void check_cross_request_suffix_proposal() {
+    using infernix::models::qwen3_5::NgramMatch;
+    using infernix::models::qwen3_5::detail::NgramProposer;
+    using infernix::models::qwen4_exp::select_ngram_proposal;
+
+    NgramProposer cross(256, 128);
+    cross.set_boundaries({999});
+
+    // Request 1 & 2 outputs ingested separately with boundary isolation.
+    std::vector<std::int32_t> req1{10, 20, 30, 40, 50, 60, 70, 80, 90, 100};
+    std::vector<std::int32_t> req2{200, 201, 202, 203, 204, 205, 999, 300, 301};
+    cross.ingest(req1);
+    cross.ingest(req2);
+
+    // Cold request (empty in-request proposer) matches prior Request 1 via cross_request_proposer.
+    NgramProposer cold_req(128, 64);
+    const std::vector<std::int32_t> prompt_tail{10, 20, 30, 40, 50, 60};
+    const auto local_miss = cold_req.propose(prompt_tail, 8, 6);
+    require(local_miss.tokens.empty(), "cold request has no in-request match");
+    const auto cross_hit = cross.propose(prompt_tail, 8, 6);
+    const auto picked    = select_ngram_proposal(local_miss, cross_hit);
+    require(picked.matched == 6 && picked.tokens == std::vector<std::int32_t>({70, 80, 90, 100}),
+            "cross-request proposer rescues cold request without crossing boundaries");
+
+    // Request 2 boundary token 999 prevents leaking across request/turn boundaries.
+    const auto bleed_check = cross.propose(std::vector<std::int32_t>{200, 201, 202, 203, 204, 205}, 8, 6);
+    require(bleed_check.tokens.empty(), "match never crosses boundary token or unrelated request tail");
+
+    // In-request match takes precedence over equal or shorter cross-request match.
+    NgramMatch local_strong{.tokens = {1, 2, 3}, .matched = 8};
+    NgramMatch cross_shorter{.tokens = {4, 5, 6, 7}, .matched = 6};
+    const auto prefer_local = select_ngram_proposal(local_strong, cross_shorter);
+    require(prefer_local.matched == 8 && prefer_local.tokens == std::vector<std::int32_t>({1, 2, 3}),
+            "longer in-request match overrides shorter cross-request match");
+
+    // Compaction stress: ingest > 3x capacity (256) requests, newest pattern remains intact.
+    for (int r = 0; r < 24; ++r) {
+        std::vector<std::int32_t> fill(40);
+        std::iota(fill.begin(), fill.end(), 1000 + r * 50);
+        cross.ingest(fill);
+    }
+    const std::vector<std::int32_t> recent{2150, 2151, 2152, 2153, 2154, 2155, 2156, 2157, 2158, 2159};
+    cross.ingest(recent);
+    const auto post_compact = cross.propose(std::vector<std::int32_t>{2150, 2151, 2152, 2153, 2154, 2155}, 8, 6);
+    require(post_compact.matched == 6 &&
+                post_compact.tokens == std::vector<std::int32_t>({2156, 2157, 2158, 2159}),
+            "cross-request proposer remains accurate after sliding window compaction");
+}
+
+void check_dual_chain_trees_and_r1_cost_gate() {
+    using infernix::models::qwen4_exp::build_dual_chain_tree_row;
+    using infernix::models::qwen4_exp::kMaxDualChainSideLen;
+    using infernix::models::qwen4_exp::max_qsa_safe_side_len;
+    using infernix::models::qwen4_exp::should_graft_side_branch;
+    using infernix::ops::SpeculativeTreeRow;
+
+    // 1. QSA pooled-block safety invariant: no side token at pos+1..pos+side_len completes (p+1)%r==0.
+    require(max_qsa_safe_side_len(7, 1, 8) == 8, "ratio=1 imposes no pooled-block side limit");
+    for (std::int32_t r : {4, 16}) {
+        for (std::int32_t pos = 0; pos < 2 * r; ++pos) {
+            const std::int32_t safe = max_qsa_safe_side_len(pos, r, kMaxDualChainSideLen);
+            require(safe >= 0 && safe <= kMaxDualChainSideLen, "safe side length within bounds");
+            for (std::int32_t d = 1; d <= safe; ++d) {
+                require((pos + d + 1) % r != 0, "safe side token must never complete a QSA pooled block");
+            }
+            if (safe < kMaxDualChainSideLen) {
+                require((pos + safe + 2) % r == 0, "next excluded step must be exact pooled block boundary");
+            }
+        }
+    }
+
+    // 2. Dual-chain topology: main 0->1..5 and side 0->6->7->8->9->10.
+    SpeculativeTreeRow row{};
+    build_dual_chain_tree_row(row, 5, 5);
+    require(row.tree == 1 && row.main_depth == 5 && row.nodes == 11 && row.paths == 2,
+            "dual-chain tree row counts match 1 + main + side");
+    require(row.path_length[0] == 6 && row.path_length[1] == 6 && row.owned_from[1] == 1,
+            "dual-chain path lengths and ownership start match");
+    require(row.parent[1] == 0 && row.parent[5] == 4 && row.depth[5] == 5, "main chain parents/depths exact");
+    require(row.parent[6] == 0 && row.depth[6] == 1 && row.first_child[6] == 7 && row.sibling_index[6] == 1,
+            "side chain root link exact");
+    require(row.next_sibling[1] == 6, "root fork links main[1] next_sibling to side[6]");
+    for (std::int32_t k = 1; k < 5; ++k) {
+        const std::int32_t col = 6 + k;
+        require(row.parent[col] == col - 1 && row.depth[col] == 1 + k, "side chain sequential parent and depth");
+        require(row.path_columns[1][1 + k] == col, "path 1 columns track side chain");
+    }
+
+    // 3. Clamping by main_depth (tree compaction disjointness invariant c_i > main_depth >= depth) and node limits.
+    build_dual_chain_tree_row(row, 2, 6);
+    require(row.tree == 1 && row.main_depth == 2 && row.nodes == 5 && row.paths == 2 && row.path_length[1] == 3,
+            "dual-chain clamps side length to main_depth so depth[c] <= main_depth");
+    for (std::int32_t c = 0; c < row.nodes; ++c) {
+        require(row.depth[c] <= row.main_depth, "every live tree node satisfies depth <= main_depth");
+    }
+    build_dual_chain_tree_row(row, 15, 20);
+    require(row.nodes <= infernix::ops::kSpeculativeTreeMaxNodes && row.main_depth == 15 && row.nodes == 16 + 8,
+            "dual-chain side length clamped cleanly");
+
+    // 4. R1 MoE cost gate: admits strong multi-token structural chains, rejects weak/expensive branches.
+    require(should_graft_side_branch(4, 6, 0.85, 0.78, 6),
+            "R1 gate admits high-confidence structural side chain");
+    require(!should_graft_side_branch(4, 1, 0.25, 0.85, 4),
+            "R1 gate rejects weak 1-token side branch");
+    require(!should_graft_side_branch(4, 4, 0.70, 0.85, 60),
+            "R1 gate rejects branch when extra unique-expert cost blows up round time");
 }
 
 } // namespace
@@ -556,6 +940,10 @@ int main() {
         check_moe_round_cost_and_fit();
         check_ngram_buckets_and_moe_copy_stitch();
         check_root_fork_trees();
+        check_concurrent_staged_width_bucketing();
+        check_dcut_batch_pruning();
+        check_cross_request_suffix_proposal();
+        check_dual_chain_trees_and_r1_cost_gate();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
         return 1;

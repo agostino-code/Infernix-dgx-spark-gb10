@@ -299,7 +299,7 @@ constexpr int kMaxPassJobs = 512;
 // last one (when bytes.consume).
 __global__ void __launch_bounds__(kThreads)
     stage_kernel(MoeDispatch dispatch, MoeExpertSource source, int job_base, int pass_jobs,
-                 const std::int32_t* __restrict__ cpu_flags, const std::uint8_t** __restrict__ job_records,
+                 const std::int32_t* cpu_flags, const std::uint8_t** __restrict__ job_records,
                  FetchCall* __restrict__ fetch, StageBytes bytes) {
     __shared__ int miss_jobs[kMaxPassJobs];
     __shared__ std::uint8_t* miss_dst[kMaxPassJobs];
@@ -1613,7 +1613,7 @@ struct XPlaneChunk {
 };
 static_assert(sizeof(XPlaneChunk::Row) == kGateUpStageBlocks * 8 + kGateUpStageBlocks);
 
-__device__ __forceinline__ void stage_xplane_chunk(const std::uint8_t* x_plane, int first, int count, int chunk,
+__device__ __forceinline__ void stage_xplane_chunk(const std::uint8_t* __restrict__ x_plane, int first, int count, int chunk,
                                                    XPlaneChunk& dst) {
     const int total_vec16 = count * (kGateUpStageBlocks / 2); // 8 * count <= 64
     for (int idx = static_cast<int>(threadIdx.x); idx < total_vec16; idx += static_cast<int>(blockDim.x)) {
@@ -1801,9 +1801,9 @@ __device__ __forceinline__ void emit_gate_up_cols(int warp, int lane, int first,
 }
 
 __global__ void __launch_bounds__(kThreads, 3)
-    gate_up_kernel_one(const bf16* __restrict__ x, int hidden, MoeDispatch dispatch,
-                       MoeExpertSource source, int top_k, const std::uint8_t* const* __restrict__ job_records,
-                       const std::int32_t* __restrict__ cpu_flags, int job_base,
+    gate_up_kernel_one(const bf16* x, int hidden, MoeDispatch dispatch,
+                       MoeExpertSource source, int top_k, const std::uint8_t* const* job_records,
+                       const std::int32_t* cpu_flags, int job_base,
                        canon::A4Block* __restrict__ h_blocks, PassPhase phase) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     auto& sm        = *reinterpret_cast<GateUpOneShared*>(smem_raw);
@@ -1812,9 +1812,12 @@ __global__ void __launch_bounds__(kThreads, 3)
     if (source.staging_slots == 0 && source.fetch.request == nullptr && phase == PassPhase::All) {
         pdl::enter();
     }
-    if (job >= *dispatch.job_count || (cpu_flags != nullptr && cpu_flags[job] != 0)) { return; }
+    const auto* __restrict__ x_r           = pdl::after_wait_restrict(x);
+    const auto* const* __restrict__ jrec_r = pdl::after_wait_restrict(job_records);
+    const auto* __restrict__ flags_r       = pdl::after_wait_restrict(cpu_flags);
+    if (job >= *dispatch.job_count || (flags_r != nullptr && flags_r[job] != 0)) { return; }
     const int expert           = dispatch.jobs[job];
-    const std::uint8_t* record = pass_record(phase, source, expert, job_records, job);
+    const std::uint8_t* record = pass_record(phase, source, expert, jrec_r, job);
     if (record == nullptr) { return; }
     const moe::ExpertScales scales = source.scales[expert];
     const int first = dispatch.offsets[expert], count = dispatch.offsets[expert + 1] - first;
@@ -1826,10 +1829,10 @@ __global__ void __launch_bounds__(kThreads, 3)
     const bool split_input = scales.input_up != scales.input_gate;
     constexpr int kHalf    = moe::kGateUpBlocks / 2;
     if (split_input) {
-        quantize_split_codes(x, hidden, dispatch.entries, first, top_k, scales.input_gate, scales.input_up, sm.acts,
+        quantize_split_codes(x_r, hidden, dispatch.entries, first, top_k, scales.input_gate, scales.input_up, sm.acts,
                              kHalf, 0);
     } else {
-        quantize_column_codes(x, hidden, dispatch.entries, first, top_k, scales.input_gate, sm.acts, kHalf, 0);
+        quantize_column_codes(x_r, hidden, dispatch.entries, first, top_k, scales.input_gate, sm.acts, kHalf, 0);
     }
     stage_wait();
     __syncthreads();
@@ -1842,10 +1845,10 @@ __global__ void __launch_bounds__(kThreads, 3)
     __syncthreads();
     stage_gate_up_half(record_slice, sm.stage, 1);
     if (split_input) {
-        quantize_split_codes(x, hidden, dispatch.entries, first, top_k, scales.input_gate, scales.input_up, sm.acts,
+        quantize_split_codes(x_r, hidden, dispatch.entries, first, top_k, scales.input_gate, scales.input_up, sm.acts,
                              kHalf, kHalf);
     } else {
-        quantize_column_codes(x, hidden, dispatch.entries, first, top_k, scales.input_gate, sm.acts, kHalf, kHalf);
+        quantize_column_codes(x_r, hidden, dispatch.entries, first, top_k, scales.input_gate, sm.acts, kHalf, kHalf);
     }
     stage_wait();
     __syncthreads();
@@ -1877,9 +1880,9 @@ __global__ void __launch_bounds__(kThreads, 3)
 }
 
 __global__ void __launch_bounds__(kThreads, 3)
-    gate_up_kernel(const bf16* __restrict__ x, int hidden, MoeDispatch dispatch,
-                   MoeExpertSource source, int top_k, const std::uint8_t* const* __restrict__ job_records,
-                   const std::int32_t* __restrict__ cpu_flags, int job_base, canon::A4Block* __restrict__ h_blocks,
+    gate_up_kernel(const bf16* x, int hidden, MoeDispatch dispatch,
+                   MoeExpertSource source, int top_k, const std::uint8_t* const* job_records,
+                   const std::int32_t* cpu_flags, int job_base, canon::A4Block* __restrict__ h_blocks,
                    PassPhase phase) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     auto& sm        = *reinterpret_cast<GateUpShared*>(smem_raw);
@@ -1888,9 +1891,12 @@ __global__ void __launch_bounds__(kThreads, 3)
     if (source.staging_slots == 0 && source.fetch.request == nullptr && phase == PassPhase::All) {
         pdl::enter();
     }
-    if (job >= *dispatch.job_count || (cpu_flags != nullptr && cpu_flags[job] != 0)) { return; }
+    const auto* __restrict__ x_r           = pdl::after_wait_restrict(x);
+    const auto* const* __restrict__ jrec_r = pdl::after_wait_restrict(job_records);
+    const auto* __restrict__ flags_r       = pdl::after_wait_restrict(cpu_flags);
+    if (job >= *dispatch.job_count || (flags_r != nullptr && flags_r[job] != 0)) { return; }
     const int expert           = dispatch.jobs[job];
-    const std::uint8_t* record = pass_record(phase, source, expert, job_records, job);
+    const std::uint8_t* record = pass_record(phase, source, expert, jrec_r, job);
     if (record == nullptr) { return; }
     const moe::ExpertScales scales = source.scales[expert];
     const int first = dispatch.offsets[expert], count = dispatch.offsets[expert + 1] - first;
@@ -1913,14 +1919,14 @@ __global__ void __launch_bounds__(kThreads, 3)
             const int t1 = dispatch.entries[first + c + 1] / top_k;
             const int t2 = dispatch.entries[first + c + 2] / top_k;
             const int t3 = cols == 4 ? dispatch.entries[first + c + 3] / top_k : t2;
-            quantize_quad_half_codes<0, kHalf>(x, hidden, t0, t1, t2, t3, scales.input_gate, sm.acts_quad);
+            quantize_quad_half_codes<0, kHalf>(x_r, hidden, t0, t1, t2, t3, scales.input_gate, sm.acts_quad);
             stage_wait();
             __syncthreads();
             std::int64_t s0[4] = {};
             unit_sums_quad_half<kGateUpGroups, 0, kHalf>(sm.stage, kHalf, sm.acts_quad, s0);
             __syncthreads();
             stage_gate_up_half(record_slice, sm.stage, 1);
-            quantize_quad_half_codes<kHalf, kHalf>(x, hidden, t0, t1, t2, t3, scales.input_gate, sm.acts_quad);
+            quantize_quad_half_codes<kHalf, kHalf>(x_r, hidden, t0, t1, t2, t3, scales.input_gate, sm.acts_quad);
             stage_wait();
             __syncthreads();
             std::int64_t s1[4] = {};
@@ -1934,13 +1940,13 @@ __global__ void __launch_bounds__(kThreads, 3)
             const int t0 = dispatch.entries[first + c] / top_k;
             const int t1 = dispatch.entries[first + c + 1] / top_k;
             std::int64_t s0[kGateUpGroups], s1[kGateUpGroups];
-            quantize_pair_half_codes<0, kHalf>(x, hidden, t0, t1, scales.input_gate, sm.acts);
+            quantize_pair_half_codes<0, kHalf>(x_r, hidden, t0, t1, scales.input_gate, sm.acts);
             stage_wait();
             __syncthreads();
             unit_sums_pair<kGateUpGroups, false>(sm.stage, kHalf, sm.acts, s0, s1);
             __syncthreads();
             stage_gate_up_half(record_slice, sm.stage, 1);
-            quantize_pair_half_codes<kHalf, kHalf>(x, hidden, t0, t1, scales.input_gate, sm.acts);
+            quantize_pair_half_codes<kHalf, kHalf>(x_r, hidden, t0, t1, scales.input_gate, sm.acts);
             stage_wait();
             __syncthreads();
             unit_sums_pair<kGateUpGroups, true>(sm.stage, kHalf, sm.acts, s0, s1);
@@ -1954,13 +1960,13 @@ __global__ void __launch_bounds__(kThreads, 3)
             const int t0 = dispatch.entries[first + c] / top_k;
             const int t1 = dispatch.entries[first + c + 1] / top_k;
             std::int64_t lo[kGateUpGroups][2] = {}, hi[kGateUpGroups][2] = {};
-            quantize_split_pair_half<0, kHalf>(x, hidden, t0, t1, scales.input_gate, scales.input_up, sm.acts);
+            quantize_split_pair_half<0, kHalf>(x_r, hidden, t0, t1, scales.input_gate, scales.input_up, sm.acts);
             stage_wait();
             __syncthreads();
             unit_sums_split_pair_half<kGateUpGroups, 0, kHalf>(sm.stage, kHalf, sm.acts, lo, hi);
             __syncthreads();
             stage_gate_up_half(record_slice, sm.stage, 1);
-            quantize_split_pair_half<kHalf, kHalf>(x, hidden, t0, t1, scales.input_gate, scales.input_up, sm.acts);
+            quantize_split_pair_half<kHalf, kHalf>(x_r, hidden, t0, t1, scales.input_gate, scales.input_up, sm.acts);
             stage_wait();
             __syncthreads();
             unit_sums_split_pair_half<kGateUpGroups, 0, kHalf>(sm.stage, kHalf, sm.acts, lo, hi);
@@ -1974,10 +1980,10 @@ __global__ void __launch_bounds__(kThreads, 3)
         __syncthreads();
         if (c > 0) { stage_gate_up_half(record_slice, sm.stage, 0); }
         if (split_input) {
-            quantize_split_codes(x, hidden, dispatch.entries, first + c, top_k, scales.input_gate, scales.input_up,
+            quantize_split_codes(x_r, hidden, dispatch.entries, first + c, top_k, scales.input_gate, scales.input_up,
                                  sm.acts, kHalf, 0);
         } else {
-            quantize_column_codes(x, hidden, dispatch.entries, first + c, top_k, scales.input_gate, sm.acts, kHalf, 0);
+            quantize_column_codes(x_r, hidden, dispatch.entries, first + c, top_k, scales.input_gate, sm.acts, kHalf, 0);
         }
         stage_wait();
         __syncthreads();
@@ -1990,10 +1996,10 @@ __global__ void __launch_bounds__(kThreads, 3)
         __syncthreads();
         stage_gate_up_half(record_slice, sm.stage, 1);
         if (split_input) {
-            quantize_split_codes(x, hidden, dispatch.entries, first + c, top_k, scales.input_gate, scales.input_up,
+            quantize_split_codes(x_r, hidden, dispatch.entries, first + c, top_k, scales.input_gate, scales.input_up,
                                  sm.acts, kHalf, kHalf);
         } else {
-            quantize_column_codes(x, hidden, dispatch.entries, first + c, top_k, scales.input_gate, sm.acts, kHalf,
+            quantize_column_codes(x_r, hidden, dispatch.entries, first + c, top_k, scales.input_gate, sm.acts, kHalf,
                                   kHalf);
         }
         stage_wait();
@@ -2055,10 +2061,10 @@ __device__ __forceinline__ void emit_gate_up_cols_xplane(
 }
 
 __global__ void __launch_bounds__(kThreads, 4)
-    gate_up_xplane_kernel(const bf16* __restrict__ x, int hidden, MoeDispatch dispatch, MoeExpertSource source,
+    gate_up_xplane_kernel(const bf16* x, int hidden, MoeDispatch dispatch, MoeExpertSource source,
                           int top_k, const std::uint8_t* const* __restrict__ job_records,
                           const std::int32_t* __restrict__ narrow_jobs, const std::int32_t* __restrict__ pass_narrow,
-                          int pass, const std::uint8_t* __restrict__ x_plane, canon::A4Block* __restrict__ h_blocks) {
+                          int pass, const std::uint8_t* x_plane, canon::A4Block* __restrict__ h_blocks) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     auto& sm = *reinterpret_cast<GateUpXPlaneShared*>(smem_raw);
     if (source.staging_slots == 0 && source.fetch.request == nullptr) { pdl::enter(); }
@@ -2239,7 +2245,7 @@ static_assert(3 * (sizeof(DownShared) + 1024) <= 101376, "three down CTAs must f
 __global__ void __launch_bounds__(kThreads, 3)
     down_kernel(MoeDispatch dispatch, MoeExpertSource source, int hidden,
                 const std::uint8_t* const* __restrict__ job_records, const std::int32_t* __restrict__ cpu_flags,
-                int job_base, const canon::A4Block* __restrict__ h_blocks, bf16* __restrict__ outputs,
+                int job_base, const canon::A4Block* h_blocks, bf16* __restrict__ outputs,
                 PassPhase phase) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     auto& sm      = *reinterpret_cast<DownShared*>(smem_raw);
@@ -2272,6 +2278,7 @@ __global__ void __launch_bounds__(kThreads, 3)
     }
     stage_async(record_slice, sm.stage, kDownSliceBytes);
     pdl::wait_for_dependencies();
+    const auto* __restrict__ h_r = pdl::after_wait_restrict(h_blocks);
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     int c = 0;
     for (; c + 2 < count; c += 4) {
@@ -2279,11 +2286,11 @@ __global__ void __launch_bounds__(kThreads, 3)
         __syncthreads();
         for (int idx = threadIdx.x; idx < 4 * kHBlocks; idx += blockDim.x) {
             const int i = idx >> 2, q = idx & 3;
-            const canon::A4Block& b0 = h_blocks[static_cast<std::size_t>(first + c) * kHBlocks + i];
-            const canon::A4Block& b1 = h_blocks[static_cast<std::size_t>(first + c + 1) * kHBlocks + i];
-            const canon::A4Block& b2 = h_blocks[static_cast<std::size_t>(first + c + 2) * kHBlocks + i];
+            const canon::A4Block& b0 = h_r[static_cast<std::size_t>(first + c) * kHBlocks + i];
+            const canon::A4Block& b1 = h_r[static_cast<std::size_t>(first + c + 1) * kHBlocks + i];
+            const canon::A4Block& b2 = h_r[static_cast<std::size_t>(first + c + 2) * kHBlocks + i];
             const canon::A4Block& b3 =
-                cols == 4 ? h_blocks[static_cast<std::size_t>(first + c + 3) * kHBlocks + i] : b2;
+                cols == 4 ? h_r[static_cast<std::size_t>(first + c + 3) * kHBlocks + i] : b2;
             act_codes_quad_word_into(b0, b1, b2, b3, q, sm.acts_quad[i]);
         }
         stage_wait();
@@ -2310,8 +2317,8 @@ __global__ void __launch_bounds__(kThreads, 3)
         __syncthreads();
         for (int idx = threadIdx.x; idx < 4 * kHBlocks; idx += blockDim.x) {
             const int i = idx >> 2, q = idx & 3;
-            act_codes_pair_word_into(h_blocks[static_cast<std::size_t>(first + c) * kHBlocks + i],
-                                     h_blocks[static_cast<std::size_t>(first + c + 1) * kHBlocks + i], q, sm.acts[i]);
+            act_codes_pair_word_into(h_r[static_cast<std::size_t>(first + c) * kHBlocks + i],
+                                     h_r[static_cast<std::size_t>(first + c + 1) * kHBlocks + i], q, sm.acts[i]);
         }
         stage_wait();
         __syncthreads();
@@ -2341,7 +2348,7 @@ __global__ void __launch_bounds__(kThreads, 3)
         __syncthreads();
         for (int idx = threadIdx.x; idx < 4 * kHBlocks; idx += blockDim.x) {
             const int i = idx >> 2, q = idx & 3;
-            act_codes_word_into(h_blocks[static_cast<std::size_t>(first + c) * kHBlocks + i], q, sm.acts[i]);
+            act_codes_word_into(h_r[static_cast<std::size_t>(first + c) * kHBlocks + i], q, sm.acts[i]);
         }
         stage_wait();
         __syncthreads();
@@ -2451,7 +2458,7 @@ __global__ void __launch_bounds__(kThreads, 4)
     down_prefill_kernel(MoeDispatch dispatch, MoeExpertSource source, int hidden,
                         const std::uint8_t* const* __restrict__ job_records,
                         const std::int32_t* __restrict__ narrow_jobs, const std::int32_t* __restrict__ pass_narrow,
-                        int pass, const canon::A4Block* __restrict__ h_blocks, bf16* __restrict__ outputs) {
+                        int pass, const canon::A4Block* h_blocks, bf16* __restrict__ outputs) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     auto& sm              = *reinterpret_cast<DownPrefillShared*>(smem_raw);
     const int n_begin     = pass_narrow[pass];
@@ -2492,6 +2499,7 @@ __global__ void __launch_bounds__(kThreads, 4)
         commit_stage();
     }
     pdl::wait_for_dependencies();
+    const auto* __restrict__ h_r = pdl::after_wait_restrict(h_blocks);
 
     for (int idx = item0; idx < total_items; idx += static_cast<int>(gridDim.x)) {
         const std::uint8_t* nxt_slice = nullptr;
@@ -2518,7 +2526,7 @@ __global__ void __launch_bounds__(kThreads, 4)
                 stage_down_chunk(cur_slice, sm.stage[buf], 0);
                 commit_stage();
             }
-            stage_packed_h(h_blocks, cur_first + c_outer, rem, sm.epi.h);
+            stage_packed_h(h_r, cur_first + c_outer, rem, sm.epi.h);
             commit_stage();
 
             std::int64_t acc_lo0[kDownGroups] = {}, acc_lo1[kDownGroups] = {};
@@ -3024,7 +3032,7 @@ template <class G, int Columns>
 __global__ void __launch_bounds__(kThreads, kDownMinBlocksOf<G, Columns>)
     down_kernel_a16(MoeDispatch dispatch, MoeExpertSource source, int hidden,
                     const std::uint8_t* const* __restrict__ job_records, const std::int32_t* __restrict__ cpu_flags,
-                    int job_base, const std::uint16_t* __restrict__ h_plane, bf16* __restrict__ outputs,
+                    int job_base, const std::uint16_t* h_plane, bf16* __restrict__ outputs,
                     PassPhase phase) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     auto& sm      = *reinterpret_cast<DownShared16<G, Columns>*>(smem_raw);
@@ -3052,12 +3060,13 @@ __global__ void __launch_bounds__(kThreads, kDownMinBlocksOf<G, Columns>)
     }
     pdl::wait_for_dependencies();
     if (record == nullptr) { return; }
+    const auto* __restrict__ h_r = pdl::after_wait_restrict(h_plane);
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     for (int pass = 0; pass < count; pass += Columns) {
         const int n = min(Columns, count - pass);
         __syncthreads();
         const auto column = [&](int c) {
-            return h_plane + static_cast<std::size_t>(first + pass + c) * moe::wide::A16Planes<G>::kHRowElements;
+            return h_r + static_cast<std::size_t>(first + pass + c) * moe::wide::A16Planes<G>::kHRowElements;
         };
         encode_a16_emax<Columns, static_cast<int>(G::kHBlocks)>(column, n, sm.emax, sm.key);
         stage_wait();
@@ -3527,7 +3536,7 @@ static_assert(3 * (sizeof(DownSharedA4r) + 1024) <= 101376, "three two-term down
 template <bool Pairs>
 __global__ void __launch_bounds__(kThreads, Pairs ? 2 : 3)
     down_kernel_a4r(MoeDispatch dispatch, MoeExpertSource source, const std::uint8_t* const* __restrict__ job_records,
-                    const std::int32_t* __restrict__ cpu_flags, int job_base, const std::uint16_t* __restrict__ h_plane,
+                    const std::int32_t* __restrict__ cpu_flags, int job_base, const std::uint16_t* h_plane,
                     bf16* __restrict__ outputs, PassPhase phase) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     auto& sm       = *reinterpret_cast<DownSharedA4r*>(smem_raw);
@@ -3555,16 +3564,17 @@ __global__ void __launch_bounds__(kThreads, Pairs ? 2 : 3)
     }
     pdl::wait_for_dependencies();
     if (record == nullptr) { return; }
+    const auto* __restrict__ h_r = pdl::after_wait_restrict(h_plane);
     if constexpr (Pairs) {
         if (count > 1) {
-            down_pairs_a4r(dispatch, scales, first, count, tile, h_plane, outputs, sm);
+            down_pairs_a4r(dispatch, scales, first, count, tile, h_r, outputs, sm);
             return;
         }
     }
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     for (int c = 0; c < count; ++c) { // one pass per column of the job
         __syncthreads();
-        encode_a4r_row<kHBlocks>(h_plane + static_cast<std::size_t>(first + c) * moe::wide::kA16HRowElements, sm.acts,
+        encode_a4r_row<kHBlocks>(h_r + static_cast<std::size_t>(first + c) * moe::wide::kA16HRowElements, sm.acts,
                                  &sm.keys[0][0], &sm.row_scale[0]);
         stage_wait();
         __syncthreads();
@@ -3791,7 +3801,7 @@ struct CpuPlanShared {
 // chunk.
 template <bool Named>
 __device__ __forceinline__ void cpu_plan_body(const MoeDispatch& dispatch, const MoeExpertSource& source,
-                                              const bf16* __restrict__ x, int columns, int top_k, int max_jobs,
+                                              const bf16* x, int columns, int top_k, int max_jobs,
                                               std::int32_t* __restrict__ cpu_flags, CpuCall* __restrict__ call,
                                               CpuPlanShared& sm) {
     constexpr int kWidths = CpuPlanShared::kWidths;
@@ -4025,7 +4035,7 @@ __device__ __forceinline__ void cpu_plan_body(const MoeDispatch& dispatch, const
 // The CPU plan of one call.
 template <bool Named>
 __device__ __forceinline__ void cpu_plan(const MoeDispatch& dispatch, const MoeExpertSource& source,
-                                         const bf16* __restrict__ x, int columns, int top_k, int max_jobs,
+                                         const bf16* x, int columns, int top_k, int max_jobs,
                                          std::int32_t* __restrict__ cpu_flags, CpuCall* __restrict__ call) {
     static_assert(CpuPlanShared::kChunks * kThreads >= kDispatchThreads, "a call's jobs fit the plan's chunks");
     __shared__ CpuPlanShared sm;
@@ -4033,7 +4043,7 @@ __device__ __forceinline__ void cpu_plan(const MoeDispatch& dispatch, const MoeE
 }
 
 __global__ void __launch_bounds__(kThreads)
-    cpu_plan_kernel(MoeDispatch dispatch, MoeExpertSource source, const bf16* __restrict__ x, int columns,
+    cpu_plan_kernel(MoeDispatch dispatch, MoeExpertSource source, const bf16* x, int columns,
                     int top_k, int max_jobs, std::int32_t* __restrict__ cpu_flags, CpuCall* __restrict__ call) {
     pdl::enter(); // launched as a programmatic dependent of the dispatch
     cpu_plan<false>(dispatch, source, x, columns, top_k, max_jobs, cpu_flags, call);
@@ -4141,7 +4151,7 @@ __global__ void __launch_bounds__(kThreads)
 
 // The fused route's x for the CPU channel: every column at its own index (the request names columns
 // by their index), by threads [first, first + count) of the CTA.
-__device__ __forceinline__ void publish_x_columns(const MoeCpuChannel& channel, const bf16* __restrict__ x, int hidden,
+__device__ __forceinline__ void publish_x_columns(const MoeCpuChannel& channel, const bf16* x, int hidden,
                                                   int columns, int first, int count) {
     const int vectors = hidden * 2 / 16;
     const auto* src   = reinterpret_cast<const int4*>(x);
@@ -4177,7 +4187,7 @@ __global__ void __launch_bounds__(kDispatchThreads)
                                float* __restrict__ weights,
                                float* __restrict__ shared_gate, MoeDispatch dispatch,
                                std::int32_t* __restrict__ route_log, MoeExpertSource source,
-                               const bf16* __restrict__ x, int max_jobs, std::int32_t* __restrict__ cpu_flags,
+                               const bf16* x, int max_jobs, std::int32_t* __restrict__ cpu_flags,
                                CpuCall* __restrict__ call, FetchCall* __restrict__ fetch, MoeColumnMask mask) {
     __shared__ RouteDispatchPlanShared sm;
     pdl::enter(); // launched as a programmatic dependent of the router projection
@@ -4243,7 +4253,7 @@ __device__ void warm_l2(const MoeL2Warm& warm, int w) {
 // Tail skip (MoeExpertSource::tail_skip_rank): no route writes a skipped expert's outputs, so they are
 // zeroed for the combine. CTA b clears the entries of jobs b, b + gridDim.x, ... flagged 2.
 __global__ void __launch_bounds__(kThreads)
-    tail_zero_kernel(MoeDispatch dispatch, int max_jobs, const std::int32_t* __restrict__ cpu_flags, int hidden,
+    tail_zero_kernel(MoeDispatch dispatch, int max_jobs, const std::int32_t* cpu_flags, int hidden,
                      bf16* __restrict__ outputs) {
     const int jobs    = min(*dispatch.job_count, max_jobs);
     const int vectors = hidden * 2 / 16; // 16-byte vectors per column
@@ -4943,7 +4953,25 @@ bool moe_route_dispatch_plan(const Tensor& logits, std::int32_t top_k, MoeRoutin
 void moe_experts_cpu_wait(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource& source,
                           std::int32_t max_jobs, void* workspace, Tensor& outputs, cudaStream_t stream) {
     if (forked(source, max_jobs, x.ne[1])) { CUDA_CHECK(cudaStreamWaitEvent(stream, source.fork_events[1], 0)); }
-    if (!cpu_served(x, source)) { return; }
+    if (!cpu_served(x, source)) {
+        const bool ggml     = ggml_bank(source);
+        const bool nvfp4_a8 = nvfp4_a8_call(source, static_cast<int>(x.ne[1]));
+        if ((source.tail_skip_rank > 0 || source.draft_prune_threshold > 0.0F) && source.staging_slots == 0 &&
+            source.fetch.request == nullptr && source.omma_narrow && !ggml && !nvfp4_a8 &&
+            source.activation == moe::ExpertActivation::kA4 && source.shape == moe::kFlashNextShape && x.ne[1] >= 2 &&
+            x.ne[1] <= moe::kMaxColumns) {
+            const auto layout = moe::wide::carve_experts_workspace(workspace, source.shape, max_jobs, outputs.ne[1], x.ne[1],
+                                                                   source.activation, source.wide_a16);
+            if (layout.entry_map != nullptr && layout.narrow_jobs != nullptr && layout.pass_narrow != nullptr &&
+                layout.x_plane != nullptr) {
+                tail_zero_kernel<<<kWaitCtas, kThreads, 0, stream>>>(
+                    dispatch, static_cast<int>(max_jobs), layout.cpu_flags, source.shape.hidden,
+                    static_cast<bf16*>(outputs.data));
+                check_launch("tail zero");
+            }
+        }
+        return;
+    }
     std::int32_t* cpu_flags = nullptr;
     CpuCall* call    = cpu_call_of(workspace, x, source, max_jobs, outputs.ne[1], &cpu_flags);
     if (source.tail_skip_rank > 0) {
@@ -5148,7 +5176,15 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
         if (wait_for_cpu) { moe_experts_cpu_wait(x, dispatch, source, max_jobs, workspace, outputs, stream); }
         return;
     }
+    const bool omma_xplane =
+        !use_wide && source.omma_narrow && !ggml && !nvfp4_a8 && source.activation == moe::ExpertActivation::kA4 &&
+        source.shape == moe::kFlashNextShape && x.ne[1] >= 2 && x.ne[1] <= moe::kMaxColumns &&
+        outputs.ne[1] == static_cast<int>(x.ne[1]) * top_k && layout.entry_map != nullptr &&
+        layout.narrow_jobs != nullptr && layout.pass_narrow != nullptr && layout.x_plane != nullptr;
     if (use_wide) { wide = moe::wide::prepare(x, dispatch, source, top_k, max_jobs, pass_jobs, layout, outputs, stream); }
+    if (omma_xplane) {
+        moe::wide::prepare_xplane(x, dispatch, source, top_k, max_jobs, pass_jobs, layout, stream);
+    }
     MoeExpertSource unlanded = source; // landing is for forked calls only
     unlanded.landing         = nullptr;
     unlanded.landing_slots   = 0;
@@ -5163,9 +5199,9 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
                                             stage_kernel, dispatch, unlanded, base, jobs, flags, job_records, fetch,
                                             StageBytes{}));
         }
-        const bool use_xplane = use_wide && (outputs.ne[1] == static_cast<int>(x.ne[1]) * top_k) &&
-                                layout.entry_map != nullptr && layout.narrow_jobs != nullptr &&
-                                layout.pass_narrow != nullptr && layout.x_plane != nullptr;
+        const bool use_xplane = omma_xplane || (use_wide && (outputs.ne[1] == static_cast<int>(x.ne[1]) * top_k) &&
+                                                layout.entry_map != nullptr && layout.narrow_jobs != nullptr &&
+                                                layout.pass_narrow != nullptr && layout.x_plane != nullptr);
         launch_pass(x.ne[1], static_cast<const bf16*>(x.data), dispatch, source, top_k, job_records, flags, base, jobs,
                     layout, outputs.ne[1], static_cast<bf16*>(outputs.data), stream, PassPhase::All,
                     PassPart::Both, base / pass_jobs, use_xplane);

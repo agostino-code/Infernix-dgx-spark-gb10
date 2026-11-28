@@ -322,14 +322,19 @@ void Forward::wait_layer(const ForwardBatch& batch, std::size_t entry) {
 }
 
 void Forward::run(const ForwardBatch& batch, Tensor& logits, const ForwardTap* tap) {
+    run_range(batch, logits, 0, config_.num_hidden_layers, true, true, tap);
+}
+
+void Forward::run_range(const ForwardBatch& batch, Tensor& logits, std::uint32_t first_layer, std::uint32_t end_layer,
+                        bool do_embed, bool do_finish, const ForwardTap* tap) {
     begin_call(batch, &logits);
     const std::int32_t T = batch.ids.ne[0], H = dim(config_.hidden_size), S = dim(config_.hc.streams),
                        rank = dim(config_.hc.rank), W = dim(config_.residual_width());
-    Tensor residual         = work_.alloc(DType::BF16, {W, T});
-    embed(batch, residual);
+    Tensor residual = work_.alloc(DType::BF16, {W, T});
+    if (do_embed) { embed(batch, residual); }
     Tensor pre_norm_buf;
-    const Tensor* pre_norm = nullptr;
-    auto can_pre_norm_layer = [&](std::uint32_t next_layer) {
+    const Tensor* pre_norm    = nullptr;
+    auto can_pre_norm_layer   = [&](std::uint32_t next_layer) {
         const auto& next_block = parameters_.layers[next_layer];
         return !next_block.ple &&
                !ops::hyper_connection_mix_is_fused(next_block.attn_hc.down.weight, next_block.attn_hc.up.weight, H,
@@ -343,7 +348,10 @@ void Forward::run(const ForwardBatch& batch, Tensor& logits, const ForwardTap* t
             }
         }
     }
-    for (std::uint32_t l = 0; l < config_.num_hidden_layers; ++l) {
+    if (!do_embed && pre_norm_buf.data != nullptr && first_layer > 0 && can_pre_norm_layer(first_layer)) {
+        pre_norm = &pre_norm_buf;
+    }
+    for (std::uint32_t l = first_layer; l < end_layer; ++l) {
         const Tensor* next_norm_weight = nullptr;
         Tensor* next_norm_out          = nullptr;
         if (pre_norm_buf.data != nullptr && l + 1 < config_.num_hidden_layers && can_pre_norm_layer(l + 1)) {
@@ -353,7 +361,7 @@ void Forward::run(const ForwardBatch& batch, Tensor& logits, const ForwardTap* t
         layer(l, batch, residual, tap, pre_norm, next_norm_weight, next_norm_out);
         pre_norm = next_norm_out;
     }
-    finish(batch, residual, &logits);
+    if (do_finish) { finish(batch, residual, &logits); }
 }
 
 void Forward::embed(const ForwardBatch& batch, Tensor& residual) {
@@ -685,7 +693,6 @@ Tensor Forward::mix(const HyperConnectionParameters& p, const Tensor& residual, 
 
 Tensor Forward::inject_mix(const HyperConnectionParameters& p, const Tensor& y, const Tensor& pending, Tensor& residual,
                            Tensor* inject, Tensor* into) {
-    (void)temporary_switches::flag("INFERNIX_TMP_HC_INJECT_FOLD");
     const cudaStream_t s = device_.stream;
     const std::int32_t T = residual.ne[1], H = dim(config_.hidden_size);
     const std::int32_t S = dim(config_.hc.streams), rank = dim(config_.hc.rank);
@@ -832,7 +839,7 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
         Tensor q_rows = q.view({KW, 1, T}), k_rows = k.view({KW, 1, T}), v_rows = v.view({VW, 1, T}),
                z_rows = z.view({VW, 1, T});
         ops::gdn_input_proj_conv_snapshot(x_rows, p.projection.weight, p.convolution, layer.conv, batch.slots,
-                                          batch.slots, q_rows, k_rows, v_rows, z_rows, dense_routes(), s);
+                                          batch.slots, q_rows, k_rows, v_rows, z_rows, dense_routes(), s, &work_);
         project(x, p.control, ab, work_, s, dense_routes());
     } else if (ggml && p.control.is_ggml() && p.control.input_perm == nullptr) {
         // A GGUF import's two projections of x in one call (one encoding of x), each part written to
@@ -1224,7 +1231,19 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
     const bool route_plans = route_tap == nullptr && !streamed_chunk;
     ops::MoeExpertSource source = expert_source(p, layer);
     // --expert-tail-skip acts in generation rounds only; prefill, forced and scored tokens stay exact.
-    if (batch != nullptr && batch->decode_round) { source.tail_skip_rank = experts_.tail_skip_rank; }
+    if (batch != nullptr && batch->decode_round) {
+        source.tail_skip_rank = experts_.tail_skip_rank;
+        static const float draft_prune_tau = []() {
+            const char* env = std::getenv("INFERNIX_DRAFT_EXPERT_PRUNE");
+            if (env == nullptr || env[0] == '\0') { return 0.0F; }
+            return std::max(0.0F, std::strtof(env, nullptr));
+        }();
+        if (draft_prune_tau > 0.0F && batch->verify != nullptr && batch->width >= 2) {
+            source.draft_prune_threshold = draft_prune_tau;
+            source.draft_prune_stride    = batch->width;
+            source.routing_weights       = static_cast<const float*>(routing.weights.data);
+        }
+    }
     // Prefill chunks (one sequence of many positions, run eagerly) overlap staging with compute.
     if (eager_chunk_ && experts_.overlap_stream != nullptr) {
         source.overlap_stream = experts_.overlap_stream;

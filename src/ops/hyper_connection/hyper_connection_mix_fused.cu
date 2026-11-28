@@ -198,9 +198,9 @@ struct Bf16Codec {
 // every value read is hc_injected(R, pending_inject[t][s], pending_y[t][d]).
 template <class Codec, class Norm, bool Pending, int PassColumns = 1, int MinBlocks = 2>
 __global__ __launch_bounds__(kDownThreads, MinBlocks) void hc_down_partials_kernel(
-    const bf16* __restrict__ residual, const Norm* __restrict__ norm_weight, typename Codec::Params down, int rows,
+    const bf16* residual, const Norm* __restrict__ norm_weight, typename Codec::Params down, int rows,
     int columns, float eps, float* __restrict__ partial, float* __restrict__ inv_out,
-    const bf16* __restrict__ pending_y, const float* __restrict__ pending_inject) {
+    const bf16* pending_y, const float* pending_inject) {
     extern __shared__ __align__(16) float rn[]; // [PassColumns][kHidden]
     __shared__ float scratch[kDownThreads / 32][PassColumns];
     __shared__ float inv[PassColumns];
@@ -438,10 +438,10 @@ __global__ __launch_bounds__(kDownThreads, MinBlocks) void hc_down_partials_kern
 // the inject applied, as hyper_connection_inject would have left it. The residual is written only then.
 template <class Codec, class Norm, bool Pending, int Columns = 0, int MinBlocks = 1>
 __global__ __launch_bounds__(kUpThreads, MinBlocks) void hc_up_collapse_kernel(
-    const float* __restrict__ partial, const float* __restrict__ inv_in, bf16* __restrict__ residual,
+    const float* partial, const float* inv_in, bf16* __restrict__ residual,
     const Norm* __restrict__ norm_weight, typename Codec::Params up, int rank, int down_rows, int columns,
-    float* __restrict__ inject, bf16* __restrict__ x, const bf16* __restrict__ pending_y,
-    const float* __restrict__ pending_inject) {
+    float* __restrict__ inject, bf16* __restrict__ x, const bf16* pending_y,
+    const float* pending_inject) {
     // Dynamic shared memory: sized to actual rank x columns at launch time rather than the
     // worst-case compile-time bounds. For decode (rank=320, columns=1) this drops from 128 KB
     // to ~5 KB, raising CTAs-per-SM from 1 to ~18 and exposing enough warps to hide DRAM latency.
@@ -755,9 +755,9 @@ __device__ __forceinline__ float warp_sum8_transposed(const float (&v)[8], int l
 // (T = 2..3) and neutral at 4..8, so the pass loop stays.
 template <class Codec, class Norm, bool Pending, int ExactColumns = 0>
 __global__ __launch_bounds__(kDownThreads, (ExactColumns >= 2 && ExactColumns <= 4) ? 2 : 1) void hc_down_partials_v4_kernel(
-    const bf16* __restrict__ residual, const Norm* __restrict__ norm_weight, typename Codec::Params down, int rows,
+    const bf16* residual, const Norm* __restrict__ norm_weight, typename Codec::Params down, int rows,
     int columns, float eps, float* __restrict__ partial, float* __restrict__ inv_out,
-    const bf16* __restrict__ pending_y, const float* __restrict__ pending_inject) {
+    const bf16* pending_y, const float* pending_inject) {
     constexpr int RowsPerWarp = 2;
     constexpr int kColumns    = ExactColumns > 0 ? ExactColumns : kPassColumns; // columns per pass
     extern __shared__ __align__(16) float rn[]; // [kColumns][2][kHidden / 2]
@@ -961,10 +961,10 @@ template <class Codec, class Norm, bool Pending, int ExactColumns = 0>
 __global__ __launch_bounds__(
     kUpV4Threads,
     (std::is_same_v<Codec, Q8Codec> || std::is_same_v<Codec, Q4Codec>) && (ExactColumns >= 2 && ExactColumns <= 4) ? 2 : 1) void hc_up_collapse_v4_kernel(
-    const float* __restrict__ partial, const float* __restrict__ inv_in, bf16* __restrict__ residual,
+    const float* partial, const float* inv_in, bf16* __restrict__ residual,
     const Norm* __restrict__ norm_weight, typename Codec::Params up, int rank, int down_rows, int columns,
-    float* __restrict__ inject, bf16* __restrict__ x, const bf16* __restrict__ pending_y,
-    const float* __restrict__ pending_inject) {
+    float* __restrict__ inject, bf16* __restrict__ x, const bf16* pending_y,
+    const float* pending_inject) {
     static_assert(kUpFeatures == 2 * kUpV4Warps && kUpV4Rows == 2 * kStreams);
     static_assert(kUpFeatures * kSimtMaxColumns <= kUpV4Threads);
     const int n_cols = ExactColumns > 0 ? ExactColumns : columns;
@@ -1280,9 +1280,9 @@ struct DownMmaShared {
 // across the 4 streams in DSMEM on cluster rank 0, and writes BF16 m = SiLU(z / 4) and FP32 inject.
 template <class Norm, bool Pending, int TCap>
 __global__ __launch_bounds__(kDownMmaThreads, TCap == 8 ? 2 : 1) void hc_down_partials_q4_mma_kernel(
-    const bf16* __restrict__ residual, const Norm* __restrict__ norm_weight, Q4Codec::Params down, int rows, int rank,
+    const bf16* residual, const Norm* __restrict__ norm_weight, Q4Codec::Params down, int rows, int rank,
     int columns, float eps, bf16* __restrict__ m_out, float* __restrict__ inject, float* __restrict__ inv_out,
-    const bf16* __restrict__ pending_y, const float* __restrict__ pending_inject) {
+    const bf16* pending_y, const float* pending_inject) {
     static_assert(TCap == 8 || TCap == 16);
     static_assert(kDownMmaGroups * 64 == kHidden && kDownMmaTiles * 4 == kDownMmaGroups);
     constexpr int kNT        = TCap / 8;
@@ -1536,9 +1536,9 @@ __global__ __launch_bounds__(kDownMmaThreads, TCap == 8 ? 2 : 1) void hc_down_pa
 // W_up Q4 weights once into SMEM, computes u = W_up m_bf16 via mma_bf16, and collapses residual.
 template <class Norm, bool Pending, int TCap>
 __global__ __launch_bounds__(kUpMmaThreads, 4) void hc_up_collapse_q4_mma_kernel(
-    const bf16* __restrict__ m_in, const float* __restrict__ inv_in, bf16* __restrict__ residual,
+    const bf16* m_in, const float* inv_in, bf16* __restrict__ residual,
     const Norm* __restrict__ norm_weight, Q4Codec::Params up, int rank, int columns, bf16* __restrict__ x,
-    const bf16* __restrict__ pending_y, const float* __restrict__ pending_inject) {
+    const bf16* pending_y, const float* pending_inject) {
     static_assert(TCap == 8 || TCap == 16);
     static_assert(kUpMmaMaxGroups == kMaxRank / 64);
     constexpr int kNT   = TCap / 8;
@@ -1696,9 +1696,10 @@ __global__ __launch_bounds__(kUpMmaThreads, 4) void hc_up_collapse_q4_mma_kernel
 }
 
 template <class Norm, bool Fold, int TCap>
-void launch_q4_mma(const Tensor& residual, const Tensor& norm_weight, Q4Codec::Params down, Q4Codec::Params up,
-                   int down_rows, int rank, int streams, float eps, Tensor& x, Tensor* inject, void* partials,
-                   const PendingInject& pending, cudaStream_t stream) {
+void launch_q4_mma_slice(const bf16* residual_ptr, const Norm* norm_ptr, Q4Codec::Params down, Q4Codec::Params up,
+                         int down_rows, int rank, int streams, float eps, int slice_cols, bf16* x_ptr,
+                         float* inject_ptr, void* slice_partials, const bf16* pending_y_ptr,
+                         const float* pending_inject_ptr, cudaStream_t stream) {
     static const bool configured = [] {
         const cudaError_t error = cudaFuncSetAttribute(
             hc_down_partials_q4_mma_kernel<Norm, Fold, TCap>, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -1710,11 +1711,10 @@ void launch_q4_mma(const Tensor& residual, const Tensor& norm_weight, Q4Codec::P
         return true;
     }();
     (void)configured;
-    const int columns               = residual.ne[1];
-    auto* m_buf                     = static_cast<bf16*>(partials);
-    const std::size_t partial_bytes =
-        (static_cast<std::size_t>(streams) * down_rows * columns * sizeof(float) + 255) / 256 * 256;
-    auto* inv = reinterpret_cast<float*>(static_cast<std::byte*>(partials) + partial_bytes);
+    auto* m_buf                   = static_cast<bf16*>(slice_partials);
+    const std::size_t m_buf_bytes =
+        (static_cast<std::size_t>(rank) * slice_cols * sizeof(bf16) + 255) / 256 * 256;
+    auto* inv = reinterpret_cast<float*>(static_cast<std::byte*>(slice_partials) + m_buf_bytes);
 
     cudaLaunchAttribute attributes[2]{};
     attributes[0].id               = cudaLaunchAttributeClusterDimension;
@@ -1734,11 +1734,9 @@ void launch_q4_mma(const Tensor& residual, const Tensor& norm_weight, Q4Codec::P
     config.stream           = stream;
     config.attrs            = attributes;
     config.numAttrs         = attr_count;
-    check_launch(cudaLaunchKernelEx(&config, hc_down_partials_q4_mma_kernel<Norm, Fold, TCap>,
-                                    static_cast<const bf16*>(residual.data), static_cast<const Norm*>(norm_weight.data),
-                                    down, down_rows, rank, columns, eps, m_buf,
-                                    inject != nullptr ? static_cast<float*>(inject->data) : nullptr, inv, pending.y,
-                                    pending.inject),
+    check_launch(cudaLaunchKernelEx(&config, hc_down_partials_q4_mma_kernel<Norm, Fold, TCap>, residual_ptr, norm_ptr,
+                                    down, down_rows, rank, slice_cols, eps, m_buf, inject_ptr, inv, pending_y_ptr,
+                                    pending_inject_ptr),
                  "down partials q4 mma");
 
     const int groups                = rank >> 6;
@@ -1750,9 +1748,8 @@ void launch_q4_mma(const Tensor& residual, const Tensor& norm_weight, Q4Codec::P
     const std::size_t up_smem_bytes = codes_bytes + m_bytes;
     check_launch(pdl::launch_consumer({dim3(kHidden / kUpMmaFeatures), dim3(kUpMmaThreads), up_smem_bytes, stream},
                                       hc_up_collapse_q4_mma_kernel<Norm, Fold, TCap>, static_cast<const bf16*>(m_buf),
-                                      static_cast<const float*>(inv), static_cast<bf16*>(residual.data),
-                                      static_cast<const Norm*>(norm_weight.data), up, rank, columns,
-                                      static_cast<bf16*>(x.data), pending.y, pending.inject),
+                                      static_cast<const float*>(inv), const_cast<bf16*>(residual_ptr), norm_ptr, up,
+                                      rank, slice_cols, x_ptr, pending_y_ptr, pending_inject_ptr),
                  "up collapse q4 mma");
 }
 
@@ -1763,12 +1760,18 @@ void launch(const Tensor& residual, const Tensor& norm_weight, typename Codec::P
     const int columns = residual.ne[1];
     if constexpr (std::is_same_v<Codec, Q4Codec>) {
         if (columns >= 5) {
+            const auto* norm_ptr = static_cast<const Norm*>(norm_weight.data);
+            const auto* res_ptr  = static_cast<const bf16*>(residual.data);
+            auto* x_ptr          = static_cast<bf16*>(x.data);
+            float* inject_ptr    = inject != nullptr ? static_cast<float*>(inject->data) : nullptr;
             if (columns <= 8) {
-                launch_q4_mma<Norm, Fold, 8>(residual, norm_weight, down, up, down_rows, rank, streams, eps, x, inject,
-                                             partials, pending, stream);
+                launch_q4_mma_slice<Norm, Fold, 8>(res_ptr, norm_ptr, down, up, down_rows, rank, streams, eps,
+                                                   columns, x_ptr, inject_ptr, partials, pending.y, pending.inject,
+                                                   stream);
             } else {
-                launch_q4_mma<Norm, Fold, 16>(residual, norm_weight, down, up, down_rows, rank, streams, eps, x, inject,
-                                              partials, pending, stream);
+                launch_q4_mma_slice<Norm, Fold, 16>(res_ptr, norm_ptr, down, up, down_rows, rank, streams, eps,
+                                                    columns, x_ptr, inject_ptr, partials, pending.y, pending.inject,
+                                                    stream);
             }
             return;
         }

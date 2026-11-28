@@ -303,6 +303,8 @@ public:
 
     // FP32 logits [V, n] of batch.logit_columns (or BF16 on the lossless route: head_logits_dtype).
     void run(const ForwardBatch& batch, Tensor& logits, const ForwardTap* tap = nullptr);
+    void run_range(const ForwardBatch& batch, Tensor& logits, std::uint32_t first_layer, std::uint32_t end_layer,
+                   bool do_embed, bool do_finish, const ForwardTap* tap = nullptr);
 
     // The steps run() composes, for a layer walk over a prefill span (design §19.3.8 F4): the
     // same chunks executed layer-major instead of chunk-major. Each step of a chunk starts with
@@ -402,9 +404,7 @@ private:
     Tensor mix(const HyperConnectionParameters& p, const Tensor& residual, Tensor* inject, Tensor* into = nullptr,
                const Tensor* pre_norm = nullptr);
     // The attention half's inject (y with its coefficients `pending`) into the residual, then the MLP
-    // half's mix: one Op that folds the inject into the fused mixer's reads under the temporary
-    // INFERNIX_TMP_HC_INJECT_FOLD (candidates §7.3 D6), else the two Ops in turn. Same bits either way.
-    // `inject` receives the MLP half's coefficients and must not be `pending`.
+    // half's mix. `inject` receives the MLP half's coefficients and must not be `pending`.
     Tensor inject_mix(const HyperConnectionParameters& p, const Tensor& y, const Tensor& pending, Tensor& residual,
                       Tensor* inject, Tensor* into = nullptr);
     // The layer's token mixer (GDN or QSA attention) over its mixed input.

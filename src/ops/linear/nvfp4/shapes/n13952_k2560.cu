@@ -9,6 +9,7 @@
 // =============================================================================
 
 #include "ops/linear/nvfp4/nvfp4_shapes.h"
+#include "ops/linear/nvfp4/nvfp4_a4_plan.h"
 #include "ops/linear/nvfp4/nvfp4_launch.cuh"
 #include "ops/linear/nvfp4/nvfp4_a4_tma.cuh"
 #include "ops/linear/nvfp4/nvfp4_instances.cuh"
@@ -39,6 +40,8 @@ Nvfp4Launch select_a16(int tokens) {
     if (tokens <= 64) return nvfp4_linear_a16_mma<Geometry, Nvfp4A16MmaSchedule<64, 64, 128, 32, 16, 2, 1>>;
     if (tokens <= 96) return nvfp4_linear_a16_mma<Geometry, Nvfp4A16MmaSchedule<64, 96, 128, 32, 16, 1, 2>>;
     if (tokens <= 128) return nvfp4_linear_a16_mma<Geometry, Nvfp4A16MmaSchedule<64, 64, 128, 32, 16, 1, 2>>;
+    if (tokens <= 160) return nvfp4_linear_a16_mma<Geometry, Nvfp4A16MmaSchedule<64, 80, 128, 32, 16, 1, 2>>;
+    if (tokens <= 192) return nvfp4_linear_a16_mma<Geometry, Nvfp4A16MmaSchedule<128, 64, 64, 64, 16, 2, 2>>;
     if (tokens <= 256) return nvfp4_linear_a16_mma<Geometry, Nvfp4A16MmaSchedule<64, 128, 64, 64, 16, 2, 2>>;
     if (tokens <= 512) return nvfp4_linear_a16_mma<Geometry, Nvfp4A16MmaSchedule<128, 64, 64, 64, 16, 2, 2>>;
     return nvfp4_linear_a16_mma<Geometry, Nvfp4A16MmaSchedule<64, 128, 64, 64, 16, 2, 2>>;
@@ -97,6 +100,18 @@ void launch_routes(const Nvfp4A16Operands& operands, Output output, cudaStream_t
     if (tokens <= 128) {
         launch_nvfp4_a16_mma<Nvfp4ScheduleInstance<
             Nvfp4A16MmaSchedule<64, 64, 128, 32, 16, 1, 2>, Geometry::kInputRows>>(
+            operands, output, epilogue, stream);
+        return;
+    }
+    if (tokens <= 160) {
+        launch_nvfp4_a16_mma<Nvfp4ScheduleInstance<
+            Nvfp4A16MmaSchedule<64, 80, 128, 32, 16, 1, 2>, Geometry::kInputRows>>(
+            operands, output, epilogue, stream);
+        return;
+    }
+    if (tokens <= 192) {
+        launch_nvfp4_a16_mma<Nvfp4ScheduleInstance<
+            Nvfp4A16MmaSchedule<128, 64, 64, 64, 16, 2, 2>, Geometry::kInputRows>>(
             operands, output, epilogue, stream);
         return;
     }
@@ -181,6 +196,15 @@ void launch_nvfp4_n13952_k2560_split(const Tensor& x, const Weight& weight, Tens
                                                  Nvfp4IdentityRows{},
                                                  pdl::Dependency::Programmatic);
         }
+        return;
+    }
+    if (weight.layout == QuantLayout::BlockScaleK16M128x4Rht16) {
+        if (workspace == nullptr)
+            throw std::invalid_argument("nvfp4 RHT-16 A16 split linear requires caller workspace");
+        auto scope   = workspace->scope();
+        Tensor x_rot = workspace->alloc(DType::BF16, {weight.k, x.ne[1]});
+        launch_nvfp4_rht16_bf16(x, static_cast<__nv_bfloat16*>(x_rot.data), stream);
+        launch_routes(nvfp4_a16_operands(x_rot, weight), output, stream);
         return;
     }
     launch_routes(nvfp4_a16_operands(x, weight), output, stream);

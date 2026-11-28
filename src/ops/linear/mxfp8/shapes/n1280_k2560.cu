@@ -13,6 +13,7 @@
 #include "ops/linear/mxfp8/mxfp8_shapes.h"
 #include "ops/linear/f16acc/f16acc_mma.cuh"
 #include "ops/linear/fp8/fp8_a8_pair_tma_mma.cuh"
+#include "ops/linear/mxfp8/mxfp8_a8_tma_mma.cuh"
 
 namespace infernix::ops::detail {
 namespace {
@@ -24,10 +25,10 @@ void launch_a16(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t
     if (tokens <= 64) return mxfp8_linear_a16_tma<Geometry, Mxfp8P2<Mxfp8TmaT32R32>>(x, weight, out, stream);
     if (tokens <= 128) return mxfp8_linear_a16_tma<Geometry, Mxfp8Tma<Fp8A16RingT32R64S3>>(x, weight, out, stream);
     if (tokens <= 256) return mxfp8_linear_a16_tma<Geometry, Mxfp8Tma<Fp8A16RingT64R128>>(x, weight, out, stream);
-    if (tokens <= 512) return mxfp8_linear_a16_tma<Geometry, Mxfp8Tma<Mxfp8TmaT128R128>>(x, weight, out, stream);
-    if (tokens <= 768) return mxfp8_linear_a16_tma<Geometry, Mxfp8Tma<Mxfp8TmaT64R64>>(x, weight, out, stream);
-    if (tokens <= 2048) return mxfp8_linear_a16_tma<Geometry, Mxfp8Tma<Mxfp8TmaT128R128>>(x, weight, out, stream);
-    mxfp8_linear_a16_tma<Geometry, Mxfp8Tma<Mxfp8TmaT64R256>>(x, weight, out, stream);
+    if (tokens <= 512) return mxfp8_linear_a16_tma<Geometry, Mxfp8Tma<Mxfp8TmaT128R128G8>>(x, weight, out, stream);
+    if (tokens <= 768) return mxfp8_linear_a16_tma<Geometry, Mxfp8Tma<Mxfp8TmaT64R64G8>>(x, weight, out, stream);
+    if (tokens <= 2048) return mxfp8_linear_a16_tma<Geometry, Mxfp8Tma<Mxfp8TmaT128R128G8>>(x, weight, out, stream);
+    mxfp8_linear_a16_tma<Geometry, Mxfp8Tma<Mxfp8TmaT64R256G8>>(x, weight, out, stream);
 }
 
 // f16-accumulate-prefill: the GB10 TMA tiles from launch_a16 at prefill widths (T >= kMxfp8F16MinTokens = 256).
@@ -48,7 +49,17 @@ void launch_pair_block32(const Tensor& x, const Weight& weight, Tensor& out, Fp8
     fp8_a8_pair_block32_gemm<Geometry, true>(x, weight, LinearBf16Output{static_cast<__nv_bfloat16*>(out.data), weight.n},
                                              scratch, stream);
 }
+
+void launch_a8(const Tensor& x, const Weight& weight, Tensor& out, Fp8A8Block32Workspace scratch,
+               cudaStream_t stream) {
+    const LinearBf16Output output{static_cast<__nv_bfloat16*>(out.data), weight.n};
+    if (x.ne[1] <= 512) return mxfp8_a8_gemm<Geometry, Mxfp8A8T64R64G8S3>(x, weight, output, scratch, stream);
+    if (x.ne[1] <= 2048) return mxfp8_a8_gemm<Geometry, Mxfp8A8T128R64G8S3>(x, weight, output, scratch, stream);
+    mxfp8_a8_gemm<Geometry, Mxfp8A8T128R128G8S3>(x, weight, output, scratch, stream);
+}
 } // namespace
 
-const Mxfp8LinearShape kMxfp8N1280K2560{1280, 2560, launch_a16, launch_f16, kMxfp8F16MinTokens, launch_pair_block32, kMxfp8PairMinTokensN1280};
+const Mxfp8LinearShape kMxfp8N1280K2560{
+    1280, 2560, launch_a16, launch_f16, kMxfp8F16MinTokens, launch_pair_block32, kMxfp8PairMinTokensN1280,
+    launch_a8, kMxfp8A8MinTokensN1280};
 } // namespace infernix::ops::detail

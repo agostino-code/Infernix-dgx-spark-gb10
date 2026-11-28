@@ -621,12 +621,19 @@ void logits_case(LogitsHead& head, std::uint64_t seed) {
     {
         const auto wide_cols = make_columns(head.values, head.rows, 32, seed + 17, false);
         int wide_differs     = 0;
-        for (const std::int32_t T : {24, 32}) {
+        for (const std::int32_t T : {20, 24, 28, 32}) {
             check_logits_call(head, wide_cols, T, policy, work, head.label + " wide T=" + std::to_string(T),
                               {0, 16, T - 1}, wide_differs);
         }
-        std::cout << head.label << ": wide argmax differs in " << wide_differs << " of 56 columns\n";
-        check(wide_differs <= 2, head.label + ": wide screened argmax matches the full head on structured columns");
+        std::cout << head.label << ": wide argmax differs in " << wide_differs << " of 112 columns\n";
+        check(wide_differs <= 4, head.label + ": wide screened argmax matches the full head on structured columns");
+        {
+            const auto cols48 = make_columns(head.values, head.rows, 48, seed + 23, false);
+            int differs48     = 0;
+            check_logits_call(head, cols48, 48, policy, work, head.label + " wide T=48", {0, 16, 32, 47},
+                              differs48);
+            check(differs48 <= 2, head.label + ": T=48 screened argmax matches the full head on structured columns");
+        }
         DeviceArray<std::uint16_t> dx32(wide_cols);
         const Tensor x32(dx32.p, DType::BF16, {K, 32});
         const Tensor x1_col16(dx32.p + static_cast<std::size_t>(16) * K, DType::BF16, {K, 1});
@@ -635,6 +642,17 @@ void logits_case(LogitsHead& head, std::uint64_t seed) {
         check(std::memcmp(out32.data() + static_cast<std::size_t>(16) * head.rows, out16.data(),
                           sizeof(float) * head.rows) == 0,
               head.label + ": wide column 16 logits do not depend on the call's width");
+        for (const std::int32_t T : {16, 20, 24, 28, 32}) {
+            const Tensor xw(dx32.p, DType::BF16, {K, T});
+            DeviceArray<float> outw(static_cast<std::size_t>(head.rows) * T);
+            Tensor lw(outw.p, DType::FP32, {head.rows, T});
+            const double screened = time_us([&] {
+                infernix::ops::screened_head_logits(xw, head.bf16_rows ? head.bf16_tensor : Tensor{},
+                                                    head.bf16_rows ? Weight{} : head.q8_weight, head.screen_weight,
+                                                    head.valid, policy, lw, work, nullptr);
+            });
+            std::cout << head.label << " wide T=" << T << ": screened " << screened << " us\n";
+        }
         cudaStream_t stream = nullptr;
         cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "wide stream");
         DeviceArray<float> out(static_cast<std::size_t>(head.rows) * 32);
@@ -694,8 +712,8 @@ void compact_case(const LogitsHead& head, std::uint64_t seed) {
         infernix::ops::screened_head_workspace_bytes(head.rows, infernix::ops::kScreenedHeadMaxColumns);
     WorkspaceArena work(bytes);
     const infernix::ops::ScreenedHeadPolicy policy{};
-    const auto columns = make_columns(head.values, head.rows, 24, seed, false);
-    for (const std::int32_t T : {1, 2, 4, 8, 12, 16, 24}) {
+    const auto columns = make_columns(head.values, head.rows, 40, seed, false);
+    for (const std::int32_t T : {1, 2, 4, 8, 12, 16, 20, 24, 28, 32, 40}) {
         DeviceArray<std::uint16_t> dx(
             std::vector<std::uint16_t>(columns.begin(), columns.begin() + static_cast<std::ptrdiff_t>(K) * T));
         const Tensor x(dx.p, DType::BF16, {K, T});
@@ -994,6 +1012,51 @@ void top_case(std::uint64_t seed) {
         const double screened = time_us([&] { infernix::ops::screened_head_top(x1, head, copy, R, policy, r1, l1, row_ids_tensor, t1, work, nullptr); });
         const double exact    = time_us([&] { infernix::ops::projection_fp32(x1, head, logits, nullptr); });
         std::cout << "top form T=1: screened " << screened << " us, exact head's projection alone " << exact << " us\n";
+        // Prefix scan (`valid_rows < R`): scanning only the first 4096 rows must never touch or
+        // return rows >= 4096 and must match exact BF16 ordering and token mapping over [0, 4096).
+        {
+            constexpr std::int32_t kPrefixRows = 4096;
+            DeviceArray<std::uint16_t> pdx(
+                std::vector<std::uint16_t>(columns.begin(), columns.begin() + static_cast<std::ptrdiff_t>(K) * 4));
+            const Tensor x4(pdx.p, DType::BF16, {K, 4});
+            const auto exact4 = exact_logits(x4, &head, nullptr, R);
+            DeviceArray<std::int32_t> pr(16), pr1(4), pt(4);
+            DeviceArray<float> plp(16), plp1(4);
+            Tensor pr_t(pr.p, DType::I32, {4, 4}), plp_t(plp.p, DType::FP32, {4, 4});
+            Tensor pr1_t(pr1.p, DType::I32, {1, 4}), plp1_t(plp1.p, DType::FP32, {1, 4}), pt_t(pt.p, DType::I32, {4});
+            Tensor unmapped;
+            infernix::ops::screened_head_top(x4, head, copy, kPrefixRows, policy, pr_t, plp_t, unmapped, unmapped,
+                                             work, nullptr);
+            infernix::ops::screened_head_top(x4, head, copy, kPrefixRows, policy, pr1_t, plp1_t, row_ids_tensor, pt_t,
+                                             work, nullptr);
+            cuda(cudaDeviceSynchronize(), "prefix sync");
+            const std::vector<std::int32_t> p_rows   = pr.host();
+            const std::vector<std::int32_t> p_rows1  = pr1.host();
+            const std::vector<std::int32_t> p_tokens = pt.host();
+            const ColumnScreen prefix_oracle0        = column_screen(screen, kPrefixRows, columns.data());
+            for (std::int32_t idx = 0; idx < 16; ++idx) {
+                check(p_rows[idx] >= 0 && p_rows[idx] < kPrefixRows,
+                      "top form prefix: returned row stays strictly within [0, valid_rows)");
+            }
+            for (std::int32_t t = 0; t < 4; ++t) {
+                check(p_rows1[t] == p_rows[t * 4] && p_tokens[t] == ids[p_rows1[t]],
+                      "top form prefix: rank-1 row and token mapping match");
+                for (int j = 1; j < 4; ++j) {
+                    const float vp = bf16_round(exact4[static_cast<std::size_t>(t) * R + p_rows[t * 4 + j - 1]]);
+                    const float vc = bf16_round(exact4[static_cast<std::size_t>(t) * R + p_rows[t * 4 + j]]);
+                    check(vp > vc || (vp == vc && p_rows[t * 4 + j - 1] < p_rows[t * 4 + j]),
+                          "top form prefix: returned rows are ordered by exact BF16 logit descending");
+                }
+            }
+            const auto top4_0 = top_rows(exact4, R, 0, kPrefixRows, 4);
+            for (int j = 0; j < 4; ++j) {
+                const bool in4 = std::find(p_rows.begin(), p_rows.begin() + 4, top4_0[j]) != p_rows.begin() + 4;
+                if (!in4) {
+                    check(selection_excludes(prefix_oracle0, top4_0[j], screen_grid_for(kPrefixRows, 4), policy),
+                          "top form prefix: admitted exact top-4 row within [0, 4096) appears");
+                }
+            }
+        }
     }
 }
 

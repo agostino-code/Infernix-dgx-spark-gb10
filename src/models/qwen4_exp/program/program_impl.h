@@ -61,6 +61,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cerrno>
 #include <cmath>
@@ -79,6 +80,155 @@
 
 namespace infernix::models::qwen4_exp {
 namespace detail {
+
+// Asynchronous Grace CPU speculative prefetch worker that overlaps read-only structural SAM
+// lookups on L3-resident schema_proposer with GPU 48-layer verify() execution. Strictly read-only
+// during GPU verify; wait_idle() is called before mutating proposers in commit_verified() or release().
+class DraftPrefetchWorker {
+public:
+    static constexpr std::size_t kSuffixKeyLen = 16U;
+    static constexpr std::size_t kMaxEntries   = 8U;
+
+    DraftPrefetchWorker() = default;
+    ~DraftPrefetchWorker() noexcept { shutdown(); }
+
+    DraftPrefetchWorker(const DraftPrefetchWorker&)            = delete;
+    DraftPrefetchWorker& operator=(const DraftPrefetchWorker&) = delete;
+
+    void submit(std::uint32_t lane, const qwen3_5::detail::NgramProposer* proposer,
+                std::span<const std::int32_t> tail, std::span<const std::int32_t> predicted,
+                std::uint32_t ngram_limit, std::uint32_t min_match) {
+        if (proposer == nullptr || tail.size() < min_match) { return; }
+        std::unique_lock<std::mutex> lock(mu_);
+        if (stop_ || busy_) { return; }
+        if (!worker_.joinable()) {
+            worker_ = std::thread([this] { run(); });
+        }
+        job_lane_        = lane;
+        job_proposer_    = proposer;
+        job_limit_       = ngram_limit;
+        job_min_match_   = min_match;
+        const std::size_t tail_keep = std::min<std::size_t>(tail.size(), 64U);
+        job_tail_.assign(tail.end() - static_cast<std::ptrdiff_t>(tail_keep), tail.end());
+        const std::size_t pred_keep = std::min<std::size_t>(predicted.size(), 6U);
+        job_predicted_.assign(predicted.begin(), predicted.begin() + static_cast<std::ptrdiff_t>(pred_keep));
+        entry_count_ = 0U;
+        busy_        = true;
+        cv_.notify_one();
+    }
+
+    void wait_idle() noexcept {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_.wait(lock, [this] { return !busy_; });
+    }
+
+    bool consume(std::uint32_t lane, std::span<const std::int32_t> actual_tail, std::uint32_t ngram_limit,
+                 qwen3_5::NgramMatch& out) noexcept {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_.wait(lock, [this] { return !busy_; });
+        if (lane != entry_lane_ || entry_count_ == 0U || actual_tail.size() < kSuffixKeyLen) {
+            return false;
+        }
+        const auto key_span = actual_tail.last(kSuffixKeyLen);
+        for (std::size_t i = 0; i < entry_count_; ++i) {
+            if (entries_[i].limit == ngram_limit &&
+                std::equal(entries_[i].key.begin(), entries_[i].key.end(), key_span.begin())) {
+                out = std::move(entries_[i].match);
+                entry_count_ = 0U;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void shutdown() noexcept {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) { worker_.join(); }
+    }
+
+private:
+    struct Entry {
+        std::array<std::int32_t, kSuffixKeyLen> key{};
+        std::uint32_t limit = 0U;
+        qwen3_5::NgramMatch match;
+    };
+
+    void run() noexcept {
+        std::vector<std::int32_t> probe;
+        probe.reserve(128U);
+        while (true) {
+            std::unique_lock<std::mutex> lock(mu_);
+            cv_.wait(lock, [this] { return stop_ || busy_; });
+            if (stop_) { break; }
+            const qwen3_5::detail::NgramProposer* proposer = job_proposer_;
+            const std::uint32_t lane                       = job_lane_;
+            const std::uint32_t limit                      = job_limit_;
+            const std::uint32_t min_match                  = job_min_match_;
+            probe.assign(job_tail_.begin(), job_tail_.end());
+            const std::size_t base_len = probe.size();
+            const std::size_t pred_n   = job_predicted_.size();
+            for (std::size_t i = 0; i < pred_n; ++i) { probe.push_back(job_predicted_[i]); }
+            lock.unlock();
+
+            std::array<Entry, kMaxEntries> local{};
+            std::size_t count = 0U;
+            try {
+                for (std::size_t k = 0; k <= pred_n && count + 1U < kMaxEntries; ++k) {
+                    const auto span = std::span<const std::int32_t>(probe.data(), base_len + k);
+                    if (span.size() < kSuffixKeyLen) { continue; }
+                    auto match = proposer->propose(span, limit, min_match);
+                    if (match.tokens.size() > 1U) {
+                        const std::int32_t predicted_bonus = match.tokens.front();
+                        std::array<std::int32_t, kSuffixKeyLen> next_key{};
+                        for (std::size_t j = 0; j + 1U < kSuffixKeyLen; ++j) {
+                            next_key[j] = span[span.size() - (kSuffixKeyLen - 1U) + j];
+                        }
+                        next_key[kSuffixKeyLen - 1U] = predicted_bonus;
+                        qwen3_5::NgramMatch tail_match = match;
+                        tail_match.tokens.erase(tail_match.tokens.begin());
+                        ++tail_match.matched;
+                        local[count++] = {.key = next_key, .limit = limit, .match = std::move(tail_match)};
+                    }
+                    if (!match.tokens.empty() && count < kMaxEntries) {
+                        std::array<std::int32_t, kSuffixKeyLen> key{};
+                        const auto ks = span.last(kSuffixKeyLen);
+                        std::copy(ks.begin(), ks.end(), key.begin());
+                        local[count++] = {.key = key, .limit = limit, .match = std::move(match)};
+                    }
+                }
+            } catch (...) {
+                count = 0U;
+            }
+
+            lock.lock();
+            entry_lane_  = lane;
+            entry_count_ = count;
+            for (std::size_t i = 0; i < count; ++i) { entries_[i] = std::move(local[i]); }
+            busy_ = false;
+            lock.unlock();
+            cv_.notify_all();
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::thread worker_;
+    bool stop_ = false;
+    bool busy_ = false;
+    std::uint32_t job_lane_ = 0U;
+    const qwen3_5::detail::NgramProposer* job_proposer_ = nullptr;
+    std::uint32_t job_limit_     = 0U;
+    std::uint32_t job_min_match_ = 2U;
+    std::vector<std::int32_t> job_tail_;
+    std::vector<std::int32_t> job_predicted_;
+    std::uint32_t entry_lane_ = 0U;
+    std::size_t entry_count_  = 0U;
+    std::array<Entry, kMaxEntries> entries_{};
+};
 
 // One of the draft-length policy constants, which were all measured on an RTX 5090 (design 11.3,
 // 19.2, 19.3.5), where a wider verification round was expensive: a one-row round of K = 3, 4, 5
@@ -494,6 +644,8 @@ public:
         NgramVolume::Counters ngram; // this request's n-gram row traffic
         GateTraffic gate;            // its verification rounds' rows read behind the n-gram gate
         std::unique_ptr<qwen3_5::detail::NgramProposer> proposer; // copy proposals over history
+        std::unique_ptr<qwen3_5::detail::NgramProposer> schema_proposer; // L3-resident schema & entity SAM
+        qwen3_5::detail::DualGenSuffixAutomaton::Cursor cross_cursor{};
         SpeculativeStats speculative;
         // MTP drafter (design 11.2; rule MR1 of 19.3.1): its KV cells [0, mtp_cells) are final. At
         // every settled point the lane's saved column holds the residual of position
@@ -590,8 +742,7 @@ public:
                                                                     .value_head_dim = dim(c.gdn.value_head_dim),
                                                                     .key_head_dim   = dim(c.gdn.key_head_dim),
                                                                     .slot_count     = lanes,
-                                                                    .recurrent_dtype = o.fp16_gdn_state ? DType::FP16
-                                                                                                        : DType::FP32,
+                                                                    .recurrent_dtype = o.gdn_recurrent_dtype(),
                                                                 });
         d.gdn_bytes = state_builder.finish(256);
         d.ple       = width * c.ple.conv_span() * lanes * 2;
@@ -847,7 +998,8 @@ public:
             for (std::int32_t tw = 3; tw <= max_tree_w; ++tw) {
                 if (tw == bucket_verify_width(tw, static_cast<std::int32_t>(W))) { ++tree_w; }
             }
-            b.graph_bound += tree_w * (o.screened_lm_head ? 2U : 1U);
+            b.graph_bound += std::min<std::uint32_t>(static_cast<std::uint32_t>(o.max_concurrency), 2U) * tree_w *
+                             (o.screened_lm_head ? 2U : 1U);
         }
         // A commit graph per batch size and bucketed width of the speculative rounds (commit_verified).
         if (W > 1) { b.graph_bound += o.max_concurrency * bucketed_w; }
@@ -939,6 +1091,9 @@ public:
             if (ops::has_route(o.fast_paths.prefill_routes, ops::LinearRoutes::Fp8A8PairBlock32)) {
                 bytes += ops::linear_fp8_a8_pair_block32_workspace_bytes(dim(k), std::max(columns, lanes * W));
             }
+            if (ops::has_route(o.fast_paths.prefill_routes, ops::LinearRoutes::Mxfp8A8)) {
+                bytes += ops::linear_mxfp8_a8_workspace_bytes(dim(k), std::max(columns, lanes * W));
+            }
         }
         if (W > 1) {
             std::size_t accept =
@@ -948,8 +1103,7 @@ public:
                                               d.token_domain, ops::SpeculativeAcceptExecutionEnvelope{}, 1, W - 1, 1,
                                               lanes));
             }
-            if (o.univer_trees && W > 2 && ((o.sampled_mtp_drafts && d.mtp) || d.dflash2) &&
-                W <= ops::kSpeculativeTreeMaxNodes) {
+            if (o.univer_trees && W > 2 && (d.mtp || d.dflash2) && W <= ops::kSpeculativeTreeMaxNodes) {
                 accept = std::max(
                     accept, ops::speculative_accept_sparse_tree_workspace_capacity_bytes(d.token_domain, W, 1, lanes));
             }
@@ -1042,6 +1196,12 @@ public:
         screened_head_ = options_.screened_lm_head;
         if (screened_head_ && !parameters_.output_head_screen) {
             throw std::logic_error("Qwen4Exp: screened-lm-head needs the LM head's bound screen");
+        }
+        if (options_.ngram_draft_tokens > 0 && max_width_ > 1 &&
+            !options_.gumbel_sampling && options_.pair_speculation && !c_.lossless) {
+            constexpr std::size_t kCrossRequestCapacity = 1U << 18;
+            cross_request_proposer_ = std::make_unique<qwen3_5::detail::DualGenNgramProposer>(
+                kCrossRequestCapacity, kCrossRequestCapacity / 2);
         }
         probe_ngram_volume();
 
@@ -1926,6 +2086,7 @@ public:
         lane.dflash_calibration = dflash_process_calibration_;
         if (max_width_ > 1) {
             if (options_.ngram_draft_tokens > 0) {
+                init_cross_boundaries(data.ngram_boundaries);
                 if (b.ngram_index && *b.ngram_index &&
                     (*b.ngram_index)->capacity() >= proposer_tokens_) {
                     lane.proposer = std::move(*b.ngram_index);
@@ -1936,6 +2097,19 @@ public:
                     lane.proposer->ingest(lane.history);
                     for (const auto& src : data.ngram_sources) { lane.proposer->ingest(src); }
                 }
+                if (!data.structural_sources.empty()) {
+                    lane.schema_proposer = std::make_unique<qwen3_5::detail::NgramProposer>(8192U, 4096U);
+                    lane.schema_proposer->set_boundaries(data.ngram_boundaries);
+                    for (const auto& src : data.structural_sources) { lane.schema_proposer->ingest(src); }
+                }
+                if (cross_request_proposer_ && lane.history.size() >= 4U) {
+                    try {
+                        const std::size_t keep = std::min(lane.history.size(), cross_request_proposer_->capacity());
+                        cross_request_proposer_->ingest(std::span<const std::int32_t>(lane.history).last(keep));
+                    } catch (...) {
+                    }
+                }
+                lane.cross_cursor = {};
             }
             lane.speculative.enabled      = true;
             lane.speculative.backend      = mtp_       ? SpeculativeBackend::Mtp
@@ -2168,10 +2342,24 @@ public:
         lane.next_call = 0;
         clear_prompt_uses(lane);
         if (max_width_ > 1 && options_.ngram_draft_tokens > 0) {
+            init_cross_boundaries(prompt.ngram_boundaries);
             lane.proposer = std::make_unique<qwen3_5::detail::NgramProposer>(proposer_tokens_, proposer_tokens_ / 2);
             lane.proposer->set_boundaries(prompt.ngram_boundaries);
             lane.proposer->ingest(lane.history);
             for (const auto& src : prompt.ngram_sources) { lane.proposer->ingest(src); }
+            if (!prompt.structural_sources.empty()) {
+                lane.schema_proposer = std::make_unique<qwen3_5::detail::NgramProposer>(8192U, 4096U);
+                lane.schema_proposer->set_boundaries(prompt.ngram_boundaries);
+                for (const auto& src : prompt.structural_sources) { lane.schema_proposer->ingest(src); }
+            }
+            if (cross_request_proposer_ && lane.history.size() >= 4U) {
+                try {
+                    const std::size_t keep = std::min(lane.history.size(), cross_request_proposer_->capacity());
+                    cross_request_proposer_->ingest(std::span<const std::int32_t>(lane.history).last(keep));
+                } catch (...) {
+                }
+            }
+            lane.cross_cursor = {};
         }
         lane.sampling = b.sampling;
         lane.sampling.token_counts =
@@ -2752,8 +2940,13 @@ public:
             Lane& lane = lanes_[lanes[b]];
             drafts_[b].clear();
             from_ngram_[b] = false;
+            ngram_alt_token_[b]          = -1;
+            ngram_alt_q0_[b]             = 1.0F;
             ngram_proposal_[b].clear();
-            ngram_proposal_bucket_[b] = -1;
+            ngram_proposal_bucket_[b]     = -1;
+            ngram_proposal_structural_[b] = false;
+            ngram_proposal_alt_token_[b]  = -1;
+            ngram_proposal_alt_q0_[b]     = 1.0F;
             const std::uint32_t remaining =
                 static_cast<std::size_t>(b) < budgets.size() ? budgets[b].generated_tokens_remaining : 0U;
             if (remaining < 2) { continue; }
@@ -2777,7 +2970,29 @@ public:
                                                     : (kMultiRowDrafts > 0.5 ? std::min(kMultiRowNgramMaxDrafts, 64 / batch - 1) : 0))));
                 const auto tail = std::span<const std::int32_t>(lane.history)
                                       .last(std::min<std::size_t>(qwen3_5::kNgramMatchHistoryTokens, lane.history.size()));
-                auto match       = lane.proposer->propose(tail, ngram_limit, options_.ngram_min_match);
+                const std::uint32_t effective_min = std::min<std::uint32_t>(options_.ngram_min_match, 4U);
+                auto match = lane.proposer->propose(tail, ngram_limit, effective_min);
+                if (match.matched < options_.ngram_min_match && match.occurrences < 3U) {
+                    match.tokens.clear();
+                }
+                if (cross_request_proposer_ &&
+                    (match.tokens.empty() || match.tokens.size() < ngram_limit)) {
+                    if (lane.cross_cursor.generation != cross_request_proposer_->generation()) {
+                        lane.cross_cursor = cross_request_proposer_->cursor_from(lane.history);
+                    }
+                    auto cross = cross_request_proposer_->propose_from_cursor(
+                        lane.cross_cursor, ngram_limit, effective_min);
+                    if (cross.matched < options_.ngram_min_match && cross.occurrences < 3U) {
+                        cross.tokens.clear();
+                    }
+                    match = select_ngram_proposal(std::move(match), std::move(cross));
+                }
+                qwen3_5::NgramMatch schema_match;
+                if (lane.schema_proposer) {
+                    if (!draft_prefetch_.consume(lanes[b], tail, ngram_limit, schema_match)) {
+                        schema_match = lane.schema_proposer->propose(tail, ngram_limit, 3U);
+                    }
+                }
                 const int bucket = ngram_confidence_bucket(match.matched, match.occurrences, match.distance, false);
                 if (!match.tokens.empty() && options_.auto_draft_length) {
                     const std::int32_t opt = best_copy_len_for(
@@ -2794,14 +3009,37 @@ public:
                                              lane.ngram_accept[static_cast<std::size_t>(bucket)],
                                              lane.mtp_accept, chain_compare, batch, dflash2_, false);
                 }
+                if (!take && extents[b] == 0 && schema_match.matched >= 3U && schema_match.tokens.size() >= 2U) {
+                    match = std::move(schema_match);
+                    take  = true;
+                }
                 if (take) {
-                    drafts_[b]       = std::move(match.tokens);
-                    from_ngram_[b]   = true;
-                    ngram_bucket_[b] = bucket;
-                    extents[b]       = static_cast<std::int32_t>(drafts_[b].size());
-                } else if (!match.tokens.empty()) {
-                    ngram_proposal_[b]        = std::move(match.tokens);
-                    ngram_proposal_bucket_[b] = bucket;
+                    drafts_[b]          = std::move(match.tokens);
+                    from_ngram_[b]      = true;
+                    ngram_bucket_[b]    = bucket;
+                    ngram_alt_token_[b] = match.alt_token;
+                    ngram_alt_q0_[b]    = ngram_branch_q0(match.occurrences, match.alt_occurrences);
+                    extents[b]          = static_cast<std::int32_t>(drafts_[b].size());
+                } else if (!schema_match.tokens.empty() || !match.tokens.empty()) {
+                    const bool use_schema =
+                        schema_match.tokens.size() > match.tokens.size() ||
+                        (schema_match.tokens.size() == match.tokens.size() &&
+                         schema_match.matched >= match.matched);
+                    if (use_schema && !schema_match.tokens.empty()) {
+                        ngram_proposal_structural_[b] = true;
+                        ngram_proposal_alt_token_[b]  = schema_match.alt_token;
+                        ngram_proposal_alt_q0_[b] =
+                            ngram_branch_q0(schema_match.occurrences, schema_match.alt_occurrences);
+                        ngram_proposal_bucket_[b] = ngram_confidence_bucket(
+                            schema_match.matched, schema_match.occurrences, schema_match.distance, false);
+                        ngram_proposal_[b] = std::move(schema_match.tokens);
+                    } else if (!match.tokens.empty()) {
+                        ngram_proposal_[b]            = std::move(match.tokens);
+                        ngram_proposal_bucket_[b]     = bucket;
+                        ngram_proposal_structural_[b] = false;
+                        ngram_proposal_alt_token_[b]  = match.alt_token;
+                        ngram_proposal_alt_q0_[b]     = ngram_branch_q0(match.occurrences, match.alt_occurrences);
+                    }
                 }
             }
             width = std::max(width, 1 + extents[b]);
@@ -2811,40 +3049,102 @@ public:
             if (!from_ngram_[b]) { steps = std::max(steps, extents[b]); }
         }
         // Columns of each verification row whose n-gram rows are already staged: the drafter's
-        // wait reads every committed-token column (the anchor's) and all of a copy row's.
+        // wait reads every committed-token column (the anchor's) and all of a copy row's at the
+        // bucketed verify width so b > 0 rows never need synchronous re-staging when W == staged_width.
         std::array<std::int32_t, kMaximumConcurrency> staged{};
+        std::int32_t staged_width = width;
         if (mtp_) {
+            staged_width = verify_target_width(std::span<const std::uint32_t>(lanes.data(), batch),
+                                               std::span<const std::int32_t>(positions.data(), batch), width);
             mtp_draft(std::span<const std::uint32_t>(lanes.data(), batch), steps, [&] {
                 if (width == 1 || use_direct_ple()) { return; }
                 std::array<std::int32_t, kMaximumConcurrency> zero{};
-                for (std::int32_t b = 0; b < batch; ++b) { staged[b] = from_ngram_[b] ? width : 1; }
+                for (std::int32_t b = 0; b < batch; ++b) { staged[b] = from_ngram_[b] ? staged_width : 1; }
                 stage_verify_ngram_batch(std::span<const std::uint32_t>(lanes.data(), batch),
-                                         std::span<const std::int32_t>(positions.data(), batch), width,
+                                         std::span<const std::int32_t>(positions.data(), batch), staged_width,
                                          std::span<const std::int32_t>(zero.data(), batch),
                                          std::span<const std::int32_t>(staged.data(), batch));
             });
             // Keep only confident drafts (before the cumulative/min-p cut), or take a sidelined
             // n-gram copy if the cut left fewer drafts; then stitch any SAM suffix onto neural tips.
-            const std::int32_t staged_width = width;
             for (std::int32_t b = 0; b < batch && max_width_ > 1; ++b) {
                 if (from_ngram_[b] || extents[b] <= 0) { continue; }
                 const std::int32_t chain_ext = std::min(extents[b], mtp_confident_[b]);
                 const auto copies            = static_cast<std::int32_t>(ngram_proposal_[b].size());
-                if (copies > chain_ext &&
+                if (!ngram_proposal_structural_[b] && copies > chain_ext &&
                     copy_beats_neural(
                         copies,
                         lanes_[lanes[b]].ngram_accept[static_cast<std::size_t>(ngram_proposal_bucket_[b])],
                         lanes_[lanes[b]].mtp_accept, chain_ext, batch, false, true)) {
-                    drafts_[b]                = ngram_proposal_[b];
-                    from_ngram_[b]            = true;
-                    ngram_bucket_[b]          = ngram_proposal_bucket_[b];
-                    extents[b]                = copies;
+                    drafts_[b]                   = ngram_proposal_[b];
+                    from_ngram_[b]               = true;
+                    ngram_bucket_[b]             = ngram_proposal_bucket_[b];
+                    ngram_alt_token_[b]          = ngram_proposal_alt_token_[b];
+                    ngram_alt_q0_[b]             = ngram_proposal_alt_q0_[b];
+                    extents[b]                   = copies;
                     ngram_proposal_[b].clear();
-                    ngram_proposal_bucket_[b] = -1;
+                    ngram_proposal_bucket_[b]    = -1;
+                    ngram_proposal_alt_token_[b] = -1;
+                    ngram_proposal_alt_q0_[b]    = 1.0F;
                     continue;
                 }
                 extents[b] = chain_ext;
                 drafts_[b].assign(mtp_drafts_[b].begin(), mtp_drafts_[b].begin() + extents[b]);
+            }
+            if (max_width_ > 1 && batch >= 2 && options_.auto_draft_length &&
+                need_mtp_logprobs(batch, mtp_sampled_round_)) {
+                std::array<std::int32_t, kMaximumConcurrency> dcut_extents{};
+                std::array<std::array<double, 8>, kMaximumConcurrency> dcut_rates{};
+                std::int32_t max_neural_ext = 0;
+                std::int32_t max_ngram_ext  = 0;
+                for (std::int32_t b = 0; b < batch; ++b) {
+                    if (from_ngram_[b]) {
+                        max_ngram_ext = std::max(max_ngram_ext, extents[b]);
+                        continue;
+                    }
+                    const std::int32_t re = std::clamp(extents[b], 0, 8);
+                    dcut_extents[b]       = re;
+                    max_neural_ext        = std::max(max_neural_ext, re);
+                    const Lane& lane      = lanes_[lanes[b]];
+                    const bool row_sampled =
+                        mtp_sampled_round_ && lane.sampling.temperature > 0.0F;
+                    const auto& bins = row_sampled ? kMtpSampledCumulativeBins : kMtpCumulativeBins;
+                    for (std::int32_t j = 0; j < re; ++j) {
+                        const float raw_rate = graph_gate_rate(
+                            mtp_draft_logprobs_[static_cast<std::size_t>(b)][static_cast<std::size_t>(j)], bins);
+                        dcut_rates[b][static_cast<std::size_t>(j)] = calibrate_dcut_rate(
+                            raw_rate, lane.mtp_cumulative.observed, lane.mtp_cumulative.expected,
+                            lane.mtp_accept[static_cast<std::size_t>(j)], row_sampled);
+                    }
+                }
+                if (max_neural_ext > 1) {
+                    const double dense_equiv   = dense_equiv_experts();
+                    const std::int32_t experts = dim(c_.moe.experts), top_k = dim(c_.moe.top_k);
+                    const bool fixed_override =
+                        batch == 2 ? (frozen_round_cost() || kHasPairWidthCostOverride)
+                                   : (frozen_round_cost() || kHasMultiRowWidthCostOverride || options_.device_experts);
+                    const double slope     = batch == 2 ? kPairWidthCost : kMultiRowWidthCost;
+                    const double tile_cost = std::min(slope, 0.10);
+                    const auto cost_fn     = [&](std::int32_t w) noexcept {
+                        const std::int32_t vw = std::max(max_ngram_ext, w);
+                        if (vw <= 0) { return 1.0; }
+                        return fixed_override
+                                   ? (1.0 + (vw <= 3 ? tile_cost * vw : tile_cost * 3 + slope * (vw - 3)))
+                                   : moe_round_cost(batch, vw, experts, top_k, dense_equiv, 0.0);
+                    };
+                    const std::int32_t cap = choose_dcut_batch_cap(
+                        batch, std::span<const std::int32_t>(dcut_extents.data(), static_cast<std::size_t>(batch)),
+                        std::span<const std::array<double, 8>>(dcut_rates.data(), static_cast<std::size_t>(batch)),
+                        cost_fn);
+                    if (cap < max_neural_ext) {
+                        for (std::int32_t b = 0; b < batch; ++b) {
+                            if (!from_ngram_[b] && extents[b] > cap) {
+                                extents[b] = cap;
+                                drafts_[b].resize(static_cast<std::size_t>(cap));
+                            }
+                        }
+                    }
+                }
             }
             if (max_width_ > 1) {
                 stitch_neural_drafts(std::span<const std::uint32_t>(lanes.data(), batch), budgets, extents, false,
@@ -2852,27 +3152,25 @@ public:
                 std::int32_t widest = 1;
                 for (std::int32_t b = 0; b < batch; ++b) { widest = std::max(widest, 1 + extents[b]); }
                 width = widest;
-                if (width != staged_width) {
-                    for (std::int32_t b = 1; b < batch; ++b) { staged[b] = 0; }
-                }
             }
         } else if (dflash2_ && width > 1) {
             // One proposal for every row that takes the drafter's tokens (none when every speculating
             // row copies an n-gram), while the host stages the verification's n-gram rows.
             bool neural = false;
             for (std::int32_t b = 0; b < batch; ++b) { neural = neural || (!from_ngram_[b] && extents[b] > 0); }
+            staged_width = verify_target_width(std::span<const std::uint32_t>(lanes.data(), batch),
+                                               std::span<const std::int32_t>(positions.data(), batch), width);
             const auto stage_rows = [&] {
                 if (use_direct_ple()) { return; }
                 std::array<std::int32_t, kMaximumConcurrency> zero{};
-                for (std::int32_t b = 0; b < batch; ++b) { staged[b] = from_ngram_[b] ? width : 1; }
+                for (std::int32_t b = 0; b < batch; ++b) { staged[b] = from_ngram_[b] ? staged_width : 1; }
                 stage_verify_ngram_batch(std::span<const std::uint32_t>(lanes.data(), batch),
-                                         std::span<const std::int32_t>(positions.data(), batch), width,
+                                         std::span<const std::int32_t>(positions.data(), batch), staged_width,
                                          std::span<const std::int32_t>(zero.data(), batch),
                                          std::span<const std::int32_t>(staged.data(), batch));
             };
             if (neural) {
                 dflash2_propose(std::span<const std::uint32_t>(lanes.data(), batch), stage_rows);
-                const std::int32_t staged_width = width;
                 for (std::int32_t b = 0; b < batch; ++b) {
                     if (!from_ngram_[b] && extents[b] > 0) {
                         extents[b] = std::min(extents[b], dflash_confident_[b]);
@@ -2921,13 +3219,17 @@ public:
                             dflash_tokens / (1.0 + cost * static_cast<double>(extents[b]));
                         if (copy_score > dflash_score) {
                             ngram_proposal_[b].resize(static_cast<std::size_t>(max_copies));
-                            drafts_[b]                = std::move(ngram_proposal_[b]);
-                            from_ngram_[b]            = true;
-                            ngram_bucket_[b]          = ngram_proposal_bucket_[b];
-                            extents[b]                = max_copies;
+                            drafts_[b]                   = std::move(ngram_proposal_[b]);
+                            from_ngram_[b]               = true;
+                            ngram_bucket_[b]             = ngram_proposal_bucket_[b];
+                            ngram_alt_token_[b]          = ngram_proposal_alt_token_[b];
+                            ngram_alt_q0_[b]             = ngram_proposal_alt_q0_[b];
+                            extents[b]                   = max_copies;
                             ngram_proposal_[b].clear();
-                            ngram_proposal_bucket_[b] = -1;
-                            staged[b]                 = std::min(staged[b], 1);
+                            ngram_proposal_bucket_[b]    = -1;
+                            ngram_proposal_alt_token_[b] = -1;
+                            ngram_proposal_alt_q0_[b]    = 1.0F;
+                            staged[b]                    = std::min(staged[b], 1);
                             continue;
                         }
                     }
@@ -2942,11 +3244,6 @@ public:
                 std::int32_t widest = 1;
                 for (std::int32_t b = 0; b < batch; ++b) { widest = std::max(widest, 1 + extents[b]); }
                 width = widest;
-                // The proposal staged row b's columns at b x the earlier width: row 0's stay in
-                // place, rows 1..batch-1 are read again when the round's width changes.
-                if (width != staged_width) {
-                    for (std::int32_t b = 1; b < batch; ++b) { staged[b] = 0; }
-                }
                 neural = false;
                 for (std::int32_t b = 0; b < batch; ++b) { neural = neural || (!from_ngram_[b] && extents[b] > 0); }
             }
@@ -2959,7 +3256,7 @@ public:
         if (width > 1) {
             return verify(sequences, std::span<const std::uint32_t>(lanes.data(), batch),
                           std::span<const std::int32_t>(positions.data(), batch), width,
-                          std::span<const std::int32_t>(staged.data(), batch), start);
+                          std::span<const std::int32_t>(staged.data(), batch), staged_width, start);
         }
         for (std::int32_t b = 0; b < batch; ++b) { ++lanes_[lanes[b]].speculative.fallback_steps; }
         round_width_ = 1;
@@ -3020,8 +3317,9 @@ public:
             // The model reads the pending input token and every forced token but the last, which
             // becomes the next decode input.
             lane.history.insert(lane.history.end(), forced.begin(), forced.end());
-            if (lane.proposer) {
-                for (const auto token : forced) { lane.proposer->append(token); }
+            for (const auto token : forced) {
+                if (lane.proposer) { lane.proposer->append(token); }
+                if (cross_request_proposer_) { cross_request_proposer_->advance_cursor(lane.cross_cursor, token); }
             }
             count_forced_tokens(lane, forced);
             const auto begin = static_cast<std::int32_t>(lane.state_tokens);
@@ -3116,6 +3414,9 @@ public:
                 any_cell    = true;
             }
             if (lane.proposer) { lane.proposer->append(pending_tokens_[row]); }
+            if (cross_request_proposer_) {
+                cross_request_proposer_->advance_cursor(lane.cross_cursor, pending_tokens_[row]);
+            }
             if (lane.phase == Phase::Prefill) { lane.phase = Phase::Decode; }
             if (d.terminal) {
                 lane.phase                = Phase::Finishable;
@@ -4181,11 +4482,21 @@ private:
         lane.pages.clear();
         lane.reservation.reset();
         lane.row = KVExecutionRowLease{};
+        if (cross_request_proposer_ && !lane.prefix.withdraw && !lane.history.empty() &&
+            lane.history.size() >= options_.ngram_min_match) {
+            try {
+                const std::size_t keep = std::min(lane.history.size(), cross_request_proposer_->capacity());
+                cross_request_proposer_->ingest(std::span<const std::int32_t>(lane.history).last(keep));
+            } catch (...) {}
+        }
         lane.history.clear();
         lane.history.shrink_to_fit();
+        lane.cross_cursor = {};
         lane.rope = {};
         if (lane.vision) { vision_release(lane); }
+        draft_prefetch_.wait_idle();
         lane.proposer.reset();
+        lane.schema_proposer.reset();
         lane.readout.clear();
         lane.constraint.reset();
         lane.prompt.reset();
@@ -4334,15 +4645,29 @@ private:
             if (tree_round && row_is_tree_[b]) {
                 const auto n            = static_cast<std::int32_t>(drafts_[b].size());
                 const std::int32_t side = n + 1;
+                const std::int32_t sc   = tree_side_count_[b];
                 const std::int32_t p    = positions[b];
                 for (std::int32_t j = f; j < t; ++j) {
                     window_.clear();
-                    if (j == side) {
-                        for (std::int32_t q = p - (context - 1); q <= p; ++q) {
-                            window_.push_back(q < 0 ? c_.eos_token_id : lane.history[static_cast<std::size_t>(q)]);
+                    if (j >= side && j < side + sc) {
+                        if (row_is_dual_chain_[b]) {
+                            const std::int32_t k_idx = j - side;
+                            for (std::int32_t q = context; q >= 0; --q) {
+                                if (q <= k_idx) {
+                                    window_.push_back(tree_side_tokens_[b][static_cast<std::size_t>(k_idx - q)]);
+                                } else {
+                                    const std::int32_t hist_pos = p - (q - (k_idx + 1));
+                                    window_.push_back(hist_pos < 0 ? c_.eos_token_id
+                                                                   : lane.history[static_cast<std::size_t>(hist_pos)]);
+                                }
+                            }
+                        } else {
+                            for (std::int32_t q = p - (context - 1); q <= p; ++q) {
+                                window_.push_back(q < 0 ? c_.eos_token_id : lane.history[static_cast<std::size_t>(q)]);
+                            }
+                            window_.push_back(tree_side_tokens_[b][static_cast<std::size_t>(j - side)]);
                         }
-                        window_.push_back(tree_side_token_[b]);
-                    } else if (j > side) {
+                    } else if (j >= side + sc) {
                         for (std::int32_t q = p - context; q <= p; ++q) {
                             window_.push_back(q < 0 ? c_.eos_token_id : lane.history[static_cast<std::size_t>(q)]);
                         }
@@ -4547,14 +4872,27 @@ private:
             const std::int32_t p     = positions[b];
             const auto n             = static_cast<std::int32_t>(drafts_[b].size());
             const bool row_tree      = tree_round && row_is_tree_[b];
-            const std::int32_t nodes = row_tree ? (n + 2) : W;
+            const std::int32_t sc    = row_tree ? tree_side_count_[b] : 0;
+            const std::int32_t nodes = row_tree ? (n + 1 + sc) : W;
             for (std::int32_t j = 0; j < W; ++j) {
                 std::int32_t* col_dst = dst + static_cast<std::size_t>(b * W + j) * n_ctx;
-                if (row_tree && j == n + 1) {
-                    col_dst[0] = tree_side_token_[b];
-                    for (std::int32_t s = 1; s < n_ctx; ++s) {
-                        const std::int32_t at = p - (s - 1);
-                        col_dst[s] = at < 0 ? c_.eos_token_id : lane.history[static_cast<std::size_t>(at)];
+                if (row_tree && j >= n + 1 && j < nodes) {
+                    if (row_is_dual_chain_[b]) {
+                        const std::int32_t k_idx = j - (n + 1);
+                        for (std::int32_t s = 0; s < n_ctx; ++s) {
+                            if (s <= k_idx) {
+                                col_dst[s] = tree_side_tokens_[b][static_cast<std::size_t>(k_idx - s)];
+                            } else {
+                                const std::int32_t at = p - (s - (k_idx + 1));
+                                col_dst[s] = at < 0 ? c_.eos_token_id : lane.history[static_cast<std::size_t>(at)];
+                            }
+                        }
+                    } else {
+                        col_dst[0] = tree_side_tokens_[b][static_cast<std::size_t>(j - (n + 1))];
+                        for (std::int32_t s = 1; s < n_ctx; ++s) {
+                            const std::int32_t at = p - (s - 1);
+                            col_dst[s] = at < 0 ? c_.eos_token_id : lane.history[static_cast<std::size_t>(at)];
+                        }
                     }
                 } else if (row_tree && j >= nodes) {
                     std::memcpy(col_dst, dst + static_cast<std::size_t>(b * W) * n_ctx,
@@ -5078,7 +5416,7 @@ private:
     // The call planner's costs: the fitted call costs, and the walk's spans as walk_span_end forms them.
     [[nodiscard]] prefix::CallCost call_cost() const {
         return prefix::CallCost{.model            = options_.prefix_cost,
-                                .served_columns   = options_.device_experts ? 0U : 8U,
+                                .served_columns   = static_cast<std::uint32_t>(kServedCallColumns),
                                 .span_seconds     = options_.prefix_span_seconds,
                                 .walk_min_columns = static_cast<std::uint32_t>(kStreamMinColumns),
                                 .walk_max_tokens  = kWalkMaxTokens};
@@ -5497,20 +5835,32 @@ private:
         const execution::NgramRowGate gate = row_gate();
         forward_call(batch, 1, batch, nullptr, nullptr, nullptr, &gate, false, /*decode_round=*/true, screened);
     }
+    enum class ForwardPart { Full, Head, Tail };
+    [[nodiscard]] std::uint32_t verify_split_layer() const noexcept {
+        return c_.num_hidden_layers > 3 ? 3U : 0U;
+    }
     DecodeGraph& verify_graph(std::int32_t batch, std::int32_t W, bool screened, bool tree = false) {
         auto& table = tree ? (screened ? screened_tree_verify_graphs_ : tree_verify_graphs_)
                            : (screened ? screened_verify_graphs_ : verify_graphs_);
         return table[static_cast<std::size_t>(batch - 1) * max_width_ + (W - 1)];
     }
-    // A verification round's forward over batch x W columns.
-    void verify_graph_body(std::int32_t batch, std::int32_t W, bool screened, bool tree = false) {
+    DecodeGraph& verify_tail_graph(std::int32_t batch, std::int32_t W, bool screened, bool tree = false) {
+        auto& table = tree ? (screened ? screened_tree_verify_tail_graphs_ : tree_verify_tail_graphs_)
+                           : (screened ? screened_verify_tail_graphs_ : verify_tail_graphs_);
+        return table[static_cast<std::size_t>(batch - 1) * max_width_ + (W - 1)];
+    }
+    // A verification round's forward over batch x W columns (monolithic or head/tail split).
+    void verify_graph_body(std::int32_t batch, std::int32_t W, bool screened, bool tree = false,
+                           ForwardPart part = ForwardPart::Full) {
         const execution::ForwardVerify view = verify_view(batch, W, tree);
         if (use_direct_ple()) {
-            forward_call(batch, W, batch * W, &view, nullptr, nullptr, nullptr, false, /*decode_round=*/true, screened);
+            forward_call(batch, W, batch * W, &view, nullptr, nullptr, nullptr, false, /*decode_round=*/true, screened,
+                         part);
             return;
         }
         const execution::NgramRowGate gate = row_gate();
-        forward_call(batch, W, batch * W, &view, nullptr, nullptr, &gate, false, /*decode_round=*/true, screened);
+        forward_call(batch, W, batch * W, &view, nullptr, nullptr, &gate, false, /*decode_round=*/true, screened,
+                     part);
     }
     DecodeGraph& commit_graph(std::int32_t batch, std::int32_t W) {
         return commit_graphs_[static_cast<std::size_t>(batch - 1) * max_width_ + (W - 1)];
@@ -5666,9 +6016,13 @@ private:
         std::ptrdiff_t stride  = 1;
         if (at < 0) { at = route_trace_index(screened_graphs_, &graph); }
         if (at < 0 && ((at = route_trace_index(verify_graphs_, &graph)) >= 0 ||
+                       (at = route_trace_index(verify_tail_graphs_, &graph)) >= 0 ||
                        (at = route_trace_index(screened_verify_graphs_, &graph)) >= 0 ||
+                       (at = route_trace_index(screened_verify_tail_graphs_, &graph)) >= 0 ||
                        (at = route_trace_index(tree_verify_graphs_, &graph)) >= 0 ||
-                       (at = route_trace_index(screened_tree_verify_graphs_, &graph)) >= 0)) {
+                       (at = route_trace_index(tree_verify_tail_graphs_, &graph)) >= 0 ||
+                       (at = route_trace_index(screened_tree_verify_graphs_, &graph)) >= 0 ||
+                       (at = route_trace_index(screened_tree_verify_tail_graphs_, &graph)) >= 0)) {
             family = RouteTraceGraph::Verify;
             stride = max_width_;
         } else if (at < 0 && ((at = route_trace_index(mtp_draft_graphs_, &graph)) >= 0 ||
@@ -5771,8 +6125,7 @@ private:
             const auto* positions = reinterpret_cast<const std::int32_t*>(host_io() + io_layout_.positions);
             fb.lossless_keys      = *std::max_element(positions, positions + cols) + 1;
         }
-        const bool is_tree = verify != nullptr && verify->tree_rows.data != nullptr;
-        out.compact        = !is_tree && use_screened_compact(screened_head) && logit_columns > 0;
+        out.compact = use_screened_compact(screened_head) && logit_columns > 0;
         if (out.compact) {
             out.compact_out.ids    = Tensor(compact_ids_.p, DType::I32, {kCompactCap, logit_columns});
             out.compact_out.logits = Tensor(compact_logits_.p, DType::FP32, {kCompactCap, logit_columns});
@@ -5785,11 +6138,21 @@ private:
     void forward_call(std::int32_t batch, std::int32_t width, std::int32_t logit_columns,
                       const execution::ForwardVerify* verify = nullptr, const execution::MtpChunk* chunk = nullptr,
                       const execution::VisionInput* vision = nullptr, const execution::NgramRowGate* gate = nullptr,
-                      bool streamed = false, bool decode_round = false, bool screened_head = false) {
+                      bool streamed = false, bool decode_round = false, bool screened_head = false,
+                      ForwardPart part = ForwardPart::Full) {
         PreparedCall call;
         prepare_forward(call, static_cast<std::byte*>(io_device_.p), batch, width, logit_columns, verify, chunk,
                         vision, gate, streamed, decode_round, screened_head);
-        forward_->run(call.batch, call.logits);
+        if (part == ForwardPart::Head) {
+            forward_->run_range(call.batch, call.logits, 0, verify_split_layer(), /*do_embed=*/true, /*do_finish=*/false);
+            return;
+        }
+        if (part == ForwardPart::Tail) {
+            forward_->run_range(call.batch, call.logits, verify_split_layer(), c_.num_hidden_layers, /*do_embed=*/false,
+                                /*do_finish=*/true);
+        } else {
+            forward_->run(call.batch, call.logits);
+        }
         if (!call.compact) { round_logits(logit_columns, device_.stream); }
     }
 
@@ -5859,6 +6222,16 @@ private:
             tree_verify_graphs_.resize(static_cast<std::size_t>(lanes) * max_width_);
             if (screened_head_) { screened_tree_verify_graphs_.resize(static_cast<std::size_t>(lanes) * max_width_); }
         }
+        if (verify_split_layer() > 0) {
+            verify_tail_graphs_.resize(static_cast<std::size_t>(lanes) * max_width_);
+            if (screened_head_) { screened_verify_tail_graphs_.resize(static_cast<std::size_t>(lanes) * max_width_); }
+            if (options_.univer_trees) {
+                tree_verify_tail_graphs_.resize(static_cast<std::size_t>(lanes) * max_width_);
+                if (screened_head_) {
+                    screened_tree_verify_tail_graphs_.resize(static_cast<std::size_t>(lanes) * max_width_);
+                }
+            }
+        }
         const std::size_t cells = static_cast<std::size_t>(lanes) * max_width_;
         spec_layout_ = plan_.spec;
         allocate(spec_device_, 4ULL * spec_layout_.words, allocated);
@@ -5900,13 +6273,33 @@ private:
     // ple_embed (design §12.3, n-gram S2). A round that captures or warms its graph reads them
     // first and releases the gate before the launch. Every call that writes the landing area
     // ends in a stream sync before the next round stages, so a gate never reads it across calls.
+    [[nodiscard]] std::int32_t verify_target_width(std::span<const std::uint32_t> lanes,
+                                                   std::span<const std::int32_t> positions,
+                                                   std::int32_t width) const noexcept {
+        const std::int32_t candidate_W = bucket_verify_width(width, max_width_);
+        if (candidate_W <= width) { return width; }
+        const std::int32_t model_limit =
+            std::min(dim(c_.context_ceiling()), static_cast<std::int32_t>(options_.max_context));
+        const auto batch = static_cast<std::int32_t>(lanes.size());
+        for (std::int32_t b = 0; b < batch; ++b) {
+            const Lane& lane = lanes_[lanes[b]];
+            const std::int32_t allocated_kv =
+                static_cast<std::int32_t>(lane.prefix.page_base + lane.pages.size()) * kPagedKVPageSize;
+            const std::int32_t lane_limit =
+                std::min({model_limit, static_cast<std::int32_t>(lane.extent), allocated_kv});
+            if (positions[b] + candidate_W > lane_limit) { return floor_verify_width(width, max_width_); }
+        }
+        return candidate_W;
+    }
+
     PendingBatch verify(std::span<const SequenceHandle> sequences, std::span<const std::uint32_t> lanes,
                         std::span<const std::int32_t> positions, std::int32_t width,
-                        std::span<const std::int32_t> staged, Clock::time_point start) {
+                        std::span<const std::int32_t> staged, std::int32_t staged_width, Clock::time_point start) {
         const cudaStream_t s = device_.stream;
         const auto batch     = static_cast<std::int32_t>(lanes.size());
         row_is_tree_.fill(false);
-        tree_side_token_.fill(0);
+        row_is_dual_chain_.fill(false);
+        tree_side_count_.fill(0);
         const bool dflash_sampled_preview =
             dflash_round_ && sampled_dflash_drafts_ &&
             std::any_of(lanes.begin(), lanes.end(), [&](std::uint32_t l) { return lanes_[l].sampling.temperature > 0.0F; });
@@ -5922,69 +6315,128 @@ private:
         }
         const std::int32_t model_limit =
             std::min(dim(c_.context_ceiling()), static_cast<std::int32_t>(options_.max_context));
-        if (options_.univer_trees && batch == 1 && !c_.lossless && sampled_preview && !any_constrained) {
+        if (options_.univer_trees && batch == 1 && !c_.lossless && !any_constrained &&
+            (sampled_preview || (mtp_ && !dflash_round_))) {
             constexpr std::int32_t C = ops::kSparseSpeculativeCandidates;
             for (std::int32_t b = 0; b < batch; ++b) {
                 const Lane& lane = lanes_[lanes[b]];
                 const auto n     = static_cast<std::int32_t>(drafts_[b].size());
-                if (from_ngram_[b] || stitched_ngram_[b] || !(lane.sampling.temperature > 0.0F) || n < 1 ||
-                    n > ops::kSpeculativeTreeMaxPathLength - 1 ||
-                    n + 2 > std::min(max_width_, ops::kSpeculativeTreeMaxNodes)) {
-                    continue;
-                }
+                if (stitched_ngram_[b] || n < 1 || n > ops::kSpeculativeTreeMaxPathLength - 1) { continue; }
                 const std::int32_t allocated_kv =
                     static_cast<std::int32_t>(lane.prefix.page_base + lane.pages.size()) * kPagedKVPageSize;
                 const std::int32_t lane_limit =
                     std::min({model_limit, static_cast<std::int32_t>(lane.extent), allocated_kv});
-                if (positions[b] + n + 2 > lane_limit) { continue; }
+                const std::int32_t avail_sides =
+                    std::min(std::min(max_width_, ops::kSpeculativeTreeMaxNodes) - (n + 1),
+                             lane_limit - (positions[b] + n + 1));
+                if (avail_sides <= 0) { continue; }
+                const bool row_sampled = lane.sampling.temperature > 0.0F;
                 const std::int32_t* cands = nullptr;
                 const float* qs           = nullptr;
-                if (dflash_sampled_preview) {
-                    const std::size_t off = static_cast<std::size_t>(b) * dflash_k_ * C;
-                    cands                 = dflash_host(dflash_io_.candidates + off);
-                    qs                    = reinterpret_cast<const float*>(dflash_host(dflash_io_.q + off));
-                } else {
-                    const std::int32_t nb = mtp_draft_row_[static_cast<std::size_t>(b)];
-                    if (nb >= 0) {
-                        const std::size_t off = static_cast<std::size_t>(nb) * C;
-                        cands                 = mtp_host(mtp_io_.draft_candidates + off);
-                        qs                    = reinterpret_cast<const float*>(mtp_host(mtp_io_.draft_q + off));
+                if (row_sampled && sampled_preview && !from_ngram_[b]) {
+                    if (dflash_sampled_preview) {
+                        const std::size_t off = static_cast<std::size_t>(b) * dflash_k_ * C;
+                        cands                 = dflash_host(dflash_io_.candidates + off);
+                        qs                    = reinterpret_cast<const float*>(dflash_host(dflash_io_.q + off));
+                    } else {
+                        const std::int32_t nb = mtp_draft_row_[static_cast<std::size_t>(b)];
+                        if (nb >= 0) {
+                            const std::size_t off = static_cast<std::size_t>(nb) * C;
+                            cands                 = mtp_host(mtp_io_.draft_candidates + off);
+                            qs                    = reinterpret_cast<const float*>(mtp_host(mtp_io_.draft_q + off));
+                        }
                     }
                 }
+                if (!from_ngram_[b] && ngram_proposal_structural_[b] && !ngram_proposal_[b].empty() &&
+                    ngram_proposal_[b].front() != drafts_[b][0]) {
+                    bool side_supported = !row_sampled;
+                    if (row_sampled && sampled_preview && cands != nullptr && qs != nullptr) {
+                        const std::int32_t side0 = ngram_proposal_[b].front();
+                        for (std::int32_t ci = 0; ci < C; ++ci) {
+                            if (cands[ci] == side0 && qs[ci] > 0.0F) {
+                                side_supported = true;
+                                break;
+                            }
+                        }
+                    }
+                    const std::int32_t safe_len = max_qsa_safe_side_len(
+                        positions[b], r_,
+                        std::min<std::int32_t>({avail_sides, n, kMaxDualChainSideLen,
+                                                ops::kSpeculativeTreeMaxPathLength - 1,
+                                                static_cast<std::int32_t>(ngram_proposal_[b].size())}));
+                    double side_prob = 0.85;
+                    if (row_sampled) { side_prob *= 0.85; }
+                    const double main_first_prob = lane.mtp_accept[0] > 0.0 ? lane.mtp_accept[0] : 0.70;
+                    if (side_supported && safe_len >= (n > 1 ? 2 : 1) &&
+                        should_graft_side_branch(n, safe_len, side_prob, main_first_prob, safe_len)) {
+                        row_is_tree_[b]       = true;
+                        row_is_dual_chain_[b] = true;
+                        tree_side_count_[b]   = safe_len;
+                        for (std::int32_t s_i = 0; s_i < safe_len; ++s_i) {
+                            tree_side_tokens_[b][static_cast<std::size_t>(s_i)] =
+                                ngram_proposal_[b][static_cast<std::size_t>(s_i)];
+                        }
+                        width = std::max(width, n + 1 + safe_len);
+                        continue;
+                    }
+                }
+                if (!sampled_preview || !row_sampled) { continue; }
+                const std::int32_t avail_root_fork = std::min(avail_sides, kMaxRootForkSides);
+                if (from_ngram_[b]) {
+                    if ((r_ <= 1 || (positions[b] % r_) != (r_ - 2)) &&
+                        ngram_alt_token_[b] >= 0 && ngram_alt_token_[b] != drafts_[b][0]) {
+                        row_is_tree_[b]         = true;
+                        tree_side_count_[b]     = 1;
+                        tree_side_tokens_[b][0] = ngram_alt_token_[b];
+                        width                   = std::max(width, n + 2);
+                    }
+                    continue;
+                }
                 if (cands == nullptr || qs == nullptr) { continue; }
-                const auto dec = choose_root_fork_side(
+                const auto dec = choose_root_fork_sides(
                     drafts_[b][0], std::span<const std::int32_t>(cands, C), std::span<const float>(qs, C),
-                    positions[b], r_, lane.sampling.seed);
-                if (dec.fork) {
+                    positions[b], r_, lane.sampling.seed, avail_root_fork);
+                if (dec.count > 0) {
                     row_is_tree_[b]     = true;
-                    tree_side_token_[b] = dec.side_token;
-                    width               = std::max(width, n + 2);
+                    tree_side_count_[b] = dec.count;
+                    for (std::int32_t k = 0; k < dec.count; ++k) {
+                        tree_side_tokens_[b][static_cast<std::size_t>(k)] =
+                            dec.side_tokens[static_cast<std::size_t>(k)];
+                    }
+                    width = std::max(width, n + 1 + dec.count);
                 }
             }
         }
-        std::int32_t W                 = width;
-        const std::int32_t candidate_W = bucket_verify_width(width, max_width_);
-        if (candidate_W > width) {
-            bool fits = true;
+        const std::int32_t W = verify_target_width(lanes, positions, width);
+        if (W < width) {
             for (std::int32_t b = 0; b < batch; ++b) {
-                const Lane& lane = lanes_[lanes[b]];
-                const std::int32_t allocated_kv =
-                    static_cast<std::int32_t>(lane.prefix.page_base + lane.pages.size()) * kPagedKVPageSize;
-                const std::int32_t lane_limit =
-                    std::min({model_limit, static_cast<std::int32_t>(lane.extent), allocated_kv});
-                if (positions[b] + candidate_W > lane_limit) {
-                    fits = false;
-                    break;
+                if (static_cast<std::int32_t>(drafts_[b].size()) > W - 1) {
+                    drafts_[b].resize(static_cast<std::size_t>(W - 1));
+                    if (stitched_ngram_[b]) {
+                        neural_draft_count_[b] = std::min<std::int32_t>(neural_draft_count_[b], W - 1);
+                        if (drafts_[b].size() <= static_cast<std::size_t>(neural_draft_count_[b])) {
+                            stitched_ngram_[b] = false;
+                        }
+                    }
                 }
             }
-            if (fits) { W = candidate_W; }
         }
         if (W < 3 || W > ops::kSpeculativeTreeMaxNodes) {
             row_is_tree_.fill(false);
+            row_is_dual_chain_.fill(false);
+            tree_side_count_.fill(0);
         } else {
             for (std::int32_t b = 0; b < batch; ++b) {
-                if (row_is_tree_[b] && static_cast<std::int32_t>(drafts_[b].size()) + 2 > W) {
-                    row_is_tree_[b] = false;
+                if (row_is_tree_[b] &&
+                    static_cast<std::int32_t>(drafts_[b].size()) + 1 + tree_side_count_[b] > W) {
+                    const std::int32_t fit = W - (static_cast<std::size_t>(drafts_[b].size()) + 1);
+                    if (fit <= 0) {
+                        row_is_tree_[b]       = false;
+                        row_is_dual_chain_[b] = false;
+                        tree_side_count_[b]   = 0;
+                    } else {
+                        tree_side_count_[b] = fit;
+                    }
                 }
             }
         }
@@ -5992,7 +6444,8 @@ private:
             std::any_of(row_is_tree_.begin(), row_is_tree_.begin() + batch, [](bool t) { return t; });
         std::array<std::int32_t, kMaximumConcurrency> clamped_staged{};
         for (std::int32_t b = 0; b < batch; ++b) {
-            clamped_staged[b] = (tree_round && row_is_tree_[b]) ? std::min(staged[b], 1) : std::min(staged[b], W);
+            clamped_staged[b] =
+                effective_staged_columns(staged[b], b, staged_width, W, tree_round && row_is_tree_[b]);
         }
         const std::int32_t K = W - 1;
         auto* ids     = reinterpret_cast<std::int32_t*>(host_io() + io_layout_.ids);
@@ -6009,13 +6462,21 @@ private:
             host_lanes_[b]       = static_cast<std::int32_t>(lanes[b]);
             if (tree_round) {
                 auto* tree_rows_host = reinterpret_cast<ops::SpeculativeTreeRow*>(spec_host(spec_layout_.tree_rows));
-                build_root_fork_tree_row(tree_rows_host[b], n, row_is_tree_[b]);
+                if (row_is_dual_chain_[b]) {
+                    build_dual_chain_tree_row(tree_rows_host[b], n, row_is_tree_[b] ? tree_side_count_[b] : 0);
+                } else {
+                    build_root_fork_tree_row(tree_rows_host[b], n, row_is_tree_[b] ? tree_side_count_[b] : 0);
+                }
                 const std::int32_t nodes = tree_rows_host[b].nodes;
                 ids[b * W + 0]           = lane.history.back();
                 for (std::int32_t j = 1; j <= n; ++j) {
                     ids[b * W + j] = drafts_[b][static_cast<std::size_t>(j - 1)];
                 }
-                if (row_is_tree_[b]) { ids[b * W + n + 1] = tree_side_token_[b]; }
+                if (row_is_tree_[b]) {
+                    for (std::int32_t k = 0; k < tree_side_count_[b]; ++k) {
+                        ids[b * W + n + 1 + k] = tree_side_tokens_[b][static_cast<std::size_t>(k)];
+                    }
+                }
                 for (std::int32_t j = nodes; j < W; ++j) { ids[b * W + j] = ids[b * W + nodes - 1]; }
                 for (std::int32_t j = 0; j < W; ++j) {
                     pos[b * W + j]       = p + j;
@@ -6046,10 +6507,13 @@ private:
         const bool direct_ple    = use_direct_ple();
         const std::uint32_t word = next_gate_word();
         const bool screened      = screened_round(lanes, batch * W);
-        DecodeGraph& graph       = verify_graph(batch, W, screened, tree_round);
-        std::int32_t total_cols  = 0;
-        bool contiguous          = true;
-        bool gated               = false;
+        const std::uint32_t split = verify_split_layer();
+        DecodeGraph& graph        = verify_graph(batch, W, screened, tree_round);
+        DecodeGraph* tail         = split > 0 ? &verify_tail_graph(batch, W, screened, tree_round) : nullptr;
+        const bool graphs_ready   = graph.executable.ready() && (tail == nullptr || tail->executable.ready());
+        std::int32_t total_cols   = 0;
+        bool contiguous           = true;
+        bool gated                = false;
         if (direct_ple) {
             stage_ple_windows_verify(lanes, positions, W, tree_round);
         } else {
@@ -6057,7 +6521,7 @@ private:
                 lanes, std::span<const std::int32_t>(positions.data(), batch), W,
                 std::span<const std::int32_t>(clamped_staged.data(), batch),
                 std::span<const std::int32_t>(to.data(), batch), tree_round);
-            gated = graph.executable.ready() && total_cols > 0 && !volume_.cached(row_ids_);
+            gated = graphs_ready && total_cols > 0 && !volume_.cached(row_ids_);
             if (!gated) {
                 read_prepared_verify_ngram_batch(lanes, W, std::span<const std::int32_t>(clamped_staged.data(), batch),
                                                  std::span<const std::int32_t>(to.data(), batch), total_cols, contiguous);
@@ -6068,21 +6532,42 @@ private:
         upload_pinned(spec_device_.p, spec_host_.data(), 4ULL * spec_layout_.licensed, s);
         if (cpu_service_) { cpu_service_->wake(); } // its first request comes within this round
         if (!options_.device_experts) { residency_->before_round(s, /*landing=*/true, /*walking=*/walk_.active); }
-        replay(graph, [&] { verify_graph_body(batch, W, screened, tree_round); });
-        if (gated) {
-            read_behind_gate(lanes, word, ngram_rows_bytes(batch * W), [&] {
-                read_prepared_verify_ngram_batch(lanes, W, std::span<const std::int32_t>(clamped_staged.data(), batch),
-                                                 std::span<const std::int32_t>(to.data(), batch), total_cols, contiguous);
-            });
+        if (tail == nullptr) {
+            replay(graph, [&] { verify_graph_body(batch, W, screened, tree_round, ForwardPart::Full); });
+            if (gated) {
+                read_behind_gate(lanes, word, ngram_rows_bytes(batch * W), [&] {
+                    read_prepared_verify_ngram_batch(lanes, W, std::span<const std::int32_t>(clamped_staged.data(), batch),
+                                                     std::span<const std::int32_t>(to.data(), batch), total_cols, contiguous);
+                });
+            }
+        } else {
+            replay(graph, [&] { verify_graph_body(batch, W, screened, tree_round, ForwardPart::Head); });
+            if (gated) {
+                device_.flush();
+                read_behind_gate(lanes, word, ngram_rows_bytes(batch * W), [&] {
+                    read_prepared_verify_ngram_batch(lanes, W, std::span<const std::int32_t>(clamped_staged.data(), batch),
+                                                     std::span<const std::int32_t>(to.data(), batch), total_cols, contiguous);
+                });
+            }
+            replay(*tail, [&] { verify_graph_body(batch, W, screened, tree_round, ForwardPart::Tail); });
+        }
+        if (batch == 1 && !c_.lossless && options_.ngram_draft_tokens > 0 && max_width_ > 1) {
+            const Lane& lane = lanes_[lanes[0]];
+            if (lane.schema_proposer) {
+                const auto ngram_limit = std::min<std::uint32_t>(
+                    static_cast<std::uint32_t>(max_width_ - 1), options_.ngram_draft_tokens);
+                draft_prefetch_.submit(lanes[0], lane.schema_proposer.get(), lane.history, drafts_[0],
+                                       ngram_limit, 3U);
+            }
         }
         if (track_routes()) { residency_->enqueue_route_download(s, batch * W); }
 
-        // Acceptance on the device, from compact candidates on unconstrained non-tree screened-head
-        // rounds or the full logits plain decode samples (FP32, or BF16: design 16.5); constraints mask in place.
+        // Acceptance on the device, from compact candidates on unconstrained screened-head rounds or the
+        // full logits plain decode samples (FP32, or BF16: design 16.5); constraints mask in place.
         Tensor logits = read_logits(batch * W);
         Tensor target(spec_device(spec_layout_.target), DType::I32, {batch * W});
         const bool constrained    = stage_constraints(lanes, W);
-        const bool compact_accept = !tree_round && use_screened_compact(screened) && !constrained;
+        const bool compact_accept = use_screened_compact(screened) && !constrained;
         bool need_target          = !compact_accept && constrained;
         for (std::int32_t b = 0; b < batch && !compact_accept && !need_target; ++b) {
             const ops::SamplingConfig& s_cfg = lanes_[lanes[b]].sampling;
@@ -6100,7 +6585,8 @@ private:
             c_logits = Tensor(compact_logits_.p, DType::FP32, {kCompactCap, W, batch});
             c_counts = Tensor(compact_counts_.p, DType::I32, {W, batch});
         }
-        auto* configs = static_cast<ops::SamplingConfig*>(host_configs_.data());
+        auto* configs        = static_cast<ops::SamplingConfig*>(host_configs_.data());
+        bool any_branch_gate = false;
         for (std::int32_t b = 0; b < batch; ++b) {
             configs[b]      = lanes_[lanes[b]].sampling;
             configs[b].mask = grammar_mask(static_cast<std::size_t>(b), drafts_[b]);
@@ -6108,11 +6594,28 @@ private:
                 const auto ft                    = grammar_->forbidden_token(static_cast<std::size_t>(b));
                 configs[b].forbidden_token       = ft.token;
                 configs[b].forbidden_until_token = ft.until_token;
+                const std::int32_t branch_tool   = grammar_->branch_tool_token(static_cast<std::size_t>(b));
+                configs[b].branch_tool_token     = branch_tool;
+                configs[b].branch_mask_words     = branch_tool >= 0 ? const_cast<std::uint32_t*>(configs[b].mask.words) : nullptr;
+                any_branch_gate = any_branch_gate || branch_tool >= 0;
             }
         }
         upload_pinned(configs_.p, configs, sizeof(ops::SamplingConfig) * batch, s);
         Tensor drafts(spec_device(spec_layout_.drafts), DType::I32, {K, batch});
         Tensor extents(spec_device(spec_layout_.extents), DType::I32, {batch});
+        if (any_branch_gate) {
+            if (tree_round) {
+                Tensor tree_rows_dev(spec_device(spec_layout_.tree_rows), DType::I32,
+                                     {ops::kSpeculativeTreeRowWords, batch});
+                ops::filter_combined_branch_masks(logits.view({vocab_, W, batch}), token_domain_,
+                                                  static_cast<const ops::SamplingConfig*>(configs_.p), s,
+                                                  drafts, extents, tree_rows_dev);
+            } else {
+                ops::filter_combined_branch_masks(logits.view({vocab_, W, batch}), token_domain_,
+                                                  static_cast<const ops::SamplingConfig*>(configs_.p), s,
+                                                  drafts, extents);
+            }
+        }
         Tensor lengths(spec_device(spec_layout_.lengths), DType::I32, {batch});
         Tensor anchors(spec_device(spec_layout_.anchors), DType::I32, {batch});
         Tensor licensed(spec_device(spec_layout_.licensed), DType::I32, {W, batch});
@@ -6140,11 +6643,13 @@ private:
                 std::int32_t* host_candidates = mtp_host(mtp_io_.verify_candidates);
                 auto* host_q                  = reinterpret_cast<float*>(mtp_host(mtp_io_.verify_q));
                 for (std::int32_t b = 0; b < batch; ++b) {
-                    const auto n = static_cast<std::int32_t>(drafts_[b].size());
-                    if (n == 0) { continue; }
+                    const auto n       = static_cast<std::int32_t>(drafts_[b].size());
+                    const auto side_n  = (row_is_tree_[b] && row_is_dual_chain_[b]) ? tree_side_count_[b] : 0;
+                    const auto total_n = n + side_n;
+                    if (total_n == 0) { continue; }
                     const std::size_t row = static_cast<std::size_t>(b) * K * C;
                     const std::int32_t neural_n =
-                        from_ngram_[b] ? 0 : (stitched_ngram_[b] ? neural_draft_count_[b] : n);
+                        (sampled && !from_ngram_[b]) ? (stitched_ngram_[b] ? neural_draft_count_[b] : n) : 0;
                     if (neural_n > 0) {
                         const std::int32_t nb = mtp_draft_row_[static_cast<std::size_t>(b)];
                         for (const auto [from, to] : {std::pair{mtp_io_.draft_candidates, mtp_io_.verify_candidates},
@@ -6153,7 +6658,7 @@ private:
                                                          mtp_device(from + static_cast<std::size_t>(C) * nb),
                                                          4ULL * C * mtp_draft_batch_, 4ULL * C,
                                                          static_cast<std::size_t>(neural_n), cudaMemcpyDeviceToDevice, s));
-                            if (row_is_tree_[b] && n < K) {
+                            if (row_is_tree_[b] && !row_is_dual_chain_[b] && n < K) {
                                 CUDA_CHECK(cudaMemcpyAsync(
                                     mtp_device(to + row + static_cast<std::size_t>(n) * C),
                                     mtp_device(from + static_cast<std::size_t>(C) * nb), 4ULL * C,
@@ -6161,10 +6666,28 @@ private:
                             }
                         }
                     }
-                    if (neural_n < n) {
-                        const std::size_t tail = static_cast<std::size_t>(n - neural_n);
-                        for (std::int32_t j = neural_n; j < n; ++j) {
-                            const std::int32_t token = drafts_[b][static_cast<std::size_t>(j)];
+                    if (neural_n < total_n) {
+                        const std::size_t tail = static_cast<std::size_t>(total_n - neural_n);
+                        for (std::int32_t j = neural_n; j < total_n; ++j) {
+                            const std::int32_t token = j < n ? drafts_[b][static_cast<std::size_t>(j)]
+                                                             : tree_side_tokens_[b][static_cast<std::size_t>(j - n)];
+                            if (j == 0 && row_is_tree_[b] && from_ngram_[b] && tree_side_tokens_[b][0] != token) {
+                                const float q0           = ngram_alt_q0_[b];
+                                host_candidates[row + 0] = token;
+                                host_q[row + 0]          = q0;
+                                host_candidates[row + 1] = tree_side_tokens_[b][0];
+                                host_q[row + 1]          = 1.0F - q0;
+                                std::int32_t filler      = (token + 1) % token_domain_;
+                                for (std::int32_t c = 2; c < C; ++c) {
+                                    while (filler == token || filler == tree_side_tokens_[b][0]) {
+                                        filler = (filler + 1) % token_domain_;
+                                    }
+                                    host_candidates[row + c] = filler;
+                                    host_q[row + c]          = 0.0F;
+                                    filler                   = (filler + 1) % token_domain_;
+                                }
+                                continue;
+                            }
                             for (std::int32_t c = 0; c < C; ++c) {
                                 host_candidates[row + j * C + c] = (token + c) % token_domain_;
                                 host_q[row + j * C + c]          = c == 0 ? 1.0F : 0.0F;
@@ -6183,7 +6706,13 @@ private:
                                  {ops::kSpeculativeTreeRowWords, batch});
             Tensor accepted_path(spec_device(spec_layout_.accepted_path), DType::I32, {W, batch});
             Tensor accepted_branch(spec_device(spec_layout_.accepted_branch), DType::I32, {batch});
-            {
+            if (compact_accept) {
+                ops::speculative_accept_compact_sparse_tree(
+                    c_ids, c_logits, c_counts, drafts, candidates, q, extents, tree_rows_dev,
+                    lengths, anchors, licensed, counts, accepted, accepted_path, accepted_branch,
+                    token_domain_, static_cast<const ops::SamplingConfig*>(configs_.p), s,
+                    {.update_token_counts = true});
+            } else {
                 auto scope = work_->scope();
                 ops::speculative_accept_sparse_tree(
                     target.view({W, batch}), logits.view({vocab_, W, batch}), drafts, candidates, q, extents,
@@ -6486,10 +7015,13 @@ private:
             const auto k = static_cast<std::int32_t>(d.accepted_tokens);
             if (k < 1 || k > pending_counts_[row]) { throw std::logic_error("Qwen4Exp: commit exceeds the licensed tokens"); }
             commit_constraint_draws(lane, static_cast<std::size_t>(k));
+            draft_prefetch_.wait_idle();
             for (std::int32_t j = 0; j < k; ++j) {
                 const std::int32_t token = pending_tokens_[static_cast<std::size_t>(row * W + j)];
                 lane.history.push_back(token);
                 if (lane.proposer) { lane.proposer->append(token); }
+                if (lane.schema_proposer) { lane.schema_proposer->append(token); }
+                if (cross_request_proposer_) { cross_request_proposer_->advance_cursor(lane.cross_cursor, token); }
             }
             fold_rows[row].commit_columns = k;
             commit[row]                   = k;
@@ -6679,6 +7211,10 @@ private:
         return k;
     }
 
+    [[nodiscard]] bool frozen_round_cost() const noexcept {
+        return replay_clock_ || options_.gumbel_sampling;
+    }
+
     // choose_draft_length's choice as the lane's policy round `round` (1-based), without counting it.
     std::int32_t draft_length_at(const Lane& lane, std::uint64_t round) const {
         const std::int32_t most = neural_k();
@@ -6687,7 +7223,7 @@ private:
         std::int32_t best = 0;
         double best_score = 1.0;
         double reach = 1.0, tokens = 1.0;
-        const bool fixed_override = replay_clock_ || kHasWidthCostOverride;
+        const bool fixed_override = frozen_round_cost() || kHasWidthCostOverride;
         const double fixed_cost   = fixed_width_cost();
         const double tile_cost    = std::min(fixed_cost, 0.10);
         // For B=1 gated chains, keep a soft upper ceiling so per-token device cumulative gating
@@ -6724,7 +7260,7 @@ private:
 
     [[nodiscard]] std::pair<double, double> learned_round_costs() const noexcept {
         double dense = prior_dense_equiv(), step = prior_mtp_step_cost();
-        if (replay_clock_) { return {dense, step}; }
+        if (frozen_round_cost()) { return {dense, step}; }
         (void)round_cost_model_.fit(dim(c_.moe.experts), dim(c_.moe.top_k), dense, step, dense, step);
         return {dense, step};
     }
@@ -6738,7 +7274,7 @@ private:
     // At a decode round's start: record the previous B = 1 round across plain, MTP, gated MTP, and
     // n-gram rounds so the coupon-collector cost fit sees both verification width and draft steps.
     void observe_round(Clock::time_point start, std::int32_t batch) {
-        if (last_round_verify_k_ >= 0 && batch == 1) {
+        if (!frozen_round_cost() && last_round_verify_k_ >= 0 && batch == 1) {
             const double seconds = std::chrono::duration<double>(start - last_round_start_).count();
             round_cost_model_.observe(last_round_verify_k_, last_round_draft_exec_, seconds,
                                       dim(c_.moe.experts), dim(c_.moe.top_k),
@@ -6766,7 +7302,7 @@ private:
         std::int32_t best = 0;
         double best_score = 2.0;
         double reach_a = 1.0, reach_b = 1.0, tokens = 2.0;
-        const bool fixed_override = replay_clock_ || kHasPairWidthCostOverride;
+        const bool fixed_override = frozen_round_cost() || kHasPairWidthCostOverride;
         const double tile_cost    = std::min(kPairWidthCost, 0.10);
         const auto [dense_equiv, step_cost] = learned_round_costs();
         const std::int32_t experts = dim(c_.moe.experts), top_k = dim(c_.moe.top_k);
@@ -6800,7 +7336,7 @@ private:
         std::int32_t best         = 0;
         double best_score         = static_cast<double>(batch);
         double tokens             = static_cast<double>(batch);
-        const bool fixed_override = replay_clock_ || kHasMultiRowWidthCostOverride;
+        const bool fixed_override = frozen_round_cost() || kHasMultiRowWidthCostOverride || options_.device_experts;
         const double tile_cost    = std::min(kMultiRowWidthCost, 0.10);
         const auto [dense_equiv, step_cost] = learned_round_costs();
         const std::int32_t experts = dim(c_.moe.experts), top_k = dim(c_.moe.top_k);
@@ -6829,7 +7365,7 @@ private:
 
     [[nodiscard]] std::int32_t best_copy_len_for(std::int32_t copies, double copy_accept,
                                                  std::int32_t batch) const noexcept {
-        if (replay_clock_ || kHasNgramWidthCostOverride) {
+        if (frozen_round_cost() || kHasNgramWidthCostOverride) {
             return best_copy_length(copies, copy_accept, kNgramWidthCost, kMinCopyAcceptance);
         }
         return best_copy_length_moe(copies, copy_accept, batch, dim(c_.moe.experts), dim(c_.moe.top_k),
@@ -6841,8 +7377,8 @@ private:
                                          std::int32_t batch, bool is_dflash2, bool step_sunk) const noexcept {
         const bool batch_override = !is_dflash2 && ((batch == 1 && kHasWidthCostOverride) ||
                                                     (batch == 2 && kHasPairWidthCostOverride) ||
-                                                    (batch >= 3 && kHasMultiRowWidthCostOverride));
-        if (replay_clock_ || kHasNgramWidthCostOverride || batch_override) {
+                                                    (batch >= 3 && (kHasMultiRowWidthCostOverride || options_.device_experts)));
+        if (frozen_round_cost() || kHasNgramWidthCostOverride || batch_override) {
             const double chain_cost =
                 is_dflash2 ? kWidthCost
                            : (step_sunk ? fixed_width_cost()
@@ -6895,6 +7431,10 @@ private:
             std::copy(drafts_[b].begin(), drafts_[b].end(), ext_tail.begin() + static_cast<std::ptrdiff_t>(hist_keep));
             const std::uint32_t stitch_min = std::min<std::uint32_t>(options_.ngram_min_match, 5U);
             auto match                     = lane.proposer->propose(ext_tail, max_stitch, stitch_min);
+            if (cross_request_proposer_ && match.tokens.empty()) {
+                const std::uint32_t cross_stitch_min = std::max<std::uint32_t>(stitch_min, 6U);
+                match = cross_request_proposer_->propose(ext_tail, max_stitch, cross_stitch_min);
+            }
             if (match.tokens.empty()) { continue; }
             if (!(match.matched >= 6U || (match.matched >= 5U && (match.occurrences >= 2U || match.distance <= 2048U)))) {
                 continue;
@@ -7063,7 +7603,8 @@ private:
             mtp_cumulative_threshold_[static_cast<std::size_t>(b)] = lane.mtp_cumulative.threshold;
         }
         // The threshold words for gated chains (all active rows), plus samplers when sampled (single upload).
-        std::memcpy(mtp_host(mtp_io_.cumulative), mtp_cumulative_threshold_.data(), sizeof(float) * lanes.size());
+        const std::size_t threshold_count = std::min(lanes.size(), mtp_cumulative_threshold_.size());
+        std::memcpy(mtp_host(mtp_io_.cumulative), mtp_cumulative_threshold_.data(), sizeof(float) * threshold_count);
         if (sampled) {
             auto* configs = reinterpret_cast<ops::SamplingConfig*>(mtp_host(mtp_io_.configs));
             for (std::size_t b = 0; b < lanes.size(); ++b) {
@@ -7286,8 +7827,9 @@ private:
         // The sampler reads the FP32 logits, or BF16 (design §16.5); a constraint masks them in place (the prompt
         // readout has read them first).
         Tensor logits = read_logits(batch);
-        auto* configs = static_cast<ops::SamplingConfig*>(host_configs_.data());
+        auto* configs          = static_cast<ops::SamplingConfig*>(host_configs_.data());
         auto* sample_positions = reinterpret_cast<std::int32_t*>(host_io() + io_layout_.positions);
+        bool any_branch_gate   = false;
         for (std::int32_t b = 0; b < batch; ++b) {
             configs[b]          = lanes_[lanes[b]].sampling;
             configs[b].mask     = grammar_mask(static_cast<std::size_t>(b), {});
@@ -7295,6 +7837,10 @@ private:
                 const auto ft                    = grammar_->forbidden_token(static_cast<std::size_t>(b));
                 configs[b].forbidden_token       = ft.token;
                 configs[b].forbidden_until_token = ft.until_token;
+                const std::int32_t branch_tool   = grammar_->branch_tool_token(static_cast<std::size_t>(b));
+                configs[b].branch_tool_token     = branch_tool;
+                configs[b].branch_mask_words     = branch_tool >= 0 ? const_cast<std::uint32_t*>(configs[b].mask.words) : nullptr;
+                any_branch_gate = any_branch_gate || branch_tool >= 0;
             }
             sample_positions[b] = positions[b];
         }
@@ -7302,6 +7848,10 @@ private:
         upload_pinned(sample_pos_.p, sample_positions, 4ULL * batch, s);
         const bool constrained = stage_constraints(lanes, 1);
         if (constrained) { constrain(logits, nullptr); }
+        if (any_branch_gate) {
+            ops::filter_combined_branch_masks(logits, token_domain_,
+                                              static_cast<const ops::SamplingConfig*>(configs_.p), s);
+        }
         Tensor out(sampled_.p, DType::I32, {batch});
         Tensor logical(sample_pos_.p, DType::I32, {batch});
         if (compact && !constrained) {
@@ -8110,14 +8660,16 @@ private:
     bool mtp_sampled_round_ = false;
     std::vector<DecodeGraph> mtp_catch_graphs_; // (batch - 1) * max_width_ + width - 1
     std::vector<DecodeGraph> verify_graphs_; // (batch - 1) * max_width_ + width - 1
+    std::vector<DecodeGraph> verify_tail_graphs_;
     // A verification round's commit (commit_verified), indexed as verify_graphs_.
     std::vector<DecodeGraph> commit_graphs_;
     // screened-lm-head (screened_round): the screened rounds' decode and verification graphs, indexed as
     // graphs_ and verify_graphs_.
     bool screened_head_ = false;
     std::array<DecodeGraph, kMaximumConcurrency> screened_graphs_;
-    std::vector<DecodeGraph> screened_verify_graphs_;
-    std::vector<DecodeGraph> tree_verify_graphs_, screened_tree_verify_graphs_;
+    std::vector<DecodeGraph> screened_verify_graphs_, screened_verify_tail_graphs_;
+    std::vector<DecodeGraph> tree_verify_graphs_, tree_verify_tail_graphs_;
+    std::vector<DecodeGraph> screened_tree_verify_graphs_, screened_tree_verify_tail_graphs_;
     // The startup capture (capture_graph_set, candidates §23 NU-04):
     // whether it is capturing now (graphs upload instead of launching), whether it ran (a later capture is
     // reported), how many graphs it captured and the device memory they took.
@@ -8222,10 +8774,11 @@ private:
         std::clamp(static_cast<std::int32_t>(policy_double("INFERNIX_DFLASH_PAIR_MAX_DRAFTS", 8.0)), 0,
                    kPairMaxDraftsCapacity);
     static inline const std::int32_t kPairMaxDrafts =
-        std::clamp(static_cast<std::int32_t>(policy_double("INFERNIX_PAIR_MAX_DRAFTS", 3.0)), 0,
+        std::clamp(static_cast<std::int32_t>(policy_double("INFERNIX_PAIR_MAX_DRAFTS", 7.0)), 0,
                    kPairMaxDraftsCapacity);
     static inline const std::int32_t kMultiRowMaxDrafts =
-        static_cast<std::int32_t>(policy_double("INFERNIX_MULTIROW_MAX_DRAFTS", 4.0));
+        std::clamp(static_cast<std::int32_t>(policy_double("INFERNIX_MULTIROW_MAX_DRAFTS", 5.0)), 0,
+                   kPairMaxDraftsCapacity);
     static constexpr std::int32_t kPairNgramMaxDrafts     = 31;
     static constexpr std::int32_t kMultiRowNgramMaxDrafts = 21;
     // The GDN prefill's sub-chunk: prefill calls starting on multiples of it give every position the
@@ -8242,7 +8795,7 @@ private:
     // pair width, INFERNIX_PAIR_DRAFT_COST below for one verified column of the round), each fitted
     // on this device; the draft cost replaced the 0.47 the 5090's cost model paid.
     static inline const double kPairWidthCost        = policy_double("INFERNIX_PAIR_WIDTH_COST", 0.16);
-    static inline const double kMultiRowWidthCost    = policy_double("INFERNIX_MULTIROW_WIDTH_COST", 0.12);
+    static inline const double kMultiRowWidthCost    = policy_double("INFERNIX_MULTIROW_WIDTH_COST", 0.05);
     static inline const double kDFlashPairDraftCost =
         policy_double("INFERNIX_PAIR_DRAFT_COST", 0.12);
     static inline const double kDFlashPairProposalCost =
@@ -8346,55 +8899,62 @@ private:
         if (++lane.mtp_policy_rounds % kProbeInterval == 0) { best = std::min(best + 1, most); }
         return best;
     }
-    // dflash2-pairs with --draft-tokens auto: the drafts per row a multi-row round verifies after its
-    // proposal, from each row's expected tokens: a drafter row's from its drafts' calibrated
-    // probabilities, a copy row's from its bucket's acceptance (its whole copy is verified, so it
-    // bounds the width from below). `extents`: each row's drafts so far. One draft more every
-    // kProbeInterval multi-row rounds, as for one row.
+    // dflash2-pairs with --draft-tokens auto: shared neural draft cap chosen via D-Cut
+    // (`choose_dcut_batch_cap`) from each drafter row's calibrated step survival rates and the
+    // piecewise / MoE batch round cost (with any n-gram copy row's full width setting the cost
+    // floor so neural drafts are never pruned unnecessarily below copy width). One draft more
+    // every kProbeInterval multi-row rounds, as for one row.
     std::int32_t dflash2_pair_width(std::span<const std::uint32_t> lanes, std::span<const std::int32_t> extents) {
-        const std::size_t rows = lanes.size();
-        std::array<double, kPairMaxDraftsCapacity + 1> sum_tokens{};
-        std::int32_t least = 0, most = 0;
-        for (std::size_t b = 0; b < rows; ++b) {
-            const Lane& lane     = lanes_[lanes[b]];
+        const auto batch = static_cast<std::int32_t>(lanes.size());
+        if (batch <= 0) { return 0; }
+        if (batch == 1) { return extents[0]; }
+        std::array<std::int32_t, kMaximumConcurrency> dcut_extents{};
+        std::array<std::array<double, 8>, kMaximumConcurrency> dcut_rates{};
+        std::int32_t max_neural_ext = 0;
+        std::int32_t max_ngram_ext  = 0;
+        for (std::int32_t b = 0; b < batch; ++b) {
+            if (from_ngram_[b]) {
+                max_ngram_ext = std::max(max_ngram_ext, extents[b]);
+                continue;
+            }
             const std::int32_t n = std::clamp(extents[b], 0, kPairMaxDraftsCapacity);
-            most                 = std::max(most, n);
-            const double p       = from_ngram_[b] && ngram_bucket_[b] >= 0
-                                       ? lane.ngram_accept[static_cast<std::size_t>(ngram_bucket_[b])]
-                                       : 0.0;
-            if (from_ngram_[b]) { least = std::max(least, n); }
-            double reach   = 1.0;
-            double row_tok = 1.0;
-            sum_tokens[0] += row_tok;
-            for (std::int32_t k = 1; k <= kDFlashPairMaxDrafts; ++k) {
-                const auto at = static_cast<std::size_t>(k);
-                if (k <= n) {
-                    if (from_ngram_[b]) {
-                        reach *= p;
-                        row_tok += reach;
-                    } else {
-                        row_tok = runtime::speculative::expected_draft_tokens(
-                            lane.dflash_calibration,
-                            std::span<const float>(dflash_confidence_[b].data(), static_cast<std::size_t>(n)), k);
-                    }
-                }
-                sum_tokens[at] += row_tok;
+            dcut_extents[b]      = n;
+            max_neural_ext       = std::max(max_neural_ext, n);
+            const Lane& lane     = lanes_[lanes[b]];
+            const std::span<const float> conf_span(dflash_confidence_[b].data(), static_cast<std::size_t>(n));
+            double e_prev = 1.0, reach = 1.0;
+            for (std::int32_t j = 0; j < n; ++j) {
+                const double e_cur = runtime::speculative::expected_draft_tokens(
+                    lane.dflash_calibration, conf_span, j + 1);
+                const double delta = std::max(0.0, e_cur - e_prev);
+                const double rate  = reach > 1e-9 ? std::clamp(delta / reach, 0.0, 1.0) : 0.0;
+                dcut_rates[b][static_cast<std::size_t>(j)] = rate;
+                reach *= rate;
+                e_prev = e_cur;
             }
         }
-        least             = std::clamp(least, 0, kPairMaxDraftsCapacity);
-        most              = std::clamp(most, least, kPairMaxDraftsCapacity);
-        const double cost = rows >= 3 ? kMultiRowWidthCost : kDFlashPairDraftCost;
-        std::int32_t best = least;
-        double best_score = -1.0;
-        for (std::int32_t k = least; k <= most; ++k) {
-            const double score =
-                sum_tokens[static_cast<std::size_t>(k)] / (1.0 + kDFlashPairProposalCost + cost * k);
-            if (score > best_score) {
-                best_score = score;
-                best       = k;
-            }
-        }
-        if (++pair_policy_rounds_ % kProbeInterval == 0) { best = std::min(best + 1, most); }
+        if (max_neural_ext <= 1) { return max_neural_ext; }
+        const double dense_equiv   = dense_equiv_experts();
+        const std::int32_t experts = dim(c_.moe.experts), top_k = dim(c_.moe.top_k);
+        const bool fixed_override =
+            batch == 2 ? (frozen_round_cost() || kHasPairWidthCostOverride)
+                       : (frozen_round_cost() || kHasMultiRowWidthCostOverride || options_.device_experts);
+        const double slope     = batch >= 3 ? kMultiRowWidthCost : kDFlashPairDraftCost;
+        const double tile_cost = std::min(slope, 0.10);
+        const auto cost_fn     = [&](std::int32_t w) noexcept {
+            const std::int32_t vw = std::max(max_ngram_ext, w);
+            if (vw <= 0) { return 1.0 + kDFlashPairProposalCost; }
+            const double verify_cost =
+                fixed_override
+                    ? (1.0 + (vw <= 3 ? tile_cost * vw : tile_cost * 3 + slope * (vw - 3)))
+                    : moe_round_cost(batch, vw, experts, top_k, dense_equiv, 0.0);
+            return verify_cost + kDFlashPairProposalCost;
+        };
+        std::int32_t best = choose_dcut_batch_cap(
+            batch, std::span<const std::int32_t>(dcut_extents.data(), static_cast<std::size_t>(batch)),
+            std::span<const std::array<double, 8>>(dcut_rates.data(), static_cast<std::size_t>(batch)),
+            cost_fn);
+        if (++pair_policy_rounds_ % kProbeInterval == 0) { best = std::min(best + 1, max_neural_ext); }
         return best;
     }
     std::vector<DecodeGraph> dflash_propose_graphs_; // batch - 1
@@ -8406,6 +8966,21 @@ private:
     std::int32_t max_width_   = 1;
     std::int32_t round_width_ = 1;
     std::size_t proposer_tokens_ = 0;
+    std::unique_ptr<qwen3_5::detail::DualGenNgramProposer> cross_request_proposer_;
+    bool cross_boundaries_set_ = false;
+    void init_cross_boundaries(std::span<const TokenId> boundaries) {
+        if (cross_request_proposer_ && !cross_boundaries_set_ && !boundaries.empty()) {
+            cross_request_proposer_->set_boundaries(
+                std::vector<qwen3_5::detail::DualGenNgramProposer::Token>(boundaries.begin(), boundaries.end()));
+            cross_boundaries_set_ = true;
+        }
+    }
+    [[nodiscard]] static float ngram_branch_q0(std::uint32_t occ, std::uint32_t alt_occ) noexcept {
+        if (alt_occ == 0U) { return 1.0F; }
+        const double main_est = occ > alt_occ ? static_cast<double>(occ - alt_occ) : static_cast<double>(occ);
+        const double q0       = main_est / (main_est + static_cast<double>(alt_occ));
+        return static_cast<float>(std::clamp(q0, 0.50, 0.90));
+    }
     DeviceBuffer records_backing_, ple_records_, qsa_records_, spec_device_;
     PinnedHostBuffer spec_host_{1};
     SpecLayout spec_layout_;
@@ -8427,7 +9002,15 @@ private:
     std::vector<std::uint32_t> ngram_slots_scratch_;
     std::vector<PagedKVBatchLayerView> kv_compact_layers_;
     std::array<bool, kMaximumConcurrency> row_is_tree_{};
-    std::array<std::int32_t, kMaximumConcurrency> tree_side_token_{};
+    std::array<bool, kMaximumConcurrency> row_is_dual_chain_{};
+    std::array<std::int32_t, kMaximumConcurrency> tree_side_count_{};
+    std::array<std::array<std::int32_t, kMaxDualChainSideLen>, kMaximumConcurrency> tree_side_tokens_{};
+    std::array<std::int32_t, kMaximumConcurrency> ngram_alt_token_{};
+    std::array<float, kMaximumConcurrency> ngram_alt_q0_{};
+    std::array<bool, kMaximumConcurrency> ngram_proposal_structural_{};
+    std::array<std::int32_t, kMaximumConcurrency> ngram_proposal_alt_token_{};
+    std::array<float, kMaximumConcurrency> ngram_proposal_alt_q0_{};
+    DraftPrefetchWorker draft_prefetch_;
     std::vector<std::uint8_t> live_;
     std::vector<std::int32_t> window_;
     std::vector<std::uint32_t> row_ids_;

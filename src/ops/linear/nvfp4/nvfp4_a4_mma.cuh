@@ -176,7 +176,7 @@ stage_nvfp4_a4_weight(const std::uint8_t* __restrict__ codes,
 template <class Schedule, bool FullTokens, class Epilogue, class OutputPolicy, class RowPolicy>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_mma_kernel(
-    const std::uint8_t* __restrict__ x, const std::uint8_t* __restrict__ x_scales,
+    const std::uint8_t* x, const std::uint8_t* x_scales,
     const std::uint8_t* __restrict__ weight_codes, const std::uint8_t* __restrict__ weight_scales,
     int rows, int input_rows, std::int64_t code_plane, std::int64_t scale_plane, float alpha,
     OutputPolicy output, Epilogue epilogue, RowPolicy row_policy, int token_offset, int count) {
@@ -199,8 +199,10 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_m
                                         row_policy, rows, k);
     }
     pdl::wait_for_dependencies();
+    const auto* __restrict__ x_r        = pdl::after_wait_restrict(x);
+    const auto* __restrict__ x_scales_r = pdl::after_wait_restrict(x_scales);
     if (0 < kKTiles) {
-        stage_nvfp4_a4_activation<Schedule>(x, x_scales, k, code_plane, scale_plane, shared, 0, 0,
+        stage_nvfp4_a4_activation<Schedule>(x_r, x_scales_r, k, code_plane, scale_plane, shared, 0, 0,
                                             token_begin, tokens);
         cp_commit();
     }
@@ -208,7 +210,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_m
 #pragma unroll
     for (int stage = 1; stage < Schedule::kStages; ++stage) {
         if (stage < kKTiles) {
-            stage_nvfp4_a4_activation<Schedule>(x, x_scales, k, code_plane, scale_plane, shared,
+            stage_nvfp4_a4_activation<Schedule>(x_r, x_scales_r, k, code_plane, scale_plane, shared,
                                                 stage, stage, token_begin, tokens);
             stage_nvfp4_a4_weight<Schedule>(weight_codes, weight_scales, shared, stage, stage,
                                             row_begin, row_policy, rows, k);
@@ -314,7 +316,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_m
         __syncthreads();
         const int next_k_tile = k_tile + Schedule::kStages;
         if (next_k_tile < kKTiles) {
-            stage_nvfp4_a4_activation<Schedule>(x, x_scales, k, code_plane, scale_plane, shared,
+            stage_nvfp4_a4_activation<Schedule>(x_r, x_scales_r, k, code_plane, scale_plane, shared,
                                                 stage, next_k_tile, token_begin, tokens);
             stage_nvfp4_a4_weight<Schedule>(weight_codes, weight_scales, shared, stage, next_k_tile,
                                             row_begin, row_policy, rows, k);

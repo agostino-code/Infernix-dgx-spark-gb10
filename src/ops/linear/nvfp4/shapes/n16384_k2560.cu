@@ -38,14 +38,17 @@ Nvfp4Launch select_a16(int tokens) {
     if (tokens <= 64) return nvfp4_linear_a16_mma<Geometry, Nvfp4A16MmaSchedule<64, 64, 128, 32, 16, 1, 2>>;
     if (tokens <= 96) return nvfp4_linear_a16_mma<Geometry, Nvfp4A16MmaSchedule<64, 96, 128, 64, 16, 1, 2>>;
     if (tokens <= 128) return nvfp4_linear_a16_mma<Geometry, Nvfp4A16MmaSchedule<64, 64, 128, 32, 16, 1, 2>>;
+    if (tokens <= 160) return nvfp4_linear_a16_mma<Geometry, Nvfp4A16MmaSchedule<64, 80, 128, 32, 16, 1, 2>>;
+    if (tokens <= 192) return nvfp4_linear_a16_mma<Geometry, Nvfp4A16MmaSchedule<128, 64, 64, 64, 16, 2, 2>>;
     return nvfp4_linear_a16_mma<Geometry, Nvfp4A16MmaSchedule<64, 128, 64, 64, 16, 2, 2>>;
 }
 
-template <class Output, class Epilogue>
+template <bool Rht16 = false, class Output, class Epilogue>
 void launch_decode_routes(const Nvfp4A16Operands& operands, Output output, Epilogue epilogue,
                           cudaStream_t stream) {
     if (operands.tokens == 1) {
-        launch_nvfp4_a16_gemv<Nvfp4ScheduleInstance<Gemv, Geometry::kInputRows>>(
+        launch_nvfp4_a16_gemv<Nvfp4ScheduleInstance<Gemv, Geometry::kInputRows>, Output,
+                              Epilogue, Nvfp4IdentityRows, Rht16>(
             operands, output, epilogue, stream);
         return;
     }
@@ -95,6 +98,18 @@ void launch_routes(const Nvfp4A16Operands& operands, Output output, cudaStream_t
             operands, output, epilogue, stream);
         return;
     }
+    if (tokens <= 160) {
+        launch_nvfp4_a16_mma<Nvfp4ScheduleInstance<
+            Nvfp4A16MmaSchedule<64, 80, 128, 32, 16, 1, 2>, Geometry::kInputRows>>(
+            operands, output, epilogue, stream);
+        return;
+    }
+    if (tokens <= 192) {
+        launch_nvfp4_a16_mma<Nvfp4ScheduleInstance<
+            Nvfp4A16MmaSchedule<128, 64, 64, 64, 16, 2, 2>, Geometry::kInputRows>>(
+            operands, output, epilogue, stream);
+        return;
+    }
     launch_nvfp4_a16_mma<Nvfp4ScheduleInstance<
         Nvfp4A16MmaSchedule<64, 128, 64, 64, 16, 2, 2>, Geometry::kInputRows>>(
         operands, output, epilogue, stream);
@@ -106,7 +121,7 @@ void launch_a16(const Tensor& x, const Weight& w, Tensor& y, cudaStream_t stream
 
 using T16R64  = Nvfp4A4MmaSchedule<16, 64, 256, 1, 4, 2, 2>;
 using T32R64  = Nvfp4A4MmaSchedule<32, 64, 256, 2, 4, 2, 2>;
-using T32R128 = Nvfp4A4MmaSchedule<32, 128, 256, 2, 4, 2, 1>;
+using T64R64  = Nvfp4A4MmaSchedule<64, 64, 256, 2, 4, 2, 1>;
 using T128R128Pipelined = Nvfp4A4MmaSchedule<128, 128, 256, 4, 2, 2, 1>;
 
 Nvfp4A4Route select_a4(std::int32_t tokens) {
@@ -118,7 +133,7 @@ Nvfp4A4Route select_a4(std::int32_t tokens) {
     if (tokens >= 129) return nvfp4_a4_tma_route<Nvfp4ScaleLayout::Tiled128>();
     if (tokens <= 16) return nvfp4_a4_mma_route<Geometry, T16R64>();
     if (tokens <= 32) return nvfp4_a4_mma_route<Geometry, T32R64>();
-    if (tokens <= 64) return nvfp4_a4_mma_route<Geometry, T32R128>();
+    if (tokens <= 64) return nvfp4_a4_mma_route<Geometry, T64R64>();
     return nvfp4_a4_mma_route<Geometry, T128R128Pipelined>();
 }
 
@@ -172,6 +187,20 @@ void launch_nvfp4_n16384_k2560_split(const Tensor& x, const Weight& weight, Tens
         }
         return;
     }
+    if (weight.layout == QuantLayout::BlockScaleK16M128x4Rht16) {
+        if (x.ne[1] == 1) {
+            launch_decode_routes<true>(nvfp4_a16_operands(x, weight), output,
+                                       LinearIdentityEpilogue{}, stream);
+            return;
+        }
+        if (workspace == nullptr)
+            throw std::invalid_argument("nvfp4 RHT-16 A16 split linear requires caller workspace");
+        auto scope   = workspace->scope();
+        Tensor x_rot = workspace->alloc(DType::BF16, {weight.k, x.ne[1]});
+        launch_nvfp4_rht16_bf16(x, static_cast<__nv_bfloat16*>(x_rot.data), stream);
+        launch_routes(nvfp4_a16_operands(x_rot, weight), output, stream);
+        return;
+    }
     launch_routes(nvfp4_a16_operands(x, weight), output, stream);
 }
 
@@ -180,9 +209,8 @@ void launch_nvfp4_n16384_k2560_conv_snapshot(const Tensor& x, const Weight& weig
                                              const Tensor& initial_state_slots,
                                              const Tensor& snapshot_base_slots, Tensor& query,
                                              Tensor& key, Tensor& value, Tensor& z,
-                                             cudaStream_t stream) {
-    const Nvfp4A16Operands operands = nvfp4_a16_operands(x, weight);
-    if (operands.tokens < 1 || operands.tokens > 8) {
+                                             cudaStream_t stream, WorkspaceArena* workspace) {
+    if (x.ne[1] < 1 || x.ne[1] > 8) {
         throw std::invalid_argument(
             "NVFP4 [16384,2560] fused GDN convolution covers 1..8 sequences");
     }
@@ -197,6 +225,22 @@ void launch_nvfp4_n16384_k2560_conv_snapshot(const Tensor& x, const Weight& weig
         static_cast<__nv_bfloat16*>(z.data),
     };
     const GdnConvSnapshotPrefetchedRowEpilogue epilogue{};
+    if (weight.layout == QuantLayout::BlockScaleK16M128x4Rht16) {
+        if (x.ne[1] == 1) {
+            launch_decode_routes<true>(nvfp4_a16_operands(x, weight), output, epilogue, stream);
+            return;
+        }
+        if (workspace == nullptr) {
+            throw std::invalid_argument(
+                "nvfp4 RHT-16 fused GDN snapshot (B>1) requires caller workspace");
+        }
+        auto scope   = workspace->scope();
+        Tensor x_rot = workspace->alloc(DType::BF16, {weight.k, x.ne[1]});
+        launch_nvfp4_rht16_bf16(x, static_cast<__nv_bfloat16*>(x_rot.data), stream);
+        launch_decode_routes(nvfp4_a16_operands(x_rot, weight), output, epilogue, stream);
+        return;
+    }
+    const Nvfp4A16Operands operands = nvfp4_a16_operands(x, weight);
     launch_decode_routes(operands, output, epilogue, stream);
 }
 } // namespace infernix::ops::detail

@@ -211,7 +211,7 @@ template <QType D>
 __global__ void __launch_bounds__(kGgmlThreads)
     down_kernel_ggml_a8(MoeDispatch dispatch, MoeExpertSource source, int hidden,
                         const std::uint8_t* const* __restrict__ job_records, const std::int32_t* __restrict__ cpu_flags,
-                        int job_base, const std::uint16_t* __restrict__ h_plane, bf16* __restrict__ outputs,
+                        int job_base, const std::uint16_t* h_plane, bf16* __restrict__ outputs,
                         PassPhase phase, int narrow_max) {
     constexpr int C = kA8Columns;
     __shared__ __align__(16) std::int32_t codes[C][kGgmlHSlices * a8::kSliceWords];
@@ -232,6 +232,7 @@ __global__ void __launch_bounds__(kGgmlThreads)
     }
     pdl::wait_for_dependencies();
     if (record == nullptr || count > narrow_max) { return; }
+    const auto* __restrict__ h_r = pdl::after_wait_restrict(h_plane);
     const int part = threadIdx.x % kGgmlDownLanes;
     const int row  = blockIdx.x * kGgmlDownRows + threadIdx.x / kGgmlDownLanes;
     const int row_bytes = static_cast<int>(source.ggml.down_row_bytes);
@@ -246,8 +247,8 @@ __global__ void __launch_bounds__(kGgmlThreads)
         const int n = min(C, count - pass);
         for (int item = threadIdx.x; item < n * kGgmlHSlices; item += kGgmlThreads) {
             const int c = item / kGgmlHSlices, s = item % kGgmlHSlices;
-            const std::uint16_t* h =
-                h_plane + static_cast<std::size_t>(first + pass + c) * moe::wide::kA16HRowElements + 32 * s;
+            const std::uint16_t* __restrict__ h =
+                h_r + static_cast<std::size_t>(first + pass + c) * moe::wide::kA16HRowElements + 32 * s;
             const A8SliceOut o = a8_quantize_slice(h);
             auto* dst          = reinterpret_cast<int4*>(&codes[c][s * a8::kSliceWords]);
             dst[0]             = make_int4(o.q[0], o.q[1], o.q[2], o.q[3]);
@@ -330,7 +331,7 @@ struct A8GatherColumns {
 template <QType GU>
 __global__ void __launch_bounds__(a8w::kThreads, 1)
     ggml_gate_up_a8_wide(const std::uint8_t* __restrict__ x_rows, MoeDispatch dispatch, MoeExpertSource source, int top_k,
-                         const std::uint8_t* const* __restrict__ job_records, const std::int32_t* __restrict__ tiles,
+                         const std::uint8_t* const* job_records, const std::int32_t* __restrict__ tiles,
                          const std::int32_t* __restrict__ first_tile, int jobs, std::uint8_t* __restrict__ h_rows,
                          int kappa_log2) {
     extern __shared__ __align__(16) unsigned char a8w_shared[];
@@ -427,7 +428,7 @@ __global__ void __launch_bounds__(a8w::kThreads, 1)
 
 template <QType D>
 __global__ void __launch_bounds__(a8w::kThreads, 1)
-    ggml_down_a8_wide(MoeDispatch dispatch, MoeExpertSource source, int hidden, const std::uint8_t* const* __restrict__ job_records,
+    ggml_down_a8_wide(MoeDispatch dispatch, MoeExpertSource source, int hidden, const std::uint8_t* const* job_records,
                       const std::int32_t* __restrict__ tiles, const std::int32_t* __restrict__ first_tile, int jobs,
                       const std::uint8_t* __restrict__ h_rows, std::uint16_t* __restrict__ outputs, int kappa_log2) {
     extern __shared__ __align__(16) unsigned char a8w_shared[];

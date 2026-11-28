@@ -34,11 +34,11 @@ void check_launch(const char* what) {
 // When staging is disabled (staging_slots == 0 && fetch.request == nullptr), also resolves
 // job_records[job] directly so unstaged calls can omit the redundant stage_kernel launch.
 __global__ void __launch_bounds__(kPlanThreads)
-    plan_kernel(MoeDispatch dispatch, MoeExpertSource source, int max_jobs, int pass_jobs, int passes,
-                const std::int32_t* __restrict__ cpu_flags, const std::uint8_t** __restrict__ job_records,
-                std::int32_t* __restrict__ tiles, std::int32_t* __restrict__ pass_tiles,
-                std::int32_t* __restrict__ narrow_jobs, std::int32_t* __restrict__ pass_narrow,
-                std::int32_t* __restrict__ entry_map, int entry_map_ints) {
+    plan_kernel(MoeDispatch dispatch, MoeExpertSource source, int top_k, int max_jobs, int pass_jobs, int passes,
+                const std::int32_t* __restrict__ cpu_flags, std::int32_t* __restrict__ tail_flags,
+                const std::uint8_t** __restrict__ job_records, std::int32_t* __restrict__ tiles,
+                std::int32_t* __restrict__ pass_tiles, std::int32_t* __restrict__ narrow_jobs,
+                std::int32_t* __restrict__ pass_narrow, std::int32_t* __restrict__ entry_map, int entry_map_ints) {
     __shared__ int scan[kPlanThreads];
     __shared__ int base;
     __shared__ int narrow_base;
@@ -55,13 +55,41 @@ __global__ void __launch_bounds__(kPlanThreads)
         int n         = 0;
         int nn        = 0;
         if (job < jobs) {
-            const bool on_gpu = (cpu_flags == nullptr || cpu_flags[job] == 0);
             const int expert  = dispatch.jobs[job];
-            const int columns = dispatch.offsets[expert + 1] - dispatch.offsets[expert];
-            if (wide_route(columns, source.scales[expert])) {
-                n = (columns + kTileColumns - 1) / kTileColumns;
-            } else if (on_gpu) {
-                nn = 1;
+            const int first   = dispatch.offsets[expert];
+            const int columns = dispatch.offsets[expert + 1] - first;
+            bool tail         = false;
+            if (tail_flags != nullptr) {
+                if (source.tail_skip_rank > 0 && columns <= kMaxColumns) {
+                    tail = true;
+                    for (int c = 0; c < columns && tail; ++c) {
+                        const int entry = dispatch.entries[first + c];
+                        tail            = entry < dispatch.shared_first && (entry % top_k) >= source.tail_skip_rank;
+                    }
+                }
+                if (!tail && source.draft_prune_threshold > 0.0F && source.routing_weights != nullptr &&
+                    source.draft_prune_stride >= 2 && columns <= kMaxColumns) {
+                    float weight_sum = 0.0F;
+                    bool has_base    = false;
+                    for (int c = 0; c < columns; ++c) {
+                        const int entry = dispatch.entries[first + c];
+                        if (entry >= dispatch.shared_first || ((entry / top_k) % source.draft_prune_stride) == 0) {
+                            has_base = true;
+                            break;
+                        }
+                        weight_sum += source.routing_weights[entry];
+                    }
+                    if (!has_base && weight_sum < source.draft_prune_threshold) { tail = true; }
+                }
+                tail_flags[job] = tail ? 2 : 0;
+            }
+            const bool on_gpu = !tail && (cpu_flags == nullptr || cpu_flags[job] == 0);
+            if (!tail) {
+                if (wide_route(columns, source.scales[expert])) {
+                    n = (columns + kTileColumns - 1) / kTileColumns;
+                } else if (on_gpu) {
+                    nn = 1;
+                }
             }
             if (resolve_rec && on_gpu) { job_records[job] = resolve_unstaged_record(source, expert); }
         }
@@ -876,11 +904,15 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
     call.outputs     = static_cast<std::uint16_t*>(outputs.data);
     call.passes      = (max_jobs + pass_jobs - 1) / pass_jobs;
     call.mean_job_columns = entries / max_jobs;
-    const bool cpu        = source.cpu.max_jobs > 0 && x.ne[1] <= source.cpu.max_columns;
+    const bool cpu = source.cpu.max_jobs > 0 && x.ne[1] <= source.cpu.max_columns;
+    const bool resident_tail_skip = !cpu && (source.tail_skip_rank > 0 || source.draft_prune_threshold > 0.0F) &&
+                                    source.staging_slots == 0 && source.fetch.request == nullptr && x.ne[1] >= 2 &&
+                                    x.ne[1] <= kMaxColumns;
     const bool map_tokens = source.activation == ExpertActivation::kA4 && source.wide_a16 != WideA16::kLossless &&
                             entries == static_cast<int>(x.ne[1]) * top_k && workspace.entry_map != nullptr;
-    plan_kernel<<<1, kPlanThreads, 0, stream>>>(dispatch, source, max_jobs, pass_jobs, call.passes,
-                                                cpu ? workspace.cpu_flags : nullptr, workspace.job_records,
+    plan_kernel<<<1, kPlanThreads, 0, stream>>>(dispatch, source, top_k, max_jobs, pass_jobs, call.passes,
+                                                cpu ? workspace.cpu_flags : nullptr,
+                                                resident_tail_skip ? workspace.cpu_flags : nullptr, workspace.job_records,
                                                 workspace.tiles, workspace.pass_tiles, workspace.narrow_jobs,
                                                 workspace.pass_narrow, map_tokens ? workspace.entry_map : nullptr,
                                                 map_tokens ? entries * 2 : 0);
@@ -983,6 +1015,39 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
         });
 #endif
     return call;
+}
+
+void prepare_xplane(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource& source,
+                    std::int32_t top_k, std::int32_t max_jobs, std::int32_t pass_jobs,
+                    const ExpertsWorkspace& workspace, cudaStream_t stream) {
+    const int tokens  = static_cast<int>(x.ne[1]);
+    const int entries = tokens * top_k;
+    const int passes  = (max_jobs + pass_jobs - 1) / pass_jobs;
+    const bool cpu = source.cpu.max_jobs > 0 && tokens <= source.cpu.max_columns;
+    const bool resident_tail_skip = !cpu && (source.tail_skip_rank > 0 || source.draft_prune_threshold > 0.0F) &&
+                                    source.staging_slots == 0 && source.fetch.request == nullptr && tokens >= 2 &&
+                                    tokens <= kMaxColumns;
+    plan_kernel<<<1, kPlanThreads, 0, stream>>>(dispatch, source, top_k, max_jobs, pass_jobs, passes,
+                                                cpu ? workspace.cpu_flags : nullptr,
+                                                resident_tail_skip ? workspace.cpu_flags : nullptr, workspace.job_records,
+                                                workspace.tiles, workspace.pass_tiles, workspace.narrow_jobs,
+                                                workspace.pass_narrow, workspace.entry_map, entries * 2);
+    check_launch("plan xplane");
+    const int map_blocks = std::max(1, std::min<int>(max_jobs, persistent_ctas()));
+    map_entries_kernel<<<map_blocks, kQuantizeThreads, 0, stream>>>(dispatch, workspace.pass_tiles,
+                                                                    workspace.pass_narrow, passes, workspace.entry_map);
+    if (tokens <= 64) {
+        quantize_token_small_kernel<<<dim3(tokens, top_k), kGateUpBlocks, 0, stream>>>(
+            static_cast<const std::uint16_t*>(x.data), top_k, source.scales, workspace.pass_tiles,
+            workspace.pass_narrow, passes, workspace.entry_map, workspace.x_plane);
+    } else {
+        constexpr int kWarps     = kQuantizeThreads / 32;
+        const int token_blocks   = std::max(1, std::min<int>(persistent_ctas() * 2, (tokens + kWarps - 1) / kWarps));
+        quantize_token_kernel<<<token_blocks, kQuantizeThreads, 0, stream>>>(
+            static_cast<const std::uint16_t*>(x.data), top_k, tokens, source.scales, workspace.pass_tiles,
+            workspace.pass_narrow, passes, workspace.entry_map, workspace.x_plane);
+    }
+    check_launch("quantize xplane");
 }
 
 // The W4A4 and A4-residual grouped GEMMs on WarpTile64 schedules (the same bits) from
