@@ -1403,7 +1403,7 @@ prefix-cache-file = "qwen3_8_27b.cache"
 api-key = "local-secret"
 ```
 
-Ready-to-use files for this artifact ship in [`presets/`](../presets/README.md).
+Ready-to-use configurations ship as recipes in [`recipes/`](../recipes/README.md) (currently for the Qwen3.8-Flash-Next FastQ-RHT16 artifact); the launcher scripts in [`presets/`](../presets/README.md) start the server with one of them.
 
 ```bash
 ./build/apps/infernix-serve models/qwen3_8_27b_nvfp4.ninfer --config serve.json --port 8081

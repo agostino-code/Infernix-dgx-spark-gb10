@@ -126,8 +126,8 @@ fi
 case "${MODEL_ALIAS}" in
     fastq|fastq-rht16)
         MODEL_DIR="${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16"
-        MODEL_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16.infernix"
-        NGRAM_PATH="${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v5/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram"
+        MODEL_PATH="${MODEL_PATH:-${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16.infernix}"
+        NGRAM_PATH="${NGRAM_PATH:-${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v5/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram}"
         NGRAM_RESIDENCY="${NGRAM_RESIDENCY:-volume}"
         SPEC_BACKEND="${SPEC_BACKEND:-mtp}"
         EXPERT_A4_DEFAULT=1
@@ -135,8 +135,8 @@ case "${MODEL_ALIAS}" in
         ;;
     fastq-v5)
         MODEL_DIR="${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v5"
-        MODEL_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v5.infernix"
-        NGRAM_PATH="${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v5/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram"
+        MODEL_PATH="${MODEL_PATH:-${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v5.infernix}"
+        NGRAM_PATH="${NGRAM_PATH:-${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v5/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram}"
         NGRAM_RESIDENCY="${NGRAM_RESIDENCY:-volume}"
         SPEC_BACKEND="${SPEC_BACKEND:-mtp}"
         EXPERT_A4_DEFAULT=1
@@ -144,8 +144,8 @@ case "${MODEL_ALIAS}" in
         ;;
     fastq-v4)
         MODEL_DIR="${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v4"
-        MODEL_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v4.infernix"
-        NGRAM_PATH="${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v5/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram"
+        MODEL_PATH="${MODEL_PATH:-${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v4.infernix}"
+        NGRAM_PATH="${NGRAM_PATH:-${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v5/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram}"
         NGRAM_RESIDENCY="${NGRAM_RESIDENCY:-volume}"
         SPEC_BACKEND="${SPEC_BACKEND:-mtp}"
         EXPERT_A4_DEFAULT=1
@@ -153,8 +153,8 @@ case "${MODEL_ALIAS}" in
         ;;
     fastq-v3)
         MODEL_DIR="${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v3"
-        MODEL_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v3.infernix"
-        NGRAM_PATH="${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v5/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram"
+        MODEL_PATH="${MODEL_PATH:-${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v3.infernix}"
+        NGRAM_PATH="${NGRAM_PATH:-${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v5/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram}"
         NGRAM_RESIDENCY="${NGRAM_RESIDENCY:-volume}"
         SPEC_BACKEND="${SPEC_BACKEND:-mtp}"
         EXPERT_A4_DEFAULT=1
@@ -162,8 +162,8 @@ case "${MODEL_ALIAS}" in
         ;;
     fastq-v2)
         MODEL_DIR="${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ"
-        MODEL_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ.infernix"
-        NGRAM_PATH="${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v5/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram"
+        MODEL_PATH="${MODEL_PATH:-${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ.infernix}"
+        NGRAM_PATH="${NGRAM_PATH:-${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v5/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram}"
         NGRAM_RESIDENCY="${NGRAM_RESIDENCY:-volume}"
         SPEC_BACKEND="${SPEC_BACKEND:-mtp}"
         EXPERT_A4_DEFAULT=1
@@ -171,40 +171,40 @@ case "${MODEL_ALIAS}" in
         ;;
     dense8)
         MODEL_DIR="${MODELS_DIR}/Qwen3.8-Flash-Next-Nvidia-Dense8-Infernix"
-        MODEL_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Dense8-Infernix-00001-of-00003.infernix"
-        NGRAM_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Infernix.ngram"
+        MODEL_PATH="${MODEL_PATH:-${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Dense8-Infernix-00001-of-00003.infernix}"
+        NGRAM_PATH="${NGRAM_PATH:-${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Infernix.ngram}"
         NGRAM_RESIDENCY="${NGRAM_RESIDENCY:-volume}"
         EXPERT_A4_DEFAULT=0
         VISION_DEFAULT=0
         ;;
     nvfp4)
         MODEL_DIR="${MODELS_DIR}/Qwen3.8-Flash-Next-F4-Local-NVPF4-Dense"
-        MODEL_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-Local-NVFP4-W4Dense.infernix"
-        NGRAM_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-Local-NVFP4.ngram"
+        MODEL_PATH="${MODEL_PATH:-${MODEL_DIR}/Qwen3.8-Flash-Next-Local-NVFP4-W4Dense.infernix}"
+        NGRAM_PATH="${NGRAM_PATH:-${MODEL_DIR}/Qwen3.8-Flash-Next-Local-NVFP4.ngram}"
         NGRAM_RESIDENCY="${NGRAM_RESIDENCY:-auto}"
         EXPERT_A4_DEFAULT=0
         VISION_DEFAULT=0
         ;;
     iqs_3|iq3s|iq3_s)
         MODEL_DIR="${MODELS_DIR}/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-Infernix"
-        MODEL_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-Infernix-00001-of-00002.infernix"
-        NGRAM_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-Infernix.ngram"
+        MODEL_PATH="${MODEL_PATH:-${MODEL_DIR}/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-Infernix-00001-of-00002.infernix}"
+        NGRAM_PATH="${NGRAM_PATH:-${MODEL_DIR}/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-Infernix.ngram}"
         NGRAM_RESIDENCY="${NGRAM_RESIDENCY:-ram}"
         EXPERT_A4_DEFAULT=0
         VISION_DEFAULT=0
         ;;
     local-f4)
         MODEL_DIR="${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix"
-        MODEL_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-00001-of-00003.infernix"
-        NGRAM_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram"
+        MODEL_PATH="${MODEL_PATH:-${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-00001-of-00003.infernix}"
+        NGRAM_PATH="${NGRAM_PATH:-${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram}"
         NGRAM_RESIDENCY="${NGRAM_RESIDENCY:-volume}"
         EXPERT_A4_DEFAULT=1
         VISION_DEFAULT=1
         ;;
     hc4-w4dense|hc4)
         MODEL_DIR="${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-HC4-W4Dense"
-        MODEL_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-HC4-W4Dense.infernix"
-        NGRAM_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram"
+        MODEL_PATH="${MODEL_PATH:-${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-HC4-W4Dense.infernix}"
+        NGRAM_PATH="${NGRAM_PATH:-${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram}"
         NGRAM_RESIDENCY="${NGRAM_RESIDENCY:-volume}"
         SPEC_BACKEND="${SPEC_BACKEND:-mtp}"
         EXPERT_A4_DEFAULT=1

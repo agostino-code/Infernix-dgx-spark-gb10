@@ -305,10 +305,10 @@ stepped run, a repro is ~1/5 of eight-run loops), fix it, then re-run the 5-run 
 cost before changing the serve default.
 
 
-### 4.8 Context presets (measured 2026-11-23)
+### 4.8 Context recipes (measured 2026-11-23)
 
-`presets/` ships six `--config` files for the HC4/G4 artifact on GB10 (README there has usage and
-caveats). The two requested configurations are named after the guarantee they make, and every session
+`recipes/` ships six `--config` files for the HC4/G4 artifact on GB10 (README there has usage and
+caveats); `presets/` holds the launcher scripts that start them directly. The two requested configurations are named after the guarantee they make, and every session
 window is the whole request window (`max-context`, prompt + generated tokens shared):
 
 - **`max-context-single-262144.toml`** — one session at the full native 262,144-token context (2^18):
@@ -331,11 +331,11 @@ window is the whole request window (`max-context`, prompt + generated tokens sha
   (BF16 KV, no fast paths/speculation, capacity 262,208) were startup-validated only.
 
 The campaign also found and fixed a documentation error: `docs/serving.md` called the config format
-JSON while the reader parses TOML; the presets and the example are TOML now. Presets also set
+JSON while the reader parses TOML; the recipes and the example are TOML now. Recipes also set
 `chat-template = "tools/chat_templates/qwen3_8.jinja"` (relative to the launch directory) so system and
 developer messages keep their roles, and the README documents the default listen port: the binary uses
 `127.0.0.1:8080` unless `--host`/`--port` is passed (the launcher script passes `--port 8000`).
-`/v1/models` on the extended preset reports `max_model_len = 1048576` with `n_ctx_train = 262144`,
+`/v1/models` on the extended recipe reports `max_model_len = 1048576` with `n_ctx_train = 262144`,
 matching the native/extended split.
 
 ---
