@@ -162,8 +162,10 @@ bit-identical output. With Qwen3.8-Flash-Next, `INFERNIX_TMP_DECODE_SHARE_WALK_T
 decodes; a step boundary only changes when work is enqueued, not its bits.
 
 The fresh queue keeps FIFO tickets, and each blocked request can be successfully bypassed by at most C
-younger requests. Each scan checks the queue head and at most C following candidates; failed checks do
-not consume the allowance, and an incomplete scan continues in ticket order. Queue changes, actual
+younger requests (by arrival). Each scan checks the queue head, the oldest request whose allowance is
+spent, and at most C following candidates; nothing that arrived after a spent request is admitted on a
+lane it could use. Failed checks do not consume the allowance, and an incomplete scan continues in
+ticket order. Queue changes, actual
 capacity releases and completed transactions trigger a scan; a request that already failed under the
 same event is not quoted again, and ordinary decode does not reopen a scan. While the FIFO head
 waits, the Engine prefetches its Host-only path into spare Device cache. A paused request's wait
