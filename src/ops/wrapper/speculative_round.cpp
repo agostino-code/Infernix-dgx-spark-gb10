@@ -106,7 +106,7 @@ std::size_t speculative_accept_greedy_drafts_workspace_capacity_bytes(std::int32
 std::size_t speculative_accept_sparse_drafts_workspace_capacity_bytes(
     std::int32_t token_domain, SpeculativeAcceptExecutionEnvelope envelope, std::int32_t min_drafts,
     std::int32_t max_drafts, std::int32_t min_batch, std::int32_t max_batch) {
-    if (token_domain != kSparseTokenDomain || min_drafts < 1 || max_drafts < min_drafts ||
+    if (token_domain <= 0 || min_drafts < 1 || max_drafts < min_drafts ||
         max_drafts > kSparseMaxDrafts || min_batch < 1 || max_batch < min_batch ||
         max_batch > kSparseMaxBatch) {
         throw std::invalid_argument("sparse speculative accept workspace: unsupported profile");
@@ -269,9 +269,9 @@ void speculative_accept_sparse_drafts(
     Tensor& accepted_drafts, std::int32_t token_domain, const SamplingConfig* configs,
     SpeculativeAcceptExecutionEnvelope envelope, WorkspaceArena& workspace, cudaStream_t stream) {
     constexpr const char* op = "speculative_accept_sparse_drafts";
-    if (token_domain != kSparseTokenDomain) {
+    if (token_domain <= 0 || token_domain > logits.ne[0]) {
         throw std::invalid_argument(
-            "speculative_accept_sparse_drafts: token_domain must be 248077");
+            "speculative_accept_sparse_drafts: token_domain must be in [1, logits.ne[0]]");
     }
     const std::int32_t k = drafts.ne[0];
     if (k < 1 || k > kSparseMaxDrafts)
@@ -283,7 +283,7 @@ void speculative_accept_sparse_drafts(
     }
     require_matrix(target_tokens, DType::I32, columns, batch, op, "target_tokens");
     require_logits_dtype(logits, op);
-    require_tensor3(logits, logits.dtype, kSparsePhysicalRows, columns, batch, op, "logits");
+    require_tensor3(logits, logits.dtype, logits.ne[0], columns, batch, op, "logits");
     require_matrix(drafts, DType::I32, k, batch, op, "drafts");
     require_tensor3(candidate_ids, DType::I32, kSparseCandidates, k, batch, op, "candidate_ids");
     require_tensor3(proposal_q, DType::FP32, kSparseCandidates, k, batch, op, "proposal_q");

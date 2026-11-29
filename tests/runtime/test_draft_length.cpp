@@ -14,7 +14,9 @@
 #include <vector>
 
 using infernix::runtime::speculative::calibrated_draft_length;
+using infernix::runtime::speculative::calibrated_draft_length_costs;
 using infernix::runtime::speculative::DraftCalibration;
+using infernix::runtime::speculative::estimate_width_costs;
 using infernix::runtime::speculative::expected_draft_tokens;
 using infernix::runtime::speculative::pair_draft_width;
 
@@ -169,6 +171,57 @@ int main() {
             const double best  = best_pair_score(ta, 0, na, tb, copy ? nb : 0, nb, w, f);
             require(std::abs(score - best) < 1e-12,
                     "the width's score equals the best pair of row lengths (trial " + std::to_string(trial) + ")");
+        }
+
+        // Non-linear per-width verify costs (e.g. MoE expert-union bandwidth curves): linear costs match
+        // calibrated_draft_length, and a cost cliff at k=5 stops selection at k=4.
+        {
+            std::array<double, 8> linear_ms{};
+            const double plain_ms = 16.0, proposal_ms = 2.4, per_draft_ms = 2.4;
+            for (std::size_t k = 0; k < linear_ms.size(); ++k) {
+                linear_ms[k] = plain_ms + per_draft_ms * static_cast<double>(k);
+            }
+            const std::vector<float> grad{0.96F, 0.95F, 0.86F, 0.76F, 0.66F, 0.56F, 0.46F};
+            require(calibrated_draft_length_costs(c, grad, 7, linear_ms, proposal_ms) ==
+                        calibrated_draft_length(c, grad, 7, per_draft_ms / plain_ms, proposal_ms / plain_ms),
+                    "linear per-width costs match calibrated_draft_length");
+
+            std::array<double, 8> cliff_ms = linear_ms;
+            cliff_ms[5]                    = 42.0;
+            cliff_ms[6]                    = 46.0;
+            cliff_ms[7]                    = 50.0;
+            require(calibrated_draft_length_costs(c, sure, 7, cliff_ms, proposal_ms) == 4,
+                    "a verify cost cliff at k=5 stops selection at k=4");
+        }
+
+        // estimate_width_costs: cold buckets, sparse interpolation, upward/downward measured-slope
+        // extrapolation, and non-monotonic clamp behavior.
+        {
+            std::array<double, 8> cold{}, out{};
+            require(!estimate_width_costs(cold, out, 0.2, 0.15), "cold bucket reports no measurements");
+            require(std::abs(out[0] - 1.0) < 1e-12 && std::abs(out[3] - (1.0 + 0.2 + 0.15 * 3)) < 1e-12,
+                    "cold bucket falls back to prior curve");
+
+            // Sparse measurements at k=2, 4, 5 (with k=0 unmeasured and prior_verify > 0).
+            std::array<double, 8> sparse{0.0, 0.0, 22.0, 0.0, 28.0, 32.0, 0.0, 0.0};
+            require(estimate_width_costs(sparse, out, 0.1, 0.12), "sparse bucket reports measured");
+            require(std::abs(out[2] - 22.0) < 1e-12 && std::abs(out[4] - 28.0) < 1e-12,
+                    "measured widths preserved");
+            require(std::abs(out[3] - 25.0) < 1e-12, "k=3 interpolates linearly between k=2 and k=4");
+            // Downward extrapolation from k=2 using measured slope (28-22)/(4-2)=3 -> k=1 gives 19.0.
+            require(std::abs(out[1] - 19.0) < 1e-12, "downward extrapolation uses measured slope");
+            // Upward extrapolation from k=5 using measured slope (32-28)/(5-4)=4 -> k=6 gives 36.0, k=7 gives 40.0.
+            require(std::abs(out[6] - 36.0) < 1e-12 && std::abs(out[7] - 40.0) < 1e-12,
+                    "upward extrapolation uses measured slope");
+
+            // Continuous curve (prior_verify == 0): k=0 participates in interpolation.
+            std::array<double, 8> cont{10.0, 0.0, 14.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            require(estimate_width_costs(cont, out, 0.0, 0.10), "continuous bucket reports measured");
+            require(std::abs(out[1] - 12.0) < 1e-12, "continuous curve interpolates through k=0");
+            // Non-monotonic noise (measured[4] < measured[2]): slope clamps at 0.
+            std::array<double, 8> noisy{0.0, 0.0, 25.0, 0.0, 24.0, 0.0, 0.0, 0.0};
+            require(estimate_width_costs(noisy, out, 0.1, 0.12), "noisy bucket reports measured");
+            require(std::abs(out[5] - 24.0) < 1e-12, "negative measured slope clamps at 0");
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());

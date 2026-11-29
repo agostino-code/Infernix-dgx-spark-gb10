@@ -292,11 +292,11 @@ struct RoundCostModel {
         return std::isfinite(a) && std::isfinite(bv) && std::isfinite(bd) && a > 0.0;
     }
 
-    void observe(std::int32_t verified_drafts, std::int32_t executed_draft_steps, double seconds,
+    bool observe(std::int32_t verified_drafts, std::int32_t executed_draft_steps, double seconds,
                  std::int32_t experts, std::int32_t top_k, double prior_dense_equiv,
                  double prior_step_cost) noexcept {
         if (!(seconds > 0.0) || !std::isfinite(seconds) || verified_drafts < 0 || executed_draft_steps < 0) {
-            return;
+            return false;
         }
         const double xv = extra_expert_feature(verified_drafts, experts, top_k);
         const double xd = static_cast<double>(executed_draft_steps);
@@ -308,7 +308,7 @@ struct RoundCostModel {
                                        : (t_sum / n) * moe_round_cost(1, verified_drafts, experts, top_k,
                                                                       prior_dense_equiv, prior_step_cost) /
                                              std::max(moe_round_cost(1, 0, experts, top_k, prior_dense_equiv, 0.0), 1.0);
-            if (predict > 0.0 && seconds > kGapRatio * predict) { return; }
+            if (predict > 0.0 && seconds > kGapRatio * predict) { return false; }
         }
         const double f[3] = {1.0, xv, xd};
         n                 = kDecay * n + 1.0;
@@ -317,6 +317,7 @@ struct RoundCostModel {
             for (int c = 0; c < 3; ++c) { m[r][c] = kDecay * m[r][c] + f[r] * f[c]; }
             rhs[r] = kDecay * rhs[r] + f[r] * seconds;
         }
+        return true;
     }
 
     [[nodiscard]] bool fit(std::int32_t experts, std::int32_t top_k, double prior_dense_equiv,

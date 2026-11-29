@@ -91,6 +91,7 @@ constexpr Registration kSwitches[] = {
     {"INFERNIX_TMP_DFLASH_SAMPLED", Scope::Qwen4Exp, Kind::Flag},
     // Flash-Next univer-trees: when set, suppresses root-fork tree verification for A/B attribution.
     {"INFERNIX_TMP_NO_UNIVER_TREES", Scope::Qwen4Exp, Kind::Flag},
+    {"INFERNIX_TMP_GRAPH_EDGES", Scope::Every, Kind::Value},
 };
 constexpr std::size_t kCount = std::size(kSwitches);
 
