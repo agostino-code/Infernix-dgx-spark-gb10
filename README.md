@@ -36,23 +36,29 @@ run out of memory, set `-DINFERNIX_LINK_JOBS=1`.
 
 ## Models
 
-**Qwen3.8-Flash-Next — FastQ-RHT16** (the default artifact; the n-gram volume is shared with the other
-FastQ variants):
+[`tools/download_models.sh`](tools/download_models.sh) fetches every artifact this fork serves and
+verifies the file sizes:
+
+```bash
+./tools/download_models.sh              # Qwen FastQ-RHT16 + n-gram volume, Inkling 2 Mini + drafter
+./tools/download_models.sh --qwen       # only Qwen3.8-Flash-Next FastQ-RHT16
+./tools/download_models.sh --inkling2   # only Inkling 2 Mini
+./tools/download_models.sh --check      # verify what is present, download nothing
+DEST=/data/models ./tools/download_models.sh
+```
+
+If the `hf` transfer stalls, retry with `HF_HUB_DISABLE_XET=1 ./tools/download_models.sh`. The same
+files can be fetched by hand:
 
 ```bash
 hf download eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ --local-dir models
-```
-
-→ `models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16.infernix` and
-`models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram`.
-
-**Inkling 2 Mini** (model plus the DFlash2 drafter):
-
-```bash
 hf download wallawalla47/Inkling-2-Mini-Infernix --local-dir models/Inkling-2-Mini-Infernix
 ```
 
-→ `models/Inkling-2-Mini-Infernix/Inkling-2-Mini-Infernix.infernix` and
+The Qwen artifact is `models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16.infernix`
+(three shards plus `.conversion.json`) with its shared n-gram volume
+`models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram`; Inkling 2 Mini is
+`models/Inkling-2-Mini-Infernix/Inkling-2-Mini-Infernix.infernix` with
 `models/Inkling-2-Mini-Infernix/drafter/Inkling-2-Mini-DFlash2-NVFP4-MLP-Infernix.infernix`.
 
 ## Run the server

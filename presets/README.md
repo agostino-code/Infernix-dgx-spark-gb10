@@ -38,7 +38,7 @@ change it. `_qwen3_8_common.sh` is the shared launcher and is not meant to be ru
 | `inkling2-mini-1m-single.sh` | `inkling2-mini-1m-single.toml` | one session at 1,048,576 tokens (~16.5 GiB), leaving the rest of the memory free |
 
 ```bash
-hf download wallawalla47/Inkling-2-Mini-Infernix --local-dir models/Inkling-2-Mini-Infernix
+./tools/download_models.sh --inkling2
 ./presets/inkling2-mini-1m-single.sh
 ```
 

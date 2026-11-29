@@ -21,7 +21,8 @@ INFERNIX_DRAFT_EXPERT_PRUNE=0.10 \
 
 The artifact is published as `eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ` on
 Hugging Face (its files are the FastQ-RHT16 layout); fetch it into this repository's `models/` with
-`hf download eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ --local-dir models`.
+`./tools/download_models.sh --qwen` (or
+`hf download eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ --local-dir models`).
 `tools/run_server.sh fastq` resolves its paths from `/opt/etc/models` instead; if you use that layout,
 pass `MODEL=`/`NGRAM=` to the launcher (or the binary's `--ngram-volume`).
 
@@ -107,7 +108,7 @@ and thinking preserved. `kv-capacity` is explicit in every recipe: `auto` would 
 unified memory. The launcher exports `INFERNIX_DRAFT_EXPERT_PRUNE=0.10`.
 
 ```bash
-hf download wallawalla47/Inkling-2-Mini-Infernix --local-dir models/Inkling-2-Mini-Infernix
+./tools/download_models.sh --inkling2
 ./presets/inkling2-mini-1m-4lane.sh
 ```
 
