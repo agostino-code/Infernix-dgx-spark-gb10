@@ -8,6 +8,7 @@
 #include "infernix/ops/argmax.h"
 #include "infernix/ops/inkling2_attention.h"
 #include "infernix/ops/sampling.h"
+#include "infernix/ops/speculative_round.h"
 #include "infernix/ops/token_constraint.h"
 #include "models/inkling2/execution/dflash2.h"
 #include "models/inkling2/execution/dspark.h"
@@ -304,6 +305,15 @@ std::uint64_t constraint_bytes(const ProgramOptions& options) {
     return options.causal_scoring ? 0 : align_256(4 * constraint_words(options.max_concurrency).total);
 }
 
+std::size_t sampling_workspace_bytes(std::int32_t vocab, bool dflash2) {
+    std::size_t bytes = ops::sampling_workspace_capacity_bytes(vocab, 1, static_cast<std::int32_t>(kMaximumConcurrency));
+    if (dflash2) {
+        bytes = std::max(bytes, ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
+                                    vocab, {.block_verification = true}, 1, ops::inkling2::kDSparkBlock - 1, 1, 1));
+    }
+    return bytes;
+}
+
 // DFlash2's one-row costs at a context, in plain one-row rounds there: calibrated_draft_length's verify (a verify
 // call's fixed cost beyond a plain round), per_draft and proposal.
 struct ContextCost {
@@ -411,11 +421,10 @@ public:
           forward_(parameters, static_cast<std::int32_t>(o_.max_concurrency), forward_capacity(o_), expert_activation(o_),
                    o_.a8, o_.window_codec),
           vocab_(static_cast<std::int32_t>(c_.vocab_size)), lanes_(o_.max_concurrency),
-          sampling_(ops::sampling_workspace_capacity_bytes(vocab_, 1, static_cast<std::int32_t>(kMaximumConcurrency)) +
-                    4096),
+          sampling_(sampling_workspace_bytes(vocab_, o_.dflash2 && !o_.causal_scoring) + 4096),
           host_(align_256(forward_.upload_words() * 4 * kStagingSlots) +
                 align_256(sizeof(ops::SamplingConfig) * kMaxSampleRows) + 3 * align_256(4 * kMaxSampleRows) +
-                align_256(4)) {
+                align_256(4) + align_256(4 * (4 + ops::inkling2::kDSparkBlock))) {
         const StateLayout& layout = forward_.layout();
         const std::uint32_t pages = pages_per_lane(o_.max_context);
         if (o_.fast_paths && !o_.lossless) {
@@ -507,7 +516,22 @@ public:
         // the round's own synchronization (no copy).
         moe_error_  = reinterpret_cast<std::uint32_t*>(base);
         *moe_error_ = 0;
+        base += align_256(4);
+        sparse_host_in_  = reinterpret_cast<std::int32_t*>(base);
+        sparse_host_out_ = sparse_host_in_ + 3;
         forward_.set_moe_error_word(moe_error_);
+        if (o_.dflash2 && !o_.causal_scoring) {
+            sparse_io_             = DeviceBuffer(4 * (2 * ops::inkling2::kDSparkBlock + 5));
+            auto* sp               = static_cast<std::int32_t*>(sparse_io_.p);
+            sparse_target_tokens_  = sp;
+            sparse_in_dev_         = sp + ops::inkling2::kDSparkBlock;
+            sparse_out_dev_        = sparse_in_dev_ + 3;
+            sparse_licensed_count_ = sparse_out_dev_ + 1 + ops::inkling2::kDSparkBlock;
+        }
+        {
+            const char* bv = std::getenv("INFERNIX_INKLING2_BLOCK_VERIFICATION");
+            block_verification_ = o_.fast_paths && (bv == nullptr || std::string_view(bv) != "0");
+        }
         if (o_.kv_codec == ops::inkling2::KvCodec::Bf16Packed || o_.window_codec == ops::inkling2::KvCodec::Bf16Packed) {
             // bf16p pools or rings: each lane's lowest appended position with no packed form (atomicMin; 0xFFFFFFFF:
             // none).
@@ -1656,9 +1680,12 @@ public:
         for (const std::uint32_t index : rows) { logit_rows.push_back(last_column[index]); }
         // Rows sample in the Engine's order; their logits rows in the call's column order.
         const std::uint64_t transaction = ++transaction_;
-        // A plain round of rows that could draft together measures the cost line rounds of drafts are weighed against.
-        const bool timed = rows.size() >= 2 && rows_eligible(sequences, budgets);
-        float device_ms  = 0.0F;
+        // A plain round of rows that could draft together measures the cost line rounds of drafts are weighed against,
+        // and a single-row DFlash2 plain round records plain_ms for single-row adaptive draft length.
+        const bool timed_rows   = rows.size() >= 2 && rows_eligible(sequences, budgets);
+        const bool timed_single = rows.size() == 1 && dflash2_ && o_.fast_paths;
+        const bool timed        = timed_rows || timed_single;
+        float device_ms         = 0.0F;
         if (uniform && o_.use_cuda_graph) {
             decode_graph(static_cast<std::int32_t>(order.back()) + 1, columns, rows, logit_rows, masks,
                          timed ? &device_ms : nullptr);
@@ -1682,7 +1709,7 @@ public:
         const std::uint64_t ns = elapsed_ns(start);
         if (timed && !round_captured_) {
             RowsCost& cost = rows_cost(sequences);
-            if (drafted) {
+            if (timed_rows && drafted) {
                 // A drafted round whose width verified nothing: its drafts were spent for the rows' plain tokens.
                 ++cost.draft_samples;
                 rate(cost.draft_wall, static_cast<double>(ns) * 1e-6, cost.draft_samples);
@@ -1690,7 +1717,7 @@ public:
             } else if (device_ms > 0.0F) {
                 ++cost.plain_samples;
                 rate(cost.plain_ms, device_ms, cost.plain_samples);
-                rate(cost.plain_wall, static_cast<double>(ns) * 1e-6, cost.plain_samples);
+                if (timed_rows) { rate(cost.plain_wall, static_cast<double>(ns) * 1e-6, cost.plain_samples); }
             }
         }
         for (const std::uint32_t index : rows) {
@@ -2970,16 +2997,16 @@ private:
         return s.top_k == 0 && s.top_p >= 1.0F && s.min_p <= 0.0F && !o_.lossless;
     }
 
-    // The selector draw of a DFlash2 round's row (DFlash2Drafter::stage): a row sampling the whole vocabulary at a
-    // positive temperature passes its temperature and seed; every other row drafts the greedy path.
-    [[nodiscard]] ops::SamplingConfig dflash2_draw(const Lane& lane) const noexcept {
+    // The selector draw of a DFlash2 round's row (DFlash2Drafter::stage): a single-row sparse-verify
+    // round passes any positive temperature; multi-row rounds couple whole-vocabulary draws only.
+    [[nodiscard]] ops::SamplingConfig dflash2_draw(const Lane& lane, bool allow_partial_vocab = false) const noexcept {
         ops::SamplingConfig draw;
         draw.temperature                    = 0.0F;
         const ResolvedSamplingParameters& s = lane.options.sampling;
-        if (s.temperature > 0.0F && samples_full_vocabulary(s)) {
+        if (s.temperature > 0.0F && (allow_partial_vocab || samples_full_vocabulary(s))) {
             draw.temperature     = s.temperature;
             draw.seed            = s.seed;
-            draw.full_vocabulary = true;
+            draw.full_vocabulary = samples_full_vocabulary(s);
         }
         return draw;
     }
@@ -3060,7 +3087,9 @@ private:
         map_lane_pages(index, F + ops::inkling2::kDSparkBlock);
         const ops::inkling2::DSparkRound round{F, lane.tokens[static_cast<std::size_t>(F)], static_cast<std::int32_t>(index)};
         if (dflash2_) {
-            const ops::SamplingConfig draw = dflash2_draw(lane);
+            const bool sparse_eligible = !o_.lossless && !lane.constraint &&
+                                         (masks == nullptr || !masks->reasoning_ban(0).active());
+            const ops::SamplingConfig draw = dflash2_draw(lane, sparse_eligible);
             dflash2_->stage(round, &draw);
         } else {
             drafter_->stage(round);
@@ -3081,6 +3110,17 @@ private:
             CUDA_CHECK(cudaStreamSynchronize(device_.stream));
             wait_ns_ += elapsed_ns(wait);
         }
+        const bool draft_captured = round_captured_;
+        round_captured_           = false;
+        if (dflash2_ && o_.fast_paths && !draft_captured) {
+            float draft_ms = 0.0F;
+            CUDA_CHECK(cudaEventElapsedTime(&draft_ms, round_events_[0], round_events_[1]));
+            if (draft_ms > 0.0F) {
+                RowsCost& cost = rows_cost_[1][context_bucket(lane.processed)];
+                ++cost.proposal_samples;
+                rate(cost.proposal_ms, static_cast<double>(draft_ms), cost.proposal_samples);
+            }
+        }
         std::array<TokenId, ops::inkling2::kMarkovSteps> drafts{};
         std::array<float, ops::inkling2::kMarkovSteps> probabilities{};
         for (std::int32_t i = 0; i < steps; ++i) {
@@ -3098,9 +3138,18 @@ private:
         if (o_.draft_tokens_auto && limit > 0) {
             const std::span<const float> drafted(probabilities.data(), static_cast<std::size_t>(limit));
             if (dflash2_) {
-                const ContextCost c = dflash2_cost(lane.processed);
-                k = runtime::speculative::calibrated_draft_length(lane.calibration, drafted, limit, c.per_draft,
-                                                                  c.proposal, c.verify);
+                const ContextCost c   = dflash2_cost(lane.processed);
+                const RowsCost& rcost = rows_cost_[1][context_bucket(lane.processed)];
+                if (o_.fast_paths && has_single_row_cost(rcost)) {
+                    const auto verify_cost = single_row_verify_estimates(rcost, c);
+                    const double prop_ms   = rcost.proposal_ms > 0.0 ? rcost.proposal_ms : c.proposal * verify_cost[0];
+                    k = runtime::speculative::calibrated_draft_length_costs(
+                        lane.calibration, drafted, limit,
+                        std::span<const double>(verify_cost.data(), static_cast<std::size_t>(limit) + 1U), prop_ms);
+                } else {
+                    k = runtime::speculative::calibrated_draft_length(lane.calibration, drafted, limit, c.per_draft,
+                                                                      c.proposal, c.verify);
+                }
             } else {
                 k = runtime::speculative::calibrated_draft_length(lane.calibration, drafted, limit, kDraftCost,
                                                                   kProposalCost);
@@ -3144,31 +3193,50 @@ private:
         const auto n = static_cast<std::size_t>(columns);
         // Every column samples under the row's reasoning ban (an open reasoning excludes its end tokens).
         const runtime::ReasoningBan ban = masks != nullptr ? masks->reasoning_ban(0) : runtime::ReasoningBan{};
-        stage_sample({rows.data(), n}, {logit_rows.data(), n}, ops::kSamplePurposeDecode, masks, {positions.data(), n},
-                     true);
-        CUDA_CHECK(cudaEventRecord(round_events_[2], device_.stream));
-        // A constrained row: column i samples under the mask of its position after drafts 0 .. i - 1 (an illegal draft
-        // leaves the columns after it a filler: its own column's draw differs from it, so none of them is accepted). The
-        // matcher walks the drafts while the verify forward runs; the sample follows the masks' upload.
-        std::uint64_t dead = 0;
-        const bool constrained = masks != nullptr && masks->constrained(0);
-        if (constrained) {
+        const bool sparse_accept        = is_dspark && dflash2_ && !o_.lossless && !ban.active() &&
+                                   (masks == nullptr || !masks->constrained(0)) &&
+                                   lane.options.sampling.temperature > 0.0F && k >= 1;
+        std::uint64_t dead              = 0;
+        const bool constrained          = masks != nullptr && masks->constrained(0);
+        if (sparse_accept) {
+            stage_sparse_verify(index, F, k);
+            CUDA_CHECK(cudaEventRecord(round_events_[2], device_.stream));
             if (o_.use_cuda_graph) {
-                verify_graph(index, columns, false).launch(device_.stream);
+                sparse_verify_graph(index, k, block_verification_).launch(device_.stream);
             } else {
                 run_decode_call(columns, DraftContext::Commit);
+                run_sparse_accept(k, block_verification_);
+                CUDA_CHECK(cudaMemcpyAsync(sparse_host_out_, sparse_out_dev_, 4 * static_cast<std::size_t>(1 + columns),
+                                           cudaMemcpyDeviceToHost, device_.stream));
             }
-            fill_masks(*masks, 0, 0, drafts);
-            dead = mask_dead_[0];
-            launch_sample(n, {logit_rows.data(), n}, ops::kSamplePurposeDecode);
-        } else if (o_.use_cuda_graph) {
-            verify_graph(index, columns).launch(device_.stream);
+            CUDA_CHECK(cudaEventRecord(round_events_[3], device_.stream));
+            finish_sparse_verify(columns);
         } else {
-            run_decode_call(columns, DraftContext::Commit);
-            launch_sample(n, {logit_rows.data(), n}, ops::kSamplePurposeDecode);
+            stage_sample({rows.data(), n}, {logit_rows.data(), n}, ops::kSamplePurposeDecode, masks,
+                         {positions.data(), n}, true);
+            CUDA_CHECK(cudaEventRecord(round_events_[2], device_.stream));
+            // A constrained row: column i samples under the mask of its position after drafts 0 .. i - 1 (an illegal
+            // draft leaves the columns after it a filler: its own column's draw differs from it, so none of them is
+            // accepted). The matcher walks the drafts while the verify forward runs; the sample follows the masks'
+            // upload.
+            if (constrained) {
+                if (o_.use_cuda_graph) {
+                    verify_graph(index, columns, false).launch(device_.stream);
+                } else {
+                    run_decode_call(columns, DraftContext::Commit);
+                }
+                fill_masks(*masks, 0, 0, drafts);
+                dead = mask_dead_[0];
+                launch_sample(n, {logit_rows.data(), n}, ops::kSamplePurposeDecode);
+            } else if (o_.use_cuda_graph) {
+                verify_graph(index, columns).launch(device_.stream);
+            } else {
+                run_decode_call(columns, DraftContext::Commit);
+                launch_sample(n, {logit_rows.data(), n}, ops::kSamplePurposeDecode);
+            }
+            CUDA_CHECK(cudaEventRecord(round_events_[3], device_.stream));
+            finish_sample(n, true);
         }
-        CUDA_CHECK(cudaEventRecord(round_events_[3], device_.stream));
-        finish_sample(n, true);
         {
             float draft = 0, gap = 0, verify = 0;
             if (is_dspark) {
@@ -3177,20 +3245,41 @@ private:
             }
             CUDA_CHECK(cudaEventElapsedTime(&verify, round_events_[2], round_events_[3]));
             lane.draft_ms += draft, lane.gap_ms += gap, lane.verify_ms += verify;
+            if (is_dspark && dflash2_ && o_.fast_paths && !round_captured_ && k >= 0 &&
+                k < ops::inkling2::kDSparkBlock && verify > 0.0F) {
+                RowsCost& cost = rows_cost_[1][context_bucket(static_cast<std::uint32_t>(F))];
+                if (k == 0) {
+                    ++cost.plain_samples;
+                    rate(cost.plain_ms, static_cast<double>(verify), cost.plain_samples);
+                } else {
+                    const auto wk = static_cast<std::size_t>(k);
+                    ++cost.verify_samples[wk];
+                    rate(cost.verify_ms[wk], static_cast<double>(verify), cost.verify_samples[wk]);
+                }
+            }
         }
-        // The accepted prefix: draft i stands while it equals the target's own draw at its position.
         std::int32_t a = 0;
-        while (a < k && drafts[static_cast<std::size_t>(a)] == sampled_tokens_[static_cast<std::size_t>(a)] &&
-               failures_[static_cast<std::size_t>(a)] == runtime::PendingRowFailure::None) {
-            ++a;
-        }
-        if (is_dspark) { observe_drafts(lane, dspark_probabilities, k, a); }
-        // The round ends at the first reasoning close it draws: later columns sampled under the ban the close lifts.
-        if (ban.active()) {
-            for (std::int32_t i = 0; i < a; ++i) {
-                if (sampled_tokens_[static_cast<std::size_t>(i)] == ban.close) {
-                    a = i;
-                    break;
+        if (sparse_accept) {
+            if (failures_[0] == runtime::PendingRowFailure::None) {
+                a = std::clamp(sparse_host_out_[0], 0, k);
+            }
+            if (is_dspark) { observe_drafts(lane, dspark_probabilities, k, a); }
+            for (std::int32_t i = 0; i <= a; ++i) { round_tokens_[static_cast<std::size_t>(i)] = sparse_host_out_[1 + i]; }
+        } else {
+            // The accepted prefix: draft i stands while it equals the target's own draw at its position.
+            while (a < k && drafts[static_cast<std::size_t>(a)] == sampled_tokens_[static_cast<std::size_t>(a)] &&
+                   failures_[static_cast<std::size_t>(a)] == runtime::PendingRowFailure::None) {
+                ++a;
+            }
+            if (is_dspark) { observe_drafts(lane, dspark_probabilities, k, a); }
+            // The round ends at the first reasoning close it draws: later columns sampled under the ban the close
+            // lifts.
+            if (ban.active()) {
+                for (std::int32_t i = 0; i < a; ++i) {
+                    if (sampled_tokens_[static_cast<std::size_t>(i)] == ban.close) {
+                        a = i;
+                        break;
+                    }
                 }
             }
         }
@@ -3198,7 +3287,8 @@ private:
         // past a drafted close can have no legal token outside the ban it still samples under (the tool-call opener the
         // ban withholds while thinking is open, after a drafted close and a tool's name): its draw is discarded.
         runtime::PendingRowFailure failure = runtime::PendingRowFailure::None;
-        for (std::int32_t i = 0; i <= a; ++i) {
+        const std::int32_t fail_cols       = sparse_accept ? 1 : (a + 1);
+        for (std::int32_t i = 0; i < fail_cols; ++i) {
             if (failures_[static_cast<std::size_t>(i)] != runtime::PendingRowFailure::None) {
                 failure = failures_[static_cast<std::size_t>(i)];
                 break;
@@ -3226,7 +3316,7 @@ private:
         lane.accepted += static_cast<std::uint64_t>(a);
         for (std::int32_t i = 0; i < a; ++i) { ++lane.accepted_at[static_cast<std::size_t>(i)]; }
         row_counts_[0] = a + 1;
-        std::copy_n(sampled_tokens_.begin(), a + 1, round_tokens_.begin());
+        if (!sparse_accept) { std::copy_n(sampled_tokens_.begin(), a + 1, round_tokens_.begin()); }
         pending_draft_      = {true};
         pending_firsts_[0]  = static_cast<std::uint32_t>(F);
         pending_columns_[0] = 0;
@@ -3256,9 +3346,11 @@ private:
     // rate measured.
     struct RowsCost {
         double plain_ms = 0;                                         // a plain round's forward and sample (device)
+        double proposal_ms = 0;                                      // single-row DFlash2 proposal time (device)
         std::array<double, ops::inkling2::kDSparkBlock> verify_ms{}; // [k]: the verify call of 1 + k columns a row
+        std::array<std::uint64_t, ops::inkling2::kDSparkBlock> verify_samples{};
         double plain_wall = 0, draft_wall = 0, draft_tokens = 0;     // host ms of a round; a drafted round's tokens
-        std::uint64_t plain_samples = 0, draft_samples = 0;          // the rates' samples so far (rate)
+        std::uint64_t plain_samples = 0, draft_samples = 0, proposal_samples = 0; // the rates' samples so far (rate)
         std::uint64_t rounds = 0, skipped = 0;                       // drafted rounds; plain ones since the last draft
         // What the policy did since the last report (report_rows): the widths it chose, the rounds it left plain, the
         // dealt rounds' expected tokens over K each's at the same columns, and the rounds that dealt a row every draft
@@ -3405,6 +3497,26 @@ private:
             slope = std::max(0.0, (at(lo) - at(below)) / (lo - below));
         }
         return at(lo) + slope * (k - lo);
+    }
+
+    [[nodiscard]] static bool has_single_row_cost(const RowsCost& cost) noexcept {
+        if (cost.plain_ms > 0.0) { return true; }
+        for (std::int32_t w = 1; w < ops::inkling2::kDSparkBlock; ++w) {
+            if (cost.verify_ms[static_cast<std::size_t>(w)] > 0.0) { return true; }
+        }
+        return false;
+    }
+
+    // Per-width verify device-ms estimates for one-row DFlash2: uses each measured verify_ms[k] directly,
+    // interpolates between measured widths, and extrapolates unmeasured widths using the measured slope or
+    // the context-cost prior (`prior`).
+    [[nodiscard]] static std::array<double, ops::inkling2::kDSparkBlock>
+    single_row_verify_estimates(const RowsCost& cost, const ContextCost& prior) noexcept {
+        std::array<double, ops::inkling2::kDSparkBlock> measured = cost.verify_ms;
+        measured[0]                                              = cost.plain_ms;
+        std::array<double, ops::inkling2::kDSparkBlock> out{};
+        (void)runtime::speculative::estimate_width_costs(measured, out, prior.verify, prior.per_draft);
+        return out;
     }
 
     // A round of several rows (rows_eligible): their drafts, the round's width and one verify call. Empty when the
@@ -3829,6 +3941,86 @@ private:
             definition.capture(device_.stream, [&] {
                 run_decode_call(columns, DraftContext::Commit);
                 if (sample) { launch_sample(static_cast<std::size_t>(columns), identity, ops::kSamplePurposeDecode); }
+            });
+            DecodeGraphExecutable exec;
+            instantiate_graph(exec, definition);
+            found = graphs_.emplace(key, std::move(exec)).first;
+        }
+        return found->second;
+    }
+
+    void stage_sparse_verify(std::uint32_t index, std::int32_t F, std::int32_t k) {
+        const Lane& lane                    = lanes_[index];
+        const ResolvedSamplingParameters& s = lane.options.sampling;
+        ops::SamplingConfig config;
+        config.temperature       = s.temperature;
+        config.top_k             = s.top_k;
+        config.top_p             = s.top_p;
+        config.min_p             = s.min_p;
+        config.presence_penalty  = s.presence_penalty;
+        config.frequency_penalty = s.frequency_penalty;
+        config.seed              = s.seed;
+        config.gumbel_max        = false;
+        config.full_vocabulary   = samples_full_vocabulary(s);
+        config.token_counts      = nullptr;
+        nonfinite_[0]            = 0;
+        config.nonfinite         = &nonfinite_[0];
+        host_configs_[0]         = config;
+        sparse_host_in_[0]       = k;
+        sparse_host_in_[1]       = F;
+        sparse_host_in_[2]       = lane.tokens[static_cast<std::size_t>(F)];
+        CUDA_CHECK(cudaMemcpyAsync(configs_.p, host_configs_, sizeof(ops::SamplingConfig), cudaMemcpyHostToDevice,
+                                   device_.stream));
+        CUDA_CHECK(cudaMemcpyAsync(sparse_in_dev_, sparse_host_in_, 12, cudaMemcpyHostToDevice, device_.stream));
+    }
+
+    void run_sparse_accept(std::int32_t k, bool block_ver) {
+        const std::int32_t columns = k + 1;
+        const Tensor target_tokens(sparse_target_tokens_, DType::I32, {columns, 1});
+        const Tensor logits(forward_.buffers().logits, DType::FP32, {vocab_, columns, 1});
+        const Tensor drafts        = dflash2_->device_drafts(k, 1);
+        const Tensor candidate_ids = dflash2_->device_candidates(k, 1);
+        const Tensor proposal_q    = dflash2_->device_proposal_q(k, 1);
+        const Tensor current_extents(sparse_in_dev_, DType::I32, {1});
+        Tensor round_lengths(sparse_in_dev_ + 1, DType::I32, {1});
+        Tensor round_anchors(sparse_in_dev_ + 2, DType::I32, {1});
+        Tensor accepted_drafts(sparse_out_dev_, DType::I32, {1});
+        Tensor licensed_tokens(sparse_out_dev_ + 1, DType::I32, {columns, 1});
+        Tensor licensed_counts(sparse_licensed_count_, DType::I32, {1});
+        ops::speculative_accept_sparse_drafts(
+            target_tokens, logits, drafts, candidate_ids, proposal_q, current_extents, round_lengths, round_anchors,
+            licensed_tokens, licensed_counts, accepted_drafts, vocab_,
+            static_cast<const ops::SamplingConfig*>(configs_.p),
+            {.all_rows_greedy_without_penalties = false, .block_verification = block_ver}, sampling_,
+            device_.stream);
+    }
+
+    void finish_sparse_verify(std::int32_t columns) {
+        (void)columns;
+        const auto wait = Clock::now();
+        CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+        wait_ns_ += elapsed_ns(wait);
+        check_moe_error();
+        if (unpackable_.p != nullptr) {
+            CUDA_CHECK(cudaMemcpy(unpackable_seen_.data(), unpackable_.p, 4 * kMaximumConcurrency, cudaMemcpyDeviceToHost));
+        }
+        const bool nonfinite = nonfinite_[0] != 0 || runtime::testing::take_nonfinite_fault();
+        failures_[0]         = nonfinite ? runtime::PendingRowFailure::NonFiniteLogits : runtime::PendingRowFailure::None;
+    }
+
+    DecodeGraphExecutable& sparse_verify_graph(std::uint32_t lane, std::int32_t k, bool block_ver) {
+        const std::int32_t columns = k + 1;
+        const std::uint64_t key    = (1ULL << 63) | (1ULL << 60) | (block_ver ? (1ULL << 59) : 0ULL) |
+                                  static_cast<std::uint64_t>(lane) << 32 | static_cast<std::uint32_t>(k);
+        auto found = graphs_.find(key);
+        if (found == graphs_.end()) {
+            DecodeGraphDefinition definition;
+            definition.capture(device_.stream, [&] {
+                run_decode_call(columns, DraftContext::Commit);
+                run_sparse_accept(k, block_ver);
+                CUDA_CHECK(cudaMemcpyAsync(sparse_host_out_, sparse_out_dev_,
+                                           4 * static_cast<std::size_t>(1 + columns), cudaMemcpyDeviceToHost,
+                                           device_.stream));
             });
             DecodeGraphExecutable exec;
             instantiate_graph(exec, definition);
@@ -4417,7 +4609,7 @@ private:
     std::vector<Lane> lanes_;
     std::array<std::unique_ptr<qwen3_5::detail::NgramProposer>, kMaximumConcurrency> ngrams_;
     std::array<std::size_t, kMaximumConcurrency> ngram_indexed_{};
-    DeviceBuffer images_, counts_, configs_, positions_, sampled_, gathered_;
+    DeviceBuffer images_, counts_, configs_, positions_, sampled_, gathered_, sparse_io_;
     DeviceBuffer score_hidden_; // ScoreOptions::prompt_hidden_states: BF16 [layers][H]
     StateView view_;
     WorkspaceArena sampling_;
@@ -4428,6 +4620,13 @@ private:
     std::int32_t* host_sampled_           = nullptr;
     std::int32_t* nonfinite_              = nullptr;
     std::uint32_t* moe_error_             = nullptr;
+    std::int32_t* sparse_host_in_         = nullptr;
+    std::int32_t* sparse_host_out_        = nullptr;
+    std::int32_t* sparse_target_tokens_   = nullptr;
+    std::int32_t* sparse_in_dev_          = nullptr;
+    std::int32_t* sparse_out_dev_         = nullptr;
+    std::int32_t* sparse_licensed_count_  = nullptr;
+    bool block_verification_              = true;
     // The full visits' KV (map_call_pages): the pool and the lanes' block-table rows over kv_backing_, the scratch page,
     // and each lane's reservation and mapped pages. Declared in teardown order: leases before their pool.
     // A lane's pages: block b is mapped for b < mapped, its page pages[b] while the lane owns it (an invalid lease
@@ -4640,8 +4839,7 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
     out.workspace = Forward::device_bytes(config.text, static_cast<std::int32_t>(lanes), detail::forward_capacity(options),
                                           dspark || dflash2, detail::expert_activation(options), options.a8,
                                           options.window_codec) +
-                    ops::sampling_workspace_capacity_bytes(static_cast<std::int32_t>(config.text.vocab_size), 1,
-                                                           static_cast<std::int32_t>(kMaximumConcurrency));
+                    detail::sampling_workspace_bytes(static_cast<std::int32_t>(config.text.vocab_size), dflash2);
     if (dspark) {
         out.workspace += Drafter::device_bytes(static_cast<std::int32_t>(lanes), options.max_context,
                                                detail::forward_capacity(options), config.text.vocab_size);

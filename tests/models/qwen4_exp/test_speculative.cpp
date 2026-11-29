@@ -293,10 +293,11 @@ void check_moe_round_cost_and_fit() {
         const double u_var  = moe_expected_unique_experts(kExperts, kTopK, 1 + verified);
         const double dt =
             kBasePlainMs * ((kTrueDenseEquiv + u_var) / (kTrueDenseEquiv + u_base) + kTrueStepCost * exec);
-        model.observe(verified, exec, dt, kExperts, kTopK, 45.0, 0.05);
+        require(model.observe(verified, exec, dt, kExperts, kTopK, 45.0, 0.05), "normal round accepted");
         if (round == 80) {
             // Inject an OS preemption spike (should be rejected by 3x outlier guard).
-            model.observe(verified, exec, dt * 10.0, kExperts, kTopK, 45.0, 0.05);
+            require(!model.observe(verified, exec, dt * 10.0, kExperts, kTopK, 45.0, 0.05),
+                    "3x outlier spike rejected");
         }
     }
     require(model.fit(kExperts, kTopK, 45.0, 0.05, dense_fit, step_fit), "fit succeeds after mixed rounds");

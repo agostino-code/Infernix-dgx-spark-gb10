@@ -382,14 +382,15 @@ void DFlash2Drafter::stage(std::span<const ik::DSparkRound> rounds, std::span<co
         host_words_[P + b]     = rounds[b].first;
         host_words_[2 * P + b] = kWidth;
         host_words_[3 * P + b] = rounds[b].lane;
-        // A whole-vocabulary row's drafts coupled with its draws; every other row's greedy (an uncoupled sampled draft
-        // would only lower its acceptance).
+        // Sampled rows draw from the top-16 selector distribution at their temperature and seed;
+        // single-row rounds verify via sparse rejection / block verification (uncoupled), while
+        // multi-row rounds couple full-vocabulary draws to their exact-match verify sampler.
         ops::SamplingConfig draw;
         draw.temperature = 0.0F;
-        if (b < draws.size() && draws[b].temperature > 0.0F && draws[b].full_vocabulary) {
+        if (b < draws.size() && draws[b].temperature > 0.0F) {
             draw.temperature     = draws[b].temperature;
             draw.seed            = draws[b].seed;
-            draw.full_vocabulary = true;
+            draw.full_vocabulary = draws[b].full_vocabulary;
         }
         host_configs_[b] = draw;
     }
@@ -514,7 +515,7 @@ void DFlash2Drafter::draft(cudaStream_t s, std::int32_t rows) {
                                  projected.view({dim(config_.selector_rank), K, B}), anchors, d_.predecessor_codebook,
                                  d_.successor_codebook, frontiers, configs_, drafts, q, &confidence, *work_, s,
                                  config_.softcap_after_correction ? config_.softcap : 0.0F,
-                                 /*couple_draws=*/true); // verification is equality with the target's own draws
+                                 /*couple_draws=*/B > 1);
 }
 
 void DFlash2Drafter::download(cudaStream_t s, std::int32_t rows) {

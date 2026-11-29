@@ -2107,9 +2107,8 @@ public:
             lane.speculative.draft_window = static_cast<std::uint32_t>(max_width_ - 1);
             lane.speculative.accepted_per_position.assign(static_cast<std::size_t>(max_width_ - 1), 0);
         }
-        lane.sampling       = q.sampling;
-        lane.mtp_cumulative.reset((sampled_drafts_ && lane.sampling.temperature > 0.0F) ? kMtpSampledCumulativeBase
-                                                                                       : kMtpCumulativeBase);
+        lane.sampling = q.sampling;
+        lane.mtp_cumulative.reset(mtp_cumulative_base(sampled_drafts_ && lane.sampling.temperature > 0.0F));
         if (lane.sampling.temperature > 0.0F) {
             const double t = static_cast<double>(lane.sampling.temperature);
             static constexpr std::array<double, 8> kAlphas{1.50, 1.10, 0.90, 0.80, 0.38, 0.38, 0.30, 0.35};
@@ -2892,6 +2891,7 @@ public:
         stitched_ngram_.fill(false);
         mtp_confident_.fill(0);
         mtp_executed_.fill(0);
+        mtp_sunk_keep_.fill(false);
         std::int32_t width = 1;
         for (std::int32_t b = 0; b < batch && max_width_ > 1; ++b) {
             Lane& lane = lanes_[lanes[b]];
@@ -3075,7 +3075,11 @@ public:
                     }
                 }
                 if (max_neural_ext > 1) {
-                    const double dense_equiv   = dense_equiv_experts();
+                    std::uint32_t max_ctx = 0;
+                    for (std::int32_t b = 0; b < batch; ++b) {
+                        max_ctx = std::max(max_ctx, lanes_[lanes[b]].state_tokens);
+                    }
+                    const double dense_equiv   = dense_equiv_experts(cost_context_bucket(max_ctx));
                     const std::int32_t experts = dim(c_.moe.experts), top_k = dim(c_.moe.top_k);
                     const bool fixed_override =
                         batch == 2 ? (frozen_round_cost() || kHasPairWidthCostOverride)
@@ -3209,6 +3213,7 @@ public:
         if (batch == 1) {
             last_round_verify_k_   = width > 1 ? extents[0] : 0;
             last_round_draft_exec_ = mtp_ ? mtp_executed_[0] : 0;
+            last_round_bucket_     = cost_context_bucket(lanes_[lanes[0]].state_tokens);
         }
         if (width > 1) {
             return verify(sequences, std::span<const std::uint32_t>(lanes.data(), batch),
@@ -6566,22 +6571,24 @@ private:
                 const std::uint64_t nn =
                     stitched_ngram_[b] ? static_cast<std::uint64_t>(neural_draft_count_[b]) : n;
                 const std::uint64_t neural_A = std::min<std::uint64_t>(chain_A, nn);
-                // Positions 0..neural_A-1 were accepted; position neural_A (when neural-drafted) rejected.
-                for (std::uint64_t j = 0; j < nn && j <= neural_A; ++j) {
-                    const double hit = j < neural_A ? 1.0 : 0.0;
-                    double& a        = lane.mtp_accept[static_cast<std::size_t>(j)];
-                    a                = (1.0 - kAcceptanceWeight) * a + kAcceptanceWeight * hit;
-                }
-                // The chain's verified drafts against the cumulative cut's bin table (both argmax and
-                // sampled 16-rank drafts under --draft-tokens auto).
-                if (mtp_ && !dflash2_ && options_.auto_draft_length && nn > 0) {
-                    const bool row_sampled = sparse && lane.sampling.temperature > 0.0F;
-                    lane.mtp_cumulative.observe(mtp_draft_logprobs_[static_cast<std::size_t>(b)].data(),
-                                                static_cast<std::int32_t>(std::min<std::uint64_t>(nn, 8)),
-                                                static_cast<std::int32_t>(neural_A),
-                                                row_sampled ? kMtpSampledCumulativeBins : kMtpCumulativeBins,
-                                                row_sampled ? kMtpSampledCumulativeBase : kMtpCumulativeBase,
-                                                row_sampled ? kMtpSampledCumulativeFloor : kMtpCumulativeFloor);
+                if (!mtp_sunk_keep_[b]) {
+                    // Positions 0..neural_A-1 were accepted; position neural_A (when neural-drafted) rejected.
+                    for (std::uint64_t j = 0; j < nn && j <= neural_A; ++j) {
+                        const double hit = j < neural_A ? 1.0 : 0.0;
+                        double& a        = lane.mtp_accept[static_cast<std::size_t>(j)];
+                        a                = (1.0 - kAcceptanceWeight) * a + kAcceptanceWeight * hit;
+                    }
+                    // The chain's verified drafts against the cumulative cut's bin table (both argmax and
+                    // sampled 16-rank drafts under --draft-tokens auto).
+                    if (mtp_ && !dflash2_ && options_.auto_draft_length && nn > 0) {
+                        const bool row_sampled = sparse && lane.sampling.temperature > 0.0F;
+                        lane.mtp_cumulative.observe(mtp_draft_logprobs_[static_cast<std::size_t>(b)].data(),
+                                                    static_cast<std::int32_t>(std::min<std::uint64_t>(nn, 8)),
+                                                    static_cast<std::int32_t>(neural_A),
+                                                    row_sampled ? kMtpSampledCumulativeBins : kMtpCumulativeBins,
+                                                    mtp_cumulative_base(row_sampled),
+                                                    mtp_cumulative_floor(row_sampled));
+                    }
                 }
                 if (dflash2_ && nn > 0) {
                     const std::span<const float> confidences(dflash_confidence_[b].data(), nn);
@@ -6933,7 +6940,8 @@ private:
         const double tile_cost    = std::min(fixed_cost, 0.10);
         // For B=1 gated chains, keep a soft upper ceiling so per-token device cumulative gating
         // retains long runs on high-confidence tokens rather than starving behind ungated cost.
-        const double gated_ceiling_cost = std::clamp(mtp_step_cost() * 1.35, 0.06, 0.10);
+        const std::size_t bucket_idx    = cost_context_bucket(lane.state_tokens);
+        const double gated_ceiling_cost = std::clamp(mtp_step_cost(bucket_idx) * 1.35, 0.06, 0.10);
         for (std::int32_t k = 1; k <= most; ++k) {
             reach *= lane.mtp_accept[static_cast<std::size_t>(k - 1)];
             tokens += reach;
@@ -6951,39 +6959,62 @@ private:
     }
 
     // Online 3-parameter EWM linear regression of single-row decode cycle time across ALL B = 1
-    // rounds (plain, complete MTP, gated MTP, N-gram), yielding effective dense equivalent experts
-    // and serial MTP step cost without artificial upper-clamping at 0.08.
+    // rounds (plain, complete MTP, gated MTP, N-gram), bucketed by context length so KV-cache
+    // growth does not distort short-context fits.
     [[nodiscard]] double prior_dense_equiv() const noexcept {
         return options_.device_experts ? 60.0 : 120.0;
     }
     [[nodiscard]] static constexpr double prior_mtp_step_cost() noexcept { return 0.06; }
 
-    RoundCostModel round_cost_model_;
+    static constexpr std::size_t kCostContextBuckets = 8;
+    [[nodiscard]] static std::size_t cost_context_bucket(std::uint32_t state_tokens) noexcept {
+        std::size_t bucket = 0;
+        while (bucket + 1 < kCostContextBuckets && (std::uint64_t{2048} << bucket) < state_tokens) { ++bucket; }
+        return bucket;
+    }
+    std::array<RoundCostModel, kCostContextBuckets> round_cost_buckets_{};
     Clock::time_point last_round_start_{};
     std::int32_t last_round_verify_k_   = -1; // -1: the previous round was not a B = 1 decode round
     std::int32_t last_round_draft_exec_ = 0;
+    std::size_t last_round_bucket_      = 0;
 
-    [[nodiscard]] std::pair<double, double> learned_round_costs() const noexcept {
+    [[nodiscard]] std::pair<double, double>
+    learned_round_costs(std::optional<std::size_t> bucket_idx = std::nullopt) const noexcept {
         double dense = prior_dense_equiv(), step = prior_mtp_step_cost();
         if (frozen_round_cost()) { return {dense, step}; }
-        (void)round_cost_model_.fit(dim(c_.moe.experts), dim(c_.moe.top_k), dense, step, dense, step);
+        const std::size_t b = std::min(bucket_idx.value_or(last_round_bucket_), kCostContextBuckets - 1);
+        (void)round_cost_buckets_[b].fit(dim(c_.moe.experts), dim(c_.moe.top_k), dense, step, dense, step);
         return {dense, step};
     }
 
-    [[nodiscard]] double dense_equiv_experts() const noexcept { return learned_round_costs().first; }
-    [[nodiscard]] double mtp_step_cost() const noexcept { return learned_round_costs().second; }
+    [[nodiscard]] double dense_equiv_experts(std::optional<std::size_t> bucket_idx = std::nullopt) const noexcept {
+        return learned_round_costs(bucket_idx).first;
+    }
+    [[nodiscard]] double mtp_step_cost(std::optional<std::size_t> bucket_idx = std::nullopt) const noexcept {
+        return learned_round_costs(bucket_idx).second;
+    }
+
+    [[nodiscard]] float mtp_cumulative_base(bool row_sampled) const noexcept {
+        if (row_sampled) { return kMtpSampledCumulativeBase; }
+        return (options_.device_experts && !frozen_round_cost()) ? 0.30F : kMtpCumulativeBase;
+    }
+    [[nodiscard]] float mtp_cumulative_floor(bool row_sampled) const noexcept {
+        if (row_sampled) { return kMtpSampledCumulativeFloor; }
+        return (options_.device_experts && !frozen_round_cost()) ? 0.22F : kMtpCumulativeFloor;
+    }
 
     // Legacy constant / scalar width-cost override when INFERNIX_WIDTH_COST or replay_clock_ is set.
     [[nodiscard]] double fixed_width_cost() const noexcept { return kWidthCost; }
 
     // At a decode round's start: record the previous B = 1 round across plain, MTP, gated MTP, and
-    // n-gram rounds so the coupon-collector cost fit sees both verification width and draft steps.
+    // n-gram rounds into its context bucket so the coupon-collector cost fit stays context-local.
     void observe_round(Clock::time_point start, std::int32_t batch) {
         if (!frozen_round_cost() && last_round_verify_k_ >= 0 && batch == 1) {
             const double seconds = std::chrono::duration<double>(start - last_round_start_).count();
-            round_cost_model_.observe(last_round_verify_k_, last_round_draft_exec_, seconds,
-                                      dim(c_.moe.experts), dim(c_.moe.top_k),
-                                      prior_dense_equiv(), prior_mtp_step_cost());
+            const std::size_t b  = std::min(last_round_bucket_, kCostContextBuckets - 1);
+            (void)round_cost_buckets_[b].observe(last_round_verify_k_, last_round_draft_exec_, seconds,
+                                                 dim(c_.moe.experts), dim(c_.moe.top_k), prior_dense_equiv(),
+                                                 prior_mtp_step_cost());
         }
         last_round_start_      = start;
         last_round_verify_k_   = -1;
@@ -7009,7 +7040,8 @@ private:
         double reach_a = 1.0, reach_b = 1.0, tokens = 2.0;
         const bool fixed_override = frozen_round_cost() || kHasPairWidthCostOverride;
         const double tile_cost    = std::min(kPairWidthCost, 0.10);
-        const auto [dense_equiv, step_cost] = learned_round_costs();
+        const auto [dense_equiv, step_cost] =
+            learned_round_costs(cost_context_bucket(std::max(a.state_tokens, b.state_tokens)));
         const std::int32_t experts = dim(c_.moe.experts), top_k = dim(c_.moe.top_k);
         for (std::int32_t k = 1; k <= most; ++k) {
             reach_a *= a.mtp_accept[static_cast<std::size_t>(k - 1)];
@@ -7455,15 +7487,28 @@ private:
             auto& kept           = mtp_draft_logprobs_[static_cast<std::size_t>(b)];
             for (std::int32_t j = 0; j < steps; ++j) { kept[static_cast<std::size_t>(j)] = logprobs[j * batch + nb]; }
             const bool row_sampled = sampled && lane.sampling.temperature > 0.0F;
-            const auto cut         = options_.auto_draft_length
+            auto cut               = options_.auto_draft_length
                                          ? mtp_cumulative_cut(logprobs + nb, batch, steps,
                                                               mtp_cumulative_threshold_[static_cast<std::size_t>(nb)],
                                                               row_sampled ? kMtpSampledCumulativeBins : kMtpCumulativeBins,
                                                               gated)
                                          : mtp_min_logprob_cut(logprobs + nb, batch, steps,
                                                                static_cast<float>(draft_min_logprob_), gated);
-            mtp_confident_[b]      = cut.kept;
-            mtp_executed_[b]       = cut.executed;
+            if (batch == 1 && options_.auto_draft_length && !frozen_round_cost() && !row_sampled &&
+                cut.kept == 0 && cut.executed >= 1 && steps >= 1) {
+                const float rate0 = graph_gate_rate(logprobs[nb], kMtpCumulativeBins);
+                if (rate0 > kMtpCumulativeBins.rates[0]) {
+                    const double ratio_1_to_0 = moe_round_cost(
+                        1, 1, dim(c_.moe.experts), dim(c_.moe.top_k),
+                        dense_equiv_experts(cost_context_bucket(lane.state_tokens)), 0.0);
+                    if ((1.0 + static_cast<double>(rate0)) > ratio_1_to_0) {
+                        cut.kept          = 1;
+                        mtp_sunk_keep_[b] = true;
+                    }
+                }
+            }
+            mtp_confident_[b] = cut.kept;
+            mtp_executed_[b]  = cut.executed;
             if (gated && batch > 1) {
                 const std::int32_t dev_exec =
                     row_sampled == sampled
@@ -8360,6 +8405,7 @@ private:
     // words a skipped gated step left behind. The round's cost fit does not use it: a gated chain's
     // graph time follows its drafted steps, not the executed ones (see decode's fit reset).
     std::array<std::int32_t, kMaximumConcurrency> mtp_executed_{};
+    std::array<bool, kMaximumConcurrency> mtp_sunk_keep_{};
     std::int32_t mtp_draft_batch_ = 0;
     std::array<std::int32_t, kMaximumConcurrency> mtp_draft_row_{};
     std::array<bool, kMaximumConcurrency> from_ngram_{};

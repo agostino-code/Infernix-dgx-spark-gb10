@@ -97,6 +97,17 @@ public:
     [[nodiscard]] const float* host_probabilities(std::int32_t row = 0) const noexcept {
         return host_confidence_ + static_cast<std::size_t>(row) * kDrafts;
     }
+    // Contiguous device views of the single-row (or batched) drafts and top-16 sparse proposal
+    // law produced by the latest `draft()` call for `1 <= k <= kDrafts`.
+    [[nodiscard]] Tensor device_drafts(std::int32_t k, std::int32_t rows = 1) const noexcept {
+        return Tensor(drafts_, DType::I32, {k, rows});
+    }
+    [[nodiscard]] Tensor device_candidates(std::int32_t k, std::int32_t rows = 1) const noexcept {
+        return Tensor(candidates_, DType::I32, {16, k, rows});
+    }
+    [[nodiscard]] Tensor device_proposal_q(std::int32_t k, std::int32_t rows = 1) const noexcept {
+        return Tensor(q_, DType::FP32, {16, k, rows});
+    }
 
 private:
     // The materializer over [features * H, width, rows] features (row r's columns at r * width), positions [width,
