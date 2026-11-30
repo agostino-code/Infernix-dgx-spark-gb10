@@ -71,9 +71,10 @@ Measured on `Qwen3.8-Flash-Next` (`FastQ-RHT16`, `int8` KV cache, `68.8 GiB` GPU
 | **`262K` NIAH Gate (`2048` needles)** | **PASS (`2048/2048`)** at `163.4–365.6 tok/s` |
 | **`tool-eval-bench` (`HC4-W4Dense`)** | **99 / 100** (`68` passed, `0` partial, `1` failed) |
 
-See [Performance Overview](docs/performance.md) and [GB10 Optimization Roadmap](docs/gb10_roadmap.md) for full benchmark tables and methodology.
-
 ## Documentation
+
+Notice: Correct documentation for DGX Spark is in progress. Join the [Discord channel](https://discord.gg/4c5ZJ8rjtw) if you have a question.
+
 
 **User Guides**
 - [CLI Guide](docs/cli.md)
