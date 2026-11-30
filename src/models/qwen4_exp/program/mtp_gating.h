@@ -334,6 +334,27 @@ struct RoundCostModel {
     }
 };
 
+// Conjugate Beta-Geometric posterior mean for per-step copy continuation probability given `prior`
+// and a verified copy proposal of length `drafted` with `accepted` tokens taken:
+// - Uncensored divergence (`accepted < drafted`): `accepted` continuations and 1 termination
+//   with pseudocount strength 8.0 (censoring-invariant: depends on `accepted`, not tail length).
+// - Right-censored full hit (`accepted == drafted`): `accepted` continuations and mild post-horizon
+//   boundary prior 0.25 with pseudocount strength 18.0 so a single mid-length hit (e.g. 12/12)
+//   expands gradually (16 -> 25 -> 31) instead of jumping straight to 31 tokens.
+[[nodiscard]] inline double observe_copy_survival(double prior, std::uint64_t drafted,
+                                                  std::uint64_t accepted) noexcept {
+    if (drafted == 0) { return prior; }
+    const double a = std::clamp(prior, 0.05, 0.995);
+    const double s = static_cast<double>(std::min(accepted, drafted));
+    if (accepted < drafted) {
+        constexpr double kUncensoredStrength = 8.0;
+        return std::clamp((kUncensoredStrength * a + s) / (kUncensoredStrength + s + 1.0), 0.05, 0.995);
+    }
+    constexpr double kCensoredStrength = 18.0;
+    constexpr double kHorizonHazard    = 0.25;
+    return std::clamp((kCensoredStrength * a + s) / (kCensoredStrength + s + kHorizonHazard), 0.05, 0.995);
+}
+
 // Prefix length in [0, copies] maximizing expected tokens / moe_round_cost while preserving the
 // minimum expected per-draft acceptance rate `min_accept`.
 [[nodiscard]] inline std::int32_t best_copy_length_moe(std::int32_t copies, double copy_accept, std::int32_t batch,
@@ -562,6 +583,92 @@ struct RootForkSidesDecision {
         out.side_tokens[static_cast<std::size_t>(out.count++)] = picked;
     }
     return out;
+}
+
+// Prunes `proposed_sides` (`0..kMaxRootForkSides` from choose_root_fork_sides) to the count `s`
+// maximizing expected committed tokens per unit round time `(base_tokens + gain(s)) / cost(s)`
+// under the lane's empirical step-0 rejection rate `1 - main_first_accept` and MoE coupon-collector
+// verification cost plus `tree_overhead` for switching from linear-chain to tree verification.
+[[nodiscard]] inline std::int32_t profitable_root_fork_sides(
+    std::int32_t main_token, std::span<const std::int32_t> candidates, std::span<const float> q,
+    std::span<const std::int32_t> side_tokens, std::int32_t proposed_sides,
+    std::span<const double> chain_accept, std::int32_t main_depth,
+    std::int32_t experts, std::int32_t top_k, double dense_equiv,
+    double tree_overhead = 0.015) noexcept {
+    const std::int32_t limit = std::min<std::int32_t>(
+        std::clamp(proposed_sides, 0, kMaxRootForkSides),
+        static_cast<std::int32_t>(side_tokens.size()));
+    if (limit <= 0 || main_depth < 1 || candidates.size() != q.size()) { return 0; }
+    const auto lookup_q = [&](std::int32_t tok) noexcept -> double {
+        for (std::size_t i = 0; i < candidates.size(); ++i) {
+            if (candidates[i] == tok && std::isfinite(q[i]) && q[i] > 0.0F) {
+                return static_cast<double>(q[i]);
+            }
+        }
+        return 0.0;
+    };
+    const double q_main    = std::clamp(lookup_q(main_token), 0.0, 0.999);
+    const double rem_mass  = std::max(1.0 - q_main, 1e-6);
+    const double avg_p0    = chain_accept.empty() ? 0.75 : std::clamp(chain_accept[0], 0.05, 0.98);
+    const double p0        = std::min(avg_p0, std::clamp(q_main + 0.10, 0.15, 0.98));
+    const double miss_prob = 1.0 - p0;
+    double tail_mult       = 1.0;
+    double tail_reach      = 1.0;
+    const std::int32_t tail_lim = std::min(main_depth, static_cast<std::int32_t>(chain_accept.size()));
+    for (std::int32_t j = 1; j < tail_lim; ++j) {
+        tail_reach *= std::clamp(chain_accept[static_cast<std::size_t>(j)], 0.0, 1.0);
+        tail_mult += tail_reach;
+    }
+    const double base_tok  = 1.0 + p0 * tail_mult;
+    const double base_cost = moe_round_cost(1, main_depth, experts, top_k, dense_equiv, 0.0);
+    std::int32_t best_s    = 0;
+    double best_score      = base_tok / std::max(base_cost, 1e-6);
+    double side_gain       = 0.0;
+    for (std::int32_t s = 1; s <= limit; ++s) {
+        const double q_s = lookup_q(side_tokens[static_cast<std::size_t>(s - 1)]);
+        side_gain += miss_prob * std::clamp(q_s / rem_mass, 0.0, 1.0);
+        const double cost  = moe_round_cost(1, main_depth + s, experts, top_k, dense_equiv, 0.0) + tree_overhead;
+        const double score = (base_tok + side_gain) / std::max(cost, 1e-6);
+        if (score > best_score) {
+            best_score = score;
+            best_s     = s;
+        }
+    }
+    return best_s;
+}
+
+// Optimal max draft length K in [0, most] for a B=1 device-gated MTP chain: step 1 runs
+// unconditionally (`step_cost`), while step k >= 2 executes behind the prefix continuation gate
+// (`sqrt(prev_reach) * step_cost`, using sqrt(prev_reach) to guard against drafter overconfidence
+// at the cut step) and column k pays its marginal MoE verification expansion weighted by `reach`.
+[[nodiscard]] inline std::int32_t gated_chain_draft_length(
+    std::span<const double> accept, std::int32_t most, std::int32_t experts, std::int32_t top_k,
+    double dense_equiv, double step_cost) noexcept {
+    const std::int32_t limit = std::min(most, static_cast<std::int32_t>(accept.size()));
+    if (limit <= 0) { return 0; }
+    std::int32_t best   = 0;
+    double best_score   = 1.0;
+    double reach        = 1.0;
+    double tokens       = 1.0;
+    double cost         = 1.0;
+    double prev_v_cost  = 1.0;
+    const double s_cost = std::clamp(step_cost, 0.03, 0.10);
+    for (std::int32_t k = 1; k <= limit; ++k) {
+        const double prev_reach = reach;
+        reach *= std::clamp(accept[static_cast<std::size_t>(k - 1)], 0.0, 1.0);
+        tokens += reach;
+        const double v_cost    = moe_round_cost(1, k, experts, top_k, dense_equiv, 0.0);
+        const double dv_cost   = std::max(0.0, v_cost - prev_v_cost);
+        prev_v_cost            = v_cost;
+        const double gate_prob = k == 1 ? 1.0 : std::sqrt(prev_reach);
+        cost += gate_prob * s_cost + reach * dv_cost;
+        const double score = tokens / cost;
+        if (score > best_score) {
+            best_score = score;
+            best       = k;
+        }
+    }
+    return best;
 }
 
 // Builds a depth-1 multi-branch root-fork SpeculativeTreeRow (transport = 0, without-replacement):

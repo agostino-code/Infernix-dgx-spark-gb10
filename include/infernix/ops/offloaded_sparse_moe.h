@@ -348,20 +348,20 @@ struct MoeExpertSource {
     // Its outputs are the last T columns of outputs, which has k*T + T columns.
     std::int32_t shared_expert         = -1;
     const std::uint8_t* shared_record  = nullptr;
-    // Approximate tail skip (0: off; 1..top_k-1): in a CPU-served call (moe_experts' CPU plan runs), an
-    // expert neither resident nor prefetched, of at most kMaxColumns columns, that every column of the
+    // Approximate tail skip (0: off; 1..top_k-1): in CPU-served or resident (staging_slots == 0,
+    // no fetch, width >= 2) calls, an expert of at most kMaxColumns columns that every column of the
     // call routes at top-k slot >= tail_skip_rank (the smallest router weights) is neither staged,
-    // fetched nor computed: its outputs are zero and the other experts keep their weights (no
-    // renormalisation). It changes the output; the routing and route log are unchanged, so the
-    // expert is still credited as routed.
+    // fetched nor computed: its outputs are omitted (and routing_weights entries zeroed in place
+    // when provided) and the other experts keep their weights (no renormalisation). The routing ids
+    // and route log are unchanged, so the expert is still credited as routed.
     std::int32_t tail_skip_rank = 0;
     // Optional batch-shared draft expert pruning (0.0f: off): in verify calls with width >= 2,
-    // any routed expert not used by any lane's base column (t % draft_prune_stride == 0) whose
-    // batch-summed routing weight sum(g_{t,e}) < draft_prune_threshold is skipped (outputs zeroed,
-    // weights not read from DRAM).
+    // any routed expert of at most kMaxColumns columns not used by any lane's base column
+    // (t % draft_prune_stride == 0) whose batch-summed routing weight sum(g_{t,e}) < draft_prune_threshold
+    // is skipped (on CPU-served calls, only uncached misses; routing_weights zeroed in place).
     float draft_prune_threshold      = 0.0F;
     std::int32_t draft_prune_stride  = 0;
-    const float* routing_weights     = nullptr; // device FP32 [k, T], indexed by entry = t * k + slot
+    float* routing_weights           = nullptr; // device FP32 [k, T], indexed by entry = t * k + slot; mutated in place (pruned/skipped entries zeroed)
     // Use native sm_121a NVFP4 OMMA kernels for narrow/medium (1..8 column) W4A4 jobs instead of DP4A.
     bool omma_narrow = false;
 };

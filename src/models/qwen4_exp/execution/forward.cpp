@@ -1225,15 +1225,12 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
     // --expert-tail-skip acts in generation rounds only; prefill, forced and scored tokens stay exact.
     if (batch != nullptr && batch->decode_round) {
         source.tail_skip_rank = experts_.tail_skip_rank;
-        static const float draft_prune_tau = []() {
-            const char* env = std::getenv("INFERNIX_DRAFT_EXPERT_PRUNE");
-            if (env == nullptr || env[0] == '\0') { return 0.0F; }
-            return std::max(0.0F, std::strtof(env, nullptr));
-        }();
-        if (draft_prune_tau > 0.0F && batch->verify != nullptr && batch->width >= 2) {
-            source.draft_prune_threshold = draft_prune_tau;
+        if (experts_.draft_prune_threshold > 0.0F && batch->verify != nullptr && batch->width >= 2) {
+            source.draft_prune_threshold = experts_.draft_prune_threshold;
             source.draft_prune_stride    = batch->width;
-            source.routing_weights       = static_cast<const float*>(routing.weights.data);
+        }
+        if (source.tail_skip_rank > 0 || source.draft_prune_threshold > 0.0F) {
+            source.routing_weights = static_cast<float*>(routing.weights.data);
         }
     }
     // Prefill chunks (one sequence of many positions, run eagerly) overlap staging with compute.

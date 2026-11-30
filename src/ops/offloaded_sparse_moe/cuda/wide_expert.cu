@@ -69,17 +69,24 @@ __global__ void __launch_bounds__(kPlanThreads)
                 }
                 if (!tail && source.draft_prune_threshold > 0.0F && source.routing_weights != nullptr &&
                     source.draft_prune_stride >= 2 && columns <= kMaxColumns) {
-                    float weight_sum = 0.0F;
-                    bool has_base    = false;
+                    const int stride_entries = top_k * source.draft_prune_stride;
+                    float weight_sum         = 0.0F;
+                    bool has_base            = false;
                     for (int c = 0; c < columns; ++c) {
                         const int entry = dispatch.entries[first + c];
-                        if (entry >= dispatch.shared_first || ((entry / top_k) % source.draft_prune_stride) == 0) {
+                        if (entry >= dispatch.shared_first || (entry % stride_entries) < top_k) {
                             has_base = true;
                             break;
                         }
                         weight_sum += source.routing_weights[entry];
                     }
                     if (!has_base && weight_sum < source.draft_prune_threshold) { tail = true; }
+                }
+                if (tail && source.routing_weights != nullptr) {
+                    for (int c = 0; c < columns; ++c) {
+                        const int entry = dispatch.entries[first + c];
+                        if (entry < dispatch.shared_first) { source.routing_weights[entry] = 0.0F; }
+                    }
                 }
                 tail_flags[job] = tail ? 2 : 0;
             }
@@ -907,7 +914,9 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
     const bool cpu = source.cpu.max_jobs > 0 && x.ne[1] <= source.cpu.max_columns;
     const bool resident_tail_skip = !cpu && (source.tail_skip_rank > 0 || source.draft_prune_threshold > 0.0F) &&
                                     source.staging_slots == 0 && source.fetch.request == nullptr && x.ne[1] >= 2 &&
-                                    x.ne[1] <= kMaxColumns;
+                                    (x.ne[1] <= kMaxColumns || (source.routing_weights != nullptr &&
+                                                                 source.activation == ExpertActivation::kA4 &&
+                                                                 workspace.x_plane != nullptr));
     const bool map_tokens = source.activation == ExpertActivation::kA4 && source.wide_a16 != WideA16::kLossless &&
                             entries == static_cast<int>(x.ne[1]) * top_k && workspace.entry_map != nullptr;
     plan_kernel<<<1, kPlanThreads, 0, stream>>>(dispatch, source, top_k, max_jobs, pass_jobs, call.passes,

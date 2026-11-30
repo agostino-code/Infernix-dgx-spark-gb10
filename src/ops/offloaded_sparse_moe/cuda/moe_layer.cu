@@ -3822,13 +3822,37 @@ __device__ __forceinline__ void cpu_plan_body(const MoeDispatch& dispatch, const
                 (source.prefetched == nullptr || source.prefetched[expert] < 0)) {
                 const int first = dispatch.offsets[expert];
                 const int count = dispatch.offsets[expert + 1] - first;
-                // Tail skip: flagged 2, not a miss.
-                bool tail = source.tail_skip_rank > 0 && count <= moe::kMaxColumns;
-                for (int c = 0; c < count && tail; ++c) {
-                    const int entry = dispatch.entries[first + c];
-                    tail = entry < dispatch.shared_first && entry % top_k >= source.tail_skip_rank;
+                // Tail skip / draft prune: flagged 2, not a miss.
+                bool tail = false;
+                if (source.tail_skip_rank > 0 && count <= moe::kMaxColumns) {
+                    tail = true;
+                    for (int c = 0; c < count && tail; ++c) {
+                        const int entry = dispatch.entries[first + c];
+                        tail = entry < dispatch.shared_first && entry % top_k >= source.tail_skip_rank;
+                    }
+                }
+                if (!tail && source.draft_prune_threshold > 0.0F && source.routing_weights != nullptr &&
+                    source.draft_prune_stride >= 2 && count <= moe::kMaxColumns) {
+                    const int stride_entries = top_k * source.draft_prune_stride;
+                    float weight_sum         = 0.0F;
+                    bool has_base            = false;
+                    for (int c = 0; c < count; ++c) {
+                        const int entry = dispatch.entries[first + c];
+                        if (entry >= dispatch.shared_first || (entry % stride_entries) < top_k) {
+                            has_base = true;
+                            break;
+                        }
+                        weight_sum += source.routing_weights[entry];
+                    }
+                    if (!has_base && weight_sum < source.draft_prune_threshold) { tail = true; }
                 }
                 if (tail) {
+                    if (source.routing_weights != nullptr) {
+                        for (int c = 0; c < count; ++c) {
+                            const int entry = dispatch.entries[first + c];
+                            if (entry < dispatch.shared_first) { source.routing_weights[entry] = 0.0F; }
+                        }
+                    }
                     cpu_flags[j] = 2;
                 } else {
                     const bool ssd = source.host_table != nullptr && source.host_table[expert] == nullptr;
@@ -4175,7 +4199,7 @@ template <bool kMasked>
 __global__ void __launch_bounds__(kDispatchThreads)
     route_dispatch_plan_kernel(const float* __restrict__ logits, int experts, int columns, int top_k,
                                bool bf16_logits, bool shared_job, std::int32_t* __restrict__ ids,
-                               float* __restrict__ weights,
+                               float* weights,
                                float* __restrict__ shared_gate, MoeDispatch dispatch,
                                std::int32_t* __restrict__ route_log, MoeExpertSource source,
                                const bf16* x, int max_jobs, std::int32_t* __restrict__ cpu_flags,
@@ -4373,8 +4397,9 @@ __global__ void combine_kernel(const bf16* __restrict__ outputs, const float* __
     }
     float sum = 0.0F;
     for (int k = 0; k < top_k; ++k) { // fixed rank order: placement-invariant
-        sum += weights[static_cast<std::size_t>(t) * top_k + k] *
-               __bfloat162float(outputs[(static_cast<std::size_t>(t) * top_k + k) * hidden + d]);
+        const float w = weights[static_cast<std::size_t>(t) * top_k + k];
+        if (w == 0.0F) { continue; }
+        sum += w * __bfloat162float(outputs[(static_cast<std::size_t>(t) * top_k + k) * hidden + d]);
     }
     sum += shared_gate[t] * __bfloat162float(shared[static_cast<std::size_t>(t) * hidden + d]);
     y[static_cast<std::size_t>(t) * hidden + d] = __float2bfloat16_rn(sum);
@@ -4414,8 +4439,9 @@ __global__ void combine_inject_kernel(const bf16* __restrict__ outputs, const fl
     }
     float sum = 0.0F;
     for (int k = 0; k < top_k; ++k) { // fixed rank order: placement-invariant
-        sum += weights[static_cast<std::size_t>(t) * top_k + k] *
-               __bfloat162float(outputs[(static_cast<std::size_t>(t) * top_k + k) * hidden + d]);
+        const float w = weights[static_cast<std::size_t>(t) * top_k + k];
+        if (w == 0.0F) { continue; }
+        sum += w * __bfloat162float(outputs[(static_cast<std::size_t>(t) * top_k + k) * hidden + d]);
     }
     sum += shared_gate[t] * __bfloat162float(shared[static_cast<std::size_t>(t) * hidden + d]);
     const float v           = __bfloat162float(__float2bfloat16_rn(sum));
@@ -4448,7 +4474,8 @@ __launch_bounds__(320) __global__ void combine_vec8_kernel(const bf16* __restric
     }
     float sum[8] = {0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
     for (int k = 0; k < top_k; ++k) {
-        const float w      = weights[static_cast<std::size_t>(t) * top_k + k];
+        const float w = weights[static_cast<std::size_t>(t) * top_k + k];
+        if (w == 0.0F) { continue; }
         const uint4 packed = *reinterpret_cast<const uint4*>(
             outputs + (static_cast<std::size_t>(t) * top_k + k) * hidden + d);
         const bf16* o = reinterpret_cast<const bf16*>(&packed);
@@ -4567,7 +4594,8 @@ __launch_bounds__(320, kWriteMean ? 2 : (kNorm != CombineNextNorm::kNone ? 3 : 4
     }
     float sum[8] = {0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
     for (int k = 0; k < top_k; ++k) {
-        const float w      = weights[static_cast<std::size_t>(t) * top_k + k];
+        const float w = weights[static_cast<std::size_t>(t) * top_k + k];
+        if (w == 0.0F) { continue; }
         const uint4 packed = *reinterpret_cast<const uint4*>(
             outputs + (static_cast<std::size_t>(t) * top_k + k) * hidden + d);
         const bf16* o = reinterpret_cast<const bf16*>(&packed);
@@ -4942,8 +4970,8 @@ void moe_experts_cpu_wait(const Tensor& x, const MoeDispatch& dispatch, const Mo
     if (!cpu_served(x, source)) {
         const bool ggml     = ggml_bank(source);
         const bool nvfp4_a8 = nvfp4_a8_call(source, static_cast<int>(x.ne[1]));
-        if ((source.tail_skip_rank > 0 || source.draft_prune_threshold > 0.0F) && source.staging_slots == 0 &&
-            source.fetch.request == nullptr && source.omma_narrow && !ggml && !nvfp4_a8 &&
+        if ((source.tail_skip_rank > 0 || source.draft_prune_threshold > 0.0F) && source.routing_weights == nullptr &&
+            source.staging_slots == 0 && source.fetch.request == nullptr && source.omma_narrow && !ggml && !nvfp4_a8 &&
             source.activation == moe::ExpertActivation::kA4 && source.shape == moe::kFlashNextShape && x.ne[1] >= 2 &&
             x.ne[1] <= moe::kMaxColumns) {
             const auto layout = moe::wide::carve_experts_workspace(workspace, source.shape, max_jobs, outputs.ne[1], x.ne[1],
@@ -4960,7 +4988,7 @@ void moe_experts_cpu_wait(const Tensor& x, const MoeDispatch& dispatch, const Mo
     }
     std::int32_t* cpu_flags = nullptr;
     CpuCall* call    = cpu_call_of(workspace, x, source, max_jobs, outputs.ne[1], &cpu_flags);
-    if (source.tail_skip_rank > 0) {
+    if ((source.tail_skip_rank > 0 || source.draft_prune_threshold > 0.0F) && source.routing_weights == nullptr) {
         tail_zero_kernel<<<kWaitCtas, kThreads, 0, stream>>>(dispatch, static_cast<int>(max_jobs), cpu_flags,
                                                              source.shape.hidden, static_cast<bf16*>(outputs.data));
         check_launch("tail zero");

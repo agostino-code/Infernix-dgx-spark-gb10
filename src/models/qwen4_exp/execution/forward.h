@@ -112,6 +112,8 @@ struct ForwardExperts {
     // --expert-tail-skip (approximate, 0: off): the generation rounds' ops::MoeExpertSource::
     // tail_skip_rank.
     std::int32_t tail_skip_rank = 0;
+    // Optional batch-shared draft expert pruning threshold (0.0f: off; MoeExpertSource::draft_prune_threshold).
+    float draft_prune_threshold = 0.0F;
     // The drafter pool (candidates §22 VM-01): the MTP drafter's routed experts in a pool of
     // drafter_slots device slots (runtime/expert_offload/drafter_pool.h): its banks ([slots * 2I, H], [slots * H, I]), its slot table
     // (device I32 [E]: slot or -1) and its demand counts (device I32 [E + 1]); the draft steps route among the pooled
