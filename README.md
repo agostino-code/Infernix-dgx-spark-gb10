@@ -174,9 +174,9 @@ Measured via [`tools/niah_gate/niah_gate.py`](tools/niah_gate/niah_gate.py) (`--
 
 | Run | Gate Verdict | Prefill | Decode (`tok/s`) | Speculative Acceptance | Total Time |
 |---|---|---:|---:|---|---|
-| **Calibration / Cold Prefill** (`11.7K` / `171.1K`) | — | `3.68k` / `3.51k tok/s` | — | — | `3.2s` / `48.9s` |
-| **Run 1** (`93.4%` cached tail `11.4K`) | **PASS (`2048/2048`, `dup=0`, `wrong=0`, `stop`)** | `3.25k tok/s` | `128.3 tok/s` | `97.3%` (`53,666/55,155` MTP+ngram) | `8m 5.8s` |
-| **Run 2** (`100.0%` cached hybrid snapshot) | **PASS (`2048/2048`, `dup=0`, `wrong=0`, `stop`)** | — | **`281.8 tok/s`** | `99.6%` (`59,043/59,306`, `52,145` ngram) | `3m 39.6s` |
+| **Calibration / Cold Prefill** (`11.7K` / `171.1K`) | — | `3.84k` / `3.73k tok/s` | — | — | `3.1s` / `42.9s` |
+| **Run 1** (`100.0%` cached hybrid snapshot) | **PASS (`2048/2048`, `dup=0`, `wrong=0`, `stop`)** | — | `163.4 tok/s` | `97.5%` (`53,641/55,016` MTP+ngram) | `6m 38.7s` |
+| **Run 2** (`100.0%` cached hybrid snapshot) | **PASS (`2048/2048`, `dup=0`, `wrong=0`, `stop`)** | — | **`365.6 tok/s`** | `99.3%` (`59,059/59,453`, `52,109` ngram) | `2m 49.3s` |
 
 ### Batch-Shared Draft Expert Pruning (`INFERNIX_DRAFT_EXPERT_PRUNE=0.10`)
 
