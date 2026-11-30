@@ -144,21 +144,21 @@ Measured via `tool-eval-bench bench --perf-only` (`llama-benchy 0.4.0`, `pp=[204
 
 | Test | c | pp t/s | tg t/s | TTFT (ms) | Total (ms) |
 |---|---:|---:|---:|---:|---:|
-| pp2048 tg128 @ d0 | c1 | 3,263* | 105.5 | 628 | 1,832 |
-| pp2048 tg128 @ d0 | c2 | 3,106 | 125.5 | 1,200 | 3,182 |
-| pp2048 tg128 @ d0 | c4 | 3,171 | 183.1 | 2,373 | 5,029 |
-| pp2048 tg128 @ d4096 | c1 | 4,132* | 94.2 | 1,487 | 2,835 |
-| pp2048 tg128 @ d4096 | c2 | 3,814 | 126.1 | 2,944 | 4,874 |
-| pp2048 tg128 @ d4096 | c4 | 3,817 | 178.8 | 5,771 | 8,479 |
-| pp2048 tg128 @ d8192 | c1 | 4,434* | 91.4 | 2,309 | 3,698 |
-| pp2048 tg128 @ d8192 | c2 | 4,021 | 126.6 | 4,614 | 6,605 |
-| pp2048 tg128 @ d8192 | c4 | 4,030 | 172.2 | 9,217 | 12,046 |
+| pp2048 tg128 @ d0 | c1 | 3,211* | 107.2 | 638 | 1,823 |
+| pp2048 tg128 @ d0 | c2 | 3,173 | 155.1 | 1,211 | 2,819 |
+| pp2048 tg128 @ d0 | c4 | 3,157 | 220.0 | 2,359 | 4,572 |
+| pp2048 tg128 @ d4096 | c1 | 4,128* | 97.5 | 1,488 | 2,791 |
+| pp2048 tg128 @ d4096 | c2 | 3,780 | 129.8 | 2,938 | 4,835 |
+| pp2048 tg128 @ d4096 | c4 | 3,845 | 204.5 | 5,832 | 8,159 |
+| pp2048 tg128 @ d8192 | c1 | 4,393* | 99.9 | 2,331 | 3,603 |
+| pp2048 tg128 @ d8192 | c2 | 4,048 | 137.0 | 4,628 | 6,399 |
+| pp2048 tg128 @ d8192 | c4 | 4,051 | 206.1 | 9,212 | 11,597 |
 
 \* `c = 1` prefill column is an estimator output, not wall-clock throughput — only `TTFT`-derived rates are meaningful at `c = 1`.
 
 ### Greedy Decode Results on Real Workloads (`FastQ-RHT16`, `temperature=0.0`)
 
-Synthetic `llama-benchy` prompts at server default `temperature=1.0` run at `81.0–88.1 tok/s` (`c1`). On structured real prompts at `temperature=0.0` (`FastQ-RHT16`, `int8` KV cache, `c1`, `--spec mtp --draft-tokens auto --lm-head-draft`, `reasoning_effort=medium`, `INFERNIX_PROPOSAL_SCREEN_ROWS=0`, `--ngram-draft-tokens 0`), MTP acceptance rises to `76.9–82.0%`:
+Synthetic `llama-benchy` prompts at server default `temperature=1.0` run at `97.5–107.2 tok/s` (`c1`). On structured real prompts at `temperature=0.0` (`FastQ-RHT16`, `int8` KV cache, `c1`, `--spec mtp --draft-tokens auto --lm-head-draft`, `reasoning_effort=medium`, `INFERNIX_PROPOSAL_SCREEN_ROWS=0`, `--ngram-draft-tokens 0`), MTP acceptance rises to `76.9–82.0%`:
 
 | Workload | Prompt / Output Tokens | Decode (tok/s) | MTP Acceptance | TTFT (ms) | Total (Server / Client) |
 |---|---:|---:|---:|---:|---:|
