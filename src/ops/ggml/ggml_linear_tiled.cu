@@ -113,8 +113,12 @@ __device__ __forceinline__ void tiled_mma_body(const GroupSlot& seg, int slices,
     }
 }
 
+template <QType F>
+inline constexpr int kTiledLaunchMinBlocks =
+    (F == QType::GGML_Q4_K || F == QType::GGML_Q6_K) ? 1 : 2;
+
 template <QType F, bool OutF32>
-__global__ void __launch_bounds__(kTiledMaxThreads, 1)
+__global__ void __launch_bounds__(kTiledMaxThreads, kTiledLaunchMinBlocks<F>)
     tiled_mma_kernel(RowsGroup grp, int slices, const std::int32_t* __restrict__ encoded,
                      const std::int32_t* __restrict__ emax, int columns, int split, int stages,
                      int slot_bytes) {
@@ -123,7 +127,9 @@ __global__ void __launch_bounds__(kTiledMaxThreads, 1)
 }
 
 template <QType F0, QType F1, bool OutF32>
-__global__ void __launch_bounds__(kTiledMaxThreads, 1)
+__global__ void __launch_bounds__(kTiledMaxThreads,
+                                  kTiledLaunchMinBlocks<F0> < kTiledLaunchMinBlocks<F1> ? kTiledLaunchMinBlocks<F0>
+                                                                                      : kTiledLaunchMinBlocks<F1>)
     tiled_mma_mixed_kernel(RowsGroup grp, int slices, const std::int32_t* __restrict__ encoded,
                            const std::int32_t* __restrict__ emax, int columns, int split,
                            int stages, int slot_bytes) {

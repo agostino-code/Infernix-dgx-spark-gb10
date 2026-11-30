@@ -173,7 +173,7 @@ __global__ __maxnreg__(Schedule::kMaxRegisters) void int8_kv_tiled_mma_kernel(
                 score[nt][0] = score[nt][1] = score[nt][2] = score[nt][3] = 0.0f;
             }
 
-#pragma unroll 1
+#pragma unroll
             for (int grp = 0; grp < Groups; ++grp) {
                 const int scale_row0 = row_base + gid;
                 const int scale_row1 = scale_row0 + 8;
@@ -329,7 +329,7 @@ __global__ __maxnreg__(Schedule::kMaxRegisters) void int8_kv_tiled_mma_kernel(
             acc[n][3] *= alpha1;
         }
 
-#pragma unroll 1
+#pragma unroll
         for (int k = 0; k < PVKs; ++k) {
             unsigned pf[4];
             const int pcol = k * 16 + a_coloff;

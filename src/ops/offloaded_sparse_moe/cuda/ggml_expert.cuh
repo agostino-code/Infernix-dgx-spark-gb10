@@ -395,7 +395,8 @@ constexpr int kGgmlTileColumns = ggml::tile::kTileColumns; // columns per planne
 // 8 warps (256 threads) so register-heavy IQ3_XXS/Q6_K tiles compile without local stack spills.
 // See docs/maintainer/qwen3_8-flash-next-design.md §19.3.25.
 constexpr int kGgmlTileThreads       = 512;
-constexpr int kGgmlGateUpTileThreads = 256;
+template <QType GU>
+inline constexpr int kGgmlGateUpTileThreads = GU == QType::GGML_IQ2_S ? 256 : 512;
 constexpr int kGgmlTileUnits         = ggml::tile::kTileRows / 2; // intermediates per gate/up tile
 static_assert(kGgmlTileColumns >= moe::wide::kTileColumns, "the workspace's tile list bounds the plan's tiles");
 static_assert(kGgmlHSlices * ggml::fast::kSliceWords * 4 == moe::wide::kA16HRowBytes,
@@ -464,7 +465,7 @@ __device__ __forceinline__ bool ggml_tile_of(const MoeDispatch& dispatch, const 
 }
 
 template <QType GU>
-__global__ void __launch_bounds__(kGgmlGateUpTileThreads, 1)
+__global__ void __launch_bounds__(kGgmlGateUpTileThreads<GU>, 1)
     gate_up_tile_ggml(const std::uint8_t* __restrict__ x_limbs, const std::int32_t* __restrict__ x_emax,
                       MoeDispatch dispatch, MoeExpertSource source, int top_k,
                       const std::uint8_t* const* __restrict__ job_records, const std::int32_t* __restrict__ tiles,
@@ -496,11 +497,11 @@ __global__ void __launch_bounds__(kGgmlGateUpTileThreads, 1)
     const auto limbs = [&](int c) {
         return reinterpret_cast<const std::int32_t*>(x_limbs + static_cast<std::size_t>(tile_token[c]) * moe::wide::kA16XRowBytes);
     };
-    ggml::tile::Accumulators<kGgmlGateUpTileThreads> acc;
-    ggml::tile::compute<GU, kGgmlGateUpTileThreads, 1, true>(sm, row_of, kGgmlXSlices, limbs, 0, columns, acc);
-    const ggml::tile::WarpTile wt = ggml::tile::warp_tile<kGgmlGateUpTileThreads>(columns);
+    ggml::tile::Accumulators<kGgmlGateUpTileThreads<GU>> acc;
+    ggml::tile::compute<GU, kGgmlGateUpTileThreads<GU>, 1, true>(sm, row_of, kGgmlXSlices, limbs, 0, columns, acc);
+    const ggml::tile::WarpTile wt = ggml::tile::warp_tile<kGgmlGateUpTileThreads<GU>>(columns);
     const int lane = threadIdx.x % 32;
-    constexpr int kMT = ggml::tile::kMTilesOf<kGgmlGateUpTileThreads>;
+    constexpr int kMT = ggml::tile::kMTilesOf<kGgmlGateUpTileThreads<GU>>;
     std::uint16_t gate_y[kMT][ggml::tile::kNTiles][4];
 #pragma unroll
     for (int mi = 0; mi < kMT; ++mi) {
@@ -986,7 +987,7 @@ void launch_expert_pass_ggml(const bf16* x, const MoeDispatch& dispatch, const M
                    cudaSuccess;
     }();
     if (!configured) { throw std::runtime_error("offloaded_sparse_moe: the ggml tiles' shared memory exceeds the device's"); }
-    gate_up_tile_ggml<GU><<<dim3(moe::kIntermediate / kGgmlTileUnits, tile_bound), kGgmlGateUpTileThreads, kTileShared, stream>>>(
+    gate_up_tile_ggml<GU><<<dim3(moe::kIntermediate / kGgmlTileUnits, tile_bound), kGgmlGateUpTileThreads<GU>, kTileShared, stream>>>(
         layout.x_limbs, layout.x_emax, dispatch, source, top_k, job_records, layout.tiles, layout.pass_tiles, base, jobs,
         h_plane);
     check_launch("ggml gate/up tiles");

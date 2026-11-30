@@ -27,7 +27,10 @@ __global__ void __launch_bounds__(ggml::tile::kThreads)
 }
 
 template <QType F>
-inline constexpr int kPlaneTileThreads = 256;
+inline constexpr int kPlaneTileThreads =
+    (F == QType::GGML_Q4_K || F == QType::GGML_Q5_K || F == QType::GGML_Q6_K || F == QType::GGML_IQ2_S)
+        ? 256
+        : 512;
 template <QType F>
 inline constexpr int kPlaneTileBlocks = 1;
 
@@ -81,7 +84,8 @@ __global__ void __launch_bounds__(kPlaneTileThreads<F>, kPlaneTileBlocks<F>)
 }
 
 template <QType F>
-inline constexpr int kDecodeTileThreads = 256;
+inline constexpr int kDecodeTileThreads =
+    (F == QType::GGML_Q2_0 || F == QType::GGML_IQ4_XS || F == QType::GGML_IQ4_NL) ? 512 : 256;
 
 template <QType F, bool OutF32, bool Tiled>
 __global__ void __launch_bounds__(kDecodeTileThreads<F>, 1)
