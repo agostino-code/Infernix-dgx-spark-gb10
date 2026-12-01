@@ -141,7 +141,7 @@ INFERNIX_EXPERTS_ON_GPU=1 INFERNIX_DRAFT_EXPERT_PRUNE=0.10 \
 `-p` is the prefill length(s), `-n` the generated tokens, `-r` the measured runs and `--warmup` the
 discarded ones; `--corpus`/`--prompt-ids` choose the prompts, `--max-ctx` pins the window, `--max-ctx`
 plus `-pg` measures a full-window prefill, and `--help` lists the rest. For Inkling 2 use
-`--spec dflash2 --draft-model <drafter> --draft-tokens auto --spec-min-p 0.3 --prefill-chunk 4096`;
+`--spec dflash2 --draft-model <drafter> --draft-tokens auto --prefill-chunk 4096`;
 the bench does not expose the serve's `--w4-weights`.
 
 ### Server benchmark (llama-benchy)

@@ -103,7 +103,7 @@ needed. The three recipes trade lanes against window size (INT8 KV, ~16.9 KB/tok
 | `inkling2-mini-1m-single.toml` | 1 | 1,048,576 | 1,048,640 tokens (~16.5 GiB) | one full window while the rest of the unified memory stays free |
 
 All three mirror `tools/run_inkling2_mini.sh`: W4 weights, the DFlash2 drafter (`--draft-model`, passed
-by the launcher), `--draft-tokens auto --spec-min-p 0.3`, n-gram copy drafts 7/4, the reasoning loop off
+by the launcher), `--draft-tokens auto`, vision, n-gram copy drafts 7/4, the reasoning loop off
 and thinking preserved. `kv-capacity` is explicit in every recipe: `auto` would take every free byte of
 unified memory. The launcher exports `INFERNIX_DRAFT_EXPERT_PRUNE=0.10`.
 
