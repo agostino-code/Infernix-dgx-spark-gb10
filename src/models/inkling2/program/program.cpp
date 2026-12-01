@@ -424,7 +424,7 @@ public:
           sampling_(sampling_workspace_bytes(vocab_, o_.dflash2 && !o_.causal_scoring) + 4096),
           host_(align_256(forward_.upload_words() * 4 * kStagingSlots) +
                 align_256(sizeof(ops::SamplingConfig) * kMaxSampleRows) + 3 * align_256(4 * kMaxSampleRows) +
-                align_256(4) + align_256(4 * (4 + ops::inkling2::kDSparkBlock))) {
+                align_256(4) + align_256(4 * kMaximumConcurrency * (4 + ops::inkling2::kDSparkBlock))) {
         const StateLayout& layout = forward_.layout();
         const std::uint32_t pages = pages_per_lane(o_.max_context);
         if (o_.fast_paths && !o_.lossless) {
@@ -518,15 +518,16 @@ public:
         *moe_error_ = 0;
         base += align_256(4);
         sparse_host_in_  = reinterpret_cast<std::int32_t*>(base);
-        sparse_host_out_ = sparse_host_in_ + 3;
+        sparse_host_out_ = sparse_host_in_ + 3 * kMaximumConcurrency;
         forward_.set_moe_error_word(moe_error_);
         if (o_.dflash2 && !o_.causal_scoring) {
-            sparse_io_             = DeviceBuffer(4 * (2 * ops::inkling2::kDSparkBlock + 5));
+            constexpr std::size_t kOutStride = 1 + ops::inkling2::kDSparkBlock;
+            sparse_io_ = DeviceBuffer(4 * (ops::inkling2::kDSparkBlock + kMaximumConcurrency * (3 + kOutStride + 1)));
             auto* sp               = static_cast<std::int32_t*>(sparse_io_.p);
             sparse_target_tokens_  = sp;
             sparse_in_dev_         = sp + ops::inkling2::kDSparkBlock;
-            sparse_out_dev_        = sparse_in_dev_ + 3;
-            sparse_licensed_count_ = sparse_out_dev_ + 1 + ops::inkling2::kDSparkBlock;
+            sparse_out_dev_        = sparse_in_dev_ + 3 * kMaximumConcurrency;
+            sparse_licensed_count_ = sparse_out_dev_ + kOutStride * kMaximumConcurrency;
         }
         {
             const char* bv = std::getenv("INFERNIX_INKLING2_BLOCK_VERIFICATION");
@@ -2997,13 +2998,13 @@ private:
         return s.top_k == 0 && s.top_p >= 1.0F && s.min_p <= 0.0F && !o_.lossless;
     }
 
-    // The selector draw of a DFlash2 round's row (DFlash2Drafter::stage): a single-row sparse-verify
-    // round passes any positive temperature; multi-row rounds couple whole-vocabulary draws only.
-    [[nodiscard]] ops::SamplingConfig dflash2_draw(const Lane& lane, bool allow_partial_vocab = false) const noexcept {
+    // The selector draw of a DFlash2 round's row (DFlash2Drafter::stage): sparse-verify rounds pass
+    // any positive temperature (uncoupled draw from top-16 q); non-sparse rounds draft greedily.
+    [[nodiscard]] ops::SamplingConfig dflash2_draw(const Lane& lane, bool sparse_eligible = false) const noexcept {
         ops::SamplingConfig draw;
         draw.temperature                    = 0.0F;
         const ResolvedSamplingParameters& s = lane.options.sampling;
-        if (s.temperature > 0.0F && (allow_partial_vocab || samples_full_vocabulary(s))) {
+        if (sparse_eligible && s.temperature > 0.0F) {
             draw.temperature     = s.temperature;
             draw.seed            = s.seed;
             draw.full_vocabulary = samples_full_vocabulary(s);
@@ -3552,9 +3553,18 @@ private:
             map_lane_pages(lane, F + ik::kDSparkBlock);
             rounds[b] = {F, lanes_[lane].tokens[static_cast<std::size_t>(F)], static_cast<std::int32_t>(lane)};
         }
+        std::array<bool, kMaximumConcurrency> sparse_row{};
         if (dflash2_) {
             std::array<ops::SamplingConfig, kMaximumConcurrency> draws{};
-            for (std::size_t b = 0; b < n; ++b) { draws[b] = dflash2_draw(lanes_[index[order[b]]]); }
+            for (std::size_t b = 0; b < n; ++b) {
+                const std::size_t r      = order[b];
+                const std::uint32_t lane = index[r];
+                const bool eligible      = !o_.lossless && !lanes_[lane].constraint &&
+                                      (masks == nullptr || (!masks->constrained(r) && !masks->reasoning_ban(r).active())) &&
+                                      lanes_[lane].options.sampling.temperature > 0.0F;
+                sparse_row[b] = eligible;
+                draws[b]      = dflash2_draw(lanes_[lane], eligible);
+            }
             dflash2_->stage(std::span<const ik::DSparkRound>(rounds.data(), n),
                             std::span<const ops::SamplingConfig>(draws.data(), n));
         } else {
@@ -3727,31 +3737,86 @@ private:
         upload(call);
         const auto T = static_cast<std::size_t>(call.columns());
         // Every column samples under its row's reasoning ban (read before the masks are filled, as a one-row round
-        // reads it) and mask.
+        // reads it) and mask. Sampled DFlash2 rows without bans/constraints verify via sparse/block acceptance.
         std::array<runtime::ReasoningBan, kMaximumConcurrency> bans{};
         bool constrained = false;
         for (std::size_t r = 0; r < n && masks != nullptr; ++r) {
             bans[r]     = masks->reasoning_ban(r);
             constrained = constrained || masks->constrained(r);
         }
-        stage_sample({sample_lanes.data(), T}, {logit_rows.data(), T}, ops::kSamplePurposeDecode, masks,
-                     {positions.data(), T}, false, {providers.data(), T});
+        std::array<bool, kMaximumConcurrency> sparse_accept_row{};
+        std::array<std::size_t, kMaximumConcurrency> sparse_cfg_slot{};
+        std::array<std::size_t, kMaximumConcurrency> ns_offset{};
+        std::array<std::uint32_t, kMaxSampleRows> ns_lanes{}, ns_providers{};
+        std::array<std::int32_t, kMaxSampleRows> ns_logit_rows{}, ns_positions{};
+        std::size_t ns_count     = 0;
+        std::size_t sparse_count = 0;
+        for (std::size_t b = 0; b < n; ++b) {
+            const std::size_t r = order[b];
+            sparse_accept_row[b] = sparse_row[b] && own[b] >= 1;
+            if (sparse_accept_row[b]) {
+                ++sparse_count;
+            } else {
+                ns_offset[r] = ns_count;
+                for (std::int32_t i = 0; i < own[b] + 1; ++i) {
+                    const auto column       = static_cast<std::size_t>(offset[r] + i);
+                    ns_lanes[ns_count]      = sample_lanes[column];
+                    ns_providers[ns_count]  = providers[column];
+                    ns_logit_rows[ns_count] = logit_rows[column];
+                    ns_positions[ns_count]  = positions[column];
+                    ++ns_count;
+                }
+            }
+        }
+        if (ns_count > 0) {
+            stage_sample({ns_lanes.data(), ns_count}, {ns_logit_rows.data(), ns_count}, ops::kSamplePurposeDecode, masks,
+                         {ns_positions.data(), ns_count}, false, {ns_providers.data(), ns_count});
+        }
+        if (sparse_count > 0) {
+            std::size_t s_idx = 0;
+            for (std::size_t b = 0; b < n; ++b) {
+                if (!sparse_accept_row[b]) { continue; }
+                const std::size_t r      = order[b];
+                const std::uint32_t lane = index[r];
+                const auto F             = static_cast<std::int32_t>(lanes_[lane].processed);
+                const std::size_t slot   = ns_count + s_idx++;
+                sparse_cfg_slot[b]       = slot;
+                stage_sparse_verify_row(b, slot, lane, F, own[b]);
+            }
+        }
         DecodeGraphExecutable& verify = rows_verify_graph(static_cast<std::int32_t>(n), K + 1); // n (K + 1) columns
         CUDA_CHECK(cudaEventRecord(round_events_[2], device_.stream));
         // The forward's graph, then (a constrained row's masks filled while it runs: column i samples under the mask of
-        // its position after its drafts 0 .. i - 1) the sample of every column.
+        // its position after its drafts 0 .. i - 1) the sample / sparse accept of every row.
         verify.launch(device_.stream);
         std::array<std::uint64_t, kMaximumConcurrency> dead{};
         for (std::size_t b = 0; b < n && constrained; ++b) {
             const std::size_t r = order[b];
             if (!masks->constrained(r)) { continue; }
-            fill_masks(*masks, r, static_cast<std::size_t>(offset[r]),
+            fill_masks(*masks, r, ns_offset[r],
                        std::span<const TokenId>(drafts[b].data(), static_cast<std::size_t>(own[b])));
             dead[r] = mask_dead_[r];
         }
-        launch_sample(T, {logit_rows.data(), T}, ops::kSamplePurposeDecode);
+        if (ns_count > 0) {
+            launch_sample(ns_count, {ns_logit_rows.data(), ns_count}, ops::kSamplePurposeDecode);
+        }
+        if (sparse_count > 0) {
+            constexpr std::size_t kOutStride = 1 + ops::inkling2::kDSparkBlock;
+            for (std::size_t b = 0; b < n; ++b) {
+                if (!sparse_accept_row[b]) { continue; }
+                const std::size_t r = order[b];
+                run_sparse_accept_row(static_cast<std::int32_t>(b), sparse_cfg_slot[b], offset[r], own[b],
+                                      block_verification_);
+            }
+            CUDA_CHECK(cudaMemcpyAsync(sparse_host_out_, sparse_out_dev_, 4 * kOutStride * n,
+                                       cudaMemcpyDeviceToHost, device_.stream));
+        }
         CUDA_CHECK(cudaEventRecord(round_events_[3], device_.stream));
-        finish_sample(T, true);
+        if (ns_count > 0) {
+            finish_sample(ns_count, true);
+        } else {
+            finish_sparse_verify(0);
+        }
         float draft_ms = 0, gap_ms = 0, verify_ms = 0;
         CUDA_CHECK(cudaEventElapsedTime(&draft_ms, round_events_[0], round_events_[1]));
         CUDA_CHECK(cudaEventElapsedTime(&gap_ms, round_events_[1], round_events_[2]));
@@ -3761,37 +3826,52 @@ private:
         // Each row: its accepted prefix, as a one-row round decides it.
         std::array<runtime::PendingRowFailure, kMaximumConcurrency> row_failures{};
         std::int32_t committed = 0;
+        constexpr std::size_t kOutStride = 1 + ops::inkling2::kDSparkBlock;
         for (std::size_t b = 0; b < n; ++b) {
             const std::size_t r       = order[b];
             const std::uint32_t idx   = index[r];
             Lane& lane                = lanes_[idx];
             const auto F              = static_cast<std::int32_t>(lane.processed);
-            const auto o              = static_cast<std::size_t>(offset[r]);
             const auto licensed       = static_cast<std::int32_t>(budgets[r].generated_tokens_remaining);
             std::int32_t a            = 0;
-            while (a < own[b] && drafts[b][static_cast<std::size_t>(a)] == sampled_tokens_[o + static_cast<std::size_t>(a)] &&
-                   failures_[o + static_cast<std::size_t>(a)] == runtime::PendingRowFailure::None) {
-                ++a;
-            }
-            observe_drafts(lane, std::span<const float>(probabilities[b].data(), static_cast<std::size_t>(steps)),
-                           own[b], a);
-            // The row's round ends at the first reasoning close it draws, and at its budget.
-            if (const runtime::ReasoningBan& ban = bans[r]; ban.active()) {
-                for (std::int32_t i = 0; i < a; ++i) {
-                    if (sampled_tokens_[o + static_cast<std::size_t>(i)] == ban.close) {
-                        a = i;
+            runtime::PendingRowFailure failure = runtime::PendingRowFailure::None;
+            if (sparse_accept_row[b]) {
+                const bool nonfinite =
+                    nonfinite_[sparse_cfg_slot[b]] != 0 || runtime::testing::take_nonfinite_fault();
+                if (nonfinite) {
+                    failure = runtime::PendingRowFailure::NonFiniteLogits;
+                } else {
+                    const std::int32_t* row_out = sparse_host_out_ + b * kOutStride;
+                    a                           = std::clamp(row_out[0], 0, own[b]);
+                }
+                observe_drafts(lane, std::span<const float>(probabilities[b].data(), static_cast<std::size_t>(steps)),
+                               own[b], a);
+            } else {
+                const std::size_t o = ns_offset[r];
+                while (a < own[b] && drafts[b][static_cast<std::size_t>(a)] == sampled_tokens_[o + static_cast<std::size_t>(a)] &&
+                       failures_[o + static_cast<std::size_t>(a)] == runtime::PendingRowFailure::None) {
+                    ++a;
+                }
+                observe_drafts(lane, std::span<const float>(probabilities[b].data(), static_cast<std::size_t>(steps)),
+                               own[b], a);
+                // The row's round ends at the first reasoning close it draws, and at its budget.
+                if (const runtime::ReasoningBan& ban = bans[r]; ban.active()) {
+                    for (std::int32_t i = 0; i < a; ++i) {
+                        if (sampled_tokens_[o + static_cast<std::size_t>(i)] == ban.close) {
+                            a = i;
+                            break;
+                        }
+                    }
+                }
+                const std::int32_t kept_check = std::min(a, licensed - 1);
+                for (std::int32_t i = 0; i <= kept_check; ++i) {
+                    if (failures_[o + static_cast<std::size_t>(i)] != runtime::PendingRowFailure::None) {
+                        failure = failures_[o + static_cast<std::size_t>(i)];
                         break;
                     }
                 }
             }
             const std::int32_t kept = std::min(a, licensed - 1);
-            runtime::PendingRowFailure failure = runtime::PendingRowFailure::None;
-            for (std::int32_t i = 0; i <= kept; ++i) {
-                if (failures_[o + static_cast<std::size_t>(i)] != runtime::PendingRowFailure::None) {
-                    failure = failures_[o + static_cast<std::size_t>(i)];
-                    break;
-                }
-            }
             if (failure == runtime::PendingRowFailure::None && (dead[r] & ((std::uint64_t{2} << kept) - 1U)) != 0) {
                 failure = runtime::PendingRowFailure::ConstraintDeadEnd;
             }
@@ -3814,8 +3894,16 @@ private:
             row_counts_[r]      = kept + 1;
             pending_firsts_[r]  = static_cast<std::uint32_t>(F);
             pending_columns_[r] = offset[r];
-            std::copy_n(sampled_tokens_.begin() + static_cast<std::ptrdiff_t>(o), kept + 1,
-                        round_tokens_.begin() + static_cast<std::ptrdiff_t>(r * kRowStride));
+            if (sparse_accept_row[b]) {
+                const std::int32_t* row_out = sparse_host_out_ + b * kOutStride;
+                for (std::int32_t i = 0; i <= kept; ++i) {
+                    round_tokens_[r * kRowStride + static_cast<std::size_t>(i)] = row_out[1 + i];
+                }
+            } else {
+                const std::size_t o = ns_offset[r];
+                std::copy_n(sampled_tokens_.begin() + static_cast<std::ptrdiff_t>(o), kept + 1,
+                            round_tokens_.begin() + static_cast<std::ptrdiff_t>(r * kRowStride));
+            }
             committed += kept + 1;
         }
         std::copy_n(row_failures.begin(), n, failures_.begin());
@@ -3949,7 +4037,8 @@ private:
         return found->second;
     }
 
-    void stage_sparse_verify(std::uint32_t index, std::int32_t F, std::int32_t k) {
+    void stage_sparse_verify_row(std::size_t row, std::size_t cfg_slot, std::uint32_t index, std::int32_t F,
+                                 std::int32_t k) {
         const Lane& lane                    = lanes_[index];
         const ResolvedSamplingParameters& s = lane.options.sampling;
         ops::SamplingConfig config;
@@ -3963,37 +4052,50 @@ private:
         config.gumbel_max        = false;
         config.full_vocabulary   = samples_full_vocabulary(s);
         config.token_counts      = nullptr;
-        nonfinite_[0]            = 0;
-        config.nonfinite         = &nonfinite_[0];
-        host_configs_[0]         = config;
-        sparse_host_in_[0]       = k;
-        sparse_host_in_[1]       = F;
-        sparse_host_in_[2]       = lane.tokens[static_cast<std::size_t>(F)];
-        CUDA_CHECK(cudaMemcpyAsync(configs_.p, host_configs_, sizeof(ops::SamplingConfig), cudaMemcpyHostToDevice,
+        nonfinite_[cfg_slot]     = 0;
+        config.nonfinite         = &nonfinite_[cfg_slot];
+        host_configs_[cfg_slot]  = config;
+        std::int32_t* host_in    = sparse_host_in_ + row * 3;
+        host_in[0]               = k;
+        host_in[1]               = F;
+        host_in[2]               = lane.tokens[static_cast<std::size_t>(F)];
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<ops::SamplingConfig*>(configs_.p) + cfg_slot,
+                                   host_configs_ + cfg_slot, sizeof(ops::SamplingConfig), cudaMemcpyHostToDevice,
                                    device_.stream));
-        CUDA_CHECK(cudaMemcpyAsync(sparse_in_dev_, sparse_host_in_, 12, cudaMemcpyHostToDevice, device_.stream));
+        CUDA_CHECK(cudaMemcpyAsync(sparse_in_dev_ + row * 3, host_in, 12, cudaMemcpyHostToDevice, device_.stream));
     }
 
-    void run_sparse_accept(std::int32_t k, bool block_ver) {
-        const std::int32_t columns = k + 1;
+    void stage_sparse_verify(std::uint32_t index, std::int32_t F, std::int32_t k) {
+        stage_sparse_verify_row(0, 0, index, F, k);
+    }
+
+    void run_sparse_accept_row(std::int32_t row, std::size_t cfg_slot, std::int32_t col_offset, std::int32_t k,
+                               bool block_ver) {
+        constexpr std::size_t kOutStride = 1 + ops::inkling2::kDSparkBlock;
+        const std::int32_t columns       = k + 1;
         const Tensor target_tokens(sparse_target_tokens_, DType::I32, {columns, 1});
-        const Tensor logits(forward_.buffers().logits, DType::FP32, {vocab_, columns, 1});
-        const Tensor drafts        = dflash2_->device_drafts(k, 1);
-        const Tensor candidate_ids = dflash2_->device_candidates(k, 1);
-        const Tensor proposal_q    = dflash2_->device_proposal_q(k, 1);
-        const Tensor current_extents(sparse_in_dev_, DType::I32, {1});
-        Tensor round_lengths(sparse_in_dev_ + 1, DType::I32, {1});
-        Tensor round_anchors(sparse_in_dev_ + 2, DType::I32, {1});
-        Tensor accepted_drafts(sparse_out_dev_, DType::I32, {1});
-        Tensor licensed_tokens(sparse_out_dev_ + 1, DType::I32, {columns, 1});
-        Tensor licensed_counts(sparse_licensed_count_, DType::I32, {1});
+        const Tensor logits(forward_.buffers().logits + static_cast<std::size_t>(col_offset) * vocab_, DType::FP32,
+                            {vocab_, columns, 1});
+        const Tensor drafts        = dflash2_->device_drafts_row(row, k);
+        const Tensor candidate_ids = dflash2_->device_candidates_row(row, k);
+        const Tensor proposal_q    = dflash2_->device_proposal_q_row(row, k);
+        std::int32_t* in_dev       = sparse_in_dev_ + static_cast<std::size_t>(row) * 3;
+        std::int32_t* out_dev      = sparse_out_dev_ + static_cast<std::size_t>(row) * kOutStride;
+        const Tensor current_extents(in_dev, DType::I32, {1});
+        Tensor round_lengths(in_dev + 1, DType::I32, {1});
+        Tensor round_anchors(in_dev + 2, DType::I32, {1});
+        Tensor accepted_drafts(out_dev, DType::I32, {1});
+        Tensor licensed_tokens(out_dev + 1, DType::I32, {columns, 1});
+        Tensor licensed_counts(sparse_licensed_count_ + row, DType::I32, {1});
         ops::speculative_accept_sparse_drafts(
             target_tokens, logits, drafts, candidate_ids, proposal_q, current_extents, round_lengths, round_anchors,
             licensed_tokens, licensed_counts, accepted_drafts, vocab_,
-            static_cast<const ops::SamplingConfig*>(configs_.p),
+            static_cast<const ops::SamplingConfig*>(configs_.p) + cfg_slot,
             {.all_rows_greedy_without_penalties = false, .block_verification = block_ver}, sampling_,
             device_.stream);
     }
+
+    void run_sparse_accept(std::int32_t k, bool block_ver) { run_sparse_accept_row(0, 0, 0, k, block_ver); }
 
     void finish_sparse_verify(std::int32_t columns) {
         (void)columns;
