@@ -515,7 +515,7 @@ void DFlash2Drafter::draft(cudaStream_t s, std::int32_t rows) {
                                  projected.view({dim(config_.selector_rank), K, B}), anchors, d_.predecessor_codebook,
                                  d_.successor_codebook, frontiers, configs_, drafts, q, &confidence, *work_, s,
                                  config_.softcap_after_correction ? config_.softcap : 0.0F,
-                                 /*couple_draws=*/B > 1);
+                                 /*couple_draws=*/false);
 }
 
 void DFlash2Drafter::download(cudaStream_t s, std::int32_t rows) {

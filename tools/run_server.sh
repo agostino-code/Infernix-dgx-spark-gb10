@@ -78,6 +78,7 @@ MODEL_ALIAS="${MODEL_ALIAS:-}"
 EXPERT_A4_DEFAULT=0
 EXPERT_TAIL_SKIP="${EXPERT_TAIL_SKIP:-0}"
 INFERNIX_DRAFT_EXPERT_PRUNE="${INFERNIX_DRAFT_EXPERT_PRUNE:-0.10}"
+INFERNIX_TMP_NGRAM_PARALLEL_GATHER=1
 VISION_DEFAULT=1
 
 # Parse options
@@ -127,7 +128,7 @@ case "${MODEL_ALIAS}" in
     fastq|fastq-rht16)
         MODEL_DIR="${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16"
         MODEL_PATH="${MODEL_PATH:-${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16.infernix}"
-        NGRAM_PATH="${NGRAM_PATH:-${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v5/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram}"
+        NGRAM_PATH="${NGRAM_PATH:-${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram}"
         NGRAM_RESIDENCY="${NGRAM_RESIDENCY:-volume}"
         SPEC_BACKEND="${SPEC_BACKEND:-mtp}"
         EXPERT_A4_DEFAULT=1
@@ -273,6 +274,7 @@ echo
 
 export INFERNIX_EXPERTS_ON_GPU=1
 export INFERNIX_DRAFT_EXPERT_PRUNE
+export INFERNIX_TMP_NGRAM_PARALLEL_GATHER
 if [[ -n "${INFERNIX_NGRAM_WIDTH_COST:-}" ]]; then
     export INFERNIX_NGRAM_WIDTH_COST
 fi
@@ -343,4 +345,5 @@ exec "${BINARY_PATH}" "${MODEL_PATH}" \
     --max-concurrency "${MAX_CONCURRENCY}" \
     --host "${HOST}" \
     --port "${PORT}" \
-    --model-id "${MODEL_ID}"
+    --model-id "${MODEL_ID}" \
+    --request-log-jsonl requests.jsonl

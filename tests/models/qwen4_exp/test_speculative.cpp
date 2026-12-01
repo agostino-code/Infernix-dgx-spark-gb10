@@ -405,6 +405,26 @@ void check_ngram_buckets_and_moe_copy_stitch() {
     // takes at least up to 5 free copy tokens when acceptance clears min_accept.
     const std::int32_t free_stitch = best_stitch_length(3, 3.2, 0.85, 8, 0.90, 4, 8, E, K, D, 0.60);
     require(free_stitch >= 5, "stitching exploits free already-paid batch width before capping");
+
+    // Conjugate Beta-Geometric survival observation:
+    // 1. Censoring invariance on divergence (A < drafted): equal A updates identically regardless of tail length.
+    using infernix::models::qwen4_exp::observe_copy_survival;
+    const double div_16 = observe_copy_survival(0.94, 16, 3);
+    const double div_31 = observe_copy_survival(0.94, 31, 3);
+    require(std::abs(div_16 - div_31) < 1e-12 && div_16 < 0.94,
+            "observe_copy_survival is censoring-invariant on divergence");
+    // 2. Smooth 2-step expansion from bucket-6 prior (0.945, D=60) rather than instant 31-token jump.
+    const double s0         = 0.945;
+    const std::int32_t k0   = best_copy_length_moe(31, s0, 1, E, K, 60.0, 0.60);
+    const double s1         = observe_copy_survival(s0, static_cast<std::uint64_t>(k0), static_cast<std::uint64_t>(k0));
+    const std::int32_t k1   = best_copy_length_moe(31, s1, 1, E, K, 60.0, 0.60);
+    const double s2         = observe_copy_survival(s1, static_cast<std::uint64_t>(k1), static_cast<std::uint64_t>(k1));
+    const std::int32_t k2   = best_copy_length_moe(31, s2, 1, E, K, 60.0, 0.60);
+    require(k0 >= 14 && k0 < 31 && k1 > k0 && k2 == 31,
+            "full-hit survival expands smoothly across two rounds to 31 tokens");
+    const double s_mid_hit  = observe_copy_survival(0.92, 13, 13);
+    require(best_copy_length_moe(31, s_mid_hit, 1, E, K, 60.0, 0.60) < 31,
+            "single 13/13 full hit does not jump immediately to 31 tokens");
 }
 
 // The two expected-token helpers against a direct evaluation.
@@ -926,6 +946,59 @@ void check_dual_chain_trees_and_r1_cost_gate() {
             "R1 gate rejects branch when extra unique-expert cost blows up round time");
 }
 
+void check_gated_chain_and_root_fork_profitability() {
+    using infernix::models::qwen4_exp::gated_chain_draft_length;
+    using infernix::models::qwen4_exp::profitable_root_fork_sides;
+
+    constexpr std::int32_t kExperts = 512;
+    constexpr std::int32_t kTopK    = 10;
+    constexpr double kDenseEquiv    = 60.0;
+    constexpr double kStepCost      = 0.06;
+
+    const std::array<double, 8> strong_acc{0.75, 0.68, 0.62, 0.55, 0.45, 0.30, 0.20, 0.15};
+    const std::int32_t strong_k =
+        gated_chain_draft_length(strong_acc, 8, kExperts, kTopK, kDenseEquiv, kStepCost);
+    require(strong_k >= 4,
+            "gated_chain_draft_length unlocks k >= 4 on strong acceptance streaks (got " +
+                std::to_string(strong_k) + ")");
+
+    const std::array<double, 8> weak_acc{0.45, 0.30, 0.20, 0.15, 0.10, 0.08, 0.05, 0.05};
+    const std::int32_t weak_k =
+        gated_chain_draft_length(weak_acc, 8, kExperts, kTopK, kDenseEquiv, kStepCost);
+    require(weak_k <= 2,
+            "gated_chain_draft_length pulls back to <= 2 on weak acceptance (got " +
+                std::to_string(weak_k) + ")");
+
+    std::array<std::int32_t, 16> cands{};
+    std::array<float, 16> q{};
+    for (int i = 0; i < 16; ++i) { cands[static_cast<std::size_t>(i)] = 1000 + i; }
+    q[0] = 0.78F;
+    q[1] = 0.10F;
+    q[2] = 0.05F;
+    for (std::size_t i = 3; i < 16; ++i) { q[i] = 0.07F / 13.0F; }
+    const std::array<std::int32_t, 3> side_toks{1001, 1002, 1003};
+    const std::array<double, 8> high_p0{0.78, 0.65, 0.55, 0.40, 0.30, 0.20, 0.10, 0.05};
+    require(profitable_root_fork_sides(1000, cands, q, side_toks, 3, high_p0, 3, kExperts, kTopK, kDenseEquiv) == 0,
+            "profitable_root_fork_sides prunes weak multi-side forks when main_depth >= 3 and accept[0] >= 0.75");
+
+    std::array<float, 16> flat_q{};
+    flat_q[0] = 0.35F;
+    flat_q[1] = 0.33F;
+    for (std::size_t i = 2; i < 16; ++i) { flat_q[i] = 0.32F / 14.0F; }
+    const std::array<double, 8> low_p0{0.40, 0.30, 0.20, 0.15, 0.10, 0.08, 0.05, 0.05};
+    require(profitable_root_fork_sides(1000, cands, flat_q, side_toks, 3, low_p0, 1, kExperts, kTopK, kDenseEquiv) >= 1,
+            "profitable_root_fork_sides admits high-mass side branch when main_depth == 1 and accept[0] is low");
+
+    std::array<float, 16> bimodal_q{};
+    bimodal_q[0] = 0.42F;
+    bimodal_q[1] = 0.35F;
+    for (std::size_t i = 2; i < 16; ++i) { bimodal_q[i] = 0.23F / 14.0F; }
+    const std::array<double, 8> high_avg_acc{0.83, 0.80, 0.78, 0.70, 0.60, 0.50, 0.40, 0.30};
+    require(profitable_root_fork_sides(1000, cands, bimodal_q, side_toks, 1, high_avg_acc, 3, kExperts, kTopK,
+                                       kDenseEquiv) >= 1,
+            "profitable_root_fork_sides uses token-local q_main to admit bimodal splits at main_depth == 3");
+}
+
 } // namespace
 
 int main() {
@@ -945,6 +1018,7 @@ int main() {
         check_dcut_batch_pruning();
         check_cross_request_suffix_proposal();
         check_dual_chain_trees_and_r1_cost_gate();
+        check_gated_chain_and_root_fork_profitability();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
         return 1;

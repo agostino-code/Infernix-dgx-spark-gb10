@@ -108,6 +108,15 @@ public:
     [[nodiscard]] Tensor device_proposal_q(std::int32_t k, std::int32_t rows = 1) const noexcept {
         return Tensor(q_, DType::FP32, {16, k, rows});
     }
+    [[nodiscard]] Tensor device_drafts_row(std::int32_t row, std::int32_t k) const noexcept {
+        return Tensor(drafts_ + static_cast<std::size_t>(row) * kDrafts, DType::I32, {k, 1});
+    }
+    [[nodiscard]] Tensor device_candidates_row(std::int32_t row, std::int32_t k) const noexcept {
+        return Tensor(candidates_ + static_cast<std::size_t>(row) * kDrafts * 16, DType::I32, {16, k, 1});
+    }
+    [[nodiscard]] Tensor device_proposal_q_row(std::int32_t row, std::int32_t k) const noexcept {
+        return Tensor(q_ + static_cast<std::size_t>(row) * kDrafts * 16, DType::FP32, {16, k, 1});
+    }
 
 private:
     // The materializer over [features * H, width, rows] features (row r's columns at r * width), positions [width,

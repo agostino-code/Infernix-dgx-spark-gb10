@@ -125,9 +125,10 @@ __global__ __launch_bounds__(
     cp_wait<0>();
     __syncthreads();
 
-    // Keep K-group loop rolled on wide tiles (>= 80 cols) so large accumulator arrays stay under 255 regs.
+    // Keep K-group loop rolled when each warp owns >= 10 N-tiles (<= 80+ cols/warp) so large
+    // accumulator arrays stay under 255 regs without spilling; unroll low-kNt schedules.
     constexpr int kGroupUnroll =
-        TiledColumns || Schedule::kStaticK == 0 || TileCols >= 80 ? 1 : Schedule::kStaticK / kGroupK;
+        TiledColumns || Schedule::kStaticK == 0 || kNt >= 10 ? 1 : Schedule::kStaticK / kGroupK;
 #pragma unroll kGroupUnroll
     for (int group_index = 0; group_index < kGroups; ++group_index) {
         const int group_k0 = group_index * kGroupK;
