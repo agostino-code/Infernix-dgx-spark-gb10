@@ -127,3 +127,16 @@ Gated by features/layers absent here: `130b112be` (thinking budget; serve featur
 
 The layer ports (prefix-cache Host/SSD, offload RAM resize, `CallShape`/`memoized`) remain the
 prerequisites for the gated fixes, as recorded in the 2026-11-24 campaign (§6).
+
+## 6. Sync workflow for the coming rounds (agreed 2026-12-03)
+
+1. `wallawalla47/infernix` advances: fetch `upstream`, triage its commits (fix vs feature/layer), port
+   the applicable fixes onto the fork's `main` (cherry-pick, adapt the tests, build and run the
+   affected gates).
+2. `eugene-kamenev/Infernix-dgx-spark-gb10` is the PR target: the PR branch is based on
+   `origin/main` (eugene) and carries only the fixes eugene does not have yet — no presets,
+   launchers, campaign docs or test scaffolding. It is pushed to `agostino-code` and opened as a PR.
+3. `eugene-kamenev` advances (its own work or a merged PR): fetch `origin`, merge `origin/main` into
+   the fork's `main` (bringing eugene's work in), then rebase the next PR branch on `origin/main`,
+   dropping the fixes eugene already carries.
+4. Keep the fork's refs minimal: `main` (integration) plus the current PR branch.
