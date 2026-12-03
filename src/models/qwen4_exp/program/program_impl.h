@@ -36,7 +36,6 @@
 #include "models/qwen4_exp/program/prefix/call_plan.h"
 #include "models/qwen4_exp/program/prefix/prefix_cache.h"
 #include "models/qwen4_exp/program/prefix/state_image.h"
-#include "models/qwen4_exp/program/prefix/test_taps.h"
 #include "models/qwen4_exp/program/rope_positions.h"
 #include "models/qwen4_exp/program/vision_window.h"
 #include "models/qwen3_5/execution/vision_tower.h"

@@ -27,7 +27,6 @@ std::optional<std::uint32_t> forced_tap() noexcept {
     if (value < 0) { return std::nullopt; }
     return static_cast<std::uint32_t>(value);
 }
-
 } // namespace infernix::models::qwen4_exp::testing
 
 namespace infernix::models::qwen4_exp::detail {
