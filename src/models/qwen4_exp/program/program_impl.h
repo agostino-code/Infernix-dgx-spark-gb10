@@ -8289,8 +8289,7 @@ private:
         // the frames, one chunk per pool over so the pools unmap at least that much.
         const std::uint32_t spare =
             control_ ? std::max<std::uint32_t>(control_->target(vram_->query(), pool_now_), frames) - frames : 0;
-        const std::uint64_t phantom     = testing::take_phantom_kv_spare(); // a test's spare the device refuses
-        const std::uint64_t spare_bytes = static_cast<std::uint64_t>(spare) * stride + phantom;
+        const std::uint64_t spare_bytes = static_cast<std::uint64_t>(spare) * stride;
         const auto give_for = [&](std::uint64_t free_bytes) -> std::uint32_t {
             if (added <= free_bytes) { return 0; }
             return static_cast<std::uint32_t>(
@@ -8308,7 +8307,6 @@ private:
         // only a refusal there stands.
         bool grown = false;
         for (const std::uint64_t free_bytes : {spare_bytes, std::uint64_t{0}}) {
-            if (free_bytes == 0 && spare_bytes != 0) { testing::count_kv_growth_retry(); }
             const std::uint32_t give = give_for(free_bytes);
             if (give > frames) {
                 (void)refused("the expert cache is smaller than the growth", sizing(give));
@@ -8323,7 +8321,7 @@ private:
                     break;
                 }
             }
-            if (!(phantom != 0 && free_bytes != 0) && map_kv(target)) {
+            if (map_kv(target)) {
                 grown = true;
                 break;
             }

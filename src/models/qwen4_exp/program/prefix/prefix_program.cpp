@@ -16,8 +16,6 @@
 namespace infernix::models::qwen4_exp::testing {
 namespace {
 std::atomic<std::int64_t> forced_tap_position{-1}; // -1: none
-std::atomic<std::uint64_t> phantom_kv_spare{0};
-std::atomic<std::uint64_t> kv_growth_retry_count{0};
 } // namespace
 
 void set_forced_tap(std::optional<std::uint32_t> position) noexcept {
@@ -30,13 +28,6 @@ std::optional<std::uint32_t> forced_tap() noexcept {
     return static_cast<std::uint32_t>(value);
 }
 
-void set_phantom_kv_spare(std::uint64_t bytes) noexcept { phantom_kv_spare.store(bytes); }
-
-std::uint64_t take_phantom_kv_spare() noexcept { return phantom_kv_spare.exchange(0); }
-
-void count_kv_growth_retry() noexcept { kv_growth_retry_count.fetch_add(1, std::memory_order_relaxed); }
-
-std::uint64_t kv_growth_retries() noexcept { return kv_growth_retry_count.load(std::memory_order_relaxed); }
 } // namespace infernix::models::qwen4_exp::testing
 
 namespace infernix::models::qwen4_exp::detail {

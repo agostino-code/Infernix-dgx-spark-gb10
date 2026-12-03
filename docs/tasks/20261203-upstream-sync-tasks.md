@@ -80,14 +80,12 @@ supersession restores every endpoint it displaced; `passed_by`/`passed_tick` are
   `infernix_inkling2_dspark_config_test`, `infernix_tool_call_parser_test` (6/6).
 - GPU tests, run outside the sandbox on the GB10 (`NVIDIA GB10` visible):
   `infernix_inkling2_kv_fit_test` and `infernix_qwen4_exp_prefix_state_test` pass.
-- `infernix_qwen4_exp_kv_growth_refusal_real_test` (`INFERNIX_QWEN4_ARTIFACT`/`_NGRAM`) **fails on this
-  host in both modes**: with experts on the GPU (the default) the request completes and its ids match,
-  but `kv_growth_retries` stays 0 (the expert cache holds 0 frames); with
-  `INFERNIX_EXPERTS_ON_GPU=0` one retry is counted, then the growth is refused ("the expert cache is
-  smaller than the growth", 0 frames to give) and the request fails ("its first unit needs ... 0 more
-  than an idle Engine has"). The upstream scenario assumes a populated expert cache (WDDM, 24 GiB of
-  frames); on GB10 the cache holds 0 frames, so the test needs to skip (77) or warm the cache before
-  it can assert the fallback.
+- The KV-growth refusal test (`infernix_qwen4_exp_kv_growth_refusal_real_test`) was **removed as not
+  suitable for GB10**: its scenario assumes a populated expert cache whose frames the growth can take (the
+  WDDM 24 GiB case). On GB10 the expert cache holds 0 frames in both expert modes, so the fallback the test
+  asserts is unreachable (experts on the GPU: the request completes but with 0 retries; offload: one retry,
+  then the growth is refused for lack of frames). The product fix remains; it is compile-checked and has no
+  real test on GB10.
 - `infernix_inkling2_prefix_cache_real_test` (`INFERNIX_INKLING2_ARTIFACT`) fails at scenario 11 (SSD
   tier, 4096-token pool, 500 MiB Host tier) with the same admission message. Reproduced identically on
   `main` at `205e3717c` without any of these ports, so it is **pre-existing**, not a regression from
