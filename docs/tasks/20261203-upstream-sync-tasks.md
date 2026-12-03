@@ -35,6 +35,7 @@ last six landed here.
 | `524544f93` | `5cd52267a` | Inkling 2: a pause's own endpoint creates no cached prompt tokens |
 | `52cb5f372` | `8915317e7` | Inkling 2: a draft id outside the vocabulary never reaches the verify call |
 | `4e2db71ad` | `d82b38114` | offloaded-moe: a silent fetch host past both bounds is reported silent (product only) |
+| `4f48ffc0a` | `645b4762d` | artifact loader: safetensors member types, PEFT rank, sidecar sizes (the Windows sibling-name hunk is not ported) |
 
 Two upstream fixes were already in the fork and needed no port: `029db6d0a` (Inkling 2 forgets a
 cancelled pause's captures and a capture that lands after release) and `e08f327c6` (an undone
@@ -66,6 +67,8 @@ supersession restores every endpoint it displaced; `passed_by`/`passed_tick` are
 - `31fb96eef` — quality harness/configs absent.
 - Launcher/ablate commits (`2caf06d9f`, `d5b89470a`, `0893fbac1`, `75458a81d`, `0cd2ad082`) — their
   files are absent.
+- `645b4762d`'s A4 hunk (drive-qualified sibling part names) — Windows-only; this fork targets Linux
+  aarch64, so only the loader's platform-neutral hunks were ported.
 
 ## 4. Verification (2026-12-03)
 
@@ -88,18 +91,20 @@ supersession restores every endpoint it displaced; `passed_by`/`passed_tick` are
   tier, 4096-token pool, 500 MiB Host tier) with the same admission message. Reproduced identically on
   `main` at `205e3717c` without any of these ports, so it is **pre-existing**, not a regression from
   this branch; scenarios 1-10 pass.
+- `infernix_artifact_reader_test` passes with the new malformed-header refusals (`4f48ffc0a`).
 - Not run: the qwen4 prefix-cache real test, the preemption real tests and the other real-artifact
   suites.
 
 ## 5. Next (not done)
 
-Portable, worth the next round: `645b4762d` (artifact loader: safetensors member types, sibling names,
-PEFT rank, sidecar sizes; C++ tests in the tree) and `b04106804` (converter: the exact NVIDIA 27B
-recipe refuses a source that would round; Python tests).
+The only GB10-relevant fix left unported is `b41fde82d` (the hyper-connection split mix in
+`ops`/convert), which supersedes the `2a250d4b3` re-quantization already on this branch.
 
-Feature-scale, not a cherry-pick: `b41fde82d` (the hyper-connection split mix in `ops`/convert;
-supersedes the `2a250d4b3` re-quantization already on this branch) and `737949440`/`0b54f5acf` (RE-01
-stage 1c `CallMarkers`, the newest upstream).
+Feature-scale, not a cherry-pick: `737949440`/`0b54f5acf` (RE-01 stage 1c `CallMarkers`, the newest
+upstream).
+
+Left out as not GB10-specific: `b04106804` (the exact NVIDIA 27B conversion recipe), the launcher and
+ablation CLIs, and the Windows-only hunk above.
 
 Gated by features/layers absent here: `130b112be` (thinking budget; serve features), `220a55678`,
 `677876b8f`, `6bbd62ff4`, `3a043e77d`, `0349b667e`/`a2c496ced` (Host-tier resize, `shrink_bytes`),
