@@ -21,7 +21,8 @@ PORT=8000 ./presets/qwen3.8-fastq-262k-4lane.sh --reasoning-effort medium
 |---|---|---|
 | `qwen3.8-fastq-262k-1lane.sh` | `qwen3.8-fastq-262k-1lane.toml` | one session at the full native 262,144-token window (fastest single stream) |
 | `qwen3.8-fastq-1m-1lane.sh` | `qwen3.8-fastq-1m-1lane.toml` | one session at the YaRN-extended 1,048,576-token window |
-| `qwen3.8-fastq-512k-4lane.sh` | `qwen3.8-fastq-512k-4lane.toml` | four lanes, 512K shared KV, general mixed serving |
+| `qwen3.8-fastq-524k-2lane.sh` | `qwen3.8-fastq-524k-2lane.toml` | two sessions at the YaRN-extended 524,288-token window |
+| `qwen3.8-fastq-262k-4lane-524k-pool.sh` | `qwen3.8-fastq-262k-4lane-524k-pool.toml` | four lanes at the native window sharing one 524K-token KV pool, general mixed serving |
 | `qwen3.8-fastq-262k-4lane.sh` | `qwen3.8-fastq-262k-4lane.toml` | four sessions, each at the full native window |
 | `qwen3.8-fastq-262k-8lane-nvfp4.sh` | `qwen3.8-fastq-262k-8lane-nvfp4.toml` | eight subagent sessions, NVFP4 KV |
 | `qwen3.8-fastq-exact.sh` | `qwen3.8-fastq-exact.toml` | deterministic reference route: BF16 KV, no fast paths, no speculation |

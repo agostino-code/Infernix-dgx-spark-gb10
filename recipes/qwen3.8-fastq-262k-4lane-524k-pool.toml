@@ -1,7 +1,10 @@
-# General mixed serving on FastQ-RHT16: four lanes and 512K tokens of shared KV (not four full
-# windows), the QW1 decode share, the repo's 16,384-token prefill chunk and 16 GiB PLE n-gram row cache,
-# and the MTP + n-gram draft profile. Use this when total demand fits 512K tokens and you want more
+# GENERAL MIXED SERVING on FastQ-RHT16: four lanes at the model's full native 262,144-token window,
+# sharing one 524,544-token KV pool (not four full windows). This is the "four lanes at 262K" preset;
+# qwen3.8-fastq-262k-4lane.toml is the one that reserves a full window per lane (1,048,832 tokens).
+# It keeps the repo's 16,384-token prefill chunk, the 16 GiB PLE n-gram row cache, the QW1 decode share
+# and the MTP + n-gram draft profile. Use this when total demand fits ~524K tokens and you want more
 # headroom for the resident decoder than the full-window recipes leave.
+# The two-session extended counterpart is qwen3.8-fastq-524k-2lane.toml (2 x 524,288 tokens).
 # Measured 2026-11-28 (FastQ-RHT16, A4, 262,144-token context): 103.3 tok/s aggregate over four lanes,
 # 28.4 tok/s per stream, 128 generated per row after 2,048-token prose prompts.
 chat-template = "tools/chat_templates/qwen3_8.jinja"

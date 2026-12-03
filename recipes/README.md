@@ -51,19 +51,25 @@ firewall between the client and the host.
 |---|---|---|---|---|---|---|---|
 | `qwen3.8-fastq-262k-1lane.toml` | 262,144 (native) | 1 | int8 | A4 | 16,384 | 16 GiB | 262,208 tokens (3.56 GiB) |
 | `qwen3.8-fastq-1m-1lane.toml` | 1,048,576 (YaRN ×4, extended) | 1 | int8 | A4 | 16,384 | 8 GiB | 1,048,640 tokens (14.22 GiB) |
-| `qwen3.8-fastq-512k-4lane.toml` | 262,144 | 4 | int8 | A4 | 16,384 | 16 GiB | 524,544 tokens (7.11 GiB) |
+| `qwen3.8-fastq-524k-2lane.toml` | 524,288 (YaRN ×2, extended) | 2 | int8 | A4 | 12,288 | 2 GiB | 1,048,704 tokens (14.22 GiB) |
+| `qwen3.8-fastq-262k-4lane-524k-pool.toml` | 262,144 | 4 | int8 | A4 | 16,384 | 16 GiB | 524,544 tokens (7.11 GiB) |
 | `qwen3.8-fastq-262k-4lane.toml` | 262,144 | 4 | int8 | A4 | 12,288 | 2 GiB | 1,048,832 tokens (14.22 GiB) |
 | `qwen3.8-fastq-262k-8lane-nvfp4.toml` | 262,144 | 8 | nvfp4 | A4 | 12,288 | 2 GiB | 2,097,664 tokens (16.26 GiB) |
 | `qwen3.8-fastq-exact.toml` | 262,144 | 1 | bf16 | A16 | 16,384 | 16 GiB | 262,208 tokens (6.19 GiB) |
 
 `max-context` is the whole request window, not a prompt-only limit: a session can spend all 262,144
 tokens on prompt, answer or any split. `kv-capacity = "auto"` sizes the pool to `max-context ×
-max-concurrency` on this artifact (the KV pool still rounds to pages). `qwen3.8-fastq-262k-4lane.toml` runs
-five lanes — four subagent sessions plus the orchestrator's — each at the full native window.
+max-concurrency` on this artifact (the KV pool still rounds to pages; the per-lane context-cost margin
+is 64 tokens). `qwen3.8-fastq-262k-4lane.toml` runs four lanes, each at the full native window;
+`qwen3.8-fastq-262k-4lane-524k-pool.toml` also runs four lanes at the native window but shares one
+524,544-token pool, so two sessions can hold a full window at once and the rest share what is left.
+`qwen3.8-fastq-524k-2lane.toml` is the extended two-session preset: each lane's window is 524,288
+tokens (2 × native, `rope-yarn-factor = 2`) and `auto` sizes the same 1,048,704-token pool.
 
 The prefill chunk and the n-gram row cache are the repository's new single-stream defaults (16,384
-tokens, 16 GiB) for the one-lane and balanced recipes. The full-window multi-lane recipes keep the
-previous 12,288-token chunk and 2 GiB cache: FastQ-RHT16's weights (69.999 GiB payload) are ~3.9 GiB
+tokens, 16 GiB) for the one-lane recipes and the balanced 524K-pool preset. The full-window multi-lane
+recipes (including the two 524K lanes) keep the previous 12,288-token chunk and 2 GiB cache:
+FastQ-RHT16's weights (69.999 GiB payload) are ~3.9 GiB
 heavier than HC4-W4Dense's, and four or eight full windows leave too little unified memory for the
 larger cache and prefill workspace. The server prints its resolved capacity at startup; check it.
 
@@ -144,7 +150,7 @@ The same recipe was also measured with the repository's `llama-benchy` harness
 
 | Server config | c1 | c2 | c4 |
 |---|---:|---:|---:|
-| `qwen3.8-fastq-512k-4lane` (4 lanes, 512K KV, A4) | 74.1 | 69.0 | 76.6 |
+| `qwen3.8-fastq-262k-4lane-524k-pool` (4 lanes at 262K, 524K KV, A4) | 74.1 | 69.0 | 76.6 |
 | `tools/run_server.sh fastq` (8 lanes, 512K KV, A4) | 83.5 | 78.0 | 81.6 |
 | repository README, same harness | 105.5 | 125.5 | 183.1 |
 
@@ -174,7 +180,8 @@ pre-merge build too, with the GPU at 48-54 °C and no throttle flags: the bundle
 this host's state stay the open suspects.
 
 The 1,048,576-token recipe and the four- and eight-lane full-window guarantee runs were **not**
-re-measured on FastQ-RHT16; their HC4 numbers are in the historical section below.
+re-measured on FastQ-RHT16; their HC4 numbers are in the historical section below. The new two-lane
+524K recipe has not been benchmarked on this artifact at all yet.
 
 ## Historical measurements (HC4-W4Dense, 2026-11-23)
 
@@ -203,7 +210,7 @@ lets speculative decoding buy the most tokens per weight pass:
 That was exactly `qwen3.8-fastq-262k-1lane` on HC4 — no extra decode recipe is needed. Measured with
 that profile: **71.8 tok/s** on real prose (5-run mean, MTP + n-gram, single lane), **217 tok/s** on
 repeated/structured text, **42.0 tok/s** with a session at the full 262,144-token window. For several
-simultaneous users, `qwen3.8-fastq-512k-4lane` or `qwen3.8-fastq-262k-4lane` gave the best aggregate (MTP at c=4:
+simultaneous users, `qwen3.8-fastq-262k-4lane-524k-pool` or `qwen3.8-fastq-262k-4lane` gave the best aggregate (MTP at c=4:
 116.7 tok/s aggregate vs 93.6 plain), each stream slower than the single-lane case.
 
 Full-window guarantee runs (each with `infernix_bench --prompt-ids`, a 262,000-token prompt and 144
@@ -230,13 +237,15 @@ recipes started cleanly through `--config` and reported their capacity at startu
   (100,732 MiB asked against 97,414 MiB allocatable after the Host-side claim); FastQ-RHT16 is heavier,
   so the constraint is stronger. NVFP4 KV changes output bits, so validate with the fast-path quality
   gate before using it for scored work.
-- **1,048,576 tokens are YaRN-extended** (`rope-yarn-factor = 4`) beyond the model's native 262,144.
-  The engine runs and prefills it, but quality beyond the native window is outside the artifact's
-  qualified range; treat it as an extension and validate on your workload. The first token of a full 1M
-  window costs ~7 minutes (HC4 measurement).
-- **The multi-window recipes reserve their full theoretical capacity.** Five full windows are 16.4 GiB
+- **The 524,288- and 1,048,576-token windows are YaRN-extended** (`rope-yarn-factor = 2` and `4`)
+  beyond the model's native 262,144. The engine runs and prefills them, but quality beyond the native
+  window is outside the artifact's qualified range; treat them as extensions and validate on your
+  workload. The first token of a full 1M window costs ~7 minutes (HC4 measurement); the two-lane 524K
+  layout is not measured on FastQ-RHT16 yet.
+- **The multi-window recipes reserve their full theoretical capacity.** Four full windows are 14.22 GiB
   of KV plus ~70 GiB of FastQ-RHT16 weights; if you do not need every lane at 262,144 tokens
-  simultaneously, prefer `qwen3.8-fastq-512k-4lane` (512K shared tokens) or a smaller `--max-context` per lane.
+  simultaneously, prefer `qwen3.8-fastq-262k-4lane-524k-pool` (524K shared tokens) or a smaller
+  `--max-context` per lane.
 - Prefill at these window sizes is minutes: size client timeouts accordingly.
 - The recipes set `chat-template` to the repository's `tools/chat_templates/qwen3_8.jinja` (relative to
   the launch directory). The launcher scripts in `presets/` change to the repository root first, so the

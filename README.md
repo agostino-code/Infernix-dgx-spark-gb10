@@ -66,10 +66,11 @@ The Qwen artifact is `models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-
 The launchers in `presets/` start the server with one of the recipes in `recipes/`:
 
 ```bash
-./presets/qwen3.8-fastq-262k-1lane.sh      # FastQ, one lane at the full native 262,144-token window
-./presets/qwen3.8-fastq-512k-4lane.sh      # FastQ, four lanes, 512K-token shared KV pool
-./presets/inkling2-mini-1m-single.sh       # Inkling 2, one lane at the native 1,048,576-token window
-./presets/inkling2-mini-1m-4lane.sh        # Inkling 2, four lanes at 1M
+./presets/qwen3.8-fastq-262k-1lane.sh            # FastQ, one lane at the full native 262,144-token window
+./presets/qwen3.8-fastq-524k-2lane.sh            # FastQ, two lanes at the extended 524,288-token window
+./presets/qwen3.8-fastq-262k-4lane-524k-pool.sh  # FastQ, four 262,144-token lanes sharing one 524K-token pool
+./presets/inkling2-mini-1m-single.sh             # Inkling 2, one lane at the native 1,048,576-token window
+./presets/inkling2-mini-1m-4lane.sh              # Inkling 2, four lanes at 1M
 ```
 
 `HOST`/`PORT` change the listen address; `MODEL`, `NGRAM` (Qwen), `DRAFT` (Inkling 2) and `BINARY`
@@ -106,7 +107,8 @@ in [recipes/README.md](recipes/README.md); the launchers are in [presets/README.
 |---|---:|---:|---|---|
 | `qwen3.8-fastq-262k-1lane` | 1 | 262,144 | 262,208 (3.56 GiB) | one full native window, the fastest single stream (16,384 chunk, 16 GiB n-gram cache) |
 | `qwen3.8-fastq-1m-1lane` | 1 | 1,048,576 (YaRN ×4) | 1,048,640 (14.22 GiB) | one long extended window; not re-qualified beyond the native 262,144 |
-| `qwen3.8-fastq-512k-4lane` | 4 | 262,144 | 524,544 (7.11 GiB) | four lanes sharing a 512K-token pool, general mixed serving |
+| `qwen3.8-fastq-524k-2lane` | 2 | 524,288 (YaRN ×2) | 1,048,704 (14.22 GiB) | two sessions at the extended 524,288-token window (12,288 chunk, 2 GiB cache) |
+| `qwen3.8-fastq-262k-4lane-524k-pool` | 4 | 262,144 | 524,544 (7.11 GiB) | four lanes at the native window sharing one 524K-token pool, general mixed serving |
 | `qwen3.8-fastq-262k-4lane` | 4 | 262,144 | 1,048,832 (14.22 GiB) | four lanes each at the full native window (12,288 chunk, 2 GiB cache) |
 | `qwen3.8-fastq-262k-8lane-nvfp4` | 8 | 262,144 | 2,097,664 (16.26 GiB) | eight full windows, NVFP4 KV (changes the output bits) |
 | `qwen3.8-fastq-exact` | 1 | 262,144 | 262,208 (6.19 GiB) | deterministic reference route: A16, BF16 KV, no fast paths, no speculation |
