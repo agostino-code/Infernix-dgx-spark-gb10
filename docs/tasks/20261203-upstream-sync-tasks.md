@@ -99,6 +99,12 @@ supersession restores every endpoint it displaced; `passed_by`/`passed_tick` are
 
 The only GB10-relevant fix left unported is `b41fde82d` (the hyper-connection split mix in
 `ops`/convert), which supersedes the `2a250d4b3` re-quantization already on this branch.
+An in-place cherry-pick attempt on 2026-12-03 conflicted in six files
+(`include/infernix/ops/hyper_connection.h`, `forward.cpp`, `hyper_connection.cu`,
+`test_hyper_connection.cpp`, `test_ggml_import.py`, `verify_gguf_artifact.py`): the fork's
+`hyper_connection_inject_mix`/fused route and the `plain_as_q8` re-quantization are exactly what the
+upstream fix replaces, so it is a feature port (kernel + converter + oracle tests), not a cherry-pick.
+The attempt was aborted with no change landed.
 
 Feature-scale, not a cherry-pick: `737949440`/`0b54f5acf` (RE-01 stage 1c `CallMarkers`, the newest
 upstream).
