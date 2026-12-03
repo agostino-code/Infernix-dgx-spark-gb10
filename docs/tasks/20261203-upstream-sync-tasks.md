@@ -17,7 +17,7 @@ upstream commits against 995 local ones.
 ## 2. Ported
 
 The first eight were already on the branch when this round started (started by the maintainer); the
-last six landed here.
+last eight landed in this round.
 
 | Local | Upstream | What landed |
 |---|---|---|
@@ -36,6 +36,7 @@ last six landed here.
 | `52cb5f372` | `8915317e7` | Inkling 2: a draft id outside the vocabulary never reaches the verify call |
 | `4e2db71ad` | `d82b38114` | offloaded-moe: a silent fetch host past both bounds is reported silent (product only) |
 | `4f48ffc0a` | `645b4762d` | artifact loader: safetensors member types, PEFT rank, sidecar sizes (the Windows sibling-name hunk is not ported) |
+| `4725fd9ce` | `b41fde82d` | a plain hyper-connection inject beside a Q8_0 down is stored exactly (split mix; feature port through the fork's composed route) |
 
 Two upstream fixes were already in the fork and needed no port: `029db6d0a` (Inkling 2 forgets a
 cancelled pause's captures and a capture that lands after release) and `e08f327c6` (an undone
@@ -92,19 +93,19 @@ supersession restores every endpoint it displaced; `passed_by`/`passed_tick` are
   `main` at `205e3717c` without any of these ports, so it is **pre-existing**, not a regression from
   this branch; scenarios 1-10 pass.
 - `infernix_artifact_reader_test` passes with the new malformed-header refusals (`4f48ffc0a`).
+- `infernix_hyper_connection_test` passes on the GB10, including the new split-mix oracle at
+  T = 1, 5, 16, 17, 97 and 129 and the x equality with the composed mix over down alone.
+- `infernix_cuda_stack_check` passes after the split-mix port.
+- `tests/convert/test_ggml_import.py` could not run here (no converter Python environment with
+  torch/gguf); the converter changes are `py_compile`-checked only.
 - Not run: the qwen4 prefix-cache real test, the preemption real tests and the other real-artifact
   suites.
 
 ## 5. Next (not done)
 
-The only GB10-relevant fix left unported is `b41fde82d` (the hyper-connection split mix in
-`ops`/convert), which supersedes the `2a250d4b3` re-quantization already on this branch.
-An in-place cherry-pick attempt on 2026-12-03 conflicted in six files
-(`include/infernix/ops/hyper_connection.h`, `forward.cpp`, `hyper_connection.cu`,
-`test_hyper_connection.cpp`, `test_ggml_import.py`, `verify_gguf_artifact.py`): the fork's
-`hyper_connection_inject_mix`/fused route and the `plain_as_q8` re-quantization are exactly what the
-upstream fix replaces, so it is a feature port (kernel + converter + oracle tests), not a cherry-pick.
-The attempt was aborted with no change landed.
+No GB10-relevant upstream fix from the triaged set remains unported: `b41fde82d` landed as
+`4725fd9ce`, composed through the fork's GB10 hyper-connection route (no bf16_p12 decode, no a8-encoded
+mix, both absent here) with its ops oracle and the exact-inject convert case.
 
 Feature-scale, not a cherry-pick: `737949440`/`0b54f5acf` (RE-01 stage 1c `CallMarkers`, the newest
 upstream).
