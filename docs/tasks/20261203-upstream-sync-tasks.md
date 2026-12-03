@@ -99,6 +99,16 @@ supersession restores every endpoint it displaced; `passed_by`/`passed_tick` are
 - Not run: the qwen4 prefix-cache real test, the preemption real tests and the other real-artifact
   suites.
 
+## 4b. GB10 fix found while verifying (not an upstream port)
+
+The Inkling 2 `1m-single` preset refused its own 16.5 GiB KV pool on this GB10 with "4345 MiB of VRAM is
+free" while ~90 GiB was allocatable: on unified memory `cudaMemGetInfo` reports only `MemFree`, and tens of
+GiB of reclaimable file cache sit in the same LPDDR5X pool (an allocation there succeeds by evicting it).
+`inkling2_kv_fit_bytes` now adds the snapshot's reclaimable pool on integrated GPUs, as the Qwen4Exp start
+already does, and the refusals say "allocatable". Verified: the preset starts (KV pool 1,048,640 tokens,
+engine ready, listening on 127.0.0.1:8099) and `infernix_inkling2_kv_fit_test` covers the integrated and
+discrete cases.
+
 ## 5. Next (not done)
 
 No GB10-relevant upstream fix from the triaged set remains unported: `b41fde82d` landed as
