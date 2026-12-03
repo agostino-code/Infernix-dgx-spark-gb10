@@ -50,11 +50,19 @@ supersession restores every endpoint it displaced; `passed_by`/`passed_tick` are
 - `0349b667e` — needs the HostExpertTier RAM-resize layer (`shrink_unpinned`, `shrink_pinned`,
   `begin_growth`), absent here.
 - `1cf3fcd99` — needs `is_ggml_expert_only` and the IQ2_XXS/IQ2_XS/Q5_0 `QType`s, absent here.
+- `220a55678` — per-message `output_config` is not a feature of this fork's Anthropic lowering (only the
+  top-level form exists).
+- `677876b8f` — needs the newer tolerant value-region reader (`find_unbalanced_parameter_close`,
+  `lost_closer_before`); this fork's unclosed-value code is the older structure.
+- `6bbd62ff4` — `src/serve/prefix_miss` here has no picture/content identification to extend.
+- `3a043e77d` — needs the lossless noise-twin arithmetic (`bf16_noise`, `f32_noise`, `sqrt_noise`,
+  `over_gap`); this fork's `noise.cuh` does not carry it.
 - `d7249f3f5` — the fork's auto-context path has no such diagnostic line to reword.
 - `bdad53517` — the fix guards a `std::length_error` this fork's constrained decoder never throws
   (the depth-bound predicate is upstream-only), and `test_argument_nesting_bound`, where its test
   lives, is absent.
 - `9d9dd9710`, `d7b290c44`, `521eceaa1` — DSpine sources absent.
+- `737949440` + `0b54f5acf` (the newest upstream) — need the RE-01 stage-1c `CallMarkers` refactor.
 - `31fb96eef` — quality harness/configs absent.
 - Launcher/ablate commits (`2caf06d9f`, `d5b89470a`, `0893fbac1`, `75458a81d`, `0cd2ad082`) — their
   files are absent.
@@ -66,17 +74,36 @@ supersession restores every endpoint it displaced; `passed_by`/`passed_tick` are
 - Host tests pass: `infernix_scheduler_test`, `infernix_prefix_cache_index_test`,
   `infernix_serve_options_test`, `infernix_inkling2_chat_template_test`,
   `infernix_inkling2_dspark_config_test`, `infernix_tool_call_parser_test` (6/6).
-- GPU tests cannot start in this workspace (no usable CUDA device: `cudaErrorOperatingSystem` from
-  `cudaGetDevice` in `src/ops/inkling2/dspark.cu`); `infernix_qwen4_exp_prefix_state_test` skips and
-  `infernix_inkling2_kv_fit_test` aborts. The new behavior is compile-checked, not exercised.
-- No real-artifact run.
+- GPU tests, run outside the sandbox on the GB10 (`NVIDIA GB10` visible):
+  `infernix_inkling2_kv_fit_test` and `infernix_qwen4_exp_prefix_state_test` pass.
+- `infernix_qwen4_exp_kv_growth_refusal_real_test` (`INFERNIX_QWEN4_ARTIFACT`/`_NGRAM`) **fails on this
+  host in both modes**: with experts on the GPU (the default) the request completes and its ids match,
+  but `kv_growth_retries` stays 0 (the expert cache holds 0 frames); with
+  `INFERNIX_EXPERTS_ON_GPU=0` one retry is counted, then the growth is refused ("the expert cache is
+  smaller than the growth", 0 frames to give) and the request fails ("its first unit needs ... 0 more
+  than an idle Engine has"). The upstream scenario assumes a populated expert cache (WDDM, 24 GiB of
+  frames); on GB10 the cache holds 0 frames, so the test needs to skip (77) or warm the cache before
+  it can assert the fallback.
+- `infernix_inkling2_prefix_cache_real_test` (`INFERNIX_INKLING2_ARTIFACT`) fails at scenario 11 (SSD
+  tier, 4096-token pool, 500 MiB Host tier) with the same admission message. Reproduced identically on
+  `main` at `205e3717c` without any of these ports, so it is **pre-existing**, not a regression from
+  this branch; scenarios 1-10 pass.
+- Not run: the qwen4 prefix-cache real test, the preemption real tests and the other real-artifact
+  suites.
 
 ## 5. Next (not done)
 
-Remaining Dec 2-3 fixes worth triaging: `130b112be` (thinking budget, 19 files), `220a55678`
-(per-message effort), `677876b8f` (value closer), `6bbd62ff4` (prefix-miss pictures), `b04106804`
-(exact NVIDIA 27B recipe), `3a043e77d` (lossless noise twins; touches the CUDA stack allowance),
-`b41fde82d` (hyper-connection split mix; ops/kernels), `645b4762d` (artifact headers).
+Portable, worth the next round: `645b4762d` (artifact loader: safetensors member types, sibling names,
+PEFT rank, sidecar sizes; C++ tests in the tree) and `b04106804` (converter: the exact NVIDIA 27B
+recipe refuses a source that would round; Python tests).
+
+Feature-scale, not a cherry-pick: `b41fde82d` (the hyper-connection split mix in `ops`/convert;
+supersedes the `2a250d4b3` re-quantization already on this branch) and `737949440`/`0b54f5acf` (RE-01
+stage 1c `CallMarkers`, the newest upstream).
+
+Gated by features/layers absent here: `130b112be` (thinking budget; serve features), `220a55678`,
+`677876b8f`, `6bbd62ff4`, `3a043e77d`, `0349b667e`/`a2c496ced` (Host-tier resize, `shrink_bytes`),
+`905c9abd5`, `4aca6fa06`, DSpine/ablate/launcher/quality.
 
 The layer ports (prefix-cache Host/SSD, offload RAM resize, `CallShape`/`memoized`) remain the
 prerequisites for the gated fixes, as recorded in the 2026-11-24 campaign (§6).
