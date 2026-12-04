@@ -21,7 +21,7 @@ The upstream README (architecture, upstream benchmarks) is preserved as
 
 - NVIDIA DGX Spark / GB10 (compute capability 12.1, `sm_121a`), 128 GB unified LPDDR5X, 20-core Grace.
 - CUDA 13.0, Ubuntu 24.04 (aarch64), GCC 13.3, CMake and Ninja.
-- Disk: FastQ-RHT16 is ~70 GiB, Inkling 2 Mini ~19 GiB (plus its ~0.5 GiB drafter).
+- Disk: FastQ-RHT16 is ~70 GiB, Qwen4-35B-A3B ~22 GiB, Inkling 2 Mini ~19 GiB (plus its ~0.5 GiB drafter).
 
 ## Build
 
@@ -35,6 +35,13 @@ invocation and takes ~1 minute; build the server and the bench together to amort
 run out of memory, set `-DINFERNIX_LINK_JOBS=1`.
 
 ## Models
+
+| Model | Architecture | Artifact / Download | Notes |
+|---|---|---|---|
+| **Qwen3.8-Flash-Next** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ](https://huggingface.co/eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ) | `FastQ-RHT16` (`69.999 GiB`), `--vision`, `--expert-a4-activations`, PLE n-gram volume, MTP. |
+| **Qwen4-35B-A3B** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix) | `FastQ-RHT16` (`21.2 GiB`), `--vision`, `--expert-a4-activations`, PLE n-gram volume, MTP. |
+| **Inkling 2 Mini** | — | [wallawalla47/Inkling-2-Mini-Infernix](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix) | Pre-converted `.infernix` artifact. |
+| **Qwen3.5 / Qwen3.6 / Qwen3.8** | `Qwen3_5ForCausalLM`, `Qwen3_5MoeForCausalLM` | [huggingface.co/wallawalla47](https://huggingface.co/wallawalla47) | Dense and MoE checkpoints. |
 
 [`tools/download_models.sh`](tools/download_models.sh) fetches every artifact this fork serves and
 verifies the file sizes:
