@@ -104,6 +104,149 @@ Json schema(const Json& value) {
             {"additionalProperties", false}};
 }
 
+void free_text_whitespace() {
+    std::vector<std::string> vocab;
+    for (int i = 0; i < 256; ++i) { vocab.emplace_back(1, static_cast<char>(i)); }
+    vocab.emplace_back(); // 256 = kEos
+    vocab.emplace_back(frontend::kToolCallOpen); // 257 = kToolCall
+    constexpr std::int32_t kThinkClose = 258;
+    vocab.emplace_back("</think>");
+    constexpr std::int32_t kNl2        = 259;
+    constexpr std::int32_t kNl4        = 260;
+    constexpr std::int32_t kNl5        = 261;
+    constexpr std::int32_t kCrLf2      = 262;
+    constexpr std::int32_t kCrLf5      = 263;
+    constexpr std::int32_t kSp2Nl2     = 264;
+    constexpr std::int32_t kSp9        = 265;
+    constexpr std::int32_t kSp65       = 266;
+    constexpr std::int32_t kSpLeadWord = 267;
+    vocab.emplace_back("\n\n");
+    vocab.emplace_back("\n\n\n\n");
+    vocab.emplace_back("\n\n\n\n\n");
+    vocab.emplace_back("\r\n\r\n");
+    vocab.emplace_back("\r\n\r\n\r\n\r\n\r\n");
+    vocab.emplace_back("  \n\n");
+    vocab.emplace_back(9, ' ');
+    vocab.emplace_back(65, ' ');
+    vocab.emplace_back(" Let");
+
+    infernix::text::GrammarCompiler compiled(std::move(vocab), {kEos}, 32 * 1024 * 1024);
+    const auto mask_has = [](std::span<const std::uint32_t> words, std::int32_t token) {
+        return (words[static_cast<std::size_t>(token) / 32] &
+                (1u << (static_cast<std::uint32_t>(token) % 32))) != 0;
+    };
+    const auto rejects_next = [&](infernix::text::GrammarSession& matcher, std::int32_t token) {
+        std::vector<std::uint32_t> words(matcher.mask_words());
+        if (matcher.masks({}, words) != 0) { return false; }
+        if (mask_has(words, token)) { return false; }
+        bool threw = false;
+        try {
+            matcher.accept(token);
+        } catch (const std::logic_error&) { threw = true; }
+        if (!threw) { matcher.discard(); }
+        return threw;
+    };
+
+    const auto strict_auto = contract(schema({{"type", "string"}}), true);
+    const auto non_strict_auto = contract(schema({{"type", "string"}}), false);
+
+    // At start of free text (no thinking), leading newlines / excessive spaces are masked & refused.
+    for (const auto& bound : {strict_auto, non_strict_auto}) {
+        auto matcher = frontend::compile_tool_grammar(compiled, *bound, kToolCall, {}, {});
+        for (const std::int32_t bad :
+             {static_cast<std::int32_t>('\n'), static_cast<std::int32_t>('\r'), kNl2, kSp2Nl2, kNl5,
+              kSp9}) {
+            require(rejects_next(*matcher, bad),
+                    "free text admitted leading newline or excessive space before text");
+        }
+        std::vector<std::uint32_t> words(matcher->mask_words());
+        require(matcher->masks({}, words) == 0 && mask_has(words, kToolCall) &&
+                    mask_has(words, kEos) && mask_has(words, kSpLeadWord) && mask_has(words, 'A'),
+                "free text masked tool opener, EOS, or valid leading text");
+        require(accepts(compiled, *bound, " Let me check."),
+                "free text refused normal leading-space word");
+        require(!accepts(compiled, *bound, "\n\nLet me check."),
+                "free text accepted leading newlines before prose");
+    }
+
+    // After prose starts, up to 4 consecutive line breaks are allowed; 5+ or >64 spaces are refused.
+    require(accepts(compiled, *strict_auto, "Hello\n\n\n\nWorld"),
+            "free text refused 4 consecutive newlines");
+    require(accepts(compiled, *strict_auto, "Hello\r\n\r\n\r\n\r\nWorld"),
+            "free text refused 4 consecutive CRLF pairs");
+    require(accepts(compiled, *strict_auto, "Hello  \n\n  \n\nWorld"),
+            "free text refused indented blank lines within limit");
+    require(!accepts(compiled, *strict_auto, "Hello\n\n\n\n\nWorld"),
+            "free text accepted 5 consecutive newlines");
+    require(!accepts(compiled, *strict_auto, "Hello\r\n\r\n\r\n\r\n\r\nWorld"),
+            "free text accepted 5 consecutive CRLF pairs");
+    require(!accepts(compiled, *strict_auto, "Hello  \n\n  \n\n  \n\nWorld"),
+            "free text accepted 6 blank-line breaks with spaces");
+    require(accepts(compiled, *strict_auto, call("line1\n\n\n\n\n\n\n\nline9")),
+            "strict tool call refused >4 newlines in parameter value");
+    require(accepts(compiled, *non_strict_auto, call("line1\n\n\n\n\n\n\n\nline9")),
+            "non-strict tool call refused >4 newlines in parameter value");
+
+    // Multi-byte clean fast path and speculative lookahead check.
+    {
+        auto matcher = frontend::compile_tool_grammar(compiled, *strict_auto, kToolCall, {}, {});
+        for (const std::int32_t token : tokens("Hello")) {
+            matcher->accept(token);
+            matcher->confirm();
+        }
+        for (const std::int32_t bad : {kNl5, kCrLf5, kSp65}) {
+            require(rejects_next(*matcher, bad),
+                    "long_whitespace fast path missed >4 newline or >64 space token");
+        }
+        std::vector<std::uint32_t> now(matcher->mask_words());
+        require(matcher->masks({}, now) == 0 && mask_has(now, kNl2) && mask_has(now, kNl4) &&
+                    mask_has(now, kCrLf2),
+                "clean word boundary masked allowed whitespace tokens");
+
+        // Speculative lookahead: after kNl2, another kNl2 fits (=4), after kNl4 adding '\n' fails.
+        matcher->accept(kNl2);
+        matcher->confirm();
+        const std::vector<std::int32_t> drafts{kNl2};
+        std::vector<std::uint32_t> words(2 * matcher->mask_words());
+        require(matcher->masks(drafts, words) == 0, "valid kNl2 draft hit dead end");
+        const auto after_four = std::span(words).subspan(matcher->mask_words(), matcher->mask_words());
+        require(!mask_has(after_four, '\n') && !mask_has(after_four, kNl2) &&
+                    !mask_has(after_four, kCrLf2) && mask_has(after_four, 'W') &&
+                    mask_has(after_four, kToolCall) && mask_has(after_four, kEos),
+                "lookahead after 4 line breaks did not mask 5th break or masked valid continuation");
+        std::vector<std::uint32_t> still_two(matcher->mask_words());
+        require(matcher->masks({}, still_two) == 0 && mask_has(still_two, kNl2),
+                "lookahead mutated committed whitespace cursor");
+    }
+
+    // Reasoning framing: separator "\n\n" is required, while extra newlines after it are refused.
+    {
+        const infernix::text::ReasoningFraming framing{
+            .close_token = kThinkClose, .separator = "\n\n", .withheld_token = kToolCall};
+        auto matcher = frontend::compile_tool_grammar(compiled, *strict_auto, kToolCall, framing, {});
+        for (const std::int32_t token : tokens("thought")) {
+            matcher->accept(token);
+            matcher->confirm();
+        }
+        matcher->accept(kThinkClose);
+        matcher->confirm();
+        require(rejects_next(*matcher, kNl5),
+                "separator phase admitted over-long newline token bridging into free text");
+        matcher->accept(kNl2);
+        matcher->confirm();
+        for (const std::int32_t bad :
+             {static_cast<std::int32_t>('\n'), static_cast<std::int32_t>('\r'), kNl2, kSp2Nl2,
+              kNl5}) {
+            require(rejects_next(*matcher, bad),
+                    "post-reasoning tool grammar admitted leading newline after separator");
+        }
+        std::vector<std::uint32_t> words(matcher->mask_words());
+        require(matcher->masks({}, words) == 0 && mask_has(words, kToolCall) &&
+                    mask_has(words, kEos) && mask_has(words, kSpLeadWord),
+                "post-reasoning tool grammar masked valid start tokens");
+    }
+}
+
 void basic_contracts(infernix::text::GrammarCompiler& compiled) {
     const Json source{
         {"type", "object"},
@@ -255,6 +398,7 @@ void selected_contracts(infernix::text::GrammarCompiler& compiled) {
 
 void run() {
     auto compiled = compiler();
+    free_text_whitespace();
     basic_contracts(compiled);
     selected_contracts(compiled);
     infernix::ToolChoice required;

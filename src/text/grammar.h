@@ -19,6 +19,10 @@ class Grammar;
 
 namespace infernix::text {
 
+inline constexpr std::uint8_t kFreeTextMaxLineBreaks  = 4;
+inline constexpr std::uint8_t kFreeTextMaxLeadSpaces  = 8;
+inline constexpr std::uint8_t kFreeTextMaxBlankSpaces = 64;
+
 [[nodiscard]] RequestErrorKind constraint_error_kind(OutputConstraintKind kind);
 
 // The model's reasoning ahead of a constrained output: any tokens but the close token, then that
@@ -134,6 +138,10 @@ public:
     [[nodiscard]] const std::shared_ptr<const std::vector<std::string>>& vocabulary() const noexcept;
     // The tokens whose bytes contain '>' (ascending): the only ones that can end a tag.
     [[nodiscard]] const std::shared_ptr<const std::vector<std::int32_t>>& tag_end_tokens() const noexcept;
+    // Non-empty tokens containing '\n' or '\r', or consisting solely of ' ' and '\t' (ascending).
+    [[nodiscard]] const std::shared_ptr<const std::vector<std::int32_t>>& whitespace_tokens() const noexcept;
+    // Subset of whitespace_tokens() refused from a clean free-text word boundary (ascending).
+    [[nodiscard]] const std::shared_ptr<const std::vector<std::int32_t>>& long_whitespace_tokens() const noexcept;
 
 private:
     // Both compile() forms: the constraint's grammar, `frame` applied to it (none: as is), cached

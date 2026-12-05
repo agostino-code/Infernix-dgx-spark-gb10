@@ -289,12 +289,12 @@ int main() {
         failures += check(q::fast_path_applies(FastPath::Nvfp4A4Pair, nvfp4, options) &&
                               q::fast_path_qualified(FastPath::Nvfp4A4Pair, nvfp4),
                           "nvfp4-a4-pair applies and is qualified on NVFP4 dense");
-        failures += check(q::fast_path_qualified(FastPath::GdnF16Accumulate, iq3s) &&
-                              q::fast_path_qualified(FastPath::GdnF16Accumulate, fp8) &&
-                              q::fast_path_qualified(FastPath::GdnF16Accumulate, recipe_a) &&
+        failures += check(!q::fast_path_qualified(FastPath::GdnF16Accumulate, iq3s) &&
+                              !q::fast_path_qualified(FastPath::GdnF16Accumulate, fp8) &&
+                              !q::fast_path_qualified(FastPath::GdnF16Accumulate, recipe_a) &&
                               !q::fast_path_qualified(FastPath::GdnF16Accumulate, nvfp4) &&
-                              q::fast_path_qualified(FastPath::GdnF16Accumulate, {DenseKernels::Q8, true, kv}),
-                          "gdn-f16-accumulate registration matches qualification across Flash-Next configurations");
+                              !q::fast_path_qualified(FastPath::GdnF16Accumulate, {DenseKernels::Q8, true, kv}),
+                          "gdn-f16-accumulate is disabled by default across Flash-Next configurations");
     }
     failures += check(exact.gdn_arithmetic == infernix::ops::GdnChunkArithmetic::Exact,
                       "the exact route keeps the GDN prefill exact");
@@ -492,10 +492,8 @@ int main() {
             for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
                                   KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
                                   KvCacheStorage::Q4KeyVq2Value}) {
-                const bool measured = (dense == DenseKernels::Mxfp8 && !a4 && kv == KvCacheStorage::Int8Group64) ||
-                                      dense == DenseKernels::Nvfp4;
-                failures += check(q::fast_path_qualified(FastPath::ScreenedLmHead, {dense, a4, kv}) == measured,
-                                  "screened-lm-head is qualified on FP4-Local (INT8 KV) and NVFP4 dense");
+                failures += check(!q::fast_path_qualified(FastPath::ScreenedLmHead, {dense, a4, kv}),
+                                  "screened-lm-head is disabled by default across Flash-Next configurations");
             }
         }
     }

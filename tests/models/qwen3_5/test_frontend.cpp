@@ -2536,6 +2536,53 @@ int test_structured_tool_output() {
     return failures;
 }
 
+int test_tool_thinking_strips_leading_whitespace(const Frontend& frontend) {
+    infernix::PromptInput input;
+    input.options.enable_thinking = true;
+    input.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"TaskUpdate","parameters":{"type":"object","properties":{"taskId":{"type":"string"}},"required":["taskId"]}}})");
+    input.messages.push_back(
+        {.role  = infernix::ChatRole::User,
+         .parts = {{.kind = infernix::MessagePartKind::Text, .text = "x", .media = {}}}});
+    const auto prompt = frontend.prepare(std::move(input));
+
+    int failures = 0;
+    {
+        auto session = frontend.make_output_session(
+            prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64});
+        std::vector<infernix::TokenId> thought = fixture_tokens("thought");
+        thought.push_back(kFixtureThinkCloseToken);
+        const auto after_close = fixture_tokens("\n\n  answer");
+        thought.insert(thought.end(), after_close.begin(), after_close.end());
+        (void)session.preview_model(thought, static_cast<std::uint32_t>(thought.size()),
+                                    infernix::FinishReason::OutputLimit);
+        const auto output = session.commit_preview();
+        failures += check(channel_text(output, infernix::OutputChannel::Reasoning) == "thought" &&
+                              channel_text(output, infernix::OutputChannel::Content) == "answer",
+                          "unconstrained tool content did not strip leading whitespace after thinking");
+    }
+    {
+        auto session = frontend.make_output_session(
+            prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64});
+        std::vector<infernix::TokenId> seq = fixture_tokens("thought");
+        seq.push_back(kFixtureThinkCloseToken);
+        const auto spaces = fixture_tokens("\n\n  ");
+        seq.insert(seq.end(), spaces.begin(), spaces.end());
+        const auto call_tokens = fixture_tokenizer().encode(
+            "<tool_call>\n<function=TaskUpdate>\n<parameter=taskId>\n1\n</parameter>\n</function>\n"
+            "</tool_call>");
+        seq.insert(seq.end(), call_tokens.begin(), call_tokens.end());
+        (void)session.preview_model(seq, static_cast<std::uint32_t>(seq.size()),
+                                    infernix::FinishReason::OutputLimit);
+        const auto output = session.commit_preview();
+        const auto calls  = session.take_tool_calls();
+        failures += check(channel_text(output, infernix::OutputChannel::Content).empty() &&
+                              calls.size() == 1 && calls.front().name == "TaskUpdate",
+                          "stripping leading spaces before constrained tool call broke call parsing");
+    }
+    return failures;
+}
+
 // A deferred declaration joins the output contract after the listed tools but never the prompt:
 // the tokens equal those of the listed tools alone, and a call to it parses under the default
 // (constrained) tool contract.
@@ -4368,6 +4415,7 @@ int main() try {
     failures += test_same_token_stop_priority(frontend);
     failures += test_terminal_flush(frontend);
     failures += test_structured_tool_output();
+    failures += test_tool_thinking_strips_leading_whitespace(frontend);
     failures += test_deferred_tool_declarations();
     failures += test_constraint_warm_up();
     failures += test_tools_and_json_output();
