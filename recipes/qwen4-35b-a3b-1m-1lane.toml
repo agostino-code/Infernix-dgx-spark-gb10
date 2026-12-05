@@ -10,6 +10,10 @@ reasoning-effort = "high"
 # Recover a complete tool call the model emits with a malformed wrapper (a bare <invoke>
 # block): without this the call reaches the client as text and the tool loop stalls.
 tolerant-tool-calls = true
+# Break greedy reasoning cycles and hard loops: non-zero temperature (server default for requests that omit it)
+# and end the reply as soon as the reasoning-loop guard fires.
+temperature = 0.6
+reasoning-loop = "stop"
 expert-a4-activations = true
 vision = true
 max-context = 1048576
