@@ -59,7 +59,7 @@ THINKING_FLAG="${THINKING_FLAG:-}"
 REASONING_EFFORT="${REASONING_EFFORT:-high}"
 REASONING_LOOP="${REASONING_LOOP:-conclude}"
 RESTORE_TOOL_REASONING="${RESTORE_TOOL_REASONING:-1}"
-CHAT_TEMPLATE_PATH="${CHAT_TEMPLATE_PATH:-}"
+CHAT_TEMPLATE_PATH="${CHAT_TEMPLATE_PATH:-${REPO_ROOT}/tools/chat_templates/qwen4_35b-a3b.jinja}"
 
 HOST="0.0.0.0"
 PORT="8000"
@@ -231,8 +231,8 @@ exec "${BINARY_PATH}" "${MODEL_PATH}" \
     --ngram-draft-tokens "${NGRAM_DRAFT_TOKENS}" \
     --ngram-min-match "${NGRAM_MIN_MATCH}" \
     --temperature 1.0 \
-    --top-p 0.95 \
-    --min-p 0.0 \
+    --top-p 0.9 \
+    --min-p 0.1 \
     --top-k 20 \
     --lm-head-draft \
     --prefill-chunk "${PREFILL_CHUNK}" \
