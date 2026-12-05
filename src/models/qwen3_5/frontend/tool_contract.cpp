@@ -410,8 +410,14 @@ select_tool_call_contract(const std::shared_ptr<const ToolCallOutputContract>& d
     if (declarations && choice.mode == ToolChoiceMode::Auto && choice.parallel &&
         !choice.allowed_names && choice.constraints == ToolConstraintMode::Automatic &&
         std::none_of(declarations->tools.begin(), declarations->tools.end(),
-                     [](const auto& tool) { return tool.strict; }))
-        return declarations;
+                     [](const auto& tool) { return tool.strict; })) {
+        // The lazy grammar (llama.cpp's `tool_choice: auto`): free content, but a `<tool_call>`
+        // token opens the call's format, so the model cannot drift off the token and a call is
+        // always structured. Not required: an ordinary answer is accepted too.
+        auto lazy         = std::make_shared<ToolCallOutputContract>(*declarations);
+        lazy->constrained = true;
+        return lazy;
+    }
     auto selected      = std::make_shared<Contract>();
     selected->required = choice.mode == ToolChoiceMode::Required;
     selected->parallel = choice.parallel;
