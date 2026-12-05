@@ -479,9 +479,10 @@ int main() {
                           "mxfp8-a8 stays opt-in until quality-gated");
     }
 
-    // screened-lm-head screens generation's BF16 and 8-bit heads (a GGUF head has no exact rescore), is
-    // qualified only where it measured faster (FP4-Local, INT8 KV; the owner's decision, 2026-10-25), couples
-    // a request to the rows of its rounds, and changes no Forward flag (the Program decides it per round).
+    // screened-lm-head screens generation's BF16 and 8-bit heads (a GGUF head has no exact rescore), couples
+    // a request to the rows of its rounds, and changes no Forward flag (the Program decides it per round). It
+    // is off by default since 2026-12-05 (measured faster on FP4-Local/NVFP4 dense, but the screen's argmax is
+    // exact only while the true top row lies in the candidate set); it stays a --fast-path candidate.
     for (const DenseKernels dense : {DenseKernels::Q8, DenseKernels::Bf16, DenseKernels::Fp8Row, DenseKernels::Mxfp8}) {
         failures += check(q::fast_path_applies(FastPath::ScreenedLmHead, {dense, false, KvCacheStorage::Int8Group64}, options),
                           "screened-lm-head applies to generation with a non-GGUF head");
@@ -500,10 +501,8 @@ int main() {
             for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
                                   KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
                                   KvCacheStorage::Q4KeyVq2Value}) {
-                const bool measured = (dense == DenseKernels::Mxfp8 && !a4 && kv == KvCacheStorage::Int8Group64) ||
-                                      dense == DenseKernels::Nvfp4;
-                failures += check(q::fast_path_qualified(FastPath::ScreenedLmHead, {dense, a4, kv}) == measured,
-                                  "screened-lm-head is qualified on FP4-Local (INT8 KV) and NVFP4 dense");
+                failures += check(!q::fast_path_qualified(FastPath::ScreenedLmHead, {dense, a4, kv}),
+                                  "screened-lm-head is off by default on every configuration");
             }
         }
     }

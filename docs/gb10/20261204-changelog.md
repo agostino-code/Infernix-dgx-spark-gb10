@@ -225,3 +225,14 @@ feeds the next round (the n-gram copy keeps proposing from it). Session `54bcb19
   sequence (seven prior requests) is still needed to replay the whitespace run itself.
 - Cost: the screened head's MTP-3 verification gain (+3.7 % in the registry) is given up; plain decode
   keeps its +7.5 %. The registry row now scopes the fast path to plain decode.
+
+## 10. Screened-lm-head off by default (2026-12-05)
+
+The early-stop/whitespace degeneration was not the drafter's verification: the exact route on the same
+prompt produced a coherent answer while the fast route (A4 + INT8 KV + speculation) stopped with a few
+characters at the reasoning -> content boundary. The remaining approximate head on plain decode was the
+`screened-lm-head` fast path, on ahead of its gate since 2026-10-25. It is now **off by default** (an
+unregistered candidate, `--fast-path screened-lm-head`); the Program's boundary and verification
+exclusions stay in place should it be re-enabled. The 05b436a4 prompt (42,741 tokens) on the 1M recipe
+now answers coherently (`fast paths | on (12)` instead of 13); the cost is the +7.5 % plain-decode and
++3.7 % MTP-3 gains. `test_fast_paths` updated to assert the path is off by default.
