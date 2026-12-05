@@ -236,7 +236,18 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
         CUDA_CHECK(cudaEventCreateWithFlags(&split_ready_, cudaEventDisableTiming | cudaEventBlockingSync));
         CUDA_CHECK(cudaEventCreateWithFlags(&guess_ready_, cudaEventDisableTiming | cudaEventBlockingSync));
     }
-    if (const auto& dflash2 = parameters_.model.config().dflash2) { draft_taps_ = dflash2->target_layer_ids; }
+    if (const auto& dflash2 = parameters_.model.config().dflash2) {
+        draft_taps_               = dflash2->target_layer_ids;
+        draft_taps_from_attn_mix_ = dflash2->causal;
+        if (draft_taps_from_attn_mix_) {
+            for (const std::uint32_t tap : draft_taps_) {
+                if (tap + 1U >= config_.num_hidden_layers) {
+                    throw std::invalid_argument(
+                        "Qwen4Exp forward: causal DFlash2 target_layer_ids must have tap + 1 < num_hidden_layers");
+                }
+            }
+        }
+    }
     scan_ = ActivationScan::from_environment(config_.num_hidden_layers);
 }
 
@@ -340,7 +351,8 @@ void Forward::run_range(const ForwardBatch& batch, Tensor& logits, std::uint32_t
                !ops::hyper_connection_mix_is_fused(next_block.attn_hc.down.weight, next_block.attn_hc.up.weight, H,
                                                    S, rank, T);
     };
-    if (!config_.lossless && config_.num_hidden_layers > 1 && tap == nullptr && batch.draft_features.data == nullptr) {
+    if (!config_.lossless && config_.num_hidden_layers > 1 && tap == nullptr &&
+        (batch.draft_features.data == nullptr || draft_taps_from_attn_mix_)) {
         for (std::uint32_t l = 1; l < config_.num_hidden_layers; ++l) {
             if (can_pre_norm_layer(l)) {
                 pre_norm_buf = work_.alloc(DType::BF16, {W, T});
@@ -421,11 +433,14 @@ void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& resi
         Tensor inject_a = work_.alloc(DType::FP32, {dim(config_.hc.streams), T});
         Tensor inject   = work_.alloc(DType::FP32, {dim(config_.hc.streams), T});
         Tensor xa       = mix(block.attn_hc, residual, &inject_a, nullptr, active_pre_norm);
+        if (draft_taps_from_attn_mix_ && batch.draft_features.data != nullptr) {
+            capture_draft_attn_mix(layer, xa, batch.draft_features);
+        }
         Tensor y        = mixer(layer, batch, xa);
         Tensor xm       = inject_mix(block.mlp_hc, y, inject_a, residual, &inject);
         // The combine injects its output directly unless a tap records it.
         const bool fused_inject = tap == nullptr || tap->moe_outputs == nullptr;
-        if (fused_inject && batch.draft_features.data != nullptr &&
+        if (fused_inject && !draft_taps_from_attn_mix_ && batch.draft_features.data != nullptr &&
             batch.draft_features.ne[0] ==
                 dim(config_.hidden_size) * static_cast<std::int32_t>(draft_taps_.size()) &&
             batch.draft_features.ne[1] <= T) {
@@ -458,7 +473,7 @@ void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& resi
     } catch (const std::exception& error) {
         throw std::runtime_error("qwen4_exp/layers/" + std::to_string(layer) + ": " + error.what());
     }
-    if (batch.draft_features.data != nullptr && draft_mean_ptr == nullptr) {
+    if (!draft_taps_from_attn_mix_ && batch.draft_features.data != nullptr && draft_mean_ptr == nullptr) {
         const std::int32_t n = batch.draft_features.ne[1], T = residual.ne[1];
         if (n > T) { throw std::invalid_argument("Qwen4Exp forward: DFlash2 features exceed the call"); }
         capture_draft_features(layer, residual.slice(1, T - n, n), batch.draft_features);
@@ -470,6 +485,24 @@ void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& resi
             throw std::runtime_error("Qwen4Exp forward: residual tap copy failed");
         }
     }
+}
+
+void Forward::capture_draft_attn_mix(std::uint32_t layer, const Tensor& xa, const Tensor& features) {
+    if (!draft_taps_from_attn_mix_ || layer == 0 || features.data == nullptr) { return; }
+    const auto& taps = draft_taps_;
+    const auto it    = std::find(taps.begin(), taps.end(), layer - 1U);
+    if (it == taps.end()) { return; }
+    const std::int32_t H = dim(config_.hidden_size), T = xa.ne[1], n = features.ne[1];
+    if (n <= 0) { return; }
+    if (n > T || xa.dtype != DType::BF16 || features.dtype != DType::BF16 || xa.ne[0] != H ||
+        features.ne[0] != H * static_cast<std::int32_t>(taps.size())) {
+        throw std::invalid_argument("Qwen4Exp forward: DFlash2 attn mix features do not match xa");
+    }
+    const std::int32_t tap_idx = static_cast<std::int32_t>(it - taps.begin());
+    const auto* src = static_cast<const std::byte*>(xa.data) + static_cast<std::size_t>(T - n) * xa.nb[1];
+    auto* dst = static_cast<std::byte*>(features.data) + 2ULL * static_cast<std::size_t>(tap_idx) * H;
+    CUDA_CHECK(cudaMemcpy2DAsync(dst, features.nb[1], src, xa.nb[1], 2ULL * static_cast<std::size_t>(H),
+                                 static_cast<std::size_t>(n), cudaMemcpyDeviceToDevice, device_.stream));
 }
 
 void Forward::capture_draft_features(std::uint32_t layer, const Tensor& residual, const Tensor& features) {
@@ -536,6 +569,9 @@ void Forward::layer_mixer(std::uint32_t layer, const ForwardBatch& batch, Tensor
         }
         Tensor inject_a = work_.alloc(DType::FP32, {inject.ne[0], inject.ne[1]}); // the attention half's
         Tensor xa       = mix(block.attn_hc, residual, &inject_a, nullptr, active_pre_norm);
+        if (draft_taps_from_attn_mix_ && batch.draft_features.data != nullptr) {
+            capture_draft_attn_mix(layer, xa, batch.draft_features);
+        }
         Tensor y        = mixer(layer, batch, xa);
         (void)inject_mix(block.mlp_hc, y, inject_a, residual, &inject, &xm);
     } catch (const std::exception& error) {

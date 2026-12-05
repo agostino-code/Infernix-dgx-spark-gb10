@@ -118,6 +118,8 @@ void bf16_dynamic_grouped_conv_prepare_fused_sliced_launch(const Tensor& normali
         return launch_hidden_sliced<3072>(normalized, base, projection, prepared, finish, stream);
     case 2304:
         return launch_hidden_sliced<2304>(normalized, base, projection, prepared, finish, stream);
+    case 2048:
+        return launch_hidden_sliced<2048>(normalized, base, projection, prepared, finish, stream);
     }
     throw std::logic_error("dynamic grouped conv prepare: unregistered hidden width");
 }

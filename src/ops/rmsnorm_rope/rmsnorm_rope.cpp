@@ -81,14 +81,19 @@ void require_text_nonoverlap(const Tensor& positions, const Tensor& q_norm_weigh
 
 void rmsnorm_rope(const Tensor& positions, const Tensor& q_norm_weight, const Tensor& k_norm_weight,
                   Tensor& q, Tensor& k, cudaStream_t stream) {
-    const std::int32_t batch = q.ne[3];
-    const std::int32_t width = q.ne[2];
+    const std::int32_t batch   = q.ne[3];
+    const std::int32_t width   = q.ne[2];
+    const std::int32_t q_heads = q.ne[1];
+    const std::int32_t k_heads = k.ne[1];
     if (width < 2 || width > 16) throw std::invalid_argument("rmsnorm_rope: pair W must be 2..16");
     if (batch < 1 || batch > kMaximumBatch) {
         throw std::invalid_argument("rmsnorm_rope: pair B must be 1..8");
     }
-    require_tensor(q, DType::BF16, {kHeadDim, kQueryHeads, width, batch}, "q");
-    require_tensor(k, DType::BF16, {kHeadDim, kKeyHeads, width, batch}, "k");
+    if (!((q_heads == kQueryHeads && k_heads == kKeyHeads) || (q_heads == 16 && k_heads == 2))) {
+        throw std::invalid_argument("rmsnorm_rope: pair (Q,K) must be (32,8) or (16,2)");
+    }
+    require_tensor(q, DType::BF16, {kHeadDim, q_heads, width, batch}, "q");
+    require_tensor(k, DType::BF16, {kHeadDim, k_heads, width, batch}, "k");
     require_tensor(q_norm_weight, DType::BF16, {kHeadDim, 1, 1, 1}, "q norm weight");
     require_tensor(k_norm_weight, DType::BF16, {kHeadDim, 1, 1, 1}, "k norm weight");
     require_tensor(positions, DType::I32, {width, batch, 1, 1}, "positions");
@@ -118,13 +123,18 @@ void rmsnorm_rope(const Tensor& positions, const Tensor& q_norm_weight, const Te
     if (prepared.factor == 1.0F && prepared.theta == 1.0e7F) {
         return rmsnorm_rope(positions, q_norm_weight, k_norm_weight, q, k, stream);
     }
-    const int batch = q.ne[3];
-    const int width = q.ne[2];
+    const int batch   = q.ne[3];
+    const int width   = q.ne[2];
+    const int q_heads = q.ne[1];
+    const int k_heads = k.ne[1];
     if (width < 2 || width > 16 || batch < 1 || batch > kMaximumBatch) {
         throw std::invalid_argument("rmsnorm_rope: pair W must be 2..16 and B must be 1..8");
     }
-    require_tensor(q, DType::BF16, {kHeadDim, kQueryHeads, width, batch}, "q");
-    require_tensor(k, DType::BF16, {kHeadDim, kKeyHeads, width, batch}, "k");
+    if (!((q_heads == kQueryHeads && k_heads == kKeyHeads) || (q_heads == 16 && k_heads == 2))) {
+        throw std::invalid_argument("rmsnorm_rope: pair (Q,K) must be (32,8) or (16,2)");
+    }
+    require_tensor(q, DType::BF16, {kHeadDim, q_heads, width, batch}, "q");
+    require_tensor(k, DType::BF16, {kHeadDim, k_heads, width, batch}, "k");
     require_tensor(q_norm_weight, DType::BF16, {kHeadDim, 1, 1, 1}, "q norm weight");
     require_tensor(k_norm_weight, DType::BF16, {kHeadDim, 1, 1, 1}, "k norm weight");
     require_tensor(positions, DType::I32, {width, batch, 1, 1}, "positions");

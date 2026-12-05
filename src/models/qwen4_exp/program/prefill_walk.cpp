@@ -365,6 +365,20 @@ void ProgramImpl::walk_mixer(std::size_t c, std::uint32_t l) {
     Tensor xm(moe + first * 2ULL * H, DType::BF16, {H, w});
     Tensor inject(inject_base + first * 4ULL * S, DType::FP32, {S, w});
     execution::ForwardBatch fb = walk_batch(c);
+    if (dflash2_ && plan_.dflash2_config->causal && l > 0) {
+        const auto& taps = plan_.dflash2_config->target_layer_ids;
+        if (std::find(taps.begin(), taps.end(), l - 1U) != taps.end()) {
+            const std::int32_t T    = walk_.offsets.back() + walk_.widths.back();
+            const std::int32_t from = T - std::min(T, static_cast<std::int32_t>(plan_.dflash2_config->window));
+            const std::int32_t lo   = walk_.offsets[c];
+            const std::int32_t hi   = lo + w;
+            const std::int32_t a    = std::max(lo, from);
+            if (a < hi) {
+                fb.draft_features =
+                    dflash_feature_columns(plan_.dflash_round_columns + (a - from), hi - a);
+            }
+        }
+    }
     Tensor residual            = walk_residual(c, c + 1);
     forward_->begin_call(fb, nullptr);
     if (l == 0) { forward_->embed(fb, residual); }
@@ -388,7 +402,7 @@ void ProgramImpl::walk_moe(std::size_t g, std::uint32_t l) {
     const execution::ForwardBatch fb = walk_batch(end - 1);
     forward_->begin_call(fb, nullptr);
     forward_->layer_moe(l, fb, xm, inject, residual, walk_.widths[end - 1]);
-    if (dflash2_) { dflash2_walk_features(first, end, l, residual); }
+    if (dflash2_ && !plan_.dflash2_config->causal) { dflash2_walk_features(first, end, l, residual); }
     if (l + 1 < L) { return; }
     const bool prompt_end = walk_.end_call == lanes_[walk_.lane].calls.size();
     for (std::size_t c = first; c < end; ++c) {

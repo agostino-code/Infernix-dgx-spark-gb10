@@ -48,10 +48,12 @@ constexpr auto make_launchers(std::index_sequence<I...>) {
     return std::array<Launch, sizeof...(I)>{&launch_sliced<Hidden, 8 * (1 + I)>...};
 }
 
-// Qwen3.8-27B's proposal head (5120), Qwen3.5-122B-A10B's (3072) and Qwen3.8-Flash-Next's (2560).
+// Qwen3.8-27B's proposal head (5120), Qwen3.5-122B-A10B's (3072), Qwen3.8-Flash-Next's (2560)
+// and Qwen4-35B-A3B's (2048).
 constexpr auto k27BLaunchers       = make_launchers<5120>(std::make_index_sequence<2>{});
 constexpr auto k122BLaunchers      = make_launchers<3072>(std::make_index_sequence<2>{});
 constexpr auto kFlashNextLaunchers = make_launchers<2560>(std::make_index_sequence<2>{});
+constexpr auto kQwen435BLaunchers  = make_launchers<2048>(std::make_index_sequence<2>{});
 
 } // namespace
 
@@ -62,6 +64,7 @@ void linear_topk_q4_launch(const Tensor& hidden, const Weight& head,
         const auto* launchers = hidden.ne[0] == 5120   ? &k27BLaunchers
                                 : hidden.ne[0] == 3072 ? &k122BLaunchers
                                 : hidden.ne[0] == 2560 ? &kFlashNextLaunchers
+                                : hidden.ne[0] == 2048 ? &kQwen435BLaunchers
                                                        : nullptr;
         if (launchers == nullptr) { throw std::invalid_argument("linear_topk: unregistered hidden width"); }
         (*launchers)[(hidden.ne[1] - 1) / 8](hidden, head, row_to_global_ids, workspace, stream);

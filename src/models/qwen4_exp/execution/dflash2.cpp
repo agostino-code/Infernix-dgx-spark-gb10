@@ -223,9 +223,10 @@ void DFlash2::propose(const DFlash2ProposalCall& call) {
                 ops::attn_input_proj(prepared.view({H, columns}), layer.query_key_value, qf, kf, vf, s);
             }
             ops::rmsnorm_rope(positions, layer.query_norm, layer.key_norm, p_.rope, q, k, s);
-            ops::sliding_window_attention(q, k, v, positions, call.valid_columns, call.slots, {D, Hq, Hk},
-                                          config_.window, ops::SlidingWindowMask::Symmetric, scale, ring_[l], envelope,
-                                          work_, attention, s);
+            ops::sliding_window_attention(
+                q, k, v, positions, call.valid_columns, call.slots, {D, Hq, Hk}, config_.window,
+                config_.causal ? ops::SlidingWindowMask::Causal : ops::SlidingWindowMask::Symmetric, scale, ring_[l],
+                envelope, work_, attention, s);
             {
                 auto scratch_scope = work_.scope();
                 WorkspaceArena scratch(work_.alloc_bytes(

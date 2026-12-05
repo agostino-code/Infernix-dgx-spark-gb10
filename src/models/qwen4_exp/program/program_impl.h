@@ -1197,6 +1197,7 @@ public:
                                  sparse_acceptance(plan_.token_domain, max_width_, plan_.lanes);
         walk_step_tokens_ = walk_step_tokens_from_environment();
         dflash_process_calibration_.reset();
+        dflash_sampled_process_calibration_.reset_sampled();
         screened_head_ = options_.screened_lm_head;
         if (screened_head_ && !parameters_.output_head_screen) {
             throw std::logic_error("Qwen4Exp: screened-lm-head needs the LM head's bound screen");
@@ -2089,7 +2090,6 @@ public:
         lane.next_call = 0;
         clear_prompt_uses(lane);
         lane.mtp_policy_rounds = 0;
-        lane.dflash_calibration = dflash_process_calibration_;
         if (max_width_ > 1) {
             if (options_.ngram_draft_tokens > 0) {
                 init_cross_boundaries(data.ngram_boundaries);
@@ -2125,6 +2125,9 @@ public:
             lane.speculative.accepted_per_position.assign(static_cast<std::size_t>(max_width_ - 1), 0);
         }
         lane.sampling       = q.sampling;
+        lane.dflash_calibration = (sampled_dflash_drafts_ && lane.sampling.temperature > 0.0F)
+                                      ? dflash_sampled_process_calibration_
+                                      : dflash_process_calibration_;
         lane.mtp_cumulative.reset((sampled_drafts_ && lane.sampling.temperature > 0.0F) ? kMtpSampledCumulativeBase
                                                                                        : kMtpCumulativeBase);
         if (lane.sampling.temperature > 0.0F) {
@@ -6651,7 +6654,10 @@ private:
                     const auto verified = static_cast<std::uint32_t>(nn);
                     const auto taken    = static_cast<std::uint32_t>(neural_A);
                     lane.dflash_calibration.observe(confidences, verified, taken, kAcceptanceWeight);
-                    dflash_process_calibration_.observe(confidences, verified, taken, kAcceptanceWeight);
+                    const bool row_dflash_sampled =
+                        sampled_dflash_drafts_ && lane.sampling.temperature > 0.0F;
+                    (row_dflash_sampled ? dflash_sampled_process_calibration_ : dflash_process_calibration_)
+                        .observe(confidences, verified, taken, kAcceptanceWeight);
                 }
                 if (stitched_ngram_[b] && n > nn) {
                     const std::uint64_t sn = n - nn;
@@ -8536,6 +8542,7 @@ private:
     // Draft-only. Dense8 DFlash2 auto, ABBA x5: struct 1.0168x (4/5), conv 1.0089x (4/5); MTP's
     // per-position acceptance learned the same way was flat (0.9985x / 0.9961x) and starts from its prior.
     runtime::speculative::DraftCalibration dflash_process_calibration_;
+    runtime::speculative::DraftCalibration dflash_sampled_process_calibration_;
     // Draft-length policy: acceptance prior and EWMA weight, and the cost of each draft column in
     // plain rounds (warm tg512 on the 5090: W = 3, 4, 5 rounds took 1.84, 2.13 and 2.54 plain
     // rounds, design 19.2; re-measured 2026-10-10 at 1.61-1.79, 1.89-2.11 and 2.42-2.53 between 8 %

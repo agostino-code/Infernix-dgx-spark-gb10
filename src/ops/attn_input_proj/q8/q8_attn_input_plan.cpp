@@ -96,8 +96,12 @@ bool is_companion_shape(const Q8AttnInputProblem& problem) noexcept {
 }
 
 bool is_dflash2_shape(const Q8AttnInputProblem& problem) noexcept {
-    // Qwen3.8-27B's drafter (H 5120), Qwen3.8-Flash-Next's (H 2560), Qwen3.5-122B-A10B's (H 3072)
-    // and Inkling 2 Mini's (H 2304).
+    // Qwen3.8-27B's drafter (H 5120), Qwen3.8-Flash-Next's (H 2560), Qwen3.5-122B-A10B's (H 3072),
+    // Inkling 2 Mini's (H 2304), and Qwen4-35B-A3B's (H 2048, Q 2048, KV 256).
+    if (problem.input_rows == 2048 && problem.query_rows == 2048 && problem.kv_rows == 256 &&
+        problem.parent_rows == 2560 && problem.padded_k == 2048) {
+        return true;
+    }
     return (problem.input_rows == 5120 || problem.input_rows == 2560 || problem.input_rows == 3072 ||
             problem.input_rows == 2304) &&
            problem.query_rows == 4096 &&
