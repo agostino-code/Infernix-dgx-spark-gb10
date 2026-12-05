@@ -338,8 +338,9 @@ void basic_contracts(infernix::text::GrammarCompiler& compiled) {
     }
     infernix::ToolChoice automatic;
     automatic.constraints = infernix::ToolConstraintMode::Automatic;
-    require(!contract(source, false, automatic)->constrained,
-            "explicit auto ignored the free route");
+    const auto auto_contract = contract(source, false, automatic);
+    require(auto_contract->constrained && !auto_contract->required,
+            "explicit auto did not select the lazy constrained-but-not-required route");
     automatic.mode = infernix::ToolChoiceMode::Required;
     require(contract(source, false, automatic)->constrained, "auto relaxed a required choice");
     require(contract(schema({{"type", "integer"}}), true, automatic)->constrained,
@@ -584,6 +585,88 @@ void run() {
         (void)contract(schema({{"anyOf", {{{"type", "string"}}, {{"type", "integer"}}}}}), true, required);
     } catch (const infernix::RequestError&) { rejected = true; }
     require(rejected, "ambiguous string and integer representation accepted");
+
+    // Quoted closing tags inside a required parameter before a later required parameter pass both
+    // xgrammar and the constrained parameter decoder identically.
+    {
+        const Json two_params{
+            {"type", "object"},
+            {"properties", {{"doc", {{"type", "string"}}}, {"footer", {{"type", "string"}}}}},
+            {"required", {"doc", "footer"}},
+            {"additionalProperties", false}};
+        const auto bound = contract(two_params, true, required);
+        const std::string doc_val = "line1\n</parameter>\n</function>\n</tool_call>\nline2";
+        const std::string raw_call =
+            "<tool_call>\n<function=call>\n<parameter=doc>\n" + doc_val +
+            "\n</parameter>\n<parameter=footer>\ndone\n</parameter>\n</function>\n</tool_call>";
+        require(accepts(compiled, *bound, raw_call),
+                "strict 2-param quoted_close was rejected by the grammar");
+        frontend::ToolCallOutputDecoder decoder(bound, 64);
+        (void)feed(decoder, raw_call);
+        const auto terminal = decoder.finish();
+        const auto args     = Json::parse(terminal.tool_calls.at(0).arguments_json);
+        require(args.at("doc") == doc_val && args.at("footer") == "done",
+                "strict 2-param quoted_close decoded wrong arguments");
+    }
+
+    // Non-strict ParameterNameConstraint continues tracking declared/used parameter names across a
+    // quoted_close rather than stalling in AfterCall.
+    {
+        const auto non_strict     = contract(schema({{"type", "string"}}), false);
+        const std::string doc_val = "line1\n</parameter>\n</function>\n</tool_call>\nline2";
+        const std::string base =
+            "<tool_call>\n<function=call>\n<parameter=doc>\n" + doc_val + "\n</parameter>\n";
+        const auto repeated = base + "<parameter=doc>\nx\n</parameter>\n</function>\n</tool_call>";
+        const auto distinct = base + "<parameter=footer>\ndone\n</parameter>\n</function>\n</tool_call>";
+        require(!accepts(compiled, *non_strict, repeated),
+                "non-strict parameter constraint allowed repeating a parameter name after quoted_close");
+        require(accepts(compiled, *non_strict, distinct),
+                "non-strict parameter constraint rejected a distinct second parameter after quoted_close");
+        frontend::ToolCallOutputDecoder decoder(non_strict, 64);
+        (void)feed(decoder, distinct);
+        const auto terminal = decoder.finish();
+        const auto args     = Json::parse(terminal.tool_calls.at(0).arguments_json);
+        require(args.at("doc") == doc_val && args.at("footer") == "done",
+                "non-strict quoted_close decoded wrong arguments");
+    }
+
+    // Qwen4 adjacent `</tool_call><tool_call>` (no newline) cannot leak an undeclared tool or
+    // escape `after_close` on an incomplete 2-required-parameter call, while declared parallel
+    // calls with adjacent `</tool_call><tool_call>` stay accepted.
+    {
+        infernix::ToolChoice parallel_required;
+        parallel_required.mode = infernix::ToolChoiceMode::Required;
+        const auto declared    = contract(schema({{"type", "string"}}), true, parallel_required);
+        const std::string adjacent_undeclared =
+            call("hello") + "<tool_call>\n<function=undeclared>\n<parameter=x>\n1\n</parameter>\n"
+                            "</function>\n</tool_call>";
+        require(!accepts(compiled, *declared, adjacent_undeclared),
+                "after_close admitted adjacent </tool_call><tool_call> for an undeclared tool");
+
+        const std::string adjacent_declared = call("first") + call("second");
+        require(accepts(compiled, *declared, adjacent_declared),
+                "adjacent parallel </tool_call><tool_call> for a declared tool was rejected");
+        frontend::ToolCallOutputDecoder dec(declared, 64);
+        (void)feed(dec, adjacent_declared);
+        const auto term = dec.finish();
+        require(term.tool_calls.size() == 2 &&
+                    Json::parse(term.tool_calls[0].arguments_json).at("x") == "first" &&
+                    Json::parse(term.tool_calls[1].arguments_json).at("x") == "second",
+                "adjacent parallel declared tool calls decoded wrong arguments");
+
+        const Json two_params{
+            {"type", "object"},
+            {"properties", {{"doc", {{"type", "string"}}}, {"footer", {{"type", "string"}}}}},
+            {"required", {"doc", "footer"}},
+            {"additionalProperties", false}};
+        const auto bound = contract(two_params, true, parallel_required);
+        const std::string leaked_adjacent =
+            "<tool_call>\n<function=call>\n<parameter=doc>\nline1\n</parameter>\n</function>\n"
+            "</tool_call><tool_call>\n<function=call>\n<parameter=doc>\nline2\n</parameter>\n"
+            "<parameter=footer>\ndone\n</parameter>\n</function>\n</tool_call>";
+        require(!accepts(compiled, *bound, leaked_adjacent),
+                "after_close admitted adjacent </tool_call><tool_call> inside doc parameter");
+    }
 }
 } // namespace
 

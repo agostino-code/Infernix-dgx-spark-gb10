@@ -998,6 +998,7 @@ private:
         request->lane.reset();
         request->budget.reset();
         request->terminal_reason.reset();
+        request->terminal_error = nullptr;
         bool answered = false;
         {
             std::lock_guard lock(request->mutex);
@@ -1121,6 +1122,7 @@ private:
         request->lane.reset();
         request->budget.reset();
         request->terminal_reason.reset();
+        request->terminal_error = nullptr;
         finish_engine_phase(completion, EngineHostPhase::CommitOutput);
         result.engine_timing       = request->host_timing.public_snapshot();
         result.first_output_timing = request->first_output_timing;
@@ -1143,6 +1145,10 @@ private:
     void complete_detached_cancelled(const std::shared_ptr<Request>& request) {
         try {
             complete_cancelled(request);
+        } catch (const RequestOutputError& error) {
+            publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
+                               "%s: failed 1 request; the Engine keeps serving", error.what());
+            complete_error(request, std::current_exception());
         } catch (...) {
             const std::exception_ptr error = std::current_exception();
             complete_error(request, error);
@@ -1193,9 +1199,18 @@ private:
         if (accepted == 0U) { return; }
         const auto& request = slots_[lane];
         if (!request) { return; }
-        auto published = request->output.commit_preview();
-        auto timing    = record_committed_output(request, accepted);
-        append_output(request, std::move(published), std::move(timing), phase);
+        try {
+            auto published = request->output.commit_preview();
+            auto timing    = record_committed_output(request, accepted);
+            append_output(request, std::move(published), std::move(timing), phase);
+        } catch (const RequestOutputError&) {
+            request->model_state     = EngineRequestState::ModelFinished;
+            request->terminal_reason = FinishReason::Cancelled;
+            request->terminal_error  = std::current_exception();
+            if (!instance_.program->has_context_transaction()) {
+                settle_terminal_slot(lane, FinishReason::Cancelled);
+            }
+        }
     }
 
     void flush_all_deferred_first_outputs(EnginePhaseScope* phase = nullptr) {
@@ -1220,6 +1235,25 @@ private:
         if (!request->is_model_finished() || !request->sequence || !request->lane ||
             request->lane->value != lane) {
             throw std::logic_error("terminal-pending request has invalid ownership");
+        }
+        if (request->terminal_error) {
+            std::exception_ptr error = std::exchange(request->terminal_error, nullptr);
+            auto aborted             = instance_.program->abort(*request->sequence);
+            if (aborted.status != ConsumeStatus::Consumed) {
+                throw std::logic_error("errored native sequence could not abort");
+            }
+            request->generation_timings = aborted.timings;
+            request->speculative_stats  = std::move(aborted.speculative);
+            request->terminal_reason.reset();
+            std::string what = "unknown error";
+            try {
+                std::rethrow_exception(error);
+            } catch (const std::exception& e) { what = e.what(); } catch (...) {}
+            publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
+                               "%s: failed 1 request; the Engine keeps serving", what.c_str());
+            complete_error(request, std::move(error));
+            remove_completed_slot(lane);
+            return;
         }
         auto finished = instance_.program->finish(*request->sequence);
         if (finished.status != ConsumeStatus::Consumed) {
@@ -1286,13 +1320,23 @@ private:
                 throw std::logic_error("active cancellation has no sequence binding");
             }
             flush_deferred_first_output(lane);
+            if (slots_[lane] == nullptr) {
+                changed = true;
+                continue;
+            }
             (void)request->output.preview_terminal(FinishReason::Cancelled);
             auto aborted                = instance_.program->abort(*request->sequence);
             request->generation_timings = aborted.timings;
             request->speculative_stats  = std::move(aborted.speculative);
             finish_engine_phase(boundary, EngineHostPhase::Boundary);
-            append_output(request, request->output.commit_preview());
-            complete_success(request, FinishReason::Cancelled);
+            try {
+                append_output(request, request->output.commit_preview());
+                complete_success(request, FinishReason::Cancelled);
+            } catch (const RequestOutputError& error) {
+                publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
+                                   "%s: failed 1 request; the Engine keeps serving", error.what());
+                complete_error(request, std::current_exception());
+            }
             remove_completed_slot(lane);
             boundary = begin_host_phase();
             changed  = true;
@@ -1587,9 +1631,30 @@ private:
                     deferred_first_tokens_[lane] = accepted;
                 } else {
                     flush_all_deferred_first_outputs(&phase);
-                    auto published = request->output.commit_preview();
-                    auto timing    = record_committed_output(request, accepted);
-                    append_output(request, std::move(published), std::move(timing), &phase);
+                    std::exception_ptr commit_error;
+                    try {
+                        auto published = request->output.commit_preview();
+                        auto timing    = record_committed_output(request, accepted);
+                        append_output(request, std::move(published), std::move(timing), &phase);
+                    } catch (const RequestOutputError&) { commit_error = std::current_exception(); }
+                    if (commit_error) {
+                        if (cancelled[row]) {
+                            std::string what = "unknown error";
+                            try {
+                                std::rethrow_exception(commit_error);
+                            } catch (const std::exception& e) { what = e.what(); } catch (...) {}
+                            publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
+                                               "%s: failed 1 request; the Engine keeps serving",
+                                               what.c_str());
+                            complete_error(request, std::move(commit_error));
+                            remove_completed_slot(lane);
+                            continue;
+                        }
+                        request->model_state     = EngineRequestState::ModelFinished;
+                        request->terminal_reason = decisions[row].terminal ? finish_reasons[row] : FinishReason::Cancelled;
+                        request->terminal_error  = std::move(commit_error);
+                        continue;
+                    }
                 }
                 if (decisions[row].terminal) {
                     if (cancelled[row]) {
@@ -1624,7 +1689,8 @@ private:
         for (std::size_t row = 0; row < row_count; ++row) {
             const std::uint32_t lane = lane_indices[row];
             const auto& request      = slots_[lane];
-            if (decisions[row].terminal && !cancelled[row] && request && request->is_model_finished() &&
+            if ((decisions[row].terminal || (request && request->terminal_error)) &&
+                !cancelled[row] && request && request->is_model_finished() &&
                 request->terminal_reason && !instance_.program->has_context_transaction()) {
                 const FinishReason reason = *request->terminal_reason;
                 settle_terminal_slot(lane, reason);
@@ -2525,14 +2591,33 @@ private:
         }
         cumulative_stats_.committed_decode_tokens += membership.size * membership.row_stride;
 
+        bool had_terminal_error = false;
         for (std::size_t row = 0; row < membership.size; ++row) {
             const std::uint32_t lane = membership.lanes[row];
             const auto& request      = slots_[lane];
             request->budget->commit(membership.row_stride);
-            auto timing = record_committed_output(request, membership.row_stride);
-            append_output(request, request->output.commit_preview(), std::move(timing), &phase);
+            try {
+                auto published = request->output.commit_preview();
+                auto timing    = record_committed_output(request, membership.row_stride);
+                append_output(request, std::move(published), std::move(timing), &phase);
+            } catch (const RequestOutputError&) {
+                request->model_state     = EngineRequestState::ModelFinished;
+                request->terminal_reason = FinishReason::Cancelled;
+                request->terminal_error  = std::current_exception();
+                had_terminal_error       = true;
+                continue;
+            }
             update_recovery(request);
             request->model_state = EngineRequestState::DecodeReady;
+        }
+        if (had_terminal_error && !instance_.program->has_context_transaction()) {
+            for (std::size_t row = 0; row < membership.size; ++row) {
+                const std::uint32_t lane = membership.lanes[row];
+                const auto& request      = slots_[lane];
+                if (request && request->is_model_finished() && request->terminal_error) {
+                    settle_terminal_slot(lane, FinishReason::Cancelled);
+                }
+            }
         }
         publish_runtime_stats();
     }
@@ -3029,6 +3114,17 @@ private:
                 }
                 if (!decode.empty()) {
                     flush_all_deferred_first_outputs();
+                    RoundMembership ready_decode;
+                    for (std::size_t row = 0; row < decode.size; ++row) {
+                        const auto& slot = slots_[decode.lanes[row]];
+                        if (!slot || slot->terminal_error) { continue; }
+                        ready_decode.lanes[ready_decode.size]     = decode.lanes[row];
+                        ready_decode.sequences[ready_decode.size] = decode.sequences[row];
+                        ready_decode.budgets[ready_decode.size++] = decode.budgets[row];
+                    }
+                    decode = ready_decode;
+                }
+                if (!decode.empty()) {
                     set_host_work_class(HostWorkClass::Decode, decode.lane_span());
                     run_decode_round(decode, cancelled);
                     executed = true;

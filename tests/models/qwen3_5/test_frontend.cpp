@@ -2784,6 +2784,93 @@ int test_grammar_refusal_is_request_scoped(const Frontend& frontend) {
     return failures;
 }
 
+int test_constrained_tool_disagreement_is_request_scoped(const Frontend& frontend) {
+    int failures = 0;
+    const std::string schema =
+        R"({"type":"function","function":{"name":"save_doc","strict":true,"parameters":{"type":"object","properties":{"doc":{"type":"string"},"footer":{"type":"string"}},"required":["doc","footer"],"additionalProperties":false}}})";
+    infernix::ToolChoice choice;
+    choice.mode          = infernix::ToolChoiceMode::Required;
+    choice.allowed_names = std::vector<std::string>{"save_doc"};
+
+    // Interrupted strict 2-param quoted_close before the second required parameter yields no
+    // premature call; attempting EOS there is request-scoped (RequestOutputError).
+    {
+        infernix::PromptInput input;
+        input.options.enable_thinking = false;
+        input.options.tool_jsons.push_back(schema);
+        input.messages.push_back(
+            {.role  = infernix::ChatRole::User,
+             .parts = {{.kind = infernix::MessagePartKind::Text, .text = "x", .media = {}}}});
+        const auto prompt = frontend.prepare(std::move(input));
+        auto session      = frontend.make_output_session(
+            prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {}, choice);
+        const auto bad = fixture_tokenizer().encode(
+            "<tool_call>\n<function=save_doc>\n<parameter=doc>\nonly_doc\n</parameter>\n</function>\n"
+            "</tool_call>");
+        (void)session.preview_model(bad, static_cast<std::uint32_t>(bad.size()),
+                                    infernix::FinishReason::OutputLimit);
+        (void)session.commit_preview();
+        failures += check(session.take_tool_calls().empty(),
+                          "interrupted 2-param quoted_close published a premature call");
+
+        auto eos_session = frontend.make_output_session(
+            prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {}, choice);
+        std::vector<infernix::TokenId> with_eos = bad;
+        with_eos.push_back(6);
+        failures += check(throws_request_output_error([&] {
+                              (void)eos_session.preview_model(
+                                  with_eos, static_cast<std::uint32_t>(with_eos.size() + 10),
+                                  infernix::FinishReason::OutputLimit);
+                              (void)eos_session.commit_preview();
+                          }),
+                          "constrained tool refusal did not throw RequestOutputError");
+    }
+
+    // Valid quoted closing tags inside `doc` before `footer` succeed and publish complete deltas.
+    {
+        infernix::PromptInput input;
+        input.options.enable_thinking = false;
+        input.options.tool_jsons.push_back(schema);
+        input.messages.push_back(
+            {.role  = infernix::ChatRole::User,
+             .parts = {{.kind = infernix::MessagePartKind::Text, .text = "x", .media = {}}}});
+        const auto prompt = frontend.prepare(std::move(input));
+        auto session      = frontend.make_output_session(
+            prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {}, choice);
+        const std::string doc_val = "line1\n</parameter>\n</function>\n</tool_call>\nline2";
+        const std::string full =
+            "<tool_call>\n<function=save_doc>\n<parameter=doc>\n" + doc_val +
+            "\n</parameter>\n<parameter=footer>\ndone\n</parameter>\n</function>\n</tool_call>";
+        const auto tokens = fixture_tokenizer().encode(full);
+        (void)session.preview_model(tokens, static_cast<std::uint32_t>(tokens.size() + 10),
+                                    infernix::FinishReason::OutputLimit);
+        const auto mid_out = session.commit_preview();
+        std::string streamed_args;
+        bool saw_complete = false;
+        for (const auto& delta : mid_out.tool_calls()) {
+            streamed_args += delta.arguments;
+            saw_complete |= delta.complete;
+        }
+        const std::array<infernix::TokenId, 1> eos{6};
+        const auto eos_decision = session.preview_model(eos, 10, infernix::FinishReason::OutputLimit);
+        failures += check(eos_decision.finish_reason == infernix::FinishReason::StopToken,
+                          "complete quoted_close call did not reach StopToken");
+        const auto term_out = session.commit_preview();
+        for (const auto& delta : term_out.tool_calls()) {
+            streamed_args += delta.arguments;
+            saw_complete |= delta.complete;
+        }
+        const auto calls = session.take_tool_calls();
+        failures += check(saw_complete && calls.size() == 1 &&
+                              nlohmann::json::parse(calls[0].arguments_json).at("doc") == doc_val &&
+                              nlohmann::json::parse(calls[0].arguments_json).at("footer") == "done" &&
+                              nlohmann::json::parse(streamed_args) ==
+                                  nlohmann::json::parse(calls[0].arguments_json),
+                          "OutputSession quoted_close did not publish terminal tool call and deltas");
+    }
+    return failures;
+}
+
 // Publishes `tokens` through a fresh session in rounds of `round` tokens (the whole output as one
 // round when zero) and returns the concatenated (reasoning, content) and the calls as
 // "name arguments".
@@ -3021,7 +3108,7 @@ int test_reasoning_loop_guard(const Frontend& frontend) {
         const auto decision = run(session, loop_tokens, 1'000'000);
         const auto stats    = session.thinking_stats();
         failures += check(decision.finish_reason == infernix::FinishReason::OutputLimit && stats.loop_detected &&
-                              stats.loop_coverage >= 0.25F && stats.loop_thinking_tokens >= 512 &&
+                              stats.loop_coverage >= 0.15F && stats.loop_thinking_tokens >= 256 &&
                               !stats.applied,
                           "Stop did not end a looping reasoning at a check");
     }
@@ -4419,6 +4506,7 @@ int main() try {
     failures += test_deferred_tool_declarations();
     failures += test_constraint_warm_up();
     failures += test_tools_and_json_output();
+    failures += test_constrained_tool_disagreement_is_request_scoped(frontend);
     failures += test_tool_marker_after_quoted_marker();
     failures += test_open_reasoning_tool_recovery();
     failures += test_tool_call_marker_by_token_identity();

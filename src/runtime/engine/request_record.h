@@ -196,6 +196,7 @@ struct RequestRecord {
     bool background = false;
     EngineRequestState model_state = EngineRequestState::Waiting;
     std::optional<FinishReason> terminal_reason;
+    std::exception_ptr terminal_error;
 
     std::optional<BasePlan> base_plan;
     std::optional<ResumeState> suspended;
