@@ -6,6 +6,9 @@
 # The routed experts run with NVIDIA-calibrated 4-bit activations (A4), the FastQ-RHT16 default; it
 # changes the output bits, so validate with the fast-path quality gate for scored work.
 reasoning-effort = "high"
+# Recover a complete tool call the model emits with a malformed wrapper (a bare <invoke>
+# block): without this the call reaches the client as text and the tool loop stalls.
+tolerant-tool-calls = true
 expert-a4-activations = true
 vision = true
 max-context = 262144

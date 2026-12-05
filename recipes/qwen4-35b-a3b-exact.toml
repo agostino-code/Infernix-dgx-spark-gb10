@@ -6,6 +6,9 @@
 # silently leave the exact route. Routed experts stay on 16-bit activations (A16), because the exact
 # route takes no approximate fast path.
 reasoning-effort = "high"
+# Recover a complete tool call the model emits with a malformed wrapper (a bare <invoke>
+# block): without this the call reaches the client as text and the tool loop stalls.
+tolerant-tool-calls = true
 # Vision is a capability, not a fast path: the exact route keeps it so image requests are covered too.
 vision = true
 max-context = 262144
