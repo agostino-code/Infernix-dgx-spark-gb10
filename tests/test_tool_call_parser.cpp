@@ -1822,9 +1822,9 @@ int test_open_reasoning_recovery() {
     return failures;
 }
 
-// `<tool_call>` opens a call only where the model wrote its token. The same spelling from ordinary
-// text tokens is text in the whole parse, the streamed decoder (strict and tolerant) and open-thinking
-// recovery, and the bare `<function=...>` it wraps does not turn it into a call either.
+// `<tool_call>` opens a call where the model wrote its token. A complete spelling from ordinary text
+// tokens is text in strict mode; tolerant mode recovers it only when it is the whole answer (no prose
+// before it), so a quoted example stays text in both modes and in open-thinking recovery.
 int test_opener_token_identity() {
     const auto contract = output_contract_for("bash", Json{{"command", Json{{"type", "string"}}}});
     const std::string call = tool_call("bash", {{"command", "ls"}});
@@ -1833,9 +1833,16 @@ int test_opener_token_identity() {
     for (const bool tolerant : {false, true}) {
         const std::string label = tolerant ? " (tolerant)" : " (strict)";
         const auto spelled = fi::parse_qwen_tool_call_output({call, {}}, 64, *contract, tolerant);
-        failures += check(!spelled.is_tool_call_response && spelled.content == call &&
-                              !spelled.diagnostics.marker_seen,
-                          "a <tool_call> spelled with ordinary tokens opened a call" + label);
+        if (tolerant) {
+            failures += check(spelled.is_tool_call_response && spelled.tool_calls.size() == 1 &&
+                                  spelled.content.empty(),
+                              "a complete <tool_call> spelled as the whole answer was not recovered" +
+                                  label);
+        } else {
+            failures += check(!spelled.is_tool_call_response && spelled.content == call &&
+                                  !spelled.diagnostics.marker_seen,
+                              "a <tool_call> spelled with ordinary tokens opened a call" + label);
+        }
 
         // A spelled call quoted before the model's token: only the token's region is the call.
         const std::string text = "The format is " + call + "\nRunning it now." + call;
@@ -1862,6 +1869,26 @@ int test_opener_token_identity() {
         failures += check(terminal.content.empty() && terminal.tool_calls.size() == 1 &&
                               terminal.tool_calls.front().arguments_json == R"({"command":"ls"})",
                           "the decoder did not publish the token's call" + label);
+    }
+
+    // Streamed as the whole answer, the spelled wrapper is recovered in tolerant mode and stays
+    // content in strict mode.
+    for (const bool tolerant : {false, true}) {
+        const std::string label = tolerant ? " (tolerant)" : " (strict)";
+        fi::ToolCallOutputDecoder decoder(contract, 64, tolerant);
+        std::string visible;
+        for (std::size_t at = 0; at < call.size(); ++at) {
+            visible += decoder.feed({std::string_view(call).substr(at, 1), {}});
+        }
+        const auto terminal = decoder.finish();
+        if (tolerant) {
+            failures += check(visible.empty() && terminal.content.empty() &&
+                                  terminal.tool_calls.size() == 1,
+                              "the decoder did not recover a whole-answer spelled call" + label);
+        } else {
+            failures += check(visible == call && terminal.tool_calls.empty(),
+                              "the decoder recovered a spelled call" + label);
+        }
     }
 
     // Calls stranded in open thinking are recovered only from the token.
