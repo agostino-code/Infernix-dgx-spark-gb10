@@ -195,8 +195,12 @@ void basic_contracts(infernix::text::GrammarCompiler& compiled) {
     }
     infernix::ToolChoice automatic;
     automatic.constraints = infernix::ToolConstraintMode::Automatic;
-    require(!contract(source, false, automatic)->constrained,
-            "explicit auto ignored the free route");
+    const auto auto_contract = contract(source, false, automatic);
+    require(auto_contract->constrained, "auto did not enable the lazy tool grammar");
+    require(accepts(compiled, *auto_contract, "ordinary answer"),
+            "the lazy grammar closed an ordinary answer");
+    require(accepts(compiled, *auto_contract, call("ordinary")),
+            "the lazy grammar closed a call");
     automatic.mode = infernix::ToolChoiceMode::Required;
     require(contract(source, false, automatic)->constrained, "auto relaxed a required choice");
     require(contract(schema({{"type", "integer"}}), true, automatic)->constrained,
