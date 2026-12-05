@@ -21,10 +21,12 @@ namespace {
 
 constexpr int kHeads = 16;
 
+// BF16 worst-case half-ULP relative rounding is 2^-8 = 3.90625e-3 when an FP32 softmax-weighted sum
+// sits beside a tie boundary; keep gross_absolute tight (1e-3) and relative_l2 at 2.5e-3.
 constexpr ReductionCriterion kPackedAttentionBf16Criterion{
     .relative_l2                     = 2.5e-3,
     .gross_absolute                  = 1e-3,
-    .gross_relative_to_max_reference = 2.8e-3,
+    .gross_relative_to_max_reference = 3.9e-3,
 };
 
 std::size_t index_of(int dim, int token, int head, int d) {

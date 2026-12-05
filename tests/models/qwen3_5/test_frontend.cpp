@@ -3030,26 +3030,30 @@ int test_tool_marker_after_quoted_marker() {
     input.options.tool_jsons.push_back(
         R"({"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}})");
     auto prompt = frontend.prepare(std::move(input));
-    // Free tool output: a constrained call could not quote a malformed marker first.
-    infernix::ToolChoice free_calls;
-    free_calls.constraints = infernix::ToolConstraintMode::Automatic;
+    // Under e64370814, Automatic uses the lazy constrained grammar: ordinary text tokens keep a
+    // spelled marker as content, while kFixtureToolCallToken opens the constrained call format.
+    infernix::ToolChoice auto_calls;
+    auto_calls.constraints = infernix::ToolConstraintMode::Automatic;
     auto session           = frontend.make_output_session(
-        prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {}, free_calls);
+        prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {}, auto_calls);
 
     const std::string quoted =
         "<tool_call>\\n<function=shell>\\n<function=command>\\nbroken\\n</parameter>\\n"
         "</function>\\n</tool_call>";
-    const std::string generated = "The failure looked like " + quoted +
-                                  "\nThen the real call:\n"
-                                  "<tool_call>\n<function=bash>\n<parameter=command>\necho ok\n"
-                                  "</parameter>\n</function>\n</tool_call>";
-    const std::vector<infernix::TokenId> tokens = fixture_tokenizer().encode(generated);
+    const std::string call_text =
+        "<tool_call>\n<function=bash>\n<parameter=command>\necho ok\n</parameter>\n</function>\n"
+        "</tool_call>";
+    std::vector<infernix::TokenId> tokens =
+        fixture_tokens("The failure looked like " + quoted + "\nThen the real call:\n");
+    const std::vector<infernix::TokenId> real_call = fixture_tokenizer().encode(call_text);
+    tokens.insert(tokens.end(), real_call.begin(), real_call.end());
     const auto decision = session.preview_model(tokens, static_cast<std::uint32_t>(tokens.size()),
                                                 infernix::FinishReason::OutputLimit);
     const auto output   = session.commit_preview();
     const std::vector<infernix::GeneratedToolCall> calls = session.take_tool_calls();
 
     int failures = 0;
+    failures += check(session.constrained(), "Automatic tool choice did not enable the lazy grammar");
     failures += check(decision.finish_reason == infernix::FinishReason::OutputLimit &&
                           calls.size() == 1 && calls.front().name == "bash",
                       "a quoted malformed marker demoted the following real tool call");
@@ -3061,6 +3065,17 @@ int test_tool_marker_after_quoted_marker() {
     failures += check(channel_text(output, infernix::OutputChannel::Content) ==
                           "The failure looked like " + quoted + "\nThen the real call:",
                       "the quoted marker was not preserved as ordinary content");
+    // Emitting kFixtureToolCallToken followed by an undeclared function violates the lazy grammar.
+    auto bad_session = frontend.make_output_session(
+        prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {}, auto_calls);
+    const std::vector<infernix::TokenId> bad_tokens =
+        fixture_tokenizer().encode("The failure looked like " + quoted);
+    failures += check(throws_request_output_error([&] {
+                          (void)bad_session.preview_model(
+                              bad_tokens, static_cast<std::uint32_t>(bad_tokens.size()),
+                              infernix::FinishReason::OutputLimit);
+                      }),
+                      "undeclared tool call after kFixtureToolCallToken did not throw RequestOutputError");
     return failures;
 }
 
@@ -3172,8 +3187,10 @@ int test_reasoning_loop_guard(const Frontend& frontend) {
     return failures;
 }
 
-// Free tool output in tolerant mode recovers calls the model stranded in thinking it never closed;
-// a closed thinking, a quoted marker or a turn cut by its budget keeps everything as reasoning.
+// Constrained thinking with active tools (both lazy Automatic and Required) excludes `<tool_call>`
+// inside `<think>` via grammar rather than `forbidden_token()` and admits it after `</think>\n\n`;
+// a call spelled with ordinary tokens inside unclosed thinking remains reasoning. (Parser-level
+// unconstrained open-thinking recovery is covered by test_tool_call_parser.cpp.)
 int test_open_reasoning_tool_recovery() {
     const Frontend frontend = make_frontend(resources());
     infernix::PromptInput input;
@@ -3184,85 +3201,56 @@ int test_open_reasoning_tool_recovery() {
     input.options.tool_jsons.push_back(
         R"({"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}})");
     const auto prompt = frontend.prepare(std::move(input));
-    infernix::ToolChoice free_calls;
-    free_calls.constraints = infernix::ToolConstraintMode::Automatic;
+    infernix::ToolChoice auto_calls;
+    auto_calls.constraints    = infernix::ToolConstraintMode::Automatic;
     const infernix::TokenId eos = frontend.default_stop_policy().token_ids.front();
 
     const std::string planning = "The listing answers this, so I will run it.\n";
     const std::string call =
         "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n"
         "</tool_call>";
-    struct Turn {
-        PublishedOutput output;
-        std::vector<infernix::GeneratedToolCall> calls;
-        infernix::ToolCallParseDiagnostics diagnostics;
-    };
-    // `spelled` writes the markers with ordinary byte tokens instead of the model's tokens.
-    const auto run = [&](const std::string& generated, bool end_with_eos, bool tolerant = true,
-                         bool spelled = false) {
-        auto session = frontend.make_output_session(
-            prompt, {},
-            infernix::OutputOptions{.tool_name_max_length = 64, .tolerant_tool_calls = tolerant}, {},
-            {}, free_calls);
-        std::vector<infernix::TokenId> tokens =
-            spelled ? fixture_tokens(generated) : fixture_tokenizer().encode(generated);
-        if (end_with_eos) { tokens.push_back(eos); }
-        const auto budget = static_cast<std::uint32_t>(tokens.size() + (end_with_eos ? 8U : 0U));
-        (void)session.preview_model(tokens, budget, infernix::FinishReason::OutputLimit);
-        Turn turn{.output = session.commit_preview()};
-        turn.calls       = session.take_tool_calls();
-        turn.diagnostics = session.tool_call_parse_diagnostics();
-        return turn;
-    };
 
     int failures = 0;
-    {
-        const Turn turn = run(planning + call, true);
-        failures += check(turn.calls.size() == 1 && turn.calls[0].name == "bash" &&
-                              turn.calls[0].arguments_json == R"({"command":"ls"})" &&
-                              turn.diagnostics.recovered_from_reasoning &&
-                              channel_text(turn.output, infernix::OutputChannel::Content).empty() &&
-                              channel_text(turn.output, infernix::OutputChannel::Reasoning) ==
-                                  planning + call,
-                          "a call stranded in unclosed thinking was not recovered");
-    }
-    const auto rejected = [&](const Turn& turn, const std::string& label) {
-        return check(turn.calls.empty() && !turn.diagnostics.recovered_from_reasoning &&
-                         channel_text(turn.output, infernix::OutputChannel::Content).empty(),
-                     ("open-thinking recovery fired or leaked content for " + label).c_str());
-    };
-    failures += rejected(run(planning + call + "\n</think>\n\n", true),
-                         "a closed thinking with no content");
-    failures += rejected(run("I could emit <tool_call> now, but the question needs no tool.\n", true),
-                         "a quoted marker");
-    failures += rejected(run(planning + call, false), "a turn cut by its output budget");
-    failures += rejected(run(planning + call, true, false), "strict tool output");
-    failures += rejected(run(planning + call, true, true, true),
-                         "a call spelled with ordinary tokens");
-
-    // Unconstrained thinking with active tools forbids `<tool_call>` until `</think>`, then lifts it.
+    // Ordinary spelled call in unclosed thinking under Automatic (lazy grammar) stays reasoning
+    // (ended by output limit; EOS is withheld until `</think>`).
     {
         auto session = frontend.make_output_session(
             prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64, .tolerant_tool_calls = true},
-            {}, {}, free_calls);
-        const auto ft = session.forbidden_token();
-        failures += check(ft.token == 248058 && ft.until_token == 248069,
-                          "unconstrained reasoning with tools did not forbid <tool_call> until </think>");
-        const std::vector<infernix::TokenId> close = fixture_tokenizer().encode("thought\n</think>\n\n");
-        (void)session.preview_model(close, 64, infernix::FinishReason::OutputLimit);
-        (void)session.commit_preview();
-        const auto after = session.forbidden_token();
-        failures += check(after.token < 0 && after.until_token < 0,
-                          "unconstrained forbidden_token did not clear after </think>");
+            {}, {}, auto_calls);
+        const std::vector<infernix::TokenId> tokens = fixture_tokens(planning + call);
+        const auto budget = static_cast<std::uint32_t>(tokens.size());
+        (void)session.preview_model(tokens, budget, infernix::FinishReason::OutputLimit);
+        const PublishedOutput output                    = session.commit_preview();
+        const std::vector<infernix::GeneratedToolCall> calls = session.take_tool_calls();
+        const infernix::ToolCallParseDiagnostics diagnostics = session.tool_call_parse_diagnostics();
+        failures += check(calls.empty() && !diagnostics.recovered_from_reasoning &&
+                              channel_text(output, infernix::OutputChannel::Content).empty() &&
+                              channel_text(output, infernix::OutputChannel::Reasoning) == planning + call,
+                          "a spelled call in unclosed thinking did not remain reasoning");
     }
-    // Constrained tool grammar excludes `<tool_call>` inside `<think>` and admits it after `</think>\n\n`.
+    // Emitting kFixtureToolCallToken inside `<think>` violates the lazy grammar as RequestOutputError.
     {
-        infernix::ToolChoice required_calls;
-        required_calls.mode = infernix::ToolChoiceMode::Required;
         auto session = frontend.make_output_session(
-            prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {}, required_calls);
+            prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64, .tolerant_tool_calls = true},
+            {}, {}, auto_calls);
+        const std::vector<infernix::TokenId> tokens = fixture_tokenizer().encode(planning + call);
+        failures += check(throws_request_output_error([&] {
+                              (void)session.preview_model(tokens, static_cast<std::uint32_t>(tokens.size() + 8U),
+                                                          infernix::FinishReason::OutputLimit);
+                          }),
+                          "emitting <tool_call> inside <think> under Automatic did not throw RequestOutputError");
+    }
+
+    // Both Automatic (lazy grammar) and Required use grammar exclusion inside `<think>` and admit
+    // `<tool_call>` after `</think>\n\n`.
+    const auto check_reasoning_grammar_gate = [&](const infernix::ToolChoice& choice, const char* label) {
+        auto session = frontend.make_output_session(
+            prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64, .tolerant_tool_calls = true},
+            {}, {}, choice);
         failures += check(session.constrained() && session.forbidden_token().token < 0,
-                          "constrained tool session should use grammar exclusion, not single-token forbid");
+                          (std::string(label) +
+                           " tool session should use grammar exclusion, not single-token forbid")
+                              .c_str());
         const std::size_t vocab = fixture_tokenizer().vocab_size();
         const std::size_t words = (vocab + 31U) / 32U;
         std::vector<std::uint32_t> mask(words, 0);
@@ -3271,24 +3259,23 @@ int test_open_reasoning_tool_recovery() {
             return (mask[static_cast<std::size_t>(id) / 32U] & (1U << (static_cast<std::size_t>(id) % 32U))) != 0;
         };
         failures += check(!bit_set(248058) && bit_set(248069),
-                          "constrained tool grammar admitted <tool_call> inside <think>");
+                          (std::string(label) + " grammar admitted <tool_call> inside <think>").c_str());
         const std::vector<infernix::TokenId> close = fixture_tokenizer().encode("plan\n</think>\n\n");
         (void)session.preview_model(close, 64, infernix::FinishReason::OutputLimit);
         (void)session.commit_preview();
         std::fill(mask.begin(), mask.end(), 0);
         (void)session.grammar_masks({}, mask);
         failures += check(bit_set(248058),
-                          "constrained tool grammar did not admit <tool_call> after </think>\\n\\n");
-    }
+                          (std::string(label) + " grammar did not admit <tool_call> after </think>\\n\\n").c_str());
+    };
+    check_reasoning_grammar_gate(auto_calls, "Automatic");
+    infernix::ToolChoice required_calls;
+    required_calls.mode = infernix::ToolChoiceMode::Required;
+    check_reasoning_grammar_gate(required_calls, "Required");
     return failures;
 }
 
-// Session-level tool calls by token identity, on the free and the constrained route: the model's
-// `<tool_call>` token opens a call even mid-line, the same spelling from ordinary tokens is content,
-// and every split into decode rounds publishes the same content and calls.
-// A client stop string ends the answer, never a tool call the model opened with its token: the
-// call's arguments are the tool's data (vLLM #64088). The same text in the answer, or after the
-// call's close, still stops it, at every round width.
+// Active tool constraints (both Automatic lazy grammar and Basic) reject custom stop strings.
 int test_stop_strings_skip_tool_calls() {
     const Frontend frontend = make_frontend(resources());
     infernix::PromptInput input;
@@ -3298,46 +3285,21 @@ int test_stop_strings_skip_tool_calls() {
     input.options.tool_jsons.push_back(
         R"({"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}})");
     const auto prompt = frontend.prepare(std::move(input));
-    const infernix::TokenId eos = frontend.default_stop_policy().token_ids.front();
     infernix::StopPolicy stop;
     stop.strings.push_back(infernix::StopString{.text = "STOP"});
-    // Free tool calls: a constrained tool route refuses custom stops.
-    infernix::ToolChoice choice;
-    choice.constraints      = infernix::ToolConstraintMode::Automatic;
-    const auto make_session = [&] {
-        return frontend.make_output_session(prompt, stop, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {},
-                                            choice);
-    };
-    const auto call = fixture_tokenizer().encode(
-        "<tool_call>\n<function=bash>\n<parameter=command>\necho STOP\n</parameter>\n</function>\n</tool_call>");
 
     int failures = 0;
-    std::vector<infernix::TokenId> inside = fixture_tokens("Running it.");
-    inside.insert(inside.end(), call.begin(), call.end());
-    inside.push_back(eos);
-    std::vector<infernix::TokenId> after = inside;
-    after.pop_back();
-    const auto tail = fixture_tokens(" Then STOP here.");
-    after.insert(after.end(), tail.begin(), tail.end());
-    after.push_back(eos);
-    const std::vector<infernix::TokenId> answer = fixture_tokens("Say STOP now.");
-    for (const std::size_t round : {0U, 1U, 3U}) {
-        const std::string width = " (round width " + std::to_string(round) + ")";
-        const Published whole   = publish_rounds(make_session, inside, round);
-        failures += check(whole.content == "Running it." &&
-                              whole.calls == std::vector<std::string>{R"(bash {"command":"echo STOP"})"},
-                          ("a stop string cut a tool call's arguments" + width).c_str());
-        const Published later = publish_rounds(make_session, after, round);
-        // Text after a call keeps the call as content (calls end the output); the stop inside it
-        // was skipped and the one after its close ended the answer.
-        const std::size_t close = later.content.find("</tool_call>");
-        failures += check(close != std::string::npos && later.content.find("echo STOP") < close &&
-                              later.content.substr(close) == "</tool_call> Then ",
-                          ("a stop string after the call's close did not stop the answer" + width + ": [" +
-                           later.content + "]")
-                              .c_str());
-        failures += check(publish_rounds(make_session, answer, round).content == "Say ",
-                          ("a stop string in the answer did not stop it" + width).c_str());
+    for (const auto mode : {infernix::ToolConstraintMode::Automatic, infernix::ToolConstraintMode::Basic}) {
+        infernix::ToolChoice choice;
+        choice.constraints = mode;
+        bool rejected      = false;
+        try {
+            (void)frontend.make_output_session(
+                prompt, stop, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {}, choice);
+        } catch (const infernix::RequestError& error) {
+            rejected = error.kind() == infernix::RequestErrorKind::InvalidToolConstraint;
+        }
+        failures += check(rejected, "constrained tool session did not reject custom stop string");
     }
     return failures;
 }
@@ -3358,15 +3320,16 @@ int test_tool_call_marker_by_token_identity() {
 
     int failures = 0;
     for (const auto mode : {infernix::ToolConstraintMode::Automatic, infernix::ToolConstraintMode::Basic}) {
-        const bool constrained = mode == infernix::ToolConstraintMode::Basic;
         infernix::ToolChoice choice;
         choice.constraints      = mode;
         const auto make_session = [&] {
-            return frontend.make_output_session(prompt, {},
-                                                infernix::OutputOptions{.tool_name_max_length = 64},
-                                                {}, {}, choice);
+            auto session = frontend.make_output_session(
+                prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {}, choice);
+            failures += check(session.constrained(), "tool session was unexpectedly unconstrained");
+            return session;
         };
-        const std::string label = constrained ? " (constrained)" : " (free)";
+        const std::string label =
+            mode == infernix::ToolConstraintMode::Basic ? " (basic)" : " (auto lazy)";
 
         // Spelled with ordinary tokens: content, no call.
         std::vector<infernix::TokenId> spelled = fixture_tokens("Format: " + call);

@@ -38,6 +38,11 @@ void check(bool ok, const std::string& what) {
     }
 }
 
+__global__ void __launch_bounds__(1) mark_stream_active_kernel(volatile std::uint32_t* flag) {
+    *flag = 1U;
+    __threadfence_system();
+}
+
 template <class T> struct Buffer {
     T* p = nullptr;
     std::size_t n = 0;
@@ -261,10 +266,13 @@ void test_gather_embed_fp8(int width, std::initializer_list<int> cols_list, bool
     MappedHost fallback(static_cast<std::size_t>(kGraphCols) * kHeads * width);
     MappedHost slots(static_cast<std::size_t>(kGraphCols) * kHeads * sizeof(std::uint32_t));
     MappedHost ready_host(sizeof(std::uint32_t));
+    MappedHost entered_host(sizeof(std::uint32_t));
     auto* fallback_p = static_cast<std::uint8_t*>(fallback.p);
     auto* slots_p    = static_cast<std::uint32_t*>(slots.p);
     auto* ready_p    = static_cast<volatile std::uint32_t*>(ready_host.p);
+    auto* entered_p  = static_cast<volatile std::uint32_t*>(entered_host.p);
     *ready_p         = 0U;
+    *entered_p       = 0U;
 
     Buffer<std::uint32_t> d_expected(1);
     Buffer<std::uint64_t> d_wait_stats(std::vector<std::uint64_t>{0ULL, 0ULL});
@@ -311,9 +319,19 @@ void test_gather_embed_fp8(int width, std::initializer_list<int> cols_list, bool
         };
         std::thread writer;
         if (word == 2U) {
+            *entered_p = 0U;
+            std::atomic_thread_fence(std::memory_order_release);
+            mark_stream_active_kernel<<<1, 1, 0, stream>>>(entered_p);
+            cuda_check(cudaGetLastError(), "mark stream active");
             cuda_check(cudaGraphLaunch(graph_exec, stream), "graph launch gated");
+            (void)cudaStreamQuery(stream);
             writer = std::thread([&] {
-                std::this_thread::sleep_for(std::chrono::milliseconds(3));
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                while (*entered_p == 0U && std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(100));
+                }
+                std::atomic_thread_fence(std::memory_order_acquire);
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
                 stage();
             });
         } else {
@@ -327,7 +345,9 @@ void test_gather_embed_fp8(int width, std::initializer_list<int> cols_list, bool
                   ": differs from oracle");
     }
     const auto stats = d_wait_stats.download();
-    check(stats[0] > 0 && stats[1] == 1ULL, "fp8 gather gate wait_stats mismatch");
+    check(stats[0] > 0 && stats[1] == 1ULL,
+          "fp8 gather gate wait_stats mismatch: ns=" + std::to_string(stats[0]) +
+              " waits=" + std::to_string(stats[1]));
 
     cudaGraphExecDestroy(graph_exec);
     cudaGraphDestroy(graph);
