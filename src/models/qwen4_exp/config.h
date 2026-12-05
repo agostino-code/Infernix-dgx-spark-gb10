@@ -203,6 +203,7 @@ struct DFlash2Config {
     std::uint32_t conv_group     = 0; // channels sharing one dynamic coefficient
     std::uint32_t selector_rank  = 0;
     std::uint32_t selector_top_k = 0;
+    bool causal                  = false;
     // Set by the loader from the bound head the drafts read (the proposal head with --lm-head-draft,
     // else the text head): its rows, whether its top-16 runs the fused ops::linear_topk (a Q4
     // proposal head or a Q8 text head), and whether it is a GGUF import's (ggml blocks).

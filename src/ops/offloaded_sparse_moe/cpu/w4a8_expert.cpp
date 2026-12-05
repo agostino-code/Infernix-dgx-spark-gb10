@@ -13,11 +13,13 @@
 
 #include <sys/auxv.h>
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+#    define INFERNIX_MOE_NEON 1
+#endif
 #if defined(__x86_64__) || defined(_M_X64)
 #    include <immintrin.h>
+#    include <cpuid.h>
 #    define INFERNIX_MOE_X86 1
-#elif defined(__aarch64__) || defined(_M_ARM64)
-#    define INFERNIX_MOE_NEON 1
 #endif
 
 namespace infernix::ops::offloaded_moe {
@@ -467,9 +469,8 @@ void rg16_rows_a8(CpuIsa isa, const std::uint8_t* matrix, int blocks, int partia
 #    undef INFERNIX_CALL
         }
         return;
-#else
-    default: break;
 #endif
+    default: break;
     }
     throw std::invalid_argument("offloaded_moe: unsupported CPU ISA");
 }

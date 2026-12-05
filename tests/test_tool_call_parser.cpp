@@ -1,5 +1,6 @@
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "models/qwen3_5/frontend/tool_contract.h"
+#include "runtime/contract/execution.h"
 
 #include <nlohmann/json.hpp>
 
@@ -1822,9 +1823,9 @@ int test_open_reasoning_recovery() {
     return failures;
 }
 
-// `<tool_call>` opens a call where the model wrote its token. A complete spelling from ordinary text
-// tokens is text in strict mode; tolerant mode recovers it only when it is the whole answer (no prose
-// before it), so a quoted example stays text in both modes and in open-thinking recovery.
+// `<tool_call>` opens a call only where the model wrote its token. The same spelling from ordinary
+// text tokens is text in the whole parse, the streamed decoder (strict and tolerant) and open-thinking
+// recovery, and the bare `<function=...>` it wraps does not turn it into a call either.
 int test_opener_token_identity() {
     const auto contract = output_contract_for("bash", Json{{"command", Json{{"type", "string"}}}});
     const std::string call = tool_call("bash", {{"command", "ls"}});
@@ -1836,8 +1837,7 @@ int test_opener_token_identity() {
         if (tolerant) {
             failures += check(spelled.is_tool_call_response && spelled.tool_calls.size() == 1 &&
                                   spelled.content.empty(),
-                              "a complete <tool_call> spelled as the whole answer was not recovered" +
-                                  label);
+                              "a complete spelled <tool_call> was not recovered (tolerant)");
         } else {
             failures += check(!spelled.is_tool_call_response && spelled.content == call &&
                                   !spelled.diagnostics.marker_seen,
@@ -1869,26 +1869,6 @@ int test_opener_token_identity() {
         failures += check(terminal.content.empty() && terminal.tool_calls.size() == 1 &&
                               terminal.tool_calls.front().arguments_json == R"({"command":"ls"})",
                           "the decoder did not publish the token's call" + label);
-    }
-
-    // Streamed as the whole answer, the spelled wrapper is recovered in tolerant mode and stays
-    // content in strict mode.
-    for (const bool tolerant : {false, true}) {
-        const std::string label = tolerant ? " (tolerant)" : " (strict)";
-        fi::ToolCallOutputDecoder decoder(contract, 64, tolerant);
-        std::string visible;
-        for (std::size_t at = 0; at < call.size(); ++at) {
-            visible += decoder.feed({std::string_view(call).substr(at, 1), {}});
-        }
-        const auto terminal = decoder.finish();
-        if (tolerant) {
-            failures += check(visible.empty() && terminal.content.empty() &&
-                                  terminal.tool_calls.size() == 1,
-                              "the decoder did not recover a whole-answer spelled call" + label);
-        } else {
-            failures += check(visible == call && terminal.tool_calls.empty(),
-                              "the decoder recovered a spelled call" + label);
-        }
     }
 
     // Calls stranded in open thinking are recovered only from the token.
@@ -2037,6 +2017,7 @@ int test_constrained_call_streaming() {
         (void)feed(decoder, "c\n</parameter>\n</function>\n</tool_call>");
         streamed.take(decoder);
         const auto terminal = decoder.finish(infernix::FinishReason::StopToken);
+        streamed.take(decoder);
         failures += check(terminal.tool_calls.size() == 1 && terminal.tool_calls[0].arguments_json == R"({"path":"abc"})" &&
                               streamed.calls.size() == 1 && streamed.calls[0].arguments_json == R"({"path":"abc"})",
                           "a continued call did not stream from its start");
@@ -2049,8 +2030,174 @@ int test_constrained_call_streaming() {
         bool refused = false;
         try {
             (void)decoder.finish(infernix::FinishReason::StopToken);
-        } catch (const std::logic_error&) { refused = true; }
+        } catch (const infernix::runtime::RequestOutputError&) { refused = true; }
         failures += check(refused, "a constrained call repeated a parameter name");
+    }
+
+    // Quoted closing tags inside a raw string parameter (with or without a following required
+    // parameter) match xgrammar's `quoted_close` rule, both whole and byte-by-byte.
+    {
+        const auto strict_two_defs = contract_from_definitions({Json{
+            {"type", "function"},
+            {"function",
+             {{"name", "save_doc"},
+              {"strict", true},
+              {"parameters",
+               {{"type", "object"},
+                {"properties", {{"doc", {{"type", "string"}}}, {"footer", {{"type", "string"}}}}},
+                {"required", {"doc", "footer"}},
+                {"additionalProperties", false}}}}}}.dump()});
+        infernix::ToolChoice save_choice;
+        save_choice.mode          = infernix::ToolChoiceMode::Required;
+        save_choice.allowed_names = std::vector<std::string>{"save_doc"};
+        const auto strict_two = fi::select_tool_call_contract(strict_two_defs, save_choice);
+
+        const std::string quoted_doc = "line1\n</parameter>\n</function>\n</tool_call>\nline2";
+        const std::string double_quoted =
+            "line1\n</parameter>\n</function>\n</tool_call>\nmid\n</parameter>\n</function>\n</tool_call>\nline3";
+        const std::string empty_after_close = "line1\n</parameter>\n</function>\n</tool_call>";
+
+        for (const auto& [doc_value, label] :
+             {std::pair{quoted_doc, std::string("single quoted_close")},
+              std::pair{double_quoted, std::string("double quoted_close")},
+              std::pair{empty_after_close, std::string("empty after_close")}}) {
+            const std::string call_text =
+                tool_call("save_doc", {{"doc", doc_value}, {"footer", "done"}});
+            for (const bool bytewise : {false, true}) {
+                fi::ToolCallOutputDecoder decoder(strict_two, 64);
+                StreamedCalls streamed;
+                if (bytewise) {
+                    for (std::size_t at = 0; at < call_text.size(); ++at) {
+                        (void)feed(decoder, call_text, at, 1);
+                        streamed.take(decoder);
+                    }
+                } else {
+                    (void)feed(decoder, call_text);
+                    streamed.take(decoder);
+                }
+                const auto terminal = decoder.finish(infernix::FinishReason::StopToken);
+                streamed.take(decoder);
+                const std::string expected =
+                    Json{{"doc", doc_value}, {"footer", "done"}}.dump();
+                const std::string mode = bytewise ? " (bytewise)" : " (whole)";
+                failures += check(terminal.tool_calls.size() == 1 &&
+                                      Json::parse(terminal.tool_calls[0].arguments_json) ==
+                                          Json::parse(expected) &&
+                                      streamed.ordered && streamed.calls.size() == 1 &&
+                                      streamed.complete[0] &&
+                                      Json::parse(streamed.calls[0].arguments_json) ==
+                                          Json::parse(expected),
+                                  "strict 2-param " + label + " failed" + mode);
+            }
+        }
+
+        // Interruption right after the embedded `</tool_call>` when `footer` is still required must
+        // not publish a call, and StopToken there must throw RequestOutputError.
+        const std::string cut_at_inner = tool_call("save_doc", {{"doc", "line1"}});
+        {
+            fi::ToolCallOutputDecoder cut_decoder(strict_two, 64);
+            (void)feed(cut_decoder, cut_at_inner);
+            const auto out = cut_decoder.finish(infernix::FinishReason::OutputLimit);
+            failures += check(out.tool_calls.empty(),
+                              "interruption before required second parameter published a call");
+        }
+        {
+            fi::ToolCallOutputDecoder eos_decoder(strict_two, 64);
+            (void)feed(eos_decoder, cut_at_inner);
+            bool refused = false;
+            try {
+                (void)eos_decoder.finish(infernix::FinishReason::StopToken);
+            } catch (const infernix::runtime::RequestOutputError&) { refused = true; }
+            failures += check(refused, "missing required second parameter did not throw RequestOutputError");
+        }
+
+        // Required tool grammar ending without any call throws RequestOutputError.
+        {
+            fi::ToolCallOutputDecoder empty_decoder(strict_two, 64);
+            bool refused = false;
+            try {
+                (void)empty_decoder.finish(infernix::FinishReason::StopToken);
+            } catch (const infernix::runtime::RequestOutputError&) { refused = true; }
+            failures += check(refused, "required tool ending without call did not throw RequestOutputError");
+        }
+    }
+
+    // Single-parameter, parallel, and non-strict buffered/untyped `quoted_close`.
+    {
+        const auto single_defs = contract_from_definitions({Json{
+            {"type", "function"},
+            {"function",
+             {{"name", "save_one"},
+              {"strict", true},
+              {"parameters",
+               {{"type", "object"},
+                {"properties", {{"doc", {{"type", "string"}}}}},
+                {"required", {"doc"}},
+                {"additionalProperties", false}}}}}}.dump()});
+        infernix::ToolChoice req_choice;
+        req_choice.mode          = infernix::ToolChoiceMode::Required;
+        const auto single_strict = fi::select_tool_call_contract(single_defs, req_choice);
+        const std::string val    = "a\n</parameter>\n</function>\n</tool_call>\nb";
+        {
+            fi::ToolCallOutputDecoder dec(single_strict, 64);
+            StreamedCalls streamed;
+            const std::string text = tool_call("save_one", {{"doc", val}});
+            for (std::size_t at = 0; at < text.size(); ++at) {
+                (void)feed(dec, text, at, 1);
+                streamed.take(dec);
+            }
+            const auto term = dec.finish(infernix::FinishReason::StopToken);
+            streamed.take(dec);
+            failures += check(term.tool_calls.size() == 1 &&
+                                  Json::parse(term.tool_calls[0].arguments_json).at("doc") == val &&
+                                  streamed.calls.size() == 1 && streamed.complete[0] &&
+                                  Json::parse(streamed.calls[0].arguments_json).at("doc") == val,
+                              "single-param strict quoted_close failed");
+        }
+
+        // Parallel calls after quoted_close (both `\n<tool_call>` and adjacent `<tool_call>`).
+        for (const std::string_view sep : {std::string_view("\n"), std::string_view("")}) {
+            fi::ToolCallOutputDecoder dec(single_strict, 64);
+            const std::string both =
+                tool_call("save_one", {{"doc", val}}) + std::string(sep) +
+                tool_call("save_one", {{"doc", "second"}});
+            (void)feed(dec, both);
+            const auto term = dec.finish(infernix::FinishReason::StopToken);
+            failures += check(term.tool_calls.size() == 2 &&
+                                  Json::parse(term.tool_calls[0].arguments_json).at("doc") == val &&
+                                  Json::parse(term.tool_calls[1].arguments_json).at("doc") == "second",
+                              "parallel call after quoted_close failed");
+        }
+
+        // Non-strict untyped parameter (ValueMode::Buffered) with quoted_close.
+        const auto untyped = fi::select_tool_call_contract(
+            contract_from_definitions({tool_definition("note", Json{{"body", Json::object()}})}),
+            req_choice);
+        fi::ToolCallOutputDecoder dec(untyped, 64);
+        (void)feed(dec, tool_call("note", {{"body", val}}));
+        const auto term = dec.finish(infernix::FinishReason::StopToken);
+        failures += check(term.tool_calls.size() == 1 &&
+                              Json::parse(term.tool_calls[0].arguments_json).at("body") == val,
+                          "non-strict buffered quoted_close failed");
+
+        // Synthetic `\n?<tool_call>` immediately after `</tool_call>` is forbidden when !parallel
+        // or when a required parameter is missing.
+        infernix::ToolChoice non_parallel_choice;
+        non_parallel_choice.mode     = infernix::ToolChoiceMode::Required;
+        non_parallel_choice.parallel = false;
+        const auto non_parallel      = fi::select_tool_call_contract(single_defs, non_parallel_choice);
+        for (const std::string_view sep : {std::string_view("\n"), std::string_view("")}) {
+            fi::ToolCallOutputDecoder bad_dec(non_parallel, 64);
+            const std::string text =
+                tool_call("save_one", {{"doc", "a"}}) + std::string(sep) +
+                tool_call("save_one", {{"doc", "b"}});
+            (void)feed(bad_dec, text);
+            bool refused = false;
+            try {
+                (void)bad_dec.finish(infernix::FinishReason::StopToken);
+            } catch (const infernix::runtime::RequestOutputError&) { refused = true; }
+            failures += check(refused, "non-parallel </tool_call> + opener did not throw RequestOutputError");
+        }
     }
     return failures;
 }

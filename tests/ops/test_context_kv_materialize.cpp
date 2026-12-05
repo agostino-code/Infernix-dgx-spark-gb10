@@ -29,9 +29,9 @@ constexpr int kMaxLayers          = static_cast<int>(ops::kContextKVMaterializeM
 // theta.
 int g_layers                      = 0;
 int g_hidden                      = 0;
-constexpr int kRows               = 1024;
+int g_heads                       = 8;
+int g_rows                        = 1024;
 constexpr int kHeadDim            = 128;
-constexpr int kHeads              = 8;
 constexpr int kCapacity           = 2048;
 constexpr int kLaneCapacity       = 8;
 constexpr int kPaddedCapacity     = 2056;
@@ -52,7 +52,7 @@ constexpr ReductionCriterion kValueCriterion{
 };
 
 std::size_t cache_elements() {
-    return static_cast<std::size_t>(kHeadDim) * kPaddedCapacity * kHeads * kLaneCapacity;
+    return static_cast<std::size_t>(kHeadDim) * kPaddedCapacity * g_heads * kLaneCapacity;
 }
 
 std::size_t cache_index(int lane, int head, int slot, int dim) {
@@ -60,7 +60,7 @@ std::size_t cache_index(int lane, int head, int slot, int dim) {
            static_cast<std::size_t>(kHeadDim) *
                (static_cast<std::size_t>(slot) +
                 static_cast<std::size_t>(kPaddedCapacity) *
-                    (static_cast<std::size_t>(head) + static_cast<std::size_t>(kHeads) * lane));
+                    (static_cast<std::size_t>(head) + static_cast<std::size_t>(g_heads) * lane));
 }
 
 std::vector<float> make_context(int columns, std::uint32_t seed) {
@@ -88,10 +88,10 @@ std::vector<float> make_norm(int layer) {
 }
 
 // A projection's stored codes decoded once to FP64 by the independent fixture decoder, row-major
-// [kRows, g_hidden], so every oracle dot reads the same logical weights without decoding them again.
+// [g_rows, g_hidden], so every oracle dot reads the same logical weights without decoding them again.
 std::vector<double> logical_weights(const quantized_weight::PackedWeight& weight) {
-    std::vector<double> logical(static_cast<std::size_t>(kRows) * g_hidden);
-    parallel_ranges(kRows, host_thread_count(), [&](std::int64_t begin, std::int64_t end) {
+    std::vector<double> logical(static_cast<std::size_t>(g_rows) * g_hidden);
+    parallel_ranges(g_rows, host_thread_count(), [&](std::int64_t begin, std::int64_t end) {
         for (auto row = static_cast<int>(begin); row < end; ++row)
             for (int column = 0; column < g_hidden; ++column)
                 logical[static_cast<std::size_t>(row) * g_hidden + column] =
@@ -133,9 +133,9 @@ struct Fixture {
         for (int layer = 0; layer < g_layers; ++layer) {
             LayerStorage& target = storage[static_cast<std::size_t>(layer)];
             target.key_host      = quantized_weight::make_patterned_weight(
-                QType::Q8_G32_FP16, kRows, g_hidden, 0x310U + 2U * layer, weight_options);
+                QType::Q8_G32_FP16, g_rows, g_hidden, 0x310U + 2U * layer, weight_options);
             target.value_host = quantized_weight::make_patterned_weight(
-                QType::Q8_G32_FP16, kRows, g_hidden, 0x311U + 2U * layer, weight_options);
+                QType::Q8_G32_FP16, g_rows, g_hidden, 0x311U + 2U * layer, weight_options);
             target.key_logical                 = logical_weights(target.key_host);
             target.value_logical               = logical_weights(target.value_host);
             const std::size_t parent_codes = 6144ULL * g_hidden;
@@ -170,12 +170,12 @@ struct Fixture {
                 Tensor(target.norm_device.p, DType::BF16, {kHeadDim}),
                 CyclicKVCacheLayerView{
                     .k               = Tensor(target.cache_k.data(), DType::BF16,
-                                              {kHeadDim, kPaddedCapacity, kHeads, kLaneCapacity}),
+                                              {kHeadDim, kPaddedCapacity, g_heads, kLaneCapacity}),
                     .v               = Tensor(target.cache_v.data(), DType::FP16,
-                                              {kHeadDim, kPaddedCapacity, kHeads, kLaneCapacity}),
+                                              {kHeadDim, kPaddedCapacity, g_heads, kLaneCapacity}),
                     .capacity        = kCapacity,
                     .padded_capacity = kPaddedCapacity,
-                    .num_kv_heads    = kHeads,
+                    .num_kv_heads    = g_heads,
                     .head_dim        = kHeadDim,
                     .lane_capacity   = kLaneCapacity,
                 },
@@ -234,7 +234,9 @@ struct CacheSnapshot {
     std::array<std::vector<std::uint8_t>, kMaxLayers> flags;
 };
 
-constexpr std::int64_t kRingSlotRows = static_cast<std::int64_t>(kPaddedCapacity) * kHeads * kLaneCapacity;
+std::int64_t ring_slot_rows() {
+    return static_cast<std::int64_t>(kPaddedCapacity) * g_heads * kLaneCapacity;
+}
 
 std::int64_t slot_row(int lane, int head, int slot) {
     return static_cast<std::int64_t>(cache_index(lane, head, slot, 0) / kHeadDim);
@@ -247,7 +249,7 @@ CacheSnapshot read_caches(const Fixture& fixture) {
         const auto at              = static_cast<std::size_t>(layer);
         snapshot.k[at]             = source.cache_k.data();
         snapshot.v[at]             = source.cache_v.data();
-        snapshot.flags[at] = ring_row_flags(source.cache_k.data(), source.cache_v.data(), kHeadDim, kRingSlotRows, kSentinel);
+        snapshot.flags[at] = ring_row_flags(source.cache_k.data(), source.cache_v.data(), kHeadDim, ring_slot_rows(), kSentinel);
     }
     return snapshot;
 }
@@ -270,9 +272,9 @@ int verify_state_effect(const std::string& label, const CacheSnapshot& snapshot,
     for (int layer = 0; layer < g_layers; ++layer) {
         const auto& flags = snapshot.flags[static_cast<std::size_t>(layer)];
         int first_bad     = -1;
-        for (int ring = 0; ring < kLaneCapacity * kHeads && first_bad < 0; ++ring) {
-            const int lane = ring / kHeads;
-            const int head = ring % kHeads;
+        for (int ring = 0; ring < kLaneCapacity * g_heads && first_bad < 0; ++ring) {
+            const int lane = ring / g_heads;
+            const int head = ring % g_heads;
             for (int slot = 0; slot < kPaddedCapacity; ++slot) {
                 const bool written = written_slots[static_cast<std::size_t>(lane)].contains(slot);
                 const std::int64_t row = slot_row(lane, head, slot);
@@ -315,10 +317,14 @@ int verify_numeric_samples(const std::string& label, const Fixture& fixture,
     }
 
     if (samples.empty()) return 0;
-    const std::vector<int> heads = (width == 1 || width == 8 || width == 16 || width > 16)
-                                       ? std::vector<int>{0, 3, 7}
-                                       : std::vector<int>{width % 8};
-    const std::array<int, 4> value_rows{0, 127, 511, 1023};
+    const std::vector<int> heads =
+        g_heads == 2 ? ((width == 1 || width == 8 || width >= 16) ? std::vector<int>{0, 1}
+                                                                 : std::vector<int>{width % 2})
+                     : ((width == 1 || width == 8 || width >= 16) ? std::vector<int>{0, 3, 7}
+                                                                 : std::vector<int>{width % 8});
+    const std::array<int, 4> value_rows =
+        g_heads == 2 ? std::array<int, 4>{0, 127, 128, 255}
+                     : std::array<int, 4>{0, 127, 511, 1023};
     // Every (layer, sample, head) key oracle is independent: evaluate them all at once, then
     // compare in the original layer, sample and head order.
     const std::int64_t key_oracle_count =
@@ -499,9 +505,11 @@ int run_case(Fixture& fixture, const std::string& label, int width, int batch,
     return failures;
 }
 
-int run_geometry(int layers, int hidden, double theta) {
+int run_geometry(int layers, int hidden, double theta, int heads = 8) {
     g_layers = layers;
     g_hidden = hidden;
+    g_heads  = heads;
+    g_rows   = heads * kHeadDim;
     g_theta  = theta;
     Fixture fixture;
     int failures = 0;
@@ -560,7 +568,9 @@ int run_geometry(int layers, int hidden, double theta) {
     for (int batch = 1; batch <= 8; ++batch) {
         const auto capacity = ops::context_kv_materialize_workspace_capacity_bytes(
             g_layers, batch, 1, batch == 1 ? 2048 : 64);
-        if (capacity != fixture.observed_peak[batch]) {
+        const std::size_t expected_peak =
+            g_heads == 8 ? fixture.observed_peak[batch] : fixture.observed_peak[batch] * 4U;
+        if (capacity != expected_peak) {
             std::cerr << "workspace interval peak mismatch B=" << batch << "\n";
             ++failures;
         }
@@ -587,9 +597,10 @@ INFERNIX_OP_TEST(context_kv_materialize) {
             return 77;
         }
         // Qwen3.8-27B's drafter (5 layers, H 5120, theta 1e7), Qwen3.8-Flash-Next's (5, H 2560,
-        // theta 1e4) and Qwen3.5-122B-A10B's (6, H 3072, theta 1e7).
-        const int failures =
-            run_geometry(5, 5120, 1.0e7) + run_geometry(5, 2560, 1.0e4) + run_geometry(6, 3072, 1.0e7);
+        // theta 1e4), Qwen3.5-122B-A10B's (6, H 3072, theta 1e7) and Qwen4-35B-A3B's (5, H 2048,
+        // theta 1e7, 2 KV heads).
+        const int failures = run_geometry(5, 5120, 1.0e7) + run_geometry(5, 2560, 1.0e4) +
+                             run_geometry(6, 3072, 1.0e7) + run_geometry(5, 2048, 1.0e7, 2);
         if (failures != 0) {
             std::cerr << "context_kv_materialize failures=" << failures << '\n';
             return 1;

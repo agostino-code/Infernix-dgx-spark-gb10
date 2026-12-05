@@ -23,11 +23,11 @@
 #   -h, --help            Show this help message and exit
 #
 # Environment overrides:
-#   MODEL_PATH / NGRAM_PATH / NGRAM_RESIDENCY (default: ram) / NGRAM_CACHE_MIB (default: 16384)
+#   MODEL_PATH / DRAFT_PATH / NGRAM_PATH / NGRAM_RESIDENCY (default: ram) / NGRAM_CACHE_MIB (default: 16384)
 #   KV_DTYPE (default: int8), KV_CAPACITY (default: 524288), PREFILL_CHUNK (default: 16384)
 #   HOST_CONTEXT_MIB (default: 4096)
 #   VISION (default: 1)
-#   SPEC_BACKEND (default: mtp), NGRAM_DRAFT_TOKENS (default: 31), NGRAM_MIN_MATCH (default: 8)
+#   SPEC_BACKEND (default: dflash2; set mtp to use MTP), DRAFT_TOKENS (default: auto), NGRAM_DRAFT_TOKENS (default: 31), NGRAM_MIN_MATCH (default: 8)
 #   INFERNIX_NGRAM_WIDTH_COST (optional override)
 #   THINKING_FLAG (default: empty), REASONING_EFFORT (default: high), REASONING_LOOP (default: conclude)
 #   RESTORE_TOOL_REASONING (default: 1), CHAT_TEMPLATE_PATH (default: empty -> use bundled template)
@@ -44,6 +44,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 MODELS_DIR="/opt/etc/models"
 MODEL_DIR="${MODELS_DIR}/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix"
 MODEL_PATH="${MODEL_PATH:-${MODEL_DIR}/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix.infernix}"
+DRAFT_PATH="${DRAFT_PATH:-${MODELS_DIR}/Qwen4-35B-A3B-Dflash2/Qwen4-35B-A3B-DFlash2-Infernix.infernix}"
 NGRAM_PATH="${NGRAM_PATH:-${MODELS_DIR}/Qwen4-35B-A3B-NVFP4-Infernix/Qwen4-35B-A3B-NVFP4-Infernix.infernix.ngram}"
 NGRAM_RESIDENCY="${NGRAM_RESIDENCY:-ram}"
 NGRAM_CACHE_MIB="${NGRAM_CACHE_MIB:-16384}"
@@ -58,7 +59,7 @@ THINKING_FLAG="${THINKING_FLAG:-}"
 REASONING_EFFORT="${REASONING_EFFORT:-high}"
 REASONING_LOOP="${REASONING_LOOP:-conclude}"
 RESTORE_TOOL_REASONING="${RESTORE_TOOL_REASONING:-1}"
-CHAT_TEMPLATE_PATH="${CHAT_TEMPLATE_PATH:-}"
+CHAT_TEMPLATE_PATH="${CHAT_TEMPLATE_PATH:-${REPO_ROOT}/tools/chat_templates/qwen4_35b-a3b.jinja}"
 
 HOST="0.0.0.0"
 PORT="8000"
@@ -66,6 +67,7 @@ MAX_CONTEXT="262144"
 MAX_CONCURRENCY="${MAX_CONCURRENCY:-8}"
 EXPLICIT_MODEL_ID=""
 SPEC_BACKEND="${SPEC_BACKEND:-mtp}"
+DRAFT_TOKENS="${DRAFT_TOKENS:-auto}"
 VISION="${VISION:-1}"
 EXPERT_TAIL_SKIP="${EXPERT_TAIL_SKIP:-0}"
 EXPERT_A4="${EXPERT_A4:-1}"
@@ -118,6 +120,10 @@ if [[ ! -e "${NGRAM_PATH}" ]]; then
     echo "Error: N-gram volume not found: ${NGRAM_PATH}" >&2
     exit 1
 fi
+if [[ "${SPEC_BACKEND}" == "dflash2" && ! -f "${DRAFT_PATH}" ]]; then
+    echo "Error: DFlash2 draft model not found: ${DRAFT_PATH}" >&2
+    exit 1
+fi
 
 # Build infernix-serve (incremental) and run only this binary
 BINARY_PATH="${REPO_ROOT}/build-native/apps/infernix-serve"
@@ -150,12 +156,15 @@ echo "==========================================================================
 echo " Binary          : ${BINARY_PATH}"
 echo " Model ID        : ${MODEL_ID}"
 echo " Model Weights   : ${MODEL_PATH}"
+if [[ "${SPEC_BACKEND}" == "dflash2" ]]; then
+    echo " Draft Model     : ${DRAFT_PATH}"
+fi
 echo " N-gram Volume   : ${NGRAM_PATH} (${NGRAM_DETAIL})"
 echo " KV Dtype        : ${KV_DTYPE}"
 echo " Listen Endpoint : http://${HOST}:${PORT}/v1"
 echo " Max Context     : ${MAX_CONTEXT} tokens"
 echo " Max Concurrency : ${MAX_CONCURRENCY}"
-echo " Speculative     : ${SPEC_BACKEND} (auto) + N-gram (${NGRAM_DRAFT_TOKENS} drafts, min-match ${NGRAM_MIN_MATCH})"
+echo " Speculative     : ${SPEC_BACKEND} (${DRAFT_TOKENS}) + N-gram (${NGRAM_DRAFT_TOKENS} drafts, min-match ${NGRAM_MIN_MATCH})"
 echo " Reasoning Effort: ${REASONING_EFFORT}"
 echo " Expert Tail-Skip: ${EXPERT_TAIL_SKIP}"
 echo " Expert A4 Act   : ${EXPERT_A4}"
@@ -205,7 +214,10 @@ if [[ -n "${CHAT_TEMPLATE_PATH}" ]]; then
     CHAT_TEMPLATE_ARGS=(--chat-template "${CHAT_TEMPLATE_PATH}")
 fi
 
-SPEC_ARGS=(--spec "${SPEC_BACKEND}" --draft-tokens auto)
+SPEC_ARGS=(--spec "${SPEC_BACKEND}" --draft-tokens "${DRAFT_TOKENS}")
+if [[ "${SPEC_BACKEND}" == "dflash2" ]]; then
+    SPEC_ARGS+=(--draft-model "${DRAFT_PATH}")
+fi
 
 exec "${BINARY_PATH}" "${MODEL_PATH}" \
     "${EXPERT_TAIL_SKIP_ARGS[@]}" \
@@ -219,8 +231,8 @@ exec "${BINARY_PATH}" "${MODEL_PATH}" \
     --ngram-draft-tokens "${NGRAM_DRAFT_TOKENS}" \
     --ngram-min-match "${NGRAM_MIN_MATCH}" \
     --temperature 1.0 \
-    --top-p 0.95 \
-    --min-p 0.0 \
+    --top-p 0.9 \
+    --min-p 0.1 \
     --top-k 20 \
     --lm-head-draft \
     --prefill-chunk "${PREFILL_CHUNK}" \

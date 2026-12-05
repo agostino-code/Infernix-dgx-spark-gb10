@@ -924,6 +924,11 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
 
 bool fast_path_qualified(FastPath path, const FastPathConfiguration& configuration) {
     if (path == FastPath::ScreenedLmHead) { return false; }
+    // Off by default on GB10 (sm_121a has 1:1 FP32/FP16 HMMA parity so FP16 accumulation has no
+    // throughput advantage, its decode gate against exact kernels failed, and on a 41K-token Qwen4-35B
+    // prompt it caused greedy divergence and post-</think> 32-newline bursts). Still selectable via
+    // --fast-path gdn-f16-accumulate.
+    if (path == FastPath::GdnF16Accumulate) { return false; }
     return std::any_of(kQualified.begin(), kQualified.end(), [&](const Qualification& entry) {
         return entry.path == path && entry.configuration == configuration;
     });

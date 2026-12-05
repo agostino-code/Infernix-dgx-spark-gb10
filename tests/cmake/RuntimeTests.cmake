@@ -2,6 +2,11 @@ infernix_add_test(infernix_scheduler_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_scheduler.cpp"
   LIBRARIES infernix_runtime_support)
 
+infernix_add_test(infernix_engine_output_error_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_engine_output_error.cpp"
+  LIBRARIES infernix_runtime_support)
+set_tests_properties(infernix_engine_output_error_test PROPERTIES SKIP_RETURN_CODE 77)
+
 infernix_add_test(infernix_context_cost_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_context_cost.cpp"
   LIBRARIES infernix_runtime_support infernix::json)

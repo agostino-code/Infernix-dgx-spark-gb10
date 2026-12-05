@@ -15,6 +15,8 @@ struct SlidingWindowAttentionPlan {
     SlidingWindowAttentionRoute route;
     std::int32_t tokens;
     std::int32_t warps;
+    std::int32_t query_heads;
+    std::int32_t kv_heads;
     std::int32_t key_block;
     std::int32_t reduce_warps;
     std::int32_t split_capacity;
@@ -26,7 +28,8 @@ struct SlidingWindowAttentionPlan {
 [[nodiscard]] SlidingWindowAttentionPlan
 sliding_window_attention_resolve_plan(std::uint32_t window, SlidingWindowMask mask,
                                       std::int32_t tokens, std::int32_t batch,
-                                      SlidingWindowAttentionExecutionEnvelope envelope);
+                                      SlidingWindowAttentionExecutionEnvelope envelope,
+                                      AttentionHeadGeometry geometry = {128, 32, 8});
 [[nodiscard]] const char* sliding_window_attention_route_name(SlidingWindowAttentionRoute route);
 
 void sliding_window_attention_launch(const Tensor& q, const Tensor& query_k, const Tensor& query_v,

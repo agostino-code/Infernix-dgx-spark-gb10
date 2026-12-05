@@ -21,14 +21,12 @@ namespace {
 
 constexpr int kHeads = 16;
 
-// The output is bf16: the kernel accumulates in fp32 but rounds the softmax probabilities to bf16
-// for the P*V product, so a mathematically correct element can differ from the fp64 oracle by one
-// output ulp, 2^-8 of the max reference. The gross bound is that ulp, not a tighter fraction of it:
-// at 2.8e-3 a D=64 case landed 0.69 ulp from the oracle and failed by 2% while rel_L2 passed.
+// BF16 worst-case half-ULP relative rounding is 2^-8 = 3.90625e-3 when an FP32 softmax-weighted sum
+// sits beside a tie boundary; keep gross_absolute tight (1e-3) and relative_l2 at 2.5e-3.
 constexpr ReductionCriterion kPackedAttentionBf16Criterion{
     .relative_l2                     = 2.5e-3,
     .gross_absolute                  = 1e-3,
-    .gross_relative_to_max_reference = 3.90625e-3,
+    .gross_relative_to_max_reference = 3.9e-3,
 };
 
 std::size_t index_of(int dim, int token, int head, int d) {

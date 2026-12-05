@@ -334,6 +334,9 @@ public:
     // residual columns (BF16 [S*H, n]) into that tap's rows of `features` (BF16 [taps * H, n], any
     // column pitch); layer() applies it to ForwardBatch::draft_features, a layer walk to its spans.
     void capture_draft_features(std::uint32_t layer, const Tensor& residual, const Tensor& features);
+    // Causal DFlash2 (is_causal=true): captures `xa` (the attention hyper-connection mix output) at
+    // layer `tap + 1` into that tap's rows of `features` (trailing `features.ne[1]` columns).
+    void capture_draft_attn_mix(std::uint32_t layer, const Tensor& xa, const Tensor& features);
     // Workspace of one layer_moe call over `columns` columns, with the W4A16 experts' wide route
     // `wide_a16` (the expert-a4-residual layout is larger: Forward::moe carves it when selected).
     [[nodiscard]] static std::size_t moe_workspace_bytes(const TextConfig& config, std::int32_t columns,
@@ -462,6 +465,7 @@ private:
     ForwardFastPaths fast_;
     ops::PreparedRope rope_; // the text rotation (YaRN-scaled when the factor is above 1)
     std::vector<std::uint32_t> draft_taps_; // the DFlash2 drafter's target layers (empty without it)
+    bool draft_taps_from_attn_mix_ = false; // true when DFlash2 captures attn_hc mix output at tap + 1
     // INFERNIX_TMP_ACTIVATION_SCAN (activation_scan.h): null when off; the layer mixer() last entered.
     std::unique_ptr<ActivationScan> scan_;
     std::uint32_t scan_layer_ = 0;

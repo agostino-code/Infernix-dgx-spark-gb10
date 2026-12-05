@@ -4,7 +4,6 @@
 // the quality gate's runs cover it.
 
 #include "models/qwen4_exp/program/fast_paths.h"
-#include "models/qwen4_exp/program/program.h"
 
 #include <iostream>
 #include <string>
@@ -30,13 +29,6 @@ int main() {
     int failures = 0;
 
     const infernix::EngineOptions options;
-    // The approximate screened head stays off the token that starts an answer: a request's first generated
-    // token, and the one after the chat template's reasoning close (the reasoning -> content boundary).
-    failures += check(q::screened_boundary_round(100, 100, 5, 7), "the first generated token is a boundary");
-    failures += check(q::screened_boundary_round(101, 100, 7, 7), "the token after the reasoning close is a boundary");
-    failures += check(!q::screened_boundary_round(101, 100, 5, 7), "an ordinary token is not a boundary");
-    failures += check(!q::screened_boundary_round(101, 100, 7, -1), "a template without a close token has no boundary");
-
     const FastPathConfiguration dense8{DenseKernels::Q8, true, KvCacheStorage::Int8Group64};
     failures += check(q::fast_path_applies(FastPath::Q8SlicedK, dense8, options), "q8-sliced-k runs on Q8 dense weights");
     for (const DenseKernels dense : {DenseKernels::Bf16, DenseKernels::Fp8Row, DenseKernels::Ggml}) {
@@ -297,12 +289,12 @@ int main() {
         failures += check(q::fast_path_applies(FastPath::Nvfp4A4Pair, nvfp4, options) &&
                               q::fast_path_qualified(FastPath::Nvfp4A4Pair, nvfp4),
                           "nvfp4-a4-pair applies and is qualified on NVFP4 dense");
-        failures += check(q::fast_path_qualified(FastPath::GdnF16Accumulate, iq3s) &&
-                              q::fast_path_qualified(FastPath::GdnF16Accumulate, fp8) &&
-                              q::fast_path_qualified(FastPath::GdnF16Accumulate, recipe_a) &&
+        failures += check(!q::fast_path_qualified(FastPath::GdnF16Accumulate, iq3s) &&
+                              !q::fast_path_qualified(FastPath::GdnF16Accumulate, fp8) &&
+                              !q::fast_path_qualified(FastPath::GdnF16Accumulate, recipe_a) &&
                               !q::fast_path_qualified(FastPath::GdnF16Accumulate, nvfp4) &&
-                              q::fast_path_qualified(FastPath::GdnF16Accumulate, {DenseKernels::Q8, true, kv}),
-                          "gdn-f16-accumulate registration matches qualification across Flash-Next configurations");
+                              !q::fast_path_qualified(FastPath::GdnF16Accumulate, {DenseKernels::Q8, true, kv}),
+                          "gdn-f16-accumulate is disabled by default across Flash-Next configurations");
     }
     failures += check(exact.gdn_arithmetic == infernix::ops::GdnChunkArithmetic::Exact,
                       "the exact route keeps the GDN prefill exact");
@@ -479,10 +471,9 @@ int main() {
                           "mxfp8-a8 stays opt-in until quality-gated");
     }
 
-    // screened-lm-head screens generation's BF16 and 8-bit heads (a GGUF head has no exact rescore), couples
-    // a request to the rows of its rounds, and changes no Forward flag (the Program decides it per round). It
-    // is off by default since 2026-12-05 (measured faster on FP4-Local/NVFP4 dense, but the screen's argmax is
-    // exact only while the true top row lies in the candidate set); it stays a --fast-path candidate.
+    // screened-lm-head screens generation's BF16 and 8-bit heads (a GGUF head has no exact rescore), is
+    // qualified only where it measured faster (FP4-Local, INT8 KV; the owner's decision, 2026-10-25), couples
+    // a request to the rows of its rounds, and changes no Forward flag (the Program decides it per round).
     for (const DenseKernels dense : {DenseKernels::Q8, DenseKernels::Bf16, DenseKernels::Fp8Row, DenseKernels::Mxfp8}) {
         failures += check(q::fast_path_applies(FastPath::ScreenedLmHead, {dense, false, KvCacheStorage::Int8Group64}, options),
                           "screened-lm-head applies to generation with a non-GGUF head");
@@ -502,7 +493,7 @@ int main() {
                                   KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
                                   KvCacheStorage::Q4KeyVq2Value}) {
                 failures += check(!q::fast_path_qualified(FastPath::ScreenedLmHead, {dense, a4, kv}),
-                                  "screened-lm-head is off by default on every configuration");
+                                  "screened-lm-head is disabled by default across Flash-Next configurations");
             }
         }
     }

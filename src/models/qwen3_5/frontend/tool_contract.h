@@ -41,6 +41,7 @@ struct ToolCallOutputContract {
         Encoding encoding = Encoding::NonStrict;
         // A strict nullable string (RawString with null as a value): the raw text `null` reads as JSON null.
         bool nullable = false;
+        bool required = false;
     };
 
     struct Tool {

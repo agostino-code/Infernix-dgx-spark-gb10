@@ -492,6 +492,9 @@ void gather_embed_nvfp4_exact() {
     t::cuda_check(cudaStreamEndCapture(stream, &graph), "end capture");
     t::cuda_check(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0), "instantiate");
 
+    cudaEvent_t started = nullptr;
+    t::cuda_check(cudaEventCreateWithFlags(&started, cudaEventDisableTiming), "started event");
+
     const auto run_replay = [&](std::uint32_t word, bool delayed_host) {
         t::cuda_check(cudaMemcpyAsync(d_expected.p, &word, sizeof(std::uint32_t), cudaMemcpyHostToDevice, stream),
                       "expected");
@@ -507,9 +510,12 @@ void gather_embed_nvfp4_exact() {
         };
         std::thread host_writer;
         if (delayed_host) {
+            t::cuda_check(cudaEventRecord(started, stream), "record started");
             t::cuda_check(cudaGraphLaunch(graph_exec, stream), "graph launch gated");
+            (void)cudaStreamQuery(stream);
             host_writer = std::thread([&] {
-                std::this_thread::sleep_for(std::chrono::milliseconds(3));
+                t::cuda_check(cudaEventSynchronize(started), "sync started");
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
                 stage_data();
             });
         } else {
@@ -533,6 +539,7 @@ void gather_embed_nvfp4_exact() {
           "ple_gather_embed_nvfp4 gate wait stats expected >0 ns and 1 wait, got ns=" +
               std::to_string(wait_stats[0]) + " waits=" + std::to_string(wait_stats[1]));
 
+    t::cuda_check(cudaEventDestroy(started), "destroy started");
     cudaGraphExecDestroy(graph_exec);
     cudaGraphDestroy(graph);
 

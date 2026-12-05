@@ -40,7 +40,8 @@ struct SlidingWindowAttentionPolicy {
     __device__ __forceinline__ void prime(int, int, int, int) {}
 };
 
-template <int Tokens, int WarpsPerCta, int KeyBlock, bool DirectOutput>
+template <int Tokens, int WarpsPerCta, int KeyBlock, bool DirectOutput,
+          int QHeads = kContextQueryQHeads, int KVHeads = kContextQueryKVHeads>
 __launch_bounds__(WarpsPerCta * 32, kContextQueryMinBlocksPerSm<WarpsPerCta, KeyBlock>) __global__
     void sliding_window_attention_split_partial_kernel(
         const __nv_bfloat16* q, const __nv_bfloat16* query_k,
@@ -53,7 +54,7 @@ __launch_bounds__(WarpsPerCta * 32, kContextQueryMinBlocksPerSm<WarpsPerCta, Key
     pdl::enter_streaming();
     const int batch = static_cast<int>(blockIdx.z);
     const std::int64_t lane_elements =
-        static_cast<std::int64_t>(kContextQueryHeadDim) * padded_context * kContextQueryKVHeads;
+        static_cast<std::int64_t>(kContextQueryHeadDim) * padded_context * KVHeads;
     context_k += lane_elements * lanes[batch];
     context_v += lane_elements * lanes[batch];
     const std::int32_t* batch_positions = positions + static_cast<std::int64_t>(Tokens) * batch;
@@ -64,13 +65,13 @@ __launch_bounds__(WarpsPerCta * 32, kContextQueryMinBlocksPerSm<WarpsPerCta, Key
         .causal         = causal,
     };
     context_query_split_partial_body<SlidingWindowAttentionPolicy, Tokens, WarpsPerCta,
-                                     KeyBlock, DirectOutput>(
+                                     KeyBlock, DirectOutput, QHeads, KVHeads>(
         q, query_k, query_v, valid_columns, context_k, context_v, policy,
         DirectOutput && valid_columns[batch] == 0 ? 0 : batch_positions[0], max_context,
         split_capacity, scale, partial_acc, partial_m, partial_l, out);
 }
 
-template <int Tokens, int KeyBlock, int WarpsPerBlock>
+template <int Tokens, int KeyBlock, int WarpsPerBlock, int QHeads = kContextQueryQHeads>
 __launch_bounds__(WarpsPerBlock * 32, 2) __global__ void sliding_window_attention_reduce_kernel(
     const float* __restrict__ partial_acc, const float* __restrict__ partial_m,
     const float* __restrict__ partial_l, const std::int32_t* __restrict__ positions,
@@ -79,7 +80,7 @@ __launch_bounds__(WarpsPerBlock * 32, 2) __global__ void sliding_window_attentio
     pdl::enter();
     const int length =
         positions[static_cast<std::int64_t>(Tokens) * static_cast<int>(blockIdx.z)];
-    context_query_reduce_body<float, Tokens, KeyBlock, WarpsPerBlock, 32>(
+    context_query_reduce_body<float, Tokens, KeyBlock, WarpsPerBlock, 32, QHeads>(
         partial_acc, partial_m, partial_l, length, min(length, window_mask), valid_columns,
         max_context, split_capacity, out);
 }

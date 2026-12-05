@@ -201,6 +201,68 @@ std::shared_ptr<const std::vector<std::int32_t>> tokens_containing(const std::ve
     return ids;
 }
 
+[[nodiscard]] bool is_pure_ascii_ws(std::string_view bytes) noexcept {
+    return !bytes.empty() && std::all_of(bytes.begin(), bytes.end(), [](char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    });
+}
+
+[[nodiscard]] bool exceeds_clean_free_text_ws(std::string_view bytes) noexcept {
+    const bool pure_ws       = is_pure_ascii_ws(bytes);
+    bool pending_cr          = false;
+    std::uint8_t line_breaks = 0;
+    std::uint8_t run_spaces  = 0;
+    for (const char byte : bytes) {
+        if (byte == '\r') {
+            pending_cr = true;
+            run_spaces = 0;
+            if (++line_breaks > kFreeTextMaxLineBreaks) { return true; }
+        } else if (byte == '\n') {
+            run_spaces = 0;
+            if (pending_cr) {
+                pending_cr = false;
+            } else if (++line_breaks > kFreeTextMaxLineBreaks) {
+                return true;
+            }
+        } else if (byte == ' ' || byte == '\t') {
+            pending_cr = false;
+            if (run_spaces < 255) { ++run_spaces; }
+            if (pure_ws && run_spaces > kFreeTextMaxBlankSpaces) { return true; }
+        } else {
+            pending_cr  = false;
+            line_breaks = 0;
+            run_spaces  = 0;
+        }
+    }
+    return false;
+}
+
+std::shared_ptr<const std::vector<std::int32_t>>
+tokens_whitespace(const std::vector<std::string>& vocab) {
+    auto ids = std::make_shared<std::vector<std::int32_t>>();
+    for (std::size_t id = 0; id < vocab.size(); ++id) {
+        const std::string_view bytes = vocab[id];
+        if (bytes.empty()) { continue; }
+        if (bytes.find('\n') != std::string_view::npos ||
+            bytes.find('\r') != std::string_view::npos || is_pure_ascii_ws(bytes)) {
+            ids->push_back(static_cast<std::int32_t>(id));
+        }
+    }
+    return ids;
+}
+
+std::shared_ptr<const std::vector<std::int32_t>>
+tokens_long_whitespace(const std::vector<std::string>& vocab,
+                       const std::vector<std::int32_t>& whitespace_ids) {
+    auto ids = std::make_shared<std::vector<std::int32_t>>();
+    for (const std::int32_t id : whitespace_ids) {
+        if (exceeds_clean_free_text_ws(vocab[static_cast<std::size_t>(id)])) {
+            ids->push_back(id);
+        }
+    }
+    return ids;
+}
+
 // Threads one cold compile's token-mask pass runs on: a quarter of the hardware threads, at most 8, so a compile
 // beside an offloaded model's CPU expert team takes a minority of the cores. A 20-tool Qwen tool grammar on the
 // RTX 5090 machine (32 threads): 0.78 s on one thread, 0.14 s on 8, 0.11-0.13 s on 16 (QH-01, 2026-11-16).
@@ -230,6 +292,8 @@ public:
          std::vector<std::int32_t> reserved_)
         : vocab(std::make_shared<const std::vector<std::string>>(std::move(vocab_))),
           eos(std::move(eos_)), reserved(std::move(reserved_)), tag_ends(tokens_containing(*vocab, '>')),
+          whitespace(tokens_whitespace(*vocab)),
+          long_whitespace(tokens_long_whitespace(*vocab, *whitespace)),
           tokenizer(*vocab, xgrammar::VocabType::RAW, static_cast<int>(vocab->size()), eos),
           compiler(tokenizer, grammar_compile_threads(), true, static_cast<std::int64_t>(bytes)) {}
 
@@ -282,6 +346,8 @@ public:
     std::vector<std::int32_t> eos;
     std::vector<std::int32_t> reserved;
     std::shared_ptr<const std::vector<std::int32_t>> tag_ends;
+    std::shared_ptr<const std::vector<std::int32_t>> whitespace;
+    std::shared_ptr<const std::vector<std::int32_t>> long_whitespace;
     xgrammar::TokenizerInfo tokenizer;
     xgrammar::GrammarCompiler compiler;
 
@@ -396,6 +462,15 @@ const std::shared_ptr<const std::vector<std::string>>& GrammarCompiler::vocabula
 
 const std::shared_ptr<const std::vector<std::int32_t>>& GrammarCompiler::tag_end_tokens() const noexcept {
     return impl_->tag_ends;
+}
+
+const std::shared_ptr<const std::vector<std::int32_t>>& GrammarCompiler::whitespace_tokens() const noexcept {
+    return impl_->whitespace;
+}
+
+const std::shared_ptr<const std::vector<std::int32_t>>&
+GrammarCompiler::long_whitespace_tokens() const noexcept {
+    return impl_->long_whitespace;
 }
 
 std::unique_ptr<GrammarSession>

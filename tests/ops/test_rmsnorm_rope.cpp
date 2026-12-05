@@ -226,17 +226,18 @@ void execute(Launch launch, Reset reset, bool graph) {
 }
 
 int run_pair_case(int width, int batch, int first_position, std::uint32_t seed,
-                  bool graph = false, const ops::RopeScaling& scaling = {}, bool scaled_api = false) {
+                  bool graph = false, const ops::RopeScaling& scaling = {}, bool scaled_api = false,
+                  int q_heads = kQueryHeads, int k_heads = kKeyHeads) {
     const int tokens              = width * batch;
-    const std::size_t q_count     = static_cast<std::size_t>(kHeadDim) * kQueryHeads * tokens;
-    const std::size_t k_count     = static_cast<std::size_t>(kHeadDim) * kKeyHeads * tokens;
+    const std::size_t q_count     = static_cast<std::size_t>(kHeadDim) * q_heads * tokens;
+    const std::size_t k_count     = static_cast<std::size_t>(kHeadDim) * k_heads * tokens;
     const auto q                  = make_bf16_values(q_count, seed, -4.0F, 4.0F);
     const auto k                  = make_bf16_values(k_count, seed + 1U, -4.0F, 4.0F);
     const auto q_weight           = make_bf16_values(kHeadDim, seed + 2U, 0.25F, 1.75F);
     const auto k_weight           = make_bf16_values(kHeadDim, seed + 3U, 0.25F, 1.75F);
     const auto positions          = make_positions(tokens, first_position);
-    const OracleResult q_expected = fused_oracle(q, q_weight, positions, kQueryHeads, scaling);
-    const OracleResult k_expected = fused_oracle(k, k_weight, positions, kKeyHeads, scaling);
+    const OracleResult q_expected = fused_oracle(q, q_weight, positions, q_heads, scaling);
+    const OracleResult k_expected = fused_oracle(k, k_weight, positions, k_heads, scaling);
     const auto q_bits             = bf16_bits(q);
     const auto k_bits             = bf16_bits(k);
     const auto q_weight_bits      = bf16_bits(q_weight);
@@ -249,8 +250,8 @@ int run_pair_case(int width, int batch, int first_position, std::uint32_t seed,
     DeviceBuffer q_weight_device = to_device(q_weight_bits);
     DeviceBuffer k_weight_device = to_device(k_weight_bits);
     DeviceBuffer position_device = to_device(positions);
-    Tensor q_tensor(q_device.data(), DType::BF16, {kHeadDim, kQueryHeads, width, batch});
-    Tensor k_tensor(k_device.data(), DType::BF16, {kHeadDim, kKeyHeads, width, batch});
+    Tensor q_tensor(q_device.data(), DType::BF16, {kHeadDim, q_heads, width, batch});
+    Tensor k_tensor(k_device.data(), DType::BF16, {kHeadDim, k_heads, width, batch});
     Tensor q_weight_tensor(q_weight_device.p, DType::BF16, {kHeadDim});
     Tensor k_weight_tensor(k_weight_device.p, DType::BF16, {kHeadDim});
     Tensor position_tensor(position_device.p, DType::I32, {width, batch});
@@ -571,6 +572,13 @@ INFERNIX_OP_TEST(rmsnorm_rope) {
                                       0x1000U + width * 8 + batch);
     failures += run_pair_case(3, 3, 0, 0x1001U, true);
     failures += run_pair_case(16, 8, 262000, 0x1002U, true);
+    // Qwen4-35B-A3B's DFlash2 (16 query heads, 2 key heads).
+    for (int width : {2, 8, 16})
+        for (int batch : {1, 4, 8})
+            failures += run_pair_case(width, batch, width == 2 && batch == 1 ? 0 : 262000,
+                                      0x1800U + width * 8 + batch, width == 8 && batch == 1, {},
+                                      true, 16, 2);
+    failures += run_pair_case(16, 8, 262000, 0x1802U, true, {}, false, 16, 2);
     failures += run_single_case(1, 0, 0x2001U, true);
     failures += run_single_case(2048, 260000, 0x2002U, true);
     failures += run_single_case(1, 0, 0x2001U);

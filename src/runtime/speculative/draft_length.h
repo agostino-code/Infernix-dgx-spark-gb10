@@ -26,6 +26,13 @@ struct DraftCalibration {
         for (std::size_t i = 0; i < kBins; ++i) { accept[i] = (static_cast<double>(i) + 0.5) / kBins; }
     }
 
+    // Prior for stochastically sampled drafts verified via sparse rejection / block verification:
+    // acceptance depends on p_target / q_draft rather than greedy p_draft, so lower deciles
+    // should not be pruned to W=1 before being measured.
+    void reset_sampled() noexcept {
+        for (std::size_t i = 0; i < kBins; ++i) { accept[i] = 0.45 + 0.05 * static_cast<double>(i); }
+    }
+
     [[nodiscard]] static std::size_t bin(float probability) noexcept {
         return static_cast<std::size_t>(std::clamp(static_cast<int>(probability * kBins), 0, static_cast<int>(kBins) - 1));
     }

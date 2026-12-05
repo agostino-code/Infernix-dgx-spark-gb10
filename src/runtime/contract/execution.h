@@ -18,9 +18,9 @@ public:
     using std::runtime_error::runtime_error;
 };
 
-// One request's own output cannot continue (its grammar refused a committed token). A commit
-// releases that row like a cancellation and fails only its request; anywhere else it is handled as
-// a RecoverableExecutionError.
+// One request's own output cannot continue (its grammar or output decoder refused a committed
+// token). A RequestOutputError during preview or terminal commit fails only that request while
+// the Engine keeps serving; anywhere else it is handled as a RecoverableExecutionError.
 class RequestOutputError : public RecoverableExecutionError {
 public:
     using RecoverableExecutionError::RecoverableExecutionError;

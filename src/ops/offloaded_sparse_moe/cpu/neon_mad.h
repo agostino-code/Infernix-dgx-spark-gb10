@@ -14,9 +14,11 @@
 
 #include <cstdint>
 
-#include <arm_neon.h>
-
-#define INFERNIX_CPU_NEON 1
+// x86-64 hosts (an RTX 5090 build) get no INFERNIX_CPU_NEON; they take the AVX routes of x86_mad.h.
+#if defined(__aarch64__) || defined(_M_ARM64)
+#    include <arm_neon.h>
+#    define INFERNIX_CPU_NEON 1
+#endif
 #define INFERNIX_TARGET(x) __attribute__((target(x)))
 
 // FEAT_I8MM lives in arch=armv8.6-a: no earlier -a level and no bare "+i8mm" or "+dotprod" enables

@@ -24,34 +24,62 @@ constexpr std::string_view kCallClose     = "</function>\n</tool_call>";
 // once. Non-strict names are open (the grammar orders strict ones already), so a streamed call could
 // otherwise repeat a key it has published. The companion reads only the canonical framing the grammar
 // emits: `<tool_call>` (the token) `\n<function=NAME>\n`, then `<parameter=NAME>\nVALUE\n</parameter>\n`
-// per parameter, then `</function>\n</tool_call>`, and `\n` before the next call's token. A value
-// ends at its first `\n</parameter>` (a raw value cannot hold it, a JSON value cannot spell it).
+// per parameter, then `</function>\n</tool_call>`, and optional `\n` before the next call's token.
+// When value text continues after `</tool_call>` (`quoted_close`), `AfterCall` returns to `Value`
+// so parameter-name tracking remains active across quoted closing tags.
 class ParameterNameConstraint final : public text::GrammarStateConstraint {
 public:
     ParameterNameConstraint(std::shared_ptr<const std::vector<std::string>> vocabulary,
                             std::shared_ptr<const std::vector<std::int32_t>> tag_ends,
-                            std::int32_t tool_call, const text::ReasoningFraming& reasoning, bool combined)
-        : vocabulary_(std::move(vocabulary)), tag_ends_(std::move(tag_ends)), tool_call_(tool_call),
-          reasoning_close_(reasoning.close_token), separator_(reasoning.separator.size()),
-          body_phase_(combined ? Phase::Branch : Phase::Text) {
+                            std::shared_ptr<const std::vector<std::int32_t>> whitespace,
+                            std::shared_ptr<const std::vector<std::int32_t>> long_whitespace,
+                            std::int32_t tool_call, const text::ReasoningFraming& reasoning,
+                            bool combined, bool check_names, bool free_text,
+                            bool has_continuation, bool parallel)
+        : vocabulary_(std::move(vocabulary)), tag_ends_(std::move(tag_ends)),
+          whitespace_(std::move(whitespace)), long_whitespace_(std::move(long_whitespace)),
+          tool_call_(tool_call), reasoning_close_(reasoning.close_token),
+          separator_(reasoning.separator.size()), body_phase_(combined ? Phase::Branch : Phase::Text),
+          check_names_(check_names), free_text_(free_text),
+          enforcing_whitespace_(free_text && !has_continuation), parallel_(parallel) {
         cursor_.phase = reasoning_close_ ? Phase::Reasoning : body_phase_;
         committed_    = {cursor_, names_};
     }
 
     void filter(std::span<std::uint32_t> mask) override {
-        if (!in_call(cursor_.phase)) { return; }
-        // Only a token holding '>' completes a name; outside a name or a started opener it must also
-        // hold the whole opener. Value tokens need no simulation.
-        const bool any = cursor_.phase == Phase::Name || (cursor_.phase == Phase::Parameters && cursor_.matched != 0);
-        for (const std::int32_t id : *tag_ends_) {
-            std::uint32_t& word = mask[static_cast<std::size_t>(id) / 32];
-            const std::uint32_t bit = 1u << (static_cast<std::uint32_t>(id) % 32);
-            if ((word & bit) == 0) { continue; }
-            const std::string& bytes = (*vocabulary_)[static_cast<std::size_t>(id)];
-            if (!any && bytes.find(kParameterOpen) == std::string::npos) { continue; }
-            Cursor cursor = cursor_;
-            Names names{&names_};
-            if (!step(cursor, names, id)) { word &= ~bit; }
+        if (in_call(cursor_.phase)) {
+            if (!check_names_) { return; }
+            // Only a token holding '>' completes a name; outside a name or a started opener it must also
+            // hold the whole opener. Value tokens need no simulation.
+            const bool any =
+                cursor_.phase == Phase::Name || (cursor_.phase == Phase::Parameters && cursor_.matched != 0);
+            for (const std::int32_t id : *tag_ends_) {
+                std::uint32_t& word     = mask[static_cast<std::size_t>(id) / 32];
+                const std::uint32_t bit = 1u << (static_cast<std::uint32_t>(id) % 32);
+                if ((word & bit) == 0) { continue; }
+                const std::string& bytes = (*vocabulary_)[static_cast<std::size_t>(id)];
+                if (!any && bytes.find(kParameterOpen) == std::string::npos) { continue; }
+                Cursor cursor = cursor_;
+                Names names{&names_};
+                if (!step(cursor, names, id)) { word &= ~bit; }
+            }
+            return;
+        }
+        if (enforcing_whitespace_ &&
+            (cursor_.phase == Phase::Separator || cursor_.phase == Phase::Text)) {
+            const auto& candidates =
+                (cursor_.phase == Phase::Text && cursor_.text_started && !cursor_.pending_cr &&
+                 cursor_.line_breaks == 0 && cursor_.run_spaces == 0)
+                    ? *long_whitespace_
+                    : *whitespace_;
+            for (const std::int32_t id : candidates) {
+                std::uint32_t& word     = mask[static_cast<std::size_t>(id) / 32];
+                const std::uint32_t bit = 1u << (static_cast<std::uint32_t>(id) % 32);
+                if ((word & bit) == 0) { continue; }
+                Cursor cursor = cursor_;
+                Names names{&names_};
+                if (!step(cursor, names, id)) { word &= ~bit; }
+            }
         }
     }
 
@@ -64,7 +92,10 @@ public:
         return true;
     }
 
-    void confirm() noexcept override { committed_ = {cursor_, names_}; }
+    void confirm() noexcept override {
+        enforcing_whitespace_ = free_text_;
+        committed_            = {cursor_, names_};
+    }
 
     void discard() noexcept override {
         cursor_ = committed_.cursor;
@@ -89,8 +120,13 @@ private:
     };
 
     struct Cursor {
-        Phase phase           = Phase::Text;
-        std::uint32_t matched = 0; // bytes of the current literal matched
+        Phase phase              = Phase::Text;
+        std::uint32_t matched    = 0; // bytes of the current literal matched
+        bool text_started        = false;
+        bool pending_cr          = false;
+        std::uint8_t line_breaks = 0;
+        std::uint8_t run_spaces  = 0;
+        bool from_value          = false;
         std::string name;
     };
 
@@ -121,12 +157,26 @@ private:
 
     static bool in_call(Phase phase) noexcept { return phase >= Phase::Header; }
 
+    static void feed_value_byte(Cursor& cursor, char byte) {
+        // `\n` occurs in the terminator only at its start.
+        if (byte == kValueEnd[cursor.matched]) {
+            if (++cursor.matched == kValueEnd.size()) { cursor = {.phase = Phase::AfterValue}; }
+        } else {
+            cursor.matched = byte == kValueEnd[0] ? 1 : 0;
+        }
+    }
+
     bool step(Cursor& cursor, Names& names, std::int32_t token) const {
         if (token == tool_call_) {
             // The token opens a call from free text, a combined grammar's first token, or after a call.
-            if (cursor.phase == Phase::Text || cursor.phase == Phase::Branch || cursor.phase == Phase::AfterCall) {
+            if (cursor.phase == Phase::Text || cursor.phase == Phase::Branch ||
+                (cursor.phase == Phase::AfterCall && (parallel_ || !cursor.from_value))) {
                 cursor = {.phase = Phase::Header};
                 names.clear();
+            } else if (cursor.phase == Phase::AfterCall && cursor.from_value) {
+                return false;
+            } else if (cursor.phase == Phase::Value) {
+                cursor.matched = 0;
             }
             return true;
         }
@@ -138,13 +188,56 @@ private:
         return feed(cursor, names, (*vocabulary_)[static_cast<std::size_t>(token)]);
     }
 
-    // False when the bytes repeat a parameter name of the call.
+    // False when the bytes repeat a parameter name or exceed free-text whitespace limits.
     bool feed(Cursor& cursor, Names& names, std::string_view bytes) const {
+        const bool pure_ws =
+            free_text_ && !bytes.empty() &&
+            std::all_of(bytes.begin(), bytes.end(), [](char c) {
+                return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+            });
         for (const char byte : bytes) {
             switch (cursor.phase) {
             case Phase::Reasoning:
-            case Phase::Text:
             case Phase::Body: break;
+            case Phase::Text:
+                if (!free_text_) { break; }
+                if (byte == '\r') {
+                    if (enforcing_whitespace_ && !cursor.text_started) { return false; }
+                    cursor.pending_cr = true;
+                    cursor.run_spaces = 0;
+                    if (cursor.line_breaks < 255) { ++cursor.line_breaks; }
+                    if (cursor.line_breaks > text::kFreeTextMaxLineBreaks) {
+                        if (enforcing_whitespace_) { return false; }
+                        cursor.line_breaks = text::kFreeTextMaxLineBreaks;
+                    }
+                } else if (byte == '\n') {
+                    if (enforcing_whitespace_ && !cursor.text_started) { return false; }
+                    cursor.run_spaces = 0;
+                    if (cursor.pending_cr) {
+                        cursor.pending_cr = false;
+                    } else {
+                        if (cursor.line_breaks < 255) { ++cursor.line_breaks; }
+                        if (cursor.line_breaks > text::kFreeTextMaxLineBreaks) {
+                            if (enforcing_whitespace_) { return false; }
+                            cursor.line_breaks = text::kFreeTextMaxLineBreaks;
+                        }
+                    }
+                } else if (byte == ' ' || byte == '\t') {
+                    cursor.pending_cr          = false;
+                    const std::uint8_t limit = cursor.text_started ? text::kFreeTextMaxBlankSpaces
+                                                                   : text::kFreeTextMaxLeadSpaces;
+                    if (cursor.run_spaces < 255) { ++cursor.run_spaces; }
+                    if (pure_ws && cursor.run_spaces > limit) {
+                        if (enforcing_whitespace_) { return false; }
+                        cursor.run_spaces = limit;
+                    }
+                } else {
+                    cursor.text_started = true;
+                    cursor.pending_cr   = false;
+                    cursor.line_breaks  = 0;
+                    cursor.run_spaces   = 0;
+                }
+                break;
             case Phase::Separator:
                 if (++cursor.matched == separator_) { cursor = {.phase = body_phase_}; }
                 break;
@@ -161,7 +254,9 @@ private:
                     if (++cursor.matched == kParameterOpen.size()) { cursor = {.phase = Phase::Name}; }
                 } else {
                     // `</`: the call's close.
-                    cursor = {.phase = Phase::CallClose, .matched = cursor.matched + 1};
+                    cursor = {.phase    = Phase::CallClose,
+                              .matched  = cursor.matched + 1,
+                              .from_value = cursor.from_value};
                 }
                 break;
             case Phase::Name:
@@ -169,24 +264,32 @@ private:
                     cursor.name.push_back(byte);
                     break;
                 }
-                if (names.contains(cursor.name)) { return false; }
-                names.added.push_back(std::move(cursor.name));
+                if (check_names_) {
+                    if (names.contains(cursor.name)) { return false; }
+                    names.added.push_back(std::move(cursor.name));
+                }
                 cursor = {.phase = Phase::ValueStart};
                 break;
             case Phase::ValueStart: cursor = {.phase = Phase::Value}; break;
-            case Phase::Value:
-                // `\n` occurs in the terminator only at its start.
-                if (byte == kValueEnd[cursor.matched]) {
-                    if (++cursor.matched == kValueEnd.size()) { cursor = {.phase = Phase::AfterValue}; }
-                } else {
-                    cursor.matched = byte == kValueEnd[0] ? 1 : 0;
+            case Phase::Value: feed_value_byte(cursor, byte); break;
+            case Phase::AfterValue: cursor = {.phase = Phase::Parameters, .from_value = true}; break;
+            case Phase::CallClose:
+                if (++cursor.matched == kCallClose.size()) {
+                    cursor = {.phase = Phase::AfterCall, .from_value = cursor.from_value};
                 }
                 break;
-            case Phase::AfterValue: cursor = {.phase = Phase::Parameters}; break;
-            case Phase::CallClose:
-                if (++cursor.matched == kCallClose.size()) { cursor = {.phase = Phase::AfterCall}; }
+            case Phase::AfterCall:
+                if (!cursor.from_value) { break; }
+                if (parallel_ && cursor.matched == 0 && byte == '\n') {
+                    cursor.matched = 1;
+                    break;
+                } else {
+                    const bool had_sep = cursor.matched != 0;
+                    cursor             = {.phase = Phase::Value};
+                    if (had_sep) { feed_value_byte(cursor, '\n'); }
+                    feed_value_byte(cursor, byte);
+                }
                 break;
-            case Phase::AfterCall: break; // the `\n` before the next call's token
             }
         }
         return true;
@@ -194,10 +297,16 @@ private:
 
     std::shared_ptr<const std::vector<std::string>> vocabulary_;
     std::shared_ptr<const std::vector<std::int32_t>> tag_ends_;
+    std::shared_ptr<const std::vector<std::int32_t>> whitespace_;
+    std::shared_ptr<const std::vector<std::int32_t>> long_whitespace_;
     std::int32_t tool_call_;
     std::optional<std::int32_t> reasoning_close_;
     std::size_t separator_;
     Phase body_phase_;
+    bool check_names_          = false;
+    bool free_text_            = false;
+    bool enforcing_whitespace_ = false;
+    bool parallel_             = true;
     Cursor cursor_;
     std::vector<std::string> names_;
     Snapshot committed_;
@@ -299,12 +408,18 @@ compile_tool_grammar(text::GrammarCompiler& compiler, const Contract& contract,
         }
         identity["qwen_tools"].push_back(std::move(entry));
     }
-    // The grammar orders a strict tool's parameters, so only non-strict calls need the companion.
+    // The grammar orders strict parameters; non-strict calls need parameter-name uniqueness, and
+    // unconstrained prose before optional calls needs bounded whitespace.
+    const bool check_names = std::any_of(contract.tools.begin(), contract.tools.end(),
+                                         [](const auto& tool) { return !tool.strict; });
+    const bool free_text   = !contract.required && !body.has_value();
     std::unique_ptr<text::GrammarStateConstraint> companion;
-    if (std::any_of(contract.tools.begin(), contract.tools.end(), [](const auto& tool) { return !tool.strict; })) {
-        companion = std::make_unique<ParameterNameConstraint>(compiler.vocabulary(), compiler.tag_end_tokens(),
-                                                              tool_call_token, reasoning,
-                                                              body.has_value() && !contract.required);
+    if (check_names || free_text) {
+        companion = std::make_unique<ParameterNameConstraint>(
+            compiler.vocabulary(), compiler.tag_end_tokens(), compiler.whitespace_tokens(),
+            compiler.long_whitespace_tokens(), tool_call_token, reasoning,
+            body.has_value() && !contract.required, check_names, free_text,
+            !continuation.empty(), contract.parallel);
     }
     return compiler.compile_model(
         identity.dump(), [&] { return build(contract, body, tool_call_token); }, reasoning,

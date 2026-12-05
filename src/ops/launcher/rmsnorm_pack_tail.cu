@@ -29,6 +29,8 @@ void rmsnorm_pack_tail_launch(const Tensor& input, const Tensor& weight, Tensor&
         launch<3072, 384>(input, weight, output, stream);
     } else if (input.ne[0] == 2304) {
         launch<2304, 288>(input, weight, output, stream);
+    } else if (input.ne[0] == 2048) {
+        launch<2048, 256>(input, weight, output, stream);
     } else {
         launch<2560, 256>(input, weight, output, stream);
     }

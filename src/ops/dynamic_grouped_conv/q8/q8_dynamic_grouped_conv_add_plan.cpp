@@ -13,25 +13,26 @@ struct Plan {
 };
 
 // The registered drafters: H = 5120 with C in {4096, 17408} (Qwen3.8-27B), H = 2560 with C in
-// {4096, 7680} (Qwen3.8-Flash-Next), H = 3072 with C in {4096, 9216} (Qwen3.5-122B-A10B), and
-// H = 2304 with C in {4096, 6912} (Inkling 2 Mini).
+// {4096, 7680} (Qwen3.8-Flash-Next), H = 3072 with C in {4096, 9216} (Qwen3.5-122B-A10B),
+// H = 2304 with C in {4096, 6912} (Inkling 2 Mini), and H = 2048 with C in {2048, 6144} (Qwen4-35B-A3B).
 bool registered(int hidden, int input_rows) {
     return (hidden == 5120 && (input_rows == 4096 || input_rows == 17408)) ||
            (hidden == 2560 && (input_rows == 4096 || input_rows == 7680)) ||
            (hidden == 3072 && (input_rows == 4096 || input_rows == 9216)) ||
-           (hidden == 2304 && (input_rows == 4096 || input_rows == 6912));
+           (hidden == 2304 && (input_rows == 4096 || input_rows == 6912)) ||
+           (hidden == 2048 && (input_rows == 2048 || input_rows == 6144));
 }
 
 // Schedule ladder measured on GB10 (48 SMs) with the cold-L2 op benchmark at every registered
 // (H, C) and every T = width * batch in 32..128. The eight-column TiledMma ladder wins while its
 // 64-row tiles plus one column slab stay inside one wave; H = 5120 pays that slab from 57 columns
-// on, the narrower H = 2304/2560/3072 projections hold to 64. The K=128 r64x32 tile takes over above
+// on, the narrower H = 2048/2304/2560/3072 projections hold to 64. The K=128 r64x32 tile takes over above
 // that, and the r64_c128 tile only pays off on the 17408-row projection's widest loads.
 Plan resolve_plan(int hidden, int input_rows, int width, int batch) {
     if (!registered(hidden, input_rows))
         throw std::invalid_argument(
-            "linear dynamic grouped conv add: (H, C) must be (5120, 4096|17408), (2560, 4096|7680), (3072, 4096|9216) "
-            "or (2304, 4096|6912)");
+            "linear dynamic grouped conv add: (H, C) must be (5120, 4096|17408), (2560, 4096|7680), "
+            "(3072, 4096|9216), (2304, 4096|6912) or (2048, 2048|6144)");
     if (width < 2 || width > 16 || batch < 1 || batch > 8)
         throw std::invalid_argument("linear dynamic grouped conv add: invalid W/B profile");
     const int columns = width * batch;

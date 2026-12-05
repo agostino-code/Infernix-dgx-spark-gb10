@@ -298,6 +298,12 @@ void prepare_strict_parameters(Contract::Tool& tool) {
     if (!root.contains("properties")) return;
     if (!root["properties"].is_object())
         fail("tool properties must be an object", parameter_path(tool));
+    std::set<std::string> required_names;
+    if (root.contains("required") && root["required"].is_array()) {
+        for (const Json& item : root["required"]) {
+            if (item.is_string()) { required_names.insert(item.get<std::string>()); }
+        }
+    }
     Json grammar_document = document;
     bool rewritten        = false;
     for (const auto& [name, schema] : root["properties"].items()) {
@@ -305,7 +311,8 @@ void prepare_strict_parameters(Contract::Tool& tool) {
             fail("parameter name cannot be represented in Qwen tool format: " + name,
                  parameter_path(tool));
         Contract::Parameter parameter;
-        parameter.name = name;
+        parameter.name     = name;
+        parameter.required = required_names.count(name) != 0;
         // The grammar admits values of these types alone, so the decoder reads them as such.
         const auto types     = type_domain(schema, document).bits;
         parameter.policy     = NormalizationPolicy::DeclaredTypes;

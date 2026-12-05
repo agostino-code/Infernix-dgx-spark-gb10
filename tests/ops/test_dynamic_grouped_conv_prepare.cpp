@@ -322,8 +322,9 @@ INFERNIX_OP_TEST(dynamic_grouped_conv_prepare) {
             std::cout << "SKIP: no usable CUDA device\n";
             return 77;
         }
-        // Qwen3.8-27B's drafter and Qwen3.8-Flash-Next's.
-        const int failures = run_geometry(5120) + run_geometry(2560) + run_geometry(3072);
+        // Qwen3.8-27B's drafter, Qwen3.8-Flash-Next's, Qwen3.5-122B-A10B's and Qwen4-35B-A3B's.
+        const int failures =
+            run_geometry(5120) + run_geometry(2560) + run_geometry(3072) + run_geometry(2048);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " rmsnorm_dynamic_grouped_conv_prepare\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

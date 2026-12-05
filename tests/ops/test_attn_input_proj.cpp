@@ -631,20 +631,20 @@ int run_q8_target() {
 }
 
 int run_q8_qkv_case(DevicePackedWeight& parent, std::int32_t hidden, const char* profile,
-                    std::int32_t tokens, bool graph_replay = false, int sample_rows = 7) {
-    constexpr int kQRows = 4096, kKvRows = 1024;
+                    std::int32_t tokens, bool graph_replay = false, int sample_rows = 7,
+                    std::int32_t qrows = 4096, std::int32_t kvrows = 1024) {
     std::vector<float> activation  = make_bf16_activation(hidden, tokens, 301U + tokens);
     auto activation_bits           = bf16_bits(activation);
     DeviceBuffer device_activation = to_device(activation_bits);
-    GuardedBf16Tensor query(kQRows, tokens), key(kKvRows, tokens), value(kKvRows, tokens);
+    GuardedBf16Tensor query(qrows, tokens), key(kvrows, tokens), value(kvrows, tokens);
     Tensor x(device_activation.p, DType::BF16, {hidden, tokens});
     Tensor q = query.tensor(), k = key.tensor(), v = value.tensor();
     std::optional<DeviceContext> context;
     if (graph_replay) context.emplace();
     const cudaStream_t stream = context ? context->stream : nullptr;
     const auto physical       = physical_parent(parent.view());
-    const auto qw = rows(physical, 0, 4096), kw = rows(physical, 4096, 1024);
-    const auto vw       = rows(physical, 5120, 1024);
+    const auto qw = rows(physical, 0, qrows), kw = rows(physical, qrows, kvrows);
+    const auto vw       = rows(physical, qrows + kvrows, kvrows);
     const auto prepared = ops::prepare_attn_input_proj_weights({qw}, {kw}, {vw});
     const auto launch   = [&] { ops::attn_input_proj(x, prepared.weight, q, k, v, stream); };
     DecodeGraphDefinition definition;
@@ -662,13 +662,13 @@ int run_q8_qkv_case(DevicePackedWeight& parent, std::int32_t hidden, const char*
             device_activation.copy_from_host(activation_bits.data(), device_activation.bytes);
         }
         cuda_check(
-            cudaMemsetAsync(q.data, 0xff, static_cast<std::size_t>(kQRows) * tokens * 2, stream),
+            cudaMemsetAsync(q.data, 0xff, static_cast<std::size_t>(qrows) * tokens * 2, stream),
             "poison Q");
         cuda_check(
-            cudaMemsetAsync(k.data, 0xff, static_cast<std::size_t>(kKvRows) * tokens * 2, stream),
+            cudaMemsetAsync(k.data, 0xff, static_cast<std::size_t>(kvrows) * tokens * 2, stream),
             "poison K");
         cuda_check(
-            cudaMemsetAsync(v.data, 0xff, static_cast<std::size_t>(kKvRows) * tokens * 2, stream),
+            cudaMemsetAsync(v.data, 0xff, static_cast<std::size_t>(kvrows) * tokens * 2, stream),
             "poison V");
         if (graph_replay)
             graph.launch(stream);
@@ -678,12 +678,12 @@ int run_q8_qkv_case(DevicePackedWeight& parent, std::int32_t hidden, const char*
         const std::string suffix = " Q8 " + std::string(profile) +
                                    " A16 T=" + std::to_string(tokens) +
                                    (graph_replay ? " graph phase=" + std::to_string(phase) : "");
-        failures += verify_output("attn q" + suffix, query, parent.host, 0, kQRows, activation,
+        failures += verify_output("attn q" + suffix, query, parent.host, 0, qrows, activation,
                                   hidden, tokens, kAttnInputProjA16Tolerance, sample_rows);
-        failures += verify_output("attn k" + suffix, key, parent.host, kQRows, kKvRows, activation,
+        failures += verify_output("attn k" + suffix, key, parent.host, qrows, kvrows, activation,
                                   hidden, tokens, kAttnInputProjA16Tolerance, sample_rows);
         failures +=
-            verify_output("attn value" + suffix, value, parent.host, kQRows + kKvRows, kKvRows,
+            verify_output("attn value" + suffix, value, parent.host, qrows + kvrows, kvrows,
                           activation, hidden, tokens, kAttnInputProjA16Tolerance, sample_rows);
         failures += verify_preserved("attn x" + suffix, device_activation, activation_bits);
     }
@@ -704,19 +704,23 @@ int run_q8_companion() {
     return failures;
 }
 
-// Qwen3.8-27B's drafter (H 5120), Qwen3.8-Flash-Next's (H 2560) and Qwen3.5-122B-A10B's (H 3072).
+// Qwen3.8-27B's drafter (H 5120), Qwen3.8-Flash-Next's (H 2560), Qwen3.5-122B-A10B's (H 3072)
+// and Qwen4-35B-A3B's (H 2048, Q 2048, KV 256).
 int run_q8_dflash2() {
     int failures = 0;
-    for (const int hidden : {5120, 2560, 3072}) {
+    for (const int hidden : {5120, 2560, 3072, 2048}) {
+        const int qrows  = hidden == 2048 ? 2048 : 4096;
+        const int kvrows = hidden == 2048 ? 256 : 1024;
+        const int parent_rows = qrows + 2 * kvrows;
         DevicePackedWeight parent(
-            quantized_weight::make_patterned_weight(QType::Q8_G32_FP16, 6144, hidden, 313U));
+            quantized_weight::make_patterned_weight(QType::Q8_G32_FP16, parent_rows, hidden, 313U));
         const std::string label = "DFlash2 H=" + std::to_string(hidden);
         for (int tokens = 1; tokens <= 128; ++tokens)
-            failures += run_q8_qkv_case(parent, hidden, label.c_str(), tokens);
+            failures += run_q8_qkv_case(parent, hidden, label.c_str(), tokens, false, 7, qrows, kvrows);
         for (int tokens : {129, 192, 193, 1024, 4096})
-            failures += run_q8_qkv_case(parent, hidden, label.c_str(), tokens);
+            failures += run_q8_qkv_case(parent, hidden, label.c_str(), tokens, false, 7, qrows, kvrows);
         for (int tokens : {1, 8, 16, 48, 49, 53, 54, 63, 64, 65, 96, 97, 112, 127, 128, 129})
-            failures += run_q8_qkv_case(parent, hidden, label.c_str(), tokens, true, 31);
+            failures += run_q8_qkv_case(parent, hidden, label.c_str(), tokens, true, 31, qrows, kvrows);
     }
     return failures;
 }

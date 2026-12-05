@@ -151,6 +151,7 @@ struct DecoderState {
     bool in_reasoning            = false;
     bool strip_content_leading   = false;
     bool exact_reasoning_framing = false;
+    bool content_constrained     = false;
     // Exact framing: a line break the reasoning ended on, held until the next token shows whether
     // it frames the close token, and the separator bytes still to drop after the close.
     bool reasoning_line_break_held = false;
@@ -349,7 +350,8 @@ void close_reasoning(DecoderState& state, const StopPolicy& policy, PublishedOut
     state.in_reasoning = false;
     if (state.exact_reasoning_framing) {
         state.separator_pending = kCloseSeparator.size();
-    } else {
+    }
+    if (!state.content_constrained) {
         state.strip_content_leading = true;
     }
 }
@@ -413,7 +415,7 @@ public:
          std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens_,
          std::shared_ptr<const fi::ToolCallOutputContract> tool_call_output_,
          std::unique_ptr<text::GrammarSession> grammar_, std::string_view continuation,
-         bool combined_)
+         bool combined_, bool content_constrained_)
         : tokenizer(std::move(tokenizer_)), markers(markers_), policy(std::move(policy_)),
           thinking_control_tokens(std::move(thinking_control_tokens_)),
           preserve_special(output.raw || output.preserve_special_tokens),
@@ -433,6 +435,7 @@ public:
         }
         state.in_reasoning            = split_reasoning;
         state.exact_reasoning_framing = grammar != nullptr;
+        state.content_constrained     = content_constrained_;
         prefix_execution.phase        = starts_in_reasoning ? PrefixExecutionTracker::Phase::Reasoning
                                                             : PrefixExecutionTracker::Phase::Off;
         semantic.budget = thinking.budget;
@@ -600,11 +603,13 @@ OutputSession::OutputSession(
     ThinkingControlOptions thinking,
     std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens,
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output,
-    std::unique_ptr<text::GrammarSession> grammar, std::string_view continuation, bool combined)
+    std::unique_ptr<text::GrammarSession> grammar, std::string_view continuation, bool combined,
+    bool content_constrained)
     : impl_(std::make_unique<Impl>(std::move(tokenizer), markers, std::move(policy), output,
                                    starts_in_reasoning, thinking,
                                    std::move(thinking_control_tokens), std::move(tool_call_output),
-                                   std::move(grammar), continuation, combined)) {}
+                                   std::move(grammar), continuation, combined,
+                                   content_constrained)) {}
 
 bool OutputSession::constrained() const noexcept { return impl_ && impl_->grammar != nullptr; }
 
@@ -957,9 +962,6 @@ PublishedOutput OutputSession::commit_preview() {
             impl_->open_reasoning.append(delta.text);
         }
     }
-    // Content never follows a constrained call, so the calls' steps go after the text deltas (the
-    // first take also carries a call an assistant prefix began).
-    output.tool_calls() = impl_->tool_call_output.take_call_deltas();
     if (impl_->collect_open_reasoning && !impl_->state.in_reasoning) {
         impl_->collect_open_reasoning    = false;
         impl_->open_reasoning            = {};
@@ -990,6 +992,10 @@ PublishedOutput OutputSession::commit_preview() {
             }
         }
     }
+    // Content never follows a constrained call, so the calls' steps go after the text deltas (the
+    // first take also carries a call an assistant prefix began, and finish() may flush a tentative
+    // call close).
+    output.tool_calls() = impl_->tool_call_output.take_call_deltas();
     return output;
 }
 

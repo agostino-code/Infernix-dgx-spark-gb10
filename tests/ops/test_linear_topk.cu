@@ -524,6 +524,14 @@ INFERNIX_OP_TEST(linear_topk) {
         failures += run_full(QType::Q8_G32_FP16, "q8-full H=2560", narrow,
                              base_scores(QType::Q8_G32_FP16, narrow_hidden));
         failures += run_q4(narrow, base_scores(QType::Q4_G64_FP16, narrow_hidden));
+        // Qwen4-35B-A3B's heads: the Q8 full head and the Q4 proposal head (--lm-head-draft).
+        g_hidden = 2048;
+        const std::vector<std::uint16_t> q4_35b_hidden = make_hidden();
+        DeviceBuffer q4_35b(q4_35b_hidden.size() * sizeof(std::uint16_t));
+        q4_35b.copy_from_host(q4_35b_hidden.data(), q4_35b.bytes);
+        failures += run_full(QType::Q8_G32_FP16, "q8-full H=2048", q4_35b,
+                             base_scores(QType::Q8_G32_FP16, q4_35b_hidden));
+        failures += run_q4(q4_35b, base_scores(QType::Q4_G64_FP16, q4_35b_hidden));
         std::cout << (failures == 0 ? "OK" : "FAIL") << " linear_topk\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

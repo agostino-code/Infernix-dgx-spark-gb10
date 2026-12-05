@@ -3673,11 +3673,12 @@ void XMLToolCallingConverter::AddBasicRules() {
         segment_name, ExcludingString(R"([^\uD800-\uDFFF]*)", segment_name, false)
     );
     // Infernix: the text after quoted closing lines is a segment that does not begin with the next
-    // call's `\n<tool_call>`. With it, closing lines, a newline and the token read two ways (the
-    // next call, or more of this value), and the second reading let through a next call the decoder
-    // refuses (an undeclared tool, a JSON call): Infernix's "committed tool grammar and parameter
-    // decoder disagree", 2026-11-13. A segment's exclusions cannot see across the closing lines
-    // before it, so the opener is cut from the segment's start here.
+    // call's `\n?<tool_call>`. With it, closing lines, an optional newline and the token read two
+    // ways (the next call, or more of this value), and the second reading let through a next call
+    // the decoder refuses (an undeclared tool, a JSON call): Infernix's "committed tool grammar and
+    // parameter decoder disagree", 2026-11-13 (extended to adjacent `<tool_call>` for Qwen4). A
+    // segment's exclusions cannot see across the closing lines before it, so the opener is cut from
+    // the segment's start here.
     excludes_.push_back("\n</parameter>");
     const std::string after_name = kXMLString + "_after_close";
     int32_t after_close = -1;
@@ -3688,7 +3689,7 @@ void XMLToolCallingConverter::AddBasicRules() {
       XGRAMMAR_CHECK(exclusion.has_value());
       auto body = FSMWithStartEnd::Intersect(std::move(parsed).Unwrap(), *exclusion);
       XGRAMMAR_CHECK(body.IsOk());
-      auto opener = GrammarFSMBuilder::Regex(R"(\n<tool_call>[^\uD800-\uDFFF]*)", false);
+      auto opener = GrammarFSMBuilder::Regex(R"(\n?<tool_call>[^\uD800-\uDFFF]*)", false);
       XGRAMMAR_CHECK(opener.IsOk());
       auto not_opener = std::move(opener).Unwrap().Not();
       XGRAMMAR_CHECK(not_opener.IsOk());
