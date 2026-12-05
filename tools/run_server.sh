@@ -126,9 +126,9 @@ fi
 # Resolve model alias -> weights, n-gram volume, residency
 case "${MODEL_ALIAS}" in
     fastq|fastq-rht16)
-        MODEL_DIR="${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16"
+        MODEL_DIR="${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix"
         MODEL_PATH="${MODEL_PATH:-${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16.infernix}"
-        NGRAM_PATH="${NGRAM_PATH:-${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram}"
+        NGRAM_PATH="${NGRAM_PATH:-${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram}"
         NGRAM_RESIDENCY="${NGRAM_RESIDENCY:-volume}"
         SPEC_BACKEND="${SPEC_BACKEND:-mtp}"
         EXPERT_A4_DEFAULT=1

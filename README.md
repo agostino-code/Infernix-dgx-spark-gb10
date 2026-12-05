@@ -21,7 +21,8 @@ The upstream README (architecture, upstream benchmarks) is preserved as
 
 - NVIDIA DGX Spark / GB10 (compute capability 12.1, `sm_121a`), 128 GB unified LPDDR5X, 20-core Grace.
 - CUDA 13.0, Ubuntu 24.04 (aarch64), GCC 13.3, CMake and Ninja.
-- Disk: FastQ-RHT16 is ~70 GiB, Qwen4-35B-A3B ~22 GiB, Inkling 2 Mini ~19 GiB (plus its ~0.5 GiB drafter).
+- Disk: FastQ-RHT16 is ~70 GiB plus a ~27 GiB n-gram volume; Qwen4-35B-A3B ~21 GiB plus a ~19 GiB
+  n-gram volume; Inkling 2 Mini ~19 GiB (plus its ~0.5 GiB drafter).
 
 ## Build
 
@@ -47,24 +48,35 @@ run out of memory, set `-DINFERNIX_LINK_JOBS=1`.
 verifies the file sizes:
 
 ```bash
-./tools/download_models.sh              # Qwen FastQ-RHT16 + n-gram volume, Inkling 2 Mini + drafter
-./tools/download_models.sh --qwen       # only Qwen3.8-Flash-Next FastQ-RHT16
+./tools/download_models.sh              # every artifact: Qwen3.8 FastQ-RHT16 + n-gram, Qwen4-35B-A3B + n-gram, uncensored Flash-Next, Inkling 2 Mini + drafter
+./tools/download_models.sh --qwen       # only Qwen3.8-Flash-Next FastQ-RHT16 (and the shared n-gram volume)
+./tools/download_models.sh --qwen4      # only Qwen4-35B-A3B NVFP4 FastQ-RHT16 (and its n-gram volume)
+./tools/download_models.sh --uncensored # only the uncensored (Huihui) Qwen3.8-Flash-Next (shared n-gram volume)
 ./tools/download_models.sh --inkling2   # only Inkling 2 Mini
 ./tools/download_models.sh --check      # verify what is present, download nothing
 DEST=/data/models ./tools/download_models.sh
 ```
 
 If the `hf` transfer stalls, retry with `HF_HUB_DISABLE_XET=1 ./tools/download_models.sh`. The same
-files can be fetched by hand:
+files can be fetched by hand (on a host whose IPv6 is down, `hf` can stall before the CDN:
+`curl -4 -L -C -` the three `.infernix` parts instead):
 
 ```bash
-hf download eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ --local-dir models
+hf download eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ --local-dir models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix
+hf download eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix --local-dir models/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix
+hf download wallawalla47/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix --local-dir models/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix
 hf download wallawalla47/Inkling-2-Mini-Infernix --local-dir models/Inkling-2-Mini-Infernix
 ```
 
-The Qwen artifact is `models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16.infernix`
-(three shards plus `.conversion.json`) with its shared n-gram volume
-`models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram`; Inkling 2 Mini is
+The Qwen artifact is `models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16.infernix`
+(three shards plus `.conversion.json`) with its n-gram volume in the same directory,
+`models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram`.
+The uncensored Huihui artifact reuses this Qwen3.8 n-gram. Qwen4-35B-A3B is
+`models/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix.infernix`
+(one file plus `.conversion.json`) with its own n-gram volume
+`Qwen4-35B-A3B-NVFP4-Infernix.infernix.ngram` in the same directory. The uncensored launchers use
+`models/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix/` (three parts plus its
+`.conversion.json`), which shares the Qwen3.8 n-gram volume; Inkling 2 Mini is
 `models/Inkling-2-Mini-Infernix/Inkling-2-Mini-Infernix.infernix` with
 `models/Inkling-2-Mini-Infernix/drafter/Inkling-2-Mini-DFlash2-NVFP4-MLP-Infernix.infernix`.
 
@@ -76,6 +88,10 @@ The launchers in `presets/` start the server with one of the recipes in `recipes
 ./presets/qwen3.8-fastq-262k-1lane.sh            # FastQ, one lane at the full native 262,144-token window
 ./presets/qwen3.8-fastq-524k-2lane.sh            # FastQ, two lanes at the extended 524,288-token window
 ./presets/qwen3.8-fastq-262k-4lane-524k-pool.sh  # FastQ, four 262,144-token lanes sharing one 524K-token pool
+./presets/qwen3.8-uncensored-262k-1lane.sh       # uncensored (Huihui), one lane at the native window
+./presets/qwen4-35b-a3b-1m-1lane.sh              # Qwen4-35B-A3B, one lane at the full native 1,048,576-token window
+./presets/qwen4-35b-a3b-1m-2lane.sh              # Qwen4-35B-A3B, two lanes at the full native 1,048,576-token window
+./presets/qwen4-35b-a3b-262k-4lane-524k-pool.sh  # Qwen4-35B-A3B, four 262,144-token lanes sharing one 524K-token pool
 ./presets/inkling2-mini-1m-single.sh             # Inkling 2, one lane at the native 1,048,576-token window
 ./presets/inkling2-mini-1m-4lane.sh              # Inkling 2, four lanes at 1M
 ```
@@ -90,9 +106,16 @@ Or launch the binary directly:
 # Qwen FastQ
 INFERNIX_EXPERTS_ON_GPU=1 INFERNIX_DRAFT_EXPERT_PRUNE=0.10 \
 ./build-native/apps/infernix-serve \
-  models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16.infernix \
-  --ngram-volume models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram \
+  models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16.infernix \
+  --ngram-volume models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram \
   --config recipes/qwen3.8-fastq-262k-1lane.toml --host 0.0.0.0 --port 8000
+
+# Qwen4-35B-A3B
+INFERNIX_EXPERTS_ON_GPU=1 INFERNIX_DRAFT_EXPERT_PRUNE=0.10 \
+./build-native/apps/infernix-serve \
+  models/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix.infernix \
+  --ngram-volume models/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix/Qwen4-35B-A3B-NVFP4-Infernix.infernix.ngram \
+  --config recipes/qwen4-35b-a3b-262k-1lane.toml --host 0.0.0.0 --port 8000
 
 # Inkling 2 Mini
 ./build-native/apps/infernix-serve \
@@ -120,6 +143,24 @@ in [recipes/README.md](recipes/README.md); the launchers are in [presets/README.
 | `qwen3.8-fastq-262k-8lane-nvfp4` | 8 | 262,144 | 2,097,664 (16.26 GiB) | eight full windows, NVFP4 KV (changes the output bits) |
 | `qwen3.8-fastq-exact` | 1 | 262,144 | 262,208 (6.19 GiB) | deterministic reference route: A16, BF16 KV, no fast paths, no speculation |
 
+### Qwen4-35B-A3B (NVFP4 FastQ-RHT16, native 1,048,576-token context, A4, `reasoning-effort high`, INT8 KV)
+
+The artifact keeps KV only for its 10 full-attention layers; the other 30 are linear attention with a
+fixed-size state, so the whole native window fits even at BF16 (these recipes keep INT8 KV for speed and
+headroom; the exact route uses BF16). `kv-capacity = "auto"`
+sizes the pool to the window, and the server prints the resolved capacity at startup. The recipes keep
+the n-gram table in RAM (`ngram-residency = "ram"`) and use the chat template bundled in the artifact.
+
+| Recipe / launcher | Lanes | Window per lane | KV pool | Use for |
+|---|---:|---:|---|---|
+| `qwen4-35b-a3b-262k-1lane` | 1 | 262,144 | auto | the artifact launcher's default window; fastest single stream |
+| `qwen4-35b-a3b-1m-1lane` | 1 | 1,048,576 (native) | auto | one full native window, no YaRN |
+| `qwen4-35b-a3b-1m-2lane` | 2 | 1,048,576 (native) | auto | two full native windows, no YaRN |
+| `qwen4-35b-a3b-524k-2lane` | 2 | 524,288 | auto | two long sessions |
+| `qwen4-35b-a3b-262k-4lane-524k-pool` | 4 | 262,144 | 524,288 | four lanes sharing one pool, general mixed serving |
+| `qwen4-35b-a3b-262k-8lane-524k-pool` | 8 | 262,144 | 524,288 | eight short agent sessions (the artifact launcher's `--max-concurrency 8` profile) |
+| `qwen4-35b-a3b-exact` | 1 | 262,144 | auto (BF16) | deterministic reference route: A16, BF16 KV, no fast paths, no speculation |
+
 ### Inkling 2 Mini (native 1,048,576-token context, W4 weights, DFlash2 drafter)
 
 | Recipe / launcher | Lanes | Window per lane | KV pool | Use for |
@@ -140,8 +181,8 @@ Two levels: the public **Engine** (`infernix_bench`) and the **server** (llama-b
 ```bash
 INFERNIX_EXPERTS_ON_GPU=1 INFERNIX_DRAFT_EXPERT_PRUNE=0.10 \
 ./build-native/bench/infernix_bench \
-  --weights models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16.infernix \
-  --ngram-volume models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram \
+  --weights models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16.infernix \
+  --ngram-volume models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram \
   --ngram-residency volume --prefill-chunk 16384 --kv-dtype int8 --expert-a4-activations \
   --spec mtp --draft-tokens auto --ngram-draft-tokens 31 --ngram-min-match 8 --lm-head-draft \
   -p 512,2048 -n 128 -r 3 --warmup 1 -o table

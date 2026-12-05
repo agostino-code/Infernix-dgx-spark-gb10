@@ -4,6 +4,7 @@
 // the quality gate's runs cover it.
 
 #include "models/qwen4_exp/program/fast_paths.h"
+#include "models/qwen4_exp/program/program.h"
 
 #include <iostream>
 #include <string>
@@ -29,6 +30,13 @@ int main() {
     int failures = 0;
 
     const infernix::EngineOptions options;
+    // The approximate screened head stays off the token that starts an answer: a request's first generated
+    // token, and the one after the chat template's reasoning close (the reasoning -> content boundary).
+    failures += check(q::screened_boundary_round(100, 100, 5, 7), "the first generated token is a boundary");
+    failures += check(q::screened_boundary_round(101, 100, 7, 7), "the token after the reasoning close is a boundary");
+    failures += check(!q::screened_boundary_round(101, 100, 5, 7), "an ordinary token is not a boundary");
+    failures += check(!q::screened_boundary_round(101, 100, 7, -1), "a template without a close token has no boundary");
+
     const FastPathConfiguration dense8{DenseKernels::Q8, true, KvCacheStorage::Int8Group64};
     failures += check(q::fast_path_applies(FastPath::Q8SlicedK, dense8, options), "q8-sliced-k runs on Q8 dense weights");
     for (const DenseKernels dense : {DenseKernels::Bf16, DenseKernels::Fp8Row, DenseKernels::Ggml}) {

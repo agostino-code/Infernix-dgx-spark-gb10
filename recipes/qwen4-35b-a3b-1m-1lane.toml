@@ -1,0 +1,25 @@
+# Qwen4-35B-A3B NVFP4 FastQ-RHT16, one session at the full native 1,048,576-token window (2^20).
+# Unlike the Qwen3.8 1M recipe this needs no YaRN: max_position_embeddings is already 1,048,576.
+# The model keeps KV only for its 10 full-attention layers (the other 30 are linear attention with a
+# fixed-size state), so the whole window fits even at BF16; INT8 KV keeps more memory for prefill and
+# the draft. Prefilling a full window is
+# still minutes of work: size client timeouts accordingly. kv-capacity = "auto" sizes the pool to the
+# window. The routed experts run with NVIDIA-calibrated 4-bit activations (A4), the FastQ-RHT16 default;
+# it changes the output bits, so validate with the fast-path quality gate for scored work.
+reasoning-effort = "high"
+expert-a4-activations = true
+vision = true
+max-context = 1048576
+max-concurrency = 1
+kv-capacity = "auto"
+kv-dtype = "int8"
+prefill-chunk = 16384
+default-max-tokens = 32768
+decode-share = 0
+spec = "mtp"
+draft-tokens = "auto"
+ngram-draft-tokens = 31
+ngram-min-match = 8
+lm-head-draft = true
+ngram-residency = "ram"
+host-context-mib = 4096

@@ -1,0 +1,22 @@
+# Qwen4-35B-A3B NVFP4 FastQ-RHT16, two sessions at 524,288 tokens each (half the native 1,048,576
+# window), INT8 KV. kv-capacity = "auto" reserves 524,288 x 2 tokens; decode-share = 0.5 interleaves a
+# lane's decode with the other lane's prefill. The routed experts run with NVIDIA-calibrated 4-bit
+# activations (A4), the FastQ-RHT16 default; it changes the output bits, so validate with the fast-path
+# quality gate for scored work.
+reasoning-effort = "high"
+expert-a4-activations = true
+vision = true
+max-context = 524288
+max-concurrency = 2
+kv-capacity = "auto"
+kv-dtype = "int8"
+prefill-chunk = 16384
+default-max-tokens = 32768
+decode-share = 0.5
+spec = "mtp"
+draft-tokens = "auto"
+ngram-draft-tokens = 31
+ngram-min-match = 8
+lm-head-draft = true
+ngram-residency = "ram"
+host-context-mib = 4096

@@ -128,7 +128,35 @@ Gated by features/layers absent here: `130b112be` (thinking budget; serve featur
 The layer ports (prefix-cache Host/SSD, offload RAM resize, `CallShape`/`memoized`) remain the
 prerequisites for the gated fixes, as recorded in the 2026-11-24 campaign (§6).
 
-## 6. Sync workflow for the coming rounds (agreed 2026-12-03)
+## 6. 2026-12-04 triage (`upstream/main` `b1e891cb4`)
+
+This round fetched `origin` (eugene) and merged `origin/main` into `main` (`20a72bf5a`, six conflicts),
+then triaged the 28 commits on `upstream/main` after `7ff7dee2e` (the docs follow-up of `737949440` and
+`0b54f5acf`, aborted in §3). The upstream history still diverges
+from the merge base `68c54356` (2026-10-05), so a merge remains a re-port campaign (the 2026-12-03
+round measured 1,252 conflicted files); every candidate is evaluated by diff.
+
+**Ported: none.** The round's product work is feature-scale or off the GB10 path:
+
+- PR #96 loop adapters (`36a02f602`, `0497a32fe`, `b3148062d`, `60b300cd7`) — runtime loop depth for the
+  Qwen3.8-27B loop checkpoints, a new capability and Op set; not a fix for this fork.
+- PR #97 multiplicity miss planner (`dfd93b977`, `1c297bff2`, `faf6ee23b`, `6a3b83ccb`) — host/SSD
+  expert-miss planning for `qwen4_exp`; GB10 keeps the routed experts device-resident (0 expert frames),
+  so the planner changes no GB10 route.
+- `861936e94` — SSD-tier fetch-stall diagnostic; the tier is not on the GB10 path and the commit states
+  the cause is not established.
+- `fe475bb02` — NVFP4 tiled prompt attention rescale skip; upstream measured −0.30..+0.11 % (flat), and
+  the fork's NVFP4 prompt kernel is eugene's GB10 revision, so that evidence did not transfer. Tested on
+  this GB10 afterwards (§10) and ported: bit-exact, 1.7 % faster at 8K visible keys.
+- `eca094f44` — Qwen3.5 mask-slot reuse, a perf-only change in a grammar path the fork does not share.
+- `629da4648` (per-request latency statistics) and `d7dfe1959` (vLLM `stop_token_ids`,
+  `include_stop_str_in_output`) — serve features, not required by this fork's product contract.
+- `c6315c3cc`, `019a65ad2`, `183692e73`, `cf69ef04b`, `f3224db91` — RE-01 tool-framing refactor and its
+  stage-2 fixes; they need `CallMarkers`/`CallFramingTable` and `--tool-parameter-names`, which this fork
+  does not carry (the gate recorded in §5).
+- The remaining commits are tests, bench, launcher output or docs.
+
+## 7. Sync workflow for the coming rounds (agreed 2026-12-03)
 
 1. `wallawalla47/infernix` advances: fetch `upstream`, triage its commits (fix vs feature/layer), port
    the applicable fixes onto the fork's `main` (cherry-pick, adapt the tests, build and run the
@@ -140,3 +168,87 @@ prerequisites for the gated fixes, as recorded in the 2026-11-24 campaign (§6).
    the fork's `main` (bringing eugene's work in), then rebase the next PR branch on `origin/main`,
    dropping the fixes eugene already carries.
 4. Keep the fork's refs minimal: `main` (integration) plus the current PR branch.
+
+## 8. 2026-12-04 follow-up triage (`upstream/main` `ea63078fe`)
+
+Fetched after the Qwen4-35B-A3B merge. The Qwen4 feature chain (`1106e5970` through `dd5eec17d`)
+is already included in the eugene merge at `20a72bf5a` in GB10-adapted form (`2c52f07cc` plus the
+artifact/preset work); do not cherry-pick its duplicate upstream commits. The new candidates are:
+
+- **Not ported:** `d6da946f1` and its prerequisite `c542f7b09` repair/diagnose the SSD expert tier.
+  Qwen4-35B-A3B keeps all routed experts resident on GB10, and the 35B preset forces that route;
+  Flash-Next does too. No GB10 execution route reaches this race.
+- **Not ported:** `5f3d78556` fixes a deferred grammar-compile queue in the newer upstream text
+  compiler. This fork does not carry its `CallMarkers`/new compiler refactor, so it is not an
+  isolated safe port.
+- **Not ported:** `284788420` is a Qwen3.5 tool-call parser fix behind the same RE-01 framing
+  refactor; `ea63078fe` is test-output-only.
+
+No additional upstream commit applies directly to a GB10-resident Qwen4 path in this fetch. The
+Qwen4 artifact itself is downloaded from eugene and its launchers/download checker are owned by this
+fork, not upstream ports.
+
+## 9. 2026-12-04 second triage (`upstream/main` `99bdee19b`)
+
+`origin` (eugene) was fetched again: no commit after `90a49a5a0`, which the merge `20a72bf5a` already
+carries. `upstream/main` advanced from `ea63078fe` to `99bdee19b` (13 commits, two of them merges).
+Triage by diff:
+
+**Ported: `4441d98c8`** — per-token rates of a response that ran server-side tools (#98). The bug was
+present here: `combine_round_outcomes` summed the generations' `generation_wall_seconds`, while
+`metrics_json.cpp` divided the response's summed `output_tokens - 1` by that wall; `completion_timings.h`,
+`console_stats.cpp` and `operational_log.cpp` did the same. Two generations of three tokens over 40 ms
+each read 16 ms/token instead of 20. The port adds `GenerationOutcome::merged_output_intervals` and
+`output_token_intervals()`, accumulates them in `combine_round_outcomes`, passes the interval count to
+`make_completion_timings`, and reads it in the metrics row, the console sample, the request-done record
+and both protocol responses (Chat Completions and Messages share `outcome_timings`).
+
+**Not worth porting: `bee54599c`** — resident experts report the graph reserve their plan kept. Here the
+Qwen4Exp Program leaves `sizing_` default-constructed when the experts stay device-resident, so the
+debug `VRAM ledger` line prints `reserve 0 (N graphs)` although the engine plan keeps
+`internal_reserve(device_plan.graph_bound, ...)`. The upstream symptom, the "CUDA graphs used ... the KV
+sizing allowed 0 B" warning, cannot fire on this fork: the Qwen4Exp `memory_summary()` never fills
+`cuda_graph_allowance_bytes` or `cuda_graph_measured_bytes`, so both read 0, and the fix changes no
+allocation. With the default log level it would change nothing observable.
+
+**Feature-scale, deferred: `d592f0fab`** — dflash2-rows, DFlash2 rounds of two to four rows on resident
+experts (and `82fa6c036` for its cards). 460 lines across the Qwen4Exp fast-path registry, Program
+rounds, graph capture and plan ordering, with RTX 5090 measurements (two to eight lanes, −5 % to −17 %
+wall). The candidate with the largest potential on this fork's multi-lane Qwen4 serving; like PR
+#96/#97 it needs its own GB10 A/B, not a selective fix port.
+
+Not applicable:
+
+- `03b4940b9` — the fork already passes the host reciprocals to the target
+  (`base_reciprocal.to(target)` in `tools/convert/quantization/groupwise.py`); only upstream's test
+  parametrization differs.
+- `042f92c33` — the fork's `tool_call_parser.cpp`/`tool_call_rules.cpp` have no `given()`.
+- `d0d28c71a` — `engine_compare` (quality harness); the fork's `tools/quality` does not carry it and none
+  of its routes need it.
+- `5d067c68d`, `82fa6c036`, `a93ef62da` — the launcher, the Qwen4 model cards and the Flash-Next survey
+  describe upstream artifacts this fork does not carry.
+- `99bdee19b`, `e4be7d332`, `e5a764a88` — `launcher_check`/Usage fixes in the absent launcher.
+- `eb3cfa365`, `27b43b933` — merges of `origin/main` only.
+
+`4441d98c8` is the round's fix; §10 adds `fe475bb02` after its GB10 measurement. The Qwen4 artifact,
+its presets and the downloader remain this fork's own work.
+
+## 10. 2026-12-04 GB10 test of `fe475bb02` (NVFP4 prompt attention)
+
+The DFlash2 rows commit (`d592f0fab`) is not testable on this fork's Qwen4 artifact: its components are
+text, vision and MTP, with no DFlash2 drafter, so `dflash2_` is false and the rows path is unreachable.
+That left `fe475bb02`, the bit-exact rescale skip, as the one portable kernel change.
+
+Ported: `causal_warp_rescales` in `common/causal_softmax.cuh`, and the rescale loop guarded in
+`dense/causal_cache/nvfp4/tiled_mma.cuh`. Bit-exact by construction: the factor is exactly 1 when no row
+moved its maximum, and this build sets no FTZ or fast-math, so `x * 1` is `x`.
+
+Measured on the GB10 with `infernix_causal_softmax_attention_bench` (d256-h24-kv4, NVFP4 KV, B=1,
+W=1024, cold L2, CUDA-graph execution, 51 repetitions, six interleaved rounds): min-of-51 at 8K visible
+keys 3,378 ± 5 µs before vs 3,320 ± 4 µs after (−1.7 %); 32K leaned −1.8 % but its minima scattered ±4 %;
+128K did not separate from the clock drift. A first round's medians for the same case moved
+3.37–3.93 ms, so the minimum is the estimator, not the median. The claim is op-level, not end-to-end.
+
+`infernix_ops_attention_test softmax_attention --kv-dtype nvfp4` passes (quality mae 0.00482,
+rmse 0.00614, rel_rmse 0.0884, max_abs 0.0264), `infernix_cuda_stack_check` passes, and `infernix-serve`
+was rebuilt.

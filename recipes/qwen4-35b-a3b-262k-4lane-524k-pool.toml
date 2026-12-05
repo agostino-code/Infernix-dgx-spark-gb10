@@ -1,0 +1,22 @@
+# Qwen4-35B-A3B NVFP4 FastQ-RHT16, four sessions at 262,144 tokens sharing one 524,288-token KV pool,
+# INT8 KV. General mixed serving: two sessions can hold a full window at once and the rest share what is
+# left, instead of reserving four full windows. The routed experts run with NVIDIA-calibrated 4-bit
+# activations (A4), the FastQ-RHT16 default; it changes the output bits, so validate with the fast-path
+# quality gate for scored work.
+reasoning-effort = "high"
+expert-a4-activations = true
+vision = true
+max-context = 262144
+max-concurrency = 4
+kv-capacity = 524288
+kv-dtype = "int8"
+prefill-chunk = 16384
+default-max-tokens = 32768
+decode-share = 0.5
+spec = "mtp"
+draft-tokens = "auto"
+ngram-draft-tokens = 31
+ngram-min-match = 8
+lm-head-draft = true
+ngram-residency = "ram"
+host-context-mib = 4096

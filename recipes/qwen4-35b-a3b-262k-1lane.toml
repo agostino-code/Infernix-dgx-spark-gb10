@@ -1,0 +1,24 @@
+# Qwen4-35B-A3B NVFP4 FastQ-RHT16, one session at 262,144 tokens (2^18), INT8 KV.
+# This is the window the artifact's launcher (tools/run_qwen4_35b.sh) serves by default. The model's
+# native window is 1,048,576 tokens (max_position_embeddings), so this preset trades context for the
+# smaller KV pool; qwen4-35b-a3b-1m-1lane serves the whole native window. max-context is the whole
+# request window (prompt + generated tokens share it); kv-capacity = "auto" sizes the pool to it.
+# The routed experts run with NVIDIA-calibrated 4-bit activations (A4), the FastQ-RHT16 default; it
+# changes the output bits, so validate with the fast-path quality gate for scored work.
+reasoning-effort = "high"
+expert-a4-activations = true
+vision = true
+max-context = 262144
+max-concurrency = 1
+kv-capacity = "auto"
+kv-dtype = "int8"
+prefill-chunk = 16384
+default-max-tokens = 32768
+decode-share = 0
+spec = "mtp"
+draft-tokens = "auto"
+ngram-draft-tokens = 31
+ngram-min-match = 8
+lm-head-draft = true
+ngram-residency = "ram"
+host-context-mib = 4096

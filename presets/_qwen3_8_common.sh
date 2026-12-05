@@ -8,8 +8,9 @@ _recipe="${1:?usage: <qwen3.8-fastq preset script> [infernix-serve options...]}"
 shift
 
 MODELS_DIR="${MODELS_DIR:-${REPO_ROOT}/models}"
-MODEL="${MODEL:-${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16.infernix}"
-NGRAM="${NGRAM:-${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram}"
+MODEL_DIR="${MODEL_DIR:-${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix}"
+MODEL="${MODEL:-${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16.infernix}"
+NGRAM="${NGRAM:-${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram}"
 BINARY="${BINARY:-${REPO_ROOT}/build-native/apps/infernix-serve}"
 RECIPE="${REPO_ROOT}/recipes/${_recipe}.toml"
 
@@ -33,7 +34,7 @@ if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
 fi
 if [[ ! -f "${MODEL}" ]]; then
     echo "presets: missing model artifact ${MODEL}" >&2
-    echo "presets: hf download eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ --local-dir \"${MODELS_DIR}\"" >&2
+    echo "presets: hf download eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ --local-dir \"${MODEL_DIR}\"" >&2
     echo "presets: or set MODEL=/path/to/model.infernix (and NGRAM=/path/to/model.ngram)" >&2
     exit 1
 fi

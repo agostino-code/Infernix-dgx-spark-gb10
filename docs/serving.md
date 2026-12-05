@@ -538,7 +538,10 @@ suffix, so `cache_n + prompt_n` equals `usage.prompt_tokens`. Prompt time starts
 commits that exact reuse choice and ends when the first output token is committed. Generation time
 starts at that first token and ends at the last committed output token. Accordingly, generation
 speed uses `max(predicted_n - 1, 0)` token intervals; the first token belongs to prompt latency and
-is not counted again as a decode interval. Zero-token, one-token, zero-duration, and exact-cache-hit
+is not counted again as a decode interval. A [Messages](#anthropic-messages) response that continued
+after a server-side tool sums its generations: `predicted_ms` is their generation times and the
+intervals are each generation's tokens minus one, so the tool rounds between them count in neither.
+Zero-token, one-token, zero-duration, and exact-cache-hit
 cases report finite zero rates rather than `NaN` or infinity. Speculative requests additionally
 include terminal `draft_n` and `draft_n_accepted` when draft work occurred.
 
@@ -1367,7 +1370,7 @@ more than ten have completed, one over the last ten:
 | cached | prefix-cache hit tokens / prompt tokens |
 | experts | Qwen3.8-Flash-Next: routed experts the VRAM expert cache served / routed-expert lookups (the rest ran from RAM on the CPU or GPU, or from the SSD tier), shown once a request reported them |
 | prefill | computed (non-cached) prompt tokens / prefill seconds, in tok/s |
-| decode | aggregate decode throughput in tok/s: output tokens after the first / decode seconds, where each batched decode round's time is split across the requests in it, so concurrent requests add up rather than each showing its per-stream rate |
+| decode | aggregate decode throughput in tok/s: each generation's output tokens after its first, summed, / decode seconds (a response that continued after a server-side tool has one fewer interval per generation); each batched decode round's time is split across the requests in it, so concurrent requests add up rather than each showing its per-stream rate |
 | batch | mean decode batch size, each decode round weighted by its duration; decode / batch is the per-stream rate. The throughput record's `batch` counts rounds equally over its interval instead |
 | `<DRAFTER>`, acc/rnd | model-drafter (MTP or DFlash) accepted / drafted tokens, and accepted tokens per model-drafted round; n-gram rounds are excluded |
 | ngram, ng rnds | n-gram accepted / drafted tokens and verification rounds, shown only when `--ngram-draft-tokens` enables n-gram drafting |
@@ -1404,7 +1407,7 @@ prefix-cache-file = "qwen3_8_27b.cache"
 api-key = "local-secret"
 ```
 
-Ready-to-use configurations ship as recipes in [`recipes/`](../recipes/README.md) (currently for the Qwen3.8-Flash-Next FastQ-RHT16 artifact); the launcher scripts in [`presets/`](../presets/README.md) start the server with one of them.
+Ready-to-use configurations ship as recipes in [`recipes/`](../recipes/README.md) (for the Qwen3.8-Flash-Next and Qwen4-35B-A3B FastQ-RHT16 artifacts); the launcher scripts in [`presets/`](../presets/README.md) start the server with one of them.
 
 ```bash
 ./build/apps/infernix-serve models/qwen3_8_27b_nvfp4.ninfer --config serve.json --port 8081

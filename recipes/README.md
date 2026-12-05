@@ -1,14 +1,14 @@
 # Recipe configurations
 
-Ready-to-use `infernix-serve --config` recipes for the Qwen3.8-Flash-Next **FastQ-RHT16** artifact on
-DGX Spark GB10 (128 GB unified LPDDR5X), the repository's current default model. They are TOML objects
-whose keys are the long option names without the leading `--`; the artifact path and the n-gram volume
-stay on the command line. The launcher scripts in [`presets/`](../presets/README.md) start the server
-with one of these recipes and the FastQ-RHT16 artifact.
+Ready-to-use `infernix-serve --config` recipes for the Qwen3.8-Flash-Next **FastQ-RHT16** artifact and
+the Qwen4-35B-A3B **NVFP4 FastQ-RHT16** artifact on DGX Spark GB10 (128 GB unified LPDDR5X). They are
+TOML objects whose keys are the long option names without the leading `--`; the artifact path and the
+n-gram volume stay on the command line. The launcher scripts in [`presets/`](../presets/README.md) start
+the server with one of these recipes and the matching artifact.
 
 ```bash
-MODEL=models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16.infernix
-VOLUME=models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram
+MODEL=models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16.infernix
+VOLUME=models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram
 
 INFERNIX_DRAFT_EXPERT_PRUNE=0.10 \
 ./build-native/apps/infernix-serve "$MODEL" \
@@ -22,7 +22,7 @@ INFERNIX_DRAFT_EXPERT_PRUNE=0.10 \
 The artifact is published as `eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ` on
 Hugging Face (its files are the FastQ-RHT16 layout); fetch it into this repository's `models/` with
 `./tools/download_models.sh --qwen` (or
-`hf download eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ --local-dir models`).
+  `hf download eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ --local-dir models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix`).
 `tools/run_server.sh fastq` resolves its paths from `/opt/etc/models` instead; if you use that layout,
 pass `MODEL=`/`NGRAM=` to the launcher (or the binary's `--ngram-volume`).
 
@@ -73,7 +73,44 @@ FastQ-RHT16's weights (69.999 GiB payload) are ~3.9 GiB
 heavier than HC4-W4Dense's, and four or eight full windows leave too little unified memory for the
 larger cache and prefill workspace. The server prints its resolved capacity at startup; check it.
 
-## Common profile
+## Qwen4-35B-A3B recipes
+
+The `qwen4-35b-a3b-*.toml` recipes serve
+[`eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix`](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix)
+(`Qwen4ExpForCausalLM`, 40 layers = 30 linear-attention + 10 full-attention, 256 routed experts, top-8,
+native context 1,048,576 tokens). Fetch it with `./tools/download_models.sh --qwen4`; the launcher
+presets in `presets/` resolve it under `models/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix/`.
+
+Only the 10 full-attention layers keep a KV cache (the linear layers keep a fixed-size recurrent
+state), so the whole native window fits with INT8 KV and no YaRN. `kv-capacity = "auto"` sizes the pool
+to `max-context × max-concurrency`; the server prints the resolved capacity at startup.
+The two-lane 1M recipe is the largest plan of the set (84.3 GiB of the 121.7 GiB unified pool in this
+build): it starts on an otherwise idle GB10 and refuses while a co-tenant such as ComfyUI holds ~35 GiB
+of the pool. `--plan` prints a recipe's requirement before any weights load.
+
+| File | Window per lane | Lanes | KV dtype | Experts | Prefill chunk | KV capacity |
+|---|---|---|---|---|---|---|
+| `qwen4-35b-a3b-262k-1lane.toml` | 262,144 | 1 | int8 | A4 | 16,384 | `auto` |
+| `qwen4-35b-a3b-1m-1lane.toml` | 1,048,576 (native) | 1 | int8 | A4 | 16,384 | `auto` |
+| `qwen4-35b-a3b-1m-2lane.toml` | 1,048,576 (native) | 2 | int8 | A4 | 16,384 | `auto` |
+| `qwen4-35b-a3b-524k-2lane.toml` | 524,288 | 2 | int8 | A4 | 16,384 | `auto` |
+| `qwen4-35b-a3b-262k-4lane-524k-pool.toml` | 262,144 | 4 | int8 | A4 | 16,384 | 524,288 |
+| `qwen4-35b-a3b-262k-8lane-524k-pool.toml` | 262,144 | 8 | int8 | A4 | 16,384 | 524,288 |
+| `qwen4-35b-a3b-exact.toml` | 262,144 | 1 | bf16 | A16 | 16,384 | `auto` |
+
+The recipes mirror the artifact's `tools/run_qwen4_35b.sh` serving profile: `--vision`,
+`expert-a4-activations = true`, MTP + n-gram drafts (`draft-tokens = "auto"`, 31 drafts, min-match 8,
+`lm-head-draft`), `default-max-tokens = 32768`, and `reasoning-effort = "high"` (pass
+`--reasoning-effort medium` or `low` for shorter thinking). They keep the fork's config-file
+convention and so omit the launcher's sampling flags (they equal the model's own thinking preset) and
+its optional `--preserve-thinking`/`--restore-tool-reasoning`/`--tolerant-tool-calls` (the server's
+defaults). The n-gram table (~19 GiB) stays in RAM
+(`ngram-residency = "ram"`), and the chat template is the one bundled in the artifact, so no
+`chat-template` key is needed. `qwen4-35b-a3b-exact.toml` is the deterministic reference route: BF16
+KV, no speculation or n-gram drafts, `reproducible = true`, 16-bit expert activations, and the launcher
+exports `INFERNIX_DRAFT_EXPERT_PRUNE=0` for it.
+
+## Qwen3.8 common profile
 
 All recipes keep the fast-path MTP + n-gram draft profile (`spec = "mtp"`, `draft-tokens = "auto"`,
 `ngram-draft-tokens = 31`, `ngram-min-match = 8`, `lm-head-draft`), a 4 GiB Host prefix-cache tier, the
