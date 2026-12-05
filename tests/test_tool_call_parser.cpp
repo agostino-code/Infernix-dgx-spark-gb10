@@ -2272,10 +2272,32 @@ int test_reference_and_value_type_hints() {
     return failures;
 }
 
+// A call token straight after a fence run that starts the line opens a call: CommonMark reads the
+// run as an opener whose info string is the token. A token on the line after an opener, an
+// indented run and a run followed by anything else stay quoted examples.
+int test_fence_run_opener() {
+    const auto contract = output_contract_for("echo", Json{{"x", Json{{"type", "string"}}}});
+    int failures        = 0;
+    const std::string body =
+        "\n<function=echo>\n<parameter=x>\nhi\n</parameter>\n</function>\n</tool_call>";
+    const auto parsed = parse("Here is the file:\n```<tool_call>" + body, 64, *contract);
+    failures += check(parsed.is_tool_call_response && parsed.tool_calls.size() == 1 &&
+                          parsed.tool_calls.front().name == "echo",
+                      "a call token straight after a fence run did not open a call");
+    const auto next_line = parse("Here is the file:\n```\n<tool_call>" + body, 64, *contract);
+    failures += check(!next_line.is_tool_call_response,
+                      "a token on the line after a fence opener opened a call");
+    const auto indented = parse("Here is the file:\n   ```<tool_call>" + body, 64, *contract);
+    failures += check(!indented.is_tool_call_response,
+                      "a token after an indented run opened a call");
+    return failures;
+}
+
 int main() {
     int failures = 0;
     failures += test_constrained_call_streaming();
     failures += test_opener_token_identity();
+    failures += test_fence_run_opener();
     failures += test_free_tool_continuation();
     failures += test_untyped_parameters();
     failures += test_invalid_utf8_parameter_value();
