@@ -17,7 +17,6 @@ kv-capacity = "auto"
 kv-dtype = "int8"
 prefill-chunk = 16384
 default-max-tokens = 32768
-decode-share = 0
 spec = "mtp"
 draft-tokens = "auto"
 ngram-draft-tokens = 31

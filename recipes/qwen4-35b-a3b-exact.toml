@@ -17,7 +17,6 @@ kv-capacity = "auto"
 kv-dtype = "bf16"
 prefill-chunk = 16384
 default-max-tokens = 32768
-decode-share = 0
 reproducible = true
 draft-tokens = 0
 ngram-draft-tokens = 0
