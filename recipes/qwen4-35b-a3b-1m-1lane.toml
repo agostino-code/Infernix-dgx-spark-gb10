@@ -4,13 +4,14 @@
 # fixed-size state), so the whole window fits even at BF16; INT8 KV keeps more memory for prefill and
 # the draft. Prefilling a full window is
 # still minutes of work: size client timeouts accordingly. kv-capacity = "auto" sizes the pool to the
-# window. The routed experts run with NVIDIA-calibrated 4-bit activations (A4), the FastQ-RHT16 default;
-# it changes the output bits, so validate with the fast-path quality gate for scored work.
+# window. The routed experts run with 16-bit activations (A16) for maximum decode quality; the A4
+# mirror (qwen4-35b-a3b-1m-1lane-a4.toml) runs NVIDIA-calibrated 4-bit activations for faster prefill
+# and decode at ~3.2 points less top agreement.
 reasoning-effort = "high"
 # Recover a complete tool call the model emits with a malformed wrapper (a bare <invoke>
 # block): without this the call reaches the client as text and the tool loop stalls.
 tolerant-tool-calls = true
-expert-a4-activations = true
+expert-a4-activations = false
 vision = true
 max-context = 1048576
 max-concurrency = 1

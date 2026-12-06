@@ -3,13 +3,13 @@
 # native window is 1,048,576 tokens (max_position_embeddings), so this preset trades context for the
 # smaller KV pool; qwen4-35b-a3b-1m-1lane serves the whole native window. max-context is the whole
 # request window (prompt + generated tokens share it); kv-capacity = "auto" sizes the pool to it.
-# The routed experts run with NVIDIA-calibrated 4-bit activations (A4), the FastQ-RHT16 default; it
+# The routed experts run with NVIDIA-calibrated 16-bit activations (A16), the FastQ-RHT16 default; it
 # changes the output bits, so validate with the fast-path quality gate for scored work.
 reasoning-effort = "high"
 # Recover a complete tool call the model emits with a malformed wrapper (a bare <invoke>
 # block): without this the call reaches the client as text and the tool loop stalls.
 tolerant-tool-calls = true
-expert-a4-activations = true
+expert-a4-activations = false
 vision = true
 max-context = 262144
 max-concurrency = 1

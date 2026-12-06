@@ -5,13 +5,13 @@
 # the draft. kv-capacity = "auto" reserves max-context x max-concurrency = 2,097,152 tokens.
 # decode-share = 0.5 interleaves a lane's decode with the other lane's prefill. Prefilling a full
 # window is still minutes of work: size client timeouts accordingly. The routed experts run with
-# NVIDIA-calibrated 4-bit activations (A4), the FastQ-RHT16 default; it changes the output bits, so
+# NVIDIA-calibrated 16-bit activations (A16), the FastQ-RHT16 default; it changes the output bits, so
 # validate with the fast-path quality gate for scored work.
 reasoning-effort = "high"
 # Recover a complete tool call the model emits with a malformed wrapper (a bare <invoke>
 # block): without this the call reaches the client as text and the tool loop stalls.
 tolerant-tool-calls = true
-expert-a4-activations = true
+expert-a4-activations = false
 vision = true
 max-context = 1048576
 max-concurrency = 2

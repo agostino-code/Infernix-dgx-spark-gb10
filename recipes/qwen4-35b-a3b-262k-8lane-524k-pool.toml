@@ -1,13 +1,13 @@
 # Qwen4-35B-A3B NVFP4 FastQ-RHT16, eight sessions at 262,144 tokens sharing one 524,288-token KV pool,
 # INT8 KV. This mirrors the artifact launcher's profile (--max-concurrency 8 --kv-capacity 524288): good
 # for several short agent sessions, not for holding many full windows at once. The routed experts run
-# with NVIDIA-calibrated 4-bit activations (A4), the FastQ-RHT16 default; it changes the output bits, so
+# with NVIDIA-calibrated 16-bit activations (A16), the FastQ-RHT16 default; it changes the output bits, so
 # validate with the fast-path quality gate for scored work.
 reasoning-effort = "high"
 # Recover a complete tool call the model emits with a malformed wrapper (a bare <invoke>
 # block): without this the call reaches the client as text and the tool loop stalls.
 tolerant-tool-calls = true
-expert-a4-activations = true
+expert-a4-activations = false
 vision = true
 max-context = 262144
 max-concurrency = 8
