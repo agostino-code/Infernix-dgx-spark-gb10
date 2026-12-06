@@ -3,6 +3,7 @@
 #include "artifact/schema.h"
 #include "infernix/ops/lora.h"
 
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -22,12 +23,16 @@ std::string base_named(const artifact::PeftLoraAdapter& adapter) {
 
 } // namespace
 
-LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text) {
+LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text, float lora_scale) {
     auto adapter = std::make_shared<const artifact::PeftLoraAdapter>(path);
+    if (!std::isfinite(lora_scale)) {
+        refuse(*adapter, "its scale multiplier is not finite");
+    }
     if (adapter->modules().empty()) {
         refuse(*adapter, "it holds no LoRA modules");
     }
     LoraBinding binding;
+    binding.scale_multiplier = lora_scale;
     constexpr std::uint32_t kShrinkMultiple =
         static_cast<std::uint32_t>(ops::kLoraShrinkChunk * ops::kLoraShrinkGroup);
     if (text.hidden_size == 0 || text.hidden_size % kShrinkMultiple != 0) {
@@ -51,6 +56,9 @@ LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text)
                                  std::to_string(text.hidden_size) + "] to [" + std::to_string(text.vocab_size) +
                                  "]: the adapter was trained for another base model" + base_named(*adapter));
         }
+        if (!std::isfinite(m.scale * lora_scale)) {
+            refuse(*adapter, "module '" + m.module + "' overflows with scale multiplier " + std::to_string(lora_scale));
+        }
         binding.output_head = index;
         if (m.rank > max_rank) {
             max_rank        = m.rank;
@@ -70,11 +78,16 @@ LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text)
 std::string LoraBinding::describe() const {
     if (!output_head) { return "no adapted modules"; }
     const artifact::PeftLoraModule& m = module(*output_head);
+    const float effective            = m.scale * scale_multiplier;
+    char scale_note[64]              = "";
+    if (scale_multiplier != 1.0F) {
+        std::snprintf(scale_note, sizeof(scale_note), " (x%g)", static_cast<double>(scale_multiplier));
+    }
     char line[512];
     std::snprintf(line, sizeof(line),
-                  "lm_head [%llu -> %llu], rank %u (padded %u), scale %g, %s factors, base %s",
+                  "lm_head [%llu -> %llu], rank %u (padded %u), scale %g%s, %s factors, base %s",
                   static_cast<unsigned long long>(m.in), static_cast<unsigned long long>(m.out),
-                  m.rank, padded_rank, static_cast<double>(m.scale), adapter->dtype().c_str(),
+                  m.rank, padded_rank, static_cast<double>(effective), scale_note, adapter->dtype().c_str(),
                   adapter->base_model().empty() ? "unnamed" : adapter->base_model().c_str());
     return line;
 }

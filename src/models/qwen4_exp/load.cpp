@@ -494,7 +494,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     auto out     = std::make_unique<LoadPlan::Impl>();
     out->options = options;
     out->config  = parse_config(reader.directory(), options);
-    if (!options.lora.empty()) { out->lora = bind_lora(options.lora, out->config.text); }
+    if (!options.lora.empty()) { out->lora = bind_lora(options.lora, out->config.text, options.lora_scale); }
     if (options.dflash2() && options.purpose == EnginePurpose::Generation) {
         out->draft_reader   = std::make_unique<artifact::Reader>(options.draft_model);
         out->config.dflash2 = parse_dflash2_config(out->draft_reader->directory(), out->config.text);

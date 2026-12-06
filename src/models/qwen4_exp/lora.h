@@ -20,6 +20,7 @@ struct LoraBinding {
     std::optional<std::size_t> output_head; // index into adapter->modules()
     // Rank rounded up to a multiple of 16 (ops::LoraAddend's k-step), at most ops::kLoraMaxRank.
     std::uint32_t padded_rank = 0;
+    float scale_multiplier    = 1.0F;
 
     [[nodiscard]] const artifact::PeftLoraModule& module(std::size_t index) const {
         return adapter->modules().at(index);
@@ -39,6 +40,7 @@ struct LoraBinding {
 // Reads `path` against the text configuration. Refuses, naming the module and why: empty adapters, anything other than
 // `lm_head`, duplicate `lm_head`, a shape that does not match [vocab_size, hidden_size], a hidden_size not divisible
 // by kLoraShrinkChunk * kLoraShrinkGroup, and a rank above ops::kLoraMaxRank.
-[[nodiscard]] LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text);
+[[nodiscard]] LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text,
+                                    float lora_scale = 1.0F);
 
 } // namespace infernix::models::qwen4_exp

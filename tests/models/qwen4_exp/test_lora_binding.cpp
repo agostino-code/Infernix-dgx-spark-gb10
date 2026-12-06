@@ -9,6 +9,7 @@
 
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -88,6 +89,16 @@ void binds_lm_head_rank29() {
         lora_region_bytes(32ULL * 2048 * 6) + lora_region_bytes(248320ULL * 32ULL * 4);
     require(b.device_bytes(false) == expected_fast, "fast-route device bytes");
     require(b.device_bytes(true) == expected_lossless, "lossless-route device bytes");
+
+    for (const float scale : {0.5F, 0.0F, -1.0F}) {
+        const LoraBinding scaled = bind_lora(dir.path, text, scale);
+        require(scaled.scale_multiplier == scale, "custom scale multiplier stored");
+        require(scaled.describe().find("scale ") != std::string::npos, "scaled description: " + scaled.describe());
+    }
+    rejects([&] { (void)bind_lora(dir.path, text, std::numeric_limits<float>::quiet_NaN()); }, "not finite",
+            "NaN lora scale");
+    rejects([&] { (void)bind_lora(dir.path, text, std::numeric_limits<float>::infinity()); }, "not finite",
+            "Inf lora scale");
 }
 
 void refuses() {

@@ -38,7 +38,7 @@ Parameters::OutputHeadLoraParameters prepare_output_head_lora(const LoraBinding&
     out.rank     = static_cast<std::int32_t>(r);
     out.rows     = static_cast<std::int32_t>(m.out);
     out.k        = static_cast<std::int32_t>(m.in);
-    out.scale    = m.scale;
+    out.scale    = m.scale * binding.scale_multiplier;
     out.lossless = lossless;
 
     if (!lossless) {
