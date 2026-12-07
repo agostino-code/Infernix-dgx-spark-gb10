@@ -258,7 +258,7 @@ __device__ __forceinline__ bool sampling_token_forbidden(int v, const SamplingCo
 
 __device__ __forceinline__ bool sampling_adjusts(const SamplingConfig& c) {
     return c.presence_penalty != 0.0f || c.frequency_penalty != 0.0f || c.reasoning_close >= 0 ||
-           c.forbidden_token >= 0;
+           c.forbidden_token >= 0 || (c.dry != nullptr && c.dry[0] > 0);
 }
 
 __device__ __forceinline__ float sampling_adjusted_logit(float raw, int v, const SamplingConfig& c,
@@ -275,13 +275,27 @@ __device__ __forceinline__ float sampling_adjusted_logit(float raw, int v, const
         if (!closed) { return -CUDART_INF_F; }
     }
     float x = raw;
-    if (c.presence_penalty == 0.0f && c.frequency_penalty == 0.0f) { return x; }
-    int cnt = c.token_counts != nullptr ? c.token_counts[v] : 0;
-    for (int j = 0; j < overlay_len; ++j) {
-        if (overlay[j] == v) { ++cnt; }
+    if (c.presence_penalty != 0.0f || c.frequency_penalty != 0.0f) {
+        int cnt = c.token_counts != nullptr ? c.token_counts[v] : 0;
+        for (int j = 0; j < overlay_len; ++j) {
+            if (overlay[j] == v) { ++cnt; }
+        }
+        if (cnt > 0) { x -= c.presence_penalty; }
+        if (c.frequency_penalty != 0.0f) { x -= c.frequency_penalty * static_cast<float>(cnt); }
     }
-    if (cnt > 0) { x -= c.presence_penalty; }
-    if (c.frequency_penalty != 0.0f) { x -= c.frequency_penalty * static_cast<float>(cnt); }
+    // DRY: [count][tokens][amounts] in one device buffer; the listed tokens are the continuations of a
+    // repeated n-gram (the host's dry_penalties).
+    if (c.dry != nullptr) {
+        const int count          = c.dry[0];
+        const std::int32_t* tokens = c.dry + 1;
+        const float* amounts       = reinterpret_cast<const float*>(c.dry + 1 + count);
+        for (int i = 0; i < count; ++i) {
+            if (tokens[i] == v) {
+                x -= amounts[i];
+                break;
+            }
+        }
+    }
     return x;
 }
 
