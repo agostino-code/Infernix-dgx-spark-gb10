@@ -1028,7 +1028,10 @@ __global__ __launch_bounds__(
                 r[s] = __bfloat162float(value);
             }
         } else {
-            r[s] = collapses ? __bfloat162float(__ldg(at)) : 0.0F;
+            // A plain (coherent) load: the residual is the output of the down kernel's predecessor, which may
+            // still run (the down kernel triggers this one before its own wait), and an __ldg (ld.global.nc)
+            // may be hoisted above this kernel's wait (infernix_pdl_wait_check, ported from ae03f1ba0).
+            r[s] = collapses ? __bfloat162float(*at) : 0.0F;
         }
     }
 
@@ -1696,7 +1699,8 @@ __global__ __launch_bounds__(kUpMmaThreads, 4) void hc_up_collapse_q4_mma_kernel
                     *at = value;
                     rv  = __bfloat162float(value);
                 } else {
-                    rv = __bfloat162float(__ldg(at));
+                    // Plain (coherent) load: the same PDL race as hc_up_collapse_v4_kernel (ae03f1ba0).
+                    rv = __bfloat162float(*at);
                 }
                 const float rn = rv * inv_smem[s * columns + te] * w_bias[s];
                 sum += sigmoidf(u_smem[te * u_stride + s * kUpMmaFeatures + fe]) * rn;
