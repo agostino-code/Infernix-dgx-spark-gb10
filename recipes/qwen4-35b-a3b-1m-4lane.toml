@@ -17,7 +17,7 @@ tolerant-tool-calls = true
 expert-a4-activations = false
 # DRY (sequence repetition penalty): a draft that would continue a repeated n-gram is penalized, so a
 # reasoning loop stops instead of running to the token cap. 0 = off (the default elsewhere).
-dry-multiplier = 0.8
+dry-multiplier = 0.4
 vision = true
 max-context = 1048576
 max-concurrency = 4
