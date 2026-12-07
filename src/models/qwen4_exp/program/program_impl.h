@@ -1145,8 +1145,27 @@ public:
         }
     }
 
-    static void allocate(DeviceBuffer& buffer, std::size_t bytes, std::uint64_t& tally) {
-        buffer = DeviceBuffer(bytes);
+    // The Program's device buffers carve from these blocks, so the driver's 2 MiB page rounding is
+    // paid once per block instead of once per buffer (DeviceBuffer::borrowed views of the blocks).
+    // Declared before the buffer members: the views must die before the blocks that own the memory.
+    static constexpr std::size_t kProgramBlockBytes = 2ULL << 20;
+    std::vector<DeviceArena> blocks_;
+
+    void allocate(DeviceBuffer& buffer, std::size_t bytes, std::uint64_t& tally) {
+        if (bytes != 0) {
+            for (auto it = blocks_.rbegin(); it != blocks_.rend() && !buffer.p; ++it) {
+                try {
+                    buffer = DeviceBuffer::borrowed(it->alloc_bytes(bytes));
+                } catch (const std::bad_alloc&) {
+                    continue;
+                }
+            }
+            while (!buffer.p) {
+                const std::size_t chunk = std::max(bytes, kProgramBlockBytes);
+                blocks_.emplace_back(chunk);
+                buffer = DeviceBuffer::borrowed(blocks_.back().alloc_bytes(bytes));
+            }
+        }
         tally += bytes;
     }
 
@@ -6692,6 +6711,10 @@ private:
         bool any_branch_gate = false;
         for (std::int32_t b = 0; b < batch; ++b) {
             configs[b]      = lanes_[lanes[b]].sampling;
+            // The verification's target distribution is its own DRY site: the loop repeats through the
+            // accepted terminal tokens, and the plain sample's config (which carries the dry list) never
+            // reaches this acceptance. Build it from the committed output here, like the draft sampler.
+            configs[b].dry  = lane_dry_list(lanes[b]);
             configs[b].mask = grammar_mask(static_cast<std::size_t>(b), drafts_[b]);
             if (!c_.lossless && grammar_ != nullptr) {
                 const auto ft                    = grammar_->forbidden_token(static_cast<std::size_t>(b));
