@@ -8072,6 +8072,9 @@ private:
         }
         dry_host_           = PinnedHostBuffer(kMaximumConcurrency * kDryStrideBytes);
         dry_list_           = DeviceBuffer(kMaximumConcurrency * kDryStrideBytes);
+        dry_memo_epoch_.assign(kMaximumConcurrency, 0);
+        dry_memo_size_.assign(kMaximumConcurrency, 0);
+        dry_memo_valid_.assign(kMaximumConcurrency, 0);
         dry_breakers_built_ = true;
     }
 
@@ -8081,21 +8084,30 @@ private:
         const Lane& lane = lanes_[lane_index];
         if (!(lane.sampling.dry_multiplier > 0.0F)) { return nullptr; }
         ensure_dry_resources();
-        const std::size_t begin = std::min<std::size_t>(lane.prompt_tokens, lane.history.size());
-        const std::span<const TokenId> output(lane.history.data() + begin, lane.history.size() - begin);
-        const auto list = runtime::dry_penalties(output, lane.sampling.dry_penalty_last_n,
-                                                 lane.sampling.dry_allowed_length, lane.sampling.dry_base,
-                                                 lane.sampling.dry_multiplier, dry_breakers_);
-        auto* host            = static_cast<std::int32_t*>(dry_host_.data()) + lane_index * kDryStrideI32;
-        const std::size_t count = std::min(list.size(), kDryMaxEntries);
-        host[0]               = static_cast<std::int32_t>(count);
-        auto* amounts         = reinterpret_cast<float*>(host + 1 + count);
-        for (std::size_t i = 0; i < count; ++i) {
-            host[1 + i] = list[i].token;
-            amounts[i]  = list[i].penalty;
+        // A round samples through this lane more than once (the draft steps, then the verification),
+        // and on the same history: reuse the list the first call built. A commit appends to the
+        // history and a new binding takes a new epoch, so both key changes on a real change.
+        if (!dry_memo_valid_[lane_index] || dry_memo_epoch_[lane_index] != lane.epoch ||
+            dry_memo_size_[lane_index] != lane.history.size()) {
+            const std::size_t begin = std::min<std::size_t>(lane.prompt_tokens, lane.history.size());
+            const std::span<const TokenId> output(lane.history.data() + begin, lane.history.size() - begin);
+            const auto list = runtime::dry_penalties(output, lane.sampling.dry_penalty_last_n,
+                                                     lane.sampling.dry_allowed_length, lane.sampling.dry_base,
+                                                     lane.sampling.dry_multiplier, dry_breakers_);
+            auto* host            = static_cast<std::int32_t*>(dry_host_.data()) + lane_index * kDryStrideI32;
+            const std::size_t count = std::min(list.size(), kDryMaxEntries);
+            host[0]               = static_cast<std::int32_t>(count);
+            auto* amounts         = reinterpret_cast<float*>(host + 1 + count);
+            for (std::size_t i = 0; i < count; ++i) {
+                host[1 + i] = list[i].token;
+                amounts[i]  = list[i].penalty;
+            }
+            upload_pinned(static_cast<std::byte*>(dry_list_.p) + lane_index * kDryStrideBytes, host,
+                          (1 + 2 * count) * sizeof(std::int32_t), device_.stream);
+            dry_memo_epoch_[lane_index] = lane.epoch;
+            dry_memo_size_[lane_index]  = lane.history.size();
+            dry_memo_valid_[lane_index] = 1;
         }
-        upload_pinned(static_cast<std::byte*>(dry_list_.p) + lane_index * kDryStrideBytes, host,
-                      (1 + 2 * count) * sizeof(std::int32_t), device_.stream);
         return reinterpret_cast<const std::int32_t*>(static_cast<const std::byte*>(dry_list_.p) +
                                                      lane_index * kDryStrideBytes);
     }
@@ -8728,6 +8740,11 @@ private:
     static constexpr std::size_t kDryStrideBytes = kDryStrideI32 * sizeof(std::int32_t);
     PinnedHostBuffer dry_host_{1};
     DeviceBuffer dry_list_;
+    // The per-lane memo of the DRY list lane_dry_list built: the binding epoch and the history size
+    // it was built from (a round's several samplers reuse it; a commit or a new binding misses).
+    std::vector<std::uint64_t> dry_memo_epoch_;
+    std::vector<std::size_t> dry_memo_size_;
+    std::vector<std::uint8_t> dry_memo_valid_;
     std::vector<std::uint8_t> dry_breakers_;
     bool dry_breakers_built_ = false;
     IoLayout io_layout_;
