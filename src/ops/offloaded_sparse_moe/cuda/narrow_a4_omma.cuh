@@ -299,58 +299,136 @@ __device__ __forceinline__ void gate_up_omma_slice(GateUpOmmaShared<G>& sm, cons
 
         float acc[4];
         if (!split_in) {
-            int tok       = 0;
-            bool live_col = false;
-            if constexpr (!UseXPlane) {
-                const int col = tid >> 4;
-                live_col      = col < n_cols;
-                tok           = live_col
-                                    ? moe::wide::entry_column(dispatch.entries[first + c_base + col], top_k,
-                                                              dispatch.shared_first)
-                                    : 0;
-            }
 #pragma unroll
             for (int i = 0; i < 4; ++i) { acc[i] = 0.0F; }
-            issue_w(0, 0);
-            if constexpr (UseXPlane) {
-                omma_stage_xplane_chunk<G>(x_plane, first + c_base, n_cols, 0, sm.pipe.x[0]);
-            } else {
-                omma_quantize_x_chunk<G>(x, tok, live_col, 0, scales.input_gate, sm.pipe.x[0]);
-            }
-            issue_w(1, 1);
-            cta_mbarrier_wait(&sm.mbar[0], phase_bits & 1U);
-            phase_bits ^= 1U;
-            __syncthreads();
+            if (!UseXPlane && n_cols == 1) {
+                // Upfront full-CTA quantization of all x chunks while stage-0/1 bulk weight loads are in flight.
+                constexpr int kXBlocks = S::kGateUpChunks * 16;
+                constexpr int kXPasses = (kXBlocks + S::kThreads - 1) / S::kThreads;
+                static_assert(kXPasses >= 1 && kXPasses <= 4);
+                const int tok0         = moe::wide::entry_column(dispatch.entries[first + c_base], top_k,
+                                                                 dispatch.shared_first);
+                issue_w(0, 0);
+                issue_w(1, 1);
+                unsigned x_lo[kXPasses]{};
+                unsigned x_hi[kXPasses]{};
+                std::uint32_t x_sc[kXPasses]{};
+#pragma unroll
+                for (int p = 0; p < kXPasses; ++p) {
+                    const int blk     = p * S::kThreads + tid;
+                    const int ch_q    = blk >> 4;
+                    const int b_local = blk & 15;
+                    std::uint8_t sw   = 0U;
+                    if (ch_q < S::kGateUpChunks) {
+                        float v[16];
+                        float amax = 0.0F;
+                        omma_load_x_f32_amax<G>(x, tok0, ch_q, b_local, v, amax);
+                        omma_quantize_a4_plane_from_f32(v, amax, scales.input_gate, x_lo[p], x_hi[p], sw);
+                    }
+                    x_sc[p] = omma_pack_scales4(sw, lane);
+                }
+                if (tid < 16) {
+                    const int k64 = tid >> 2;
+                    const int pos = 4 * k64 + moe::wide::plane_block(tid & 3);
+                    *reinterpret_cast<uint2*>(sm.pipe.x[0].codes[pos][0]) = make_uint2(x_lo[0], x_hi[0]);
+                    if ((tid & 3) == 0) { sm.pipe.x[0].scales4[k64][0] = x_sc[0]; }
+                }
+                cta_mbarrier_wait(&sm.mbar[0], phase_bits & 1U);
+                phase_bits ^= 1U;
+                __syncthreads();
 
 #pragma unroll 1
-            for (int ch = 0; ch < S::kGateUpChunks; ++ch) {
-                const OmmaXChunk& xc = sm.pipe.x[ch & 1];
-                const int b_col      = min(group, n_cols - 1);
-                const std::uint8_t* wu = sm.pipe.w[ch & 1][rg_local];
+                for (int ch = 0; ch < S::kGateUpChunks; ++ch) {
+                    const OmmaXChunk& xc   = sm.pipe.x[ch & 1];
+                    const std::uint8_t* wu = sm.pipe.w[ch & 1][rg_local];
 #pragma unroll
-                for (int k_step = 0; k_step < 2; ++k_step) {
-                    const int w_idx = ks + 2 * k_step; // {0, 2} for ks=0, {1, 3} for ks=1
-                    std::uint32_t a0, a1, a2, a3, sfa;
-                    rg16_a_fragments_seq(wu + w_idx * 4 * moe::kUnitBytes, group, t, a0, a1, a2, a3, sfa);
-                    const std::uint32_t b0  = xc.codes[4 * w_idx + (t >> 1)][b_col][t & 1];
-                    const std::uint32_t b1  = xc.codes[4 * w_idx + 2 + (t >> 1)][b_col][t & 1];
-                    const std::uint32_t sfb = xc.scales4[w_idx][b_col];
-                    mma_nvfp4_e4m3(acc[0], acc[1], acc[2], acc[3], a0, a1, a2, a3, b0, b1, sfa, sfb);
-                }
-                if (ch + 1 < S::kGateUpChunks) {
-                    if constexpr (UseXPlane) {
-                        omma_stage_xplane_chunk<G>(x_plane, first + c_base, n_cols, ch + 1, sm.pipe.x[(ch + 1) & 1]);
-                    } else {
-                        omma_quantize_x_chunk<G>(x, tok, live_col, ch + 1, scales.input_gate, sm.pipe.x[(ch + 1) & 1]);
+                    for (int k_step = 0; k_step < 2; ++k_step) {
+                        const int w_idx = ks + 2 * k_step;
+                        std::uint32_t a0, a1, a2, a3, sfa;
+                        rg16_a_fragments_seq(wu + w_idx * 4 * moe::kUnitBytes, group, t, a0, a1, a2, a3, sfa);
+                        const std::uint32_t b0  = xc.codes[4 * w_idx + (t >> 1)][0][t & 1];
+                        const std::uint32_t b1  = xc.codes[4 * w_idx + 2 + (t >> 1)][0][t & 1];
+                        const std::uint32_t sfb = xc.scales4[w_idx][0];
+                        mma_nvfp4_e4m3(acc[0], acc[1], acc[2], acc[3], a0, a1, a2, a3, b0, b1, sfa, sfb);
+                    }
+                    const int nxt_ch = ch + 1;
+                    if (nxt_ch < S::kGateUpChunks) {
+                        const int p = nxt_ch >> 3;
+                        if ((tid >> 4) == (nxt_ch & 7)) {
+                            const int b_local = tid & 15;
+                            const int k64     = b_local >> 2;
+                            const int pos     = 4 * k64 + moe::wide::plane_block(b_local & 3);
+                            OmmaXChunk& dst   = sm.pipe.x[nxt_ch & 1];
+                            unsigned lo = x_lo[0], hi = x_hi[0];
+                            std::uint32_t sc = x_sc[0];
+#pragma unroll
+                            for (int pass = 1; pass < kXPasses; ++pass) {
+                                if (p == pass) {
+                                    lo = x_lo[pass];
+                                    hi = x_hi[pass];
+                                    sc = x_sc[pass];
+                                }
+                            }
+                            *reinterpret_cast<uint2*>(dst.codes[pos][0]) = make_uint2(lo, hi);
+                            if ((b_local & 3) == 0) { dst.scales4[k64][0] = sc; }
+                        }
+                    }
+                    fence_reads_before_async_refill();
+                    __syncthreads();
+                    if (ch + 2 < S::kGateUpChunks) { issue_w(ch + 2, ch & 1); }
+                    if (nxt_ch < S::kGateUpChunks) {
+                        const int nxt = nxt_ch & 1;
+                        cta_mbarrier_wait(&sm.mbar[nxt], (phase_bits >> nxt) & 1U);
+                        phase_bits ^= (1U << nxt);
                     }
                 }
-                fence_reads_before_async_refill();
+            } else {
+                const int col       = tid >> 4;
+                const bool live_col = !UseXPlane && col < n_cols;
+                const int tok =
+                    live_col
+                        ? moe::wide::entry_column(dispatch.entries[first + c_base + col], top_k, dispatch.shared_first)
+                        : 0;
+                const auto stage_x_chunk = [&](int chunk_idx) {
+                    if constexpr (UseXPlane) {
+                        omma_stage_xplane_chunk<G>(x_plane, first + c_base, n_cols, chunk_idx,
+                                                   sm.pipe.x[chunk_idx & 1]);
+                    } else {
+                        omma_quantize_x_chunk<G>(x, tok, live_col, chunk_idx, scales.input_gate,
+                                                 sm.pipe.x[chunk_idx & 1]);
+                    }
+                };
+                issue_w(0, 0);
+                stage_x_chunk(0);
+                issue_w(1, 1);
+                cta_mbarrier_wait(&sm.mbar[0], phase_bits & 1U);
+                phase_bits ^= 1U;
                 __syncthreads();
-                if (ch + 2 < S::kGateUpChunks) { issue_w(ch + 2, ch & 1); }
-                if (ch + 1 < S::kGateUpChunks) {
-                    const int nxt = (ch + 1) & 1;
-                    cta_mbarrier_wait(&sm.mbar[nxt], (phase_bits >> nxt) & 1U);
-                    phase_bits ^= (1U << nxt);
+
+#pragma unroll 1
+                for (int ch = 0; ch < S::kGateUpChunks; ++ch) {
+                    const OmmaXChunk& xc   = sm.pipe.x[ch & 1];
+                    const int b_col        = min(group, n_cols - 1);
+                    const std::uint8_t* wu = sm.pipe.w[ch & 1][rg_local];
+#pragma unroll
+                    for (int k_step = 0; k_step < 2; ++k_step) {
+                        const int w_idx = ks + 2 * k_step;
+                        std::uint32_t a0, a1, a2, a3, sfa;
+                        rg16_a_fragments_seq(wu + w_idx * 4 * moe::kUnitBytes, group, t, a0, a1, a2, a3, sfa);
+                        const std::uint32_t b0  = xc.codes[4 * w_idx + (t >> 1)][b_col][t & 1];
+                        const std::uint32_t b1  = xc.codes[4 * w_idx + 2 + (t >> 1)][b_col][t & 1];
+                        const std::uint32_t sfb = xc.scales4[w_idx][b_col];
+                        mma_nvfp4_e4m3(acc[0], acc[1], acc[2], acc[3], a0, a1, a2, a3, b0, b1, sfa, sfb);
+                    }
+                    if (ch + 1 < S::kGateUpChunks) { stage_x_chunk(ch + 1); }
+                    fence_reads_before_async_refill();
+                    __syncthreads();
+                    if (ch + 2 < S::kGateUpChunks) { issue_w(ch + 2, ch & 1); }
+                    if (ch + 1 < S::kGateUpChunks) {
+                        const int nxt = (ch + 1) & 1;
+                        cta_mbarrier_wait(&sm.mbar[nxt], (phase_bits >> nxt) & 1U);
+                        phase_bits ^= (1U << nxt);
+                    }
                 }
             }
         } else {
@@ -442,23 +520,60 @@ __device__ __forceinline__ void gate_up_omma_slice(GateUpOmmaShared<G>& sm, cons
             }
         }
         __syncthreads();
-        if (tid < n_cols) {
-            float hv[16];
-            float amax = 0.0F;
+        {
+            // 16-lane parallel A4 quantization per column (bit-identical to scalar omma_quantize_a4_plane_from_f32).
+            const int col = tid >> 4;
+            const int j   = tid & 15;
+            const float f = col < n_cols ? canon::bf16_to_f32(sm.epi.h[col][j]) : 0.0F;
+            float amax    = fabsf(f);
 #pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                const float f = canon::bf16_to_f32(sm.epi.h[tid][j]);
-                hv[j]         = f;
-                const float a = fabsf(f);
-                amax          = a > amax || a != a ? a : amax;
+            for (int off = 8; off >= 1; off >>= 1) {
+                const float other = __shfl_xor_sync(0xFFFFFFFFU, amax, off);
+                amax              = other > amax || other != other ? other : amax;
             }
-            unsigned low = 0U, high = 0U;
             std::uint8_t sw = 0U;
-            omma_quantize_a4_plane_from_f32(hv, amax, scales.input_down, low, high, sw);
-            const int pos       = (slice & ~3) + moe::wide::plane_block(slice & 3);
-            std::uint8_t* h_row = h_base + static_cast<std::size_t>(first + c_base + tid) * S::kHRowStride;
-            *reinterpret_cast<uint2*>(h_row + 8 * pos) = make_uint2(low, high);
-            h_row[S::kHCodeBytes + pos]                = sw;
+            float qj        = 0.0F;
+            if (col < n_cols) {
+                const float g6           = canon::mul_rn(6.0F, scales.input_down);
+                const std::uint32_t g6_u = canon::f32_bits(g6) & 0x7FFFFFFFU;
+                float ratio;
+                if (amax == 0.0F) {
+                    ratio = 0.0F;
+                } else if (g6_u >= 0x08000000U && g6_u < 0x70000000U) {
+                    ratio = canon::mul_rn(amax, omma_rcp_nr(g6));
+                } else {
+                    ratio = __fdividef(amax, g6);
+                }
+                sw = canon::e4m3_rn_satfinite(ratio);
+                if (canon::e4m3_scaled(sw) != 0) {
+                    const float d           = canon::mul_rn(canon::e4m3_value(sw), scales.input_down);
+                    const std::uint32_t d_u = canon::f32_bits(d) & 0x7FFFFFFFU;
+                    const float inv_d =
+                        (d_u >= 0x08000000U && d_u < 0x70000000U) ? omma_rcp_nr(d) : __fdividef(1.0F, d);
+                    qj = canon::mul_rn(f, inv_d);
+                }
+            }
+            const float q_hi = __shfl_down_sync(0xFFFFFFFFU, qj, 4);
+            unsigned byte_v  = 0U;
+            if (col < n_cols && (j & 7) < 4 && canon::e4m3_scaled(sw) != 0) {
+                asm("{\n\t"
+                    ".reg .b8 b0;\n\t"
+                    "cvt.rn.satfinite.e2m1x2.f32 b0, %1, %2;\n\t"
+                    "cvt.u32.u8 %0, b0;\n\t"
+                    "}"
+                    : "=r"(byte_v)
+                    : "f"(q_hi), "f"(qj));
+            }
+            unsigned word = byte_v;
+            word |= __shfl_down_sync(0xFFFFFFFFU, word, 1) << 8;
+            word |= __shfl_down_sync(0xFFFFFFFFU, word, 2) << 16;
+            const unsigned high = __shfl_down_sync(0xFFFFFFFFU, word, 8);
+            if (col < n_cols && j == 0) {
+                const int pos       = (slice & ~3) + moe::wide::plane_block(slice & 3);
+                std::uint8_t* h_row = h_base + static_cast<std::size_t>(first + c_base + col) * S::kHRowStride;
+                *reinterpret_cast<uint2*>(h_row + 8 * pos) = make_uint2(word, high);
+                h_row[S::kHCodeBytes + pos]                = sw;
+            }
         }
         if (c_base + 8 < count) {
             fence_reads_before_async_refill();
@@ -557,8 +672,11 @@ __device__ __forceinline__ void down_omma_tile_compute(DownOmmaShared<G>& sm, co
     }
 }
 
+// 7 blocks/SM preserves a 16 KiB L1 data cache per SM on GB10 (8 blocks/SM leaves 1 KiB and regresses T=2,8).
+inline constexpr int kOmmaMinBlocks = 7;
+
 template <class G>
-__global__ void __launch_bounds__(OmmaShape<G>::kThreads, 7)
+__global__ void __launch_bounds__(OmmaShape<G>::kThreads, kOmmaMinBlocks)
     gate_up_omma_kernel(const bf16* x, MoeDispatch dispatch, MoeExpertSource source, int top_k,
                         const std::uint8_t* const* job_records, const std::int32_t* flags,
                         int base, std::uint8_t* __restrict__ h_base, PassPhase phase) {
@@ -592,7 +710,7 @@ __global__ void __launch_bounds__(OmmaShape<G>::kThreads, 7)
 }
 
 template <class G>
-__global__ void __launch_bounds__(OmmaShape<G>::kThreads, 7)
+__global__ void __launch_bounds__(OmmaShape<G>::kThreads, kOmmaMinBlocks)
     down_omma_kernel(MoeDispatch dispatch, MoeExpertSource source, const std::uint8_t* const* __restrict__ job_records,
                      const std::int32_t* __restrict__ flags, int base, const std::uint8_t* h_base,
                      bf16* __restrict__ outputs, PassPhase phase) {
@@ -648,11 +766,11 @@ __global__ void __launch_bounds__(OmmaShape<G>::kThreads, 7)
 }
 
 template <class G>
-__global__ void __launch_bounds__(OmmaShape<G>::kThreads, 7)
+__global__ void __launch_bounds__(OmmaShape<G>::kThreads, kOmmaMinBlocks)
     gate_up_omma_persistent_kernel(const bf16* __restrict__ x, MoeDispatch dispatch, MoeExpertSource source, int top_k,
-                                   const std::uint8_t* const* __restrict__ job_records,
-                                   const std::int32_t* __restrict__ narrow_jobs,
-                                   const std::int32_t* __restrict__ pass_narrow, int pass_index,
+                                   const std::uint8_t* const* job_records,
+                                   const std::int32_t* narrow_jobs,
+                                   const std::int32_t* pass_narrow, int pass_index,
                                    const std::uint8_t* x_plane, std::uint8_t* __restrict__ h_base) {
     using S = OmmaShape<G>;
     __shared__ GateUpOmmaShared<G> sm;
@@ -665,14 +783,17 @@ __global__ void __launch_bounds__(OmmaShape<G>::kThreads, 7)
     std::uint32_t mbar_phase = 0U;
     pdl::wait_for_dependencies();
     const auto* __restrict__ xp_r = pdl::after_wait_restrict(x_plane);
-    const int n_begin             = pass_narrow[pass_index];
-    const int n_count             = pass_narrow[pass_index + 1] - n_begin;
+    const auto* __restrict__ jr_r = pdl::after_wait_restrict(job_records);
+    const auto* __restrict__ nj_r = pdl::after_wait_restrict(narrow_jobs);
+    const auto* __restrict__ pn_r = pdl::after_wait_restrict(pass_narrow);
+    const int n_begin             = pn_r[pass_index];
+    const int n_count             = pn_r[pass_index + 1] - n_begin;
     const int total_tasks         = n_count * S::kGateUpSlices;
     for (int task = static_cast<int>(blockIdx.x); task < total_tasks; task += static_cast<int>(gridDim.x)) {
-        const int job              = narrow_jobs[n_begin + task / S::kGateUpSlices];
+        const int job              = nj_r[n_begin + task / S::kGateUpSlices];
         const int slice            = task % S::kGateUpSlices;
         const int expert           = dispatch.jobs[job];
-        const std::uint8_t* record = pass_record(PassPhase::All, source, expert, job_records, job);
+        const std::uint8_t* record = pass_record(PassPhase::All, source, expert, jr_r, job);
         if (record == nullptr) { continue; }
         const moe::ExpertScales scales = source.scales[expert];
         const int first = dispatch.offsets[expert], count = dispatch.offsets[expert + 1] - first;
@@ -686,7 +807,7 @@ __global__ void __launch_bounds__(OmmaShape<G>::kThreads, 7)
 }
 
 template <class G>
-__global__ void __launch_bounds__(OmmaShape<G>::kThreads, 7)
+__global__ void __launch_bounds__(OmmaShape<G>::kThreads, kOmmaMinBlocks)
     down_omma_persistent_kernel(MoeDispatch dispatch, MoeExpertSource source,
                                 const std::uint8_t* const* __restrict__ job_records,
                                 const std::int32_t* __restrict__ narrow_jobs,
@@ -702,6 +823,9 @@ __global__ void __launch_bounds__(OmmaShape<G>::kThreads, 7)
     __syncthreads();
     std::uint32_t mbar_phase = 0U;
 
+    // Safe to read plan outputs before pdl::wait_for_dependencies(): the preceding kernel
+    // (gate_up_omma_persistent_kernel at sms * kOmmaMinBlocks CTAs) only calls
+    // pdl::trigger_dependents() upon exit, so plan_map_xplane_kernel is already complete.
     const int tid         = static_cast<int>(threadIdx.x);
     const int n_begin     = pass_narrow[pass_index];
     const int n_count     = pass_narrow[pass_index + 1] - n_begin;
@@ -762,14 +886,14 @@ __global__ void __launch_bounds__(OmmaShape<G>::kThreads, 7)
     }
 }
 
-int persistent_omma_ctas() {
-    static const int ctas = [] {
-        int dev = 0, sms = 0;
+int persistent_omma_sm_count() {
+    static const int sms = [] {
+        int dev = 0, count = 0;
         CUDA_CHECK(cudaGetDevice(&dev));
-        CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-        return sms * 7;
+        CUDA_CHECK(cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, dev));
+        return count;
     }();
-    return ctas;
+    return sms;
 }
 
 void launch_expert_pass_a4_omma(const bf16* x, const MoeDispatch& dispatch, const MoeExpertSource& source, int top_k,
@@ -782,18 +906,19 @@ void launch_expert_pass_a4_omma(const bf16* x, const MoeDispatch& dispatch, cons
         const bool unstaged_direct =
             source.staging_slots == 0 && source.fetch.request == nullptr && phase == PassPhase::All;
         if (use_xplane) {
-            const int persistent = persistent_omma_ctas();
+            const int sms             = persistent_omma_sm_count();
+            const int persistent_ctas = sms * kOmmaMinBlocks;
             if (part != PassPart::Down) {
                 CUDA_CHECK(pdl::launch_with(
                     unstaged_direct ? pdl::Dependency::Programmatic : pdl::Dependency::Serialized,
-                    {dim3(persistent), dim3(S::kThreads), 0, stream}, gate_up_omma_persistent_kernel<G>, x, dispatch,
+                    {dim3(persistent_ctas), dim3(S::kThreads), 0, stream}, gate_up_omma_persistent_kernel<G>, x, dispatch,
                     source, top_k, job_records, layout.narrow_jobs, layout.pass_narrow, pass_index, layout.x_plane,
                     h_base));
                 check_launch("A4 OMMA gate/up xplane");
             }
             if (part == PassPart::GateUp) { return; }
             const auto dep = part == PassPart::Down ? pdl::Dependency::Serialized : pdl::Dependency::Programmatic;
-            CUDA_CHECK(pdl::launch_with(dep, {dim3(persistent), dim3(S::kThreads), 0, stream},
+            CUDA_CHECK(pdl::launch_with(dep, {dim3(persistent_ctas), dim3(S::kThreads), 0, stream},
                                         down_omma_persistent_kernel<G>, dispatch, source, job_records,
                                         layout.narrow_jobs, layout.pass_narrow, pass_index, h_base, outputs));
             check_launch("A4 OMMA down xplane");

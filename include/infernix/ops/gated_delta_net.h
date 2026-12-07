@@ -143,9 +143,9 @@ inline constexpr std::int32_t kGdnReplayConvMaxWidth = 32;
  *
  * qkv is BF16 [C, T, B] with C = 2 * 128 Hq + 128 Hv (causal_conv1d's x), conv_weight BF16 [C, 4] and
  * conv_states BF16 [C, 3, S] (causal_conv1d's), all contiguous; a and b BF16 [Hv, T B] whose columns are
- * contiguous at any element stride of at least Hv (row slices of one control projection qualify); A_log (A itself
- * when a_direct) and dt_bias FP32 [Hv]. The rest as gated_delta_net_replay_record with no valid_columns. Domain:
- * gdn_gating's Hq = 16 and Hv = 48 (C = 10240), T in [2, kGdnReplayConvMaxWidth], B in [1, 8].
+ * A_log (A itself when a_direct) and dt_bias FP32 [Hv]. The rest as gated_delta_net_replay_record with no
+ * valid_columns. Domain: gdn_gating's Hq = 16 and Hv in {32, 48} (C in {8192, 10240}), T in
+ * [2, kGdnReplayConvMaxWidth], B in [1, 8].
  */
 void gated_delta_net_replay_record_conv(const Tensor& qkv, const Tensor& conv_weight, const Tensor& conv_states,
                                         const Tensor& a, const Tensor& b, const Tensor& A_log, const Tensor& dt_bias,

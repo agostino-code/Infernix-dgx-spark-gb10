@@ -6,6 +6,7 @@
 #include "ops/offloaded_sparse_moe/cuda/wide_expert_a8.cuh"
 
 #include "core/device.h"
+#include "core/pdl.cuh"
 #include "ops/linear/nvfp4/nvfp4_codec.cuh"
 
 #include <cuda_bf16.h>
@@ -298,28 +299,133 @@ __global__ void __launch_bounds__(kQuantizeThreads, 3)
     }
 }
 
+constexpr int kXPlanePlanThreads = 128;
+
+// Fused narrow-call plan + entry_map kernel for prepare_xplane (passes * pass_jobs <= 128):
+// 1 ballot scan barrier instead of 42 Hillis-Steele barriers, and populates entry_map in-place
+// without a separate map_entries_kernel launch.
+__global__ void __launch_bounds__(kXPlanePlanThreads)
+    plan_map_xplane_kernel(MoeDispatch dispatch, MoeExpertSource source, int top_k, int max_jobs, int pass_jobs,
+                           int passes, const std::int32_t* cpu_flags, std::int32_t* __restrict__ tail_flags,
+                           const std::uint8_t** __restrict__ job_records, std::int32_t* __restrict__ pass_tiles,
+                           std::int32_t* __restrict__ narrow_jobs, std::int32_t* __restrict__ pass_narrow,
+                           std::int32_t* __restrict__ entry_map, int entry_map_ints) {
+    __shared__ int warp_nn[kXPlanePlanThreads / 32];
+    pdl::wait_for_dependencies();
+    pdl::trigger_dependents();
+    const auto* __restrict__ cpu_flags_r = pdl::after_wait_restrict(cpu_flags);
+    const auto* __restrict__ job_cnt_r   = pdl::after_wait_restrict(dispatch.job_count);
+    const auto* __restrict__ jobs_r      = pdl::after_wait_restrict(dispatch.jobs);
+    const auto* __restrict__ offsets_r   = pdl::after_wait_restrict(dispatch.offsets);
+    const auto* __restrict__ entries_r   = pdl::after_wait_restrict(dispatch.entries);
+    const int tid                        = static_cast<int>(threadIdx.x);
+    const int lane                       = tid & 31;
+    const int warp                       = tid >> 5;
+    if (tid <= passes) { pass_tiles[tid] = 0; }
+    if (entry_map_ints > 0) {
+        if ((reinterpret_cast<std::uintptr_t>(entry_map) & 15U) == 0U) {
+            const int vec_elems = entry_map_ints / 4;
+            auto* map4          = reinterpret_cast<int4*>(entry_map);
+            for (int i = tid; i < vec_elems; i += kXPlanePlanThreads) { map4[i] = make_int4(-1, -1, -1, -1); }
+            for (int i = vec_elems * 4 + tid; i < entry_map_ints; i += kXPlanePlanThreads) { entry_map[i] = -1; }
+        } else {
+            for (int i = tid; i < entry_map_ints; i += kXPlanePlanThreads) { entry_map[i] = -1; }
+        }
+    }
+    const int total_jobs   = *job_cnt_r;
+    const int jobs         = min(total_jobs, max_jobs);
+    const bool resolve_rec = source.staging_slots == 0 && source.fetch.request == nullptr && job_records != nullptr;
+    int expert = 0, first = 0, columns = 0, nn = 0;
+    if (tid < jobs) {
+        expert    = jobs_r[tid];
+        first     = offsets_r[expert];
+        columns   = offsets_r[expert + 1] - first;
+        bool tail = false;
+        if (tail_flags != nullptr) {
+            if (source.tail_skip_rank > 0 && columns <= kMaxColumns) {
+                tail = true;
+                for (int c = 0; c < columns && tail; ++c) {
+                    const int entry = entries_r[first + c];
+                    tail            = entry < dispatch.shared_first && (entry % top_k) >= source.tail_skip_rank;
+                }
+            }
+            if (!tail && source.draft_prune_threshold > 0.0F && source.routing_weights != nullptr &&
+                source.draft_prune_stride >= 2 && columns <= kMaxColumns) {
+                const int stride_entries = top_k * source.draft_prune_stride;
+                float weight_sum         = 0.0F;
+                bool has_base            = false;
+                for (int c = 0; c < columns; ++c) {
+                    const int entry = entries_r[first + c];
+                    if (entry >= dispatch.shared_first || (entry % stride_entries) < top_k) {
+                        has_base = true;
+                        break;
+                    }
+                    weight_sum += source.routing_weights[entry];
+                }
+                if (!has_base && weight_sum < source.draft_prune_threshold) { tail = true; }
+            }
+            if (tail && source.routing_weights != nullptr) {
+                for (int c = 0; c < columns; ++c) {
+                    const int entry = entries_r[first + c];
+                    if (entry < dispatch.shared_first) { source.routing_weights[entry] = 0.0F; }
+                }
+            }
+            tail_flags[tid] = tail ? 2 : 0;
+        }
+        const bool on_gpu = !tail && (cpu_flags_r == nullptr || cpu_flags_r[tid] == 0);
+        if (!tail && on_gpu && !wide_route(columns, source.scales[expert])) { nn = 1; }
+        if (resolve_rec && on_gpu) { job_records[tid] = resolve_unstaged_record(source, expert); }
+    }
+    const unsigned mask = __ballot_sync(0xFFFFFFFFU, nn != 0);
+    if (lane == 0) { warp_nn[warp] = __popc(mask); }
+    __syncthreads();
+    int prefix = __popc(mask & ((1U << lane) - 1U));
+    for (int w = 0; w < warp; ++w) { prefix += warp_nn[w]; }
+    if (nn != 0) { narrow_jobs[prefix] = tid; }
+    if (tid % pass_jobs == 0 && tid / pass_jobs < passes) { pass_narrow[tid / pass_jobs] = prefix; }
+    const int total_narrow = warp_nn[0] + warp_nn[1] + warp_nn[2] + warp_nn[3];
+    if (tid == 0) { pass_narrow[passes] = total_narrow; }
+    if (total_narrow > 0) {
+        for (int j = tid; j < total_jobs; j += kXPlanePlanThreads) {
+            const int exp = (j == tid && tid < jobs) ? expert : jobs_r[j];
+            const int beg = (j == tid && tid < jobs) ? first : offsets_r[exp];
+            const int end = (j == tid && tid < jobs) ? (first + columns) : offsets_r[exp + 1];
+            for (int p = beg; p < end; ++p) {
+                const int entry          = entries_r[p];
+                entry_map[2 * entry]     = p;
+                entry_map[2 * entry + 1] = exp;
+            }
+        }
+    }
+}
+
 // Decode / small-batch form of quantize_token_kernel: one CTA per (token, top_k slot) with
 // G::kGateUpBlocks threads (one 16-element block per thread), eliminating the 5x10 sequential loops
 // and saturating GB10's 48 SMs instead of leaving 46-47 SMs idle at T <= 16.
 template <class G>
 __global__ void __launch_bounds__(G::kGateUpBlocks)
-    quantize_token_small_kernel(const std::uint16_t* __restrict__ x, int top_k,
+    quantize_token_small_kernel(const std::uint16_t* x, int top_k,
                                 const ExpertScales* __restrict__ scales,
-                                const std::int32_t* __restrict__ pass_tiles,
-                                const std::int32_t* __restrict__ pass_narrow, int passes,
-                                const std::int32_t* __restrict__ map, std::uint8_t* __restrict__ plane) {
-    if (pass_tiles[passes] == 0 && pass_narrow[passes] == 0) { return; }
+                                const std::int32_t* pass_tiles,
+                                const std::int32_t* pass_narrow, int passes,
+                                const std::int32_t* map, std::uint8_t* __restrict__ plane) {
+    pdl::wait_for_dependencies();
+    const auto* __restrict__ pt_r  = pdl::after_wait_restrict(pass_tiles);
+    const auto* __restrict__ pn_r  = pdl::after_wait_restrict(pass_narrow);
+    const auto* __restrict__ map_r = pdl::after_wait_restrict(map);
+    const auto* __restrict__ x_r   = pdl::after_wait_restrict(x);
+    if (pt_r[passes] == 0 && pn_r[passes] == 0) { return; }
     const int t      = static_cast<int>(blockIdx.x);
     const int slot   = static_cast<int>(blockIdx.y);
     const int b      = static_cast<int>(threadIdx.x);
     const int entry  = t * top_k + slot;
-    const int expert = map[2 * entry + 1];
+    const int expert = map_r[2 * entry + 1];
     if (expert < 0) { return; }
     const ExpertScales sc = scales[expert];
     if (sc.input_gate != sc.input_up) { return; }
-    const int p        = map[2 * entry];
-    const auto* source = reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(t) * G::kHidden + 16 * b);
-    const uint4 v0 = source[0], v1 = source[1];
+    const int p = map_r[2 * entry];
+    const auto* source = reinterpret_cast<const uint4*>(x_r + static_cast<std::size_t>(t) * G::kHidden + 16 * b);
+    const uint4 v0 = __ldg(source), v1 = __ldg(source + 1);
     const unsigned words[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
     float v[16];
     float amax = 0.0F;
@@ -1048,6 +1154,23 @@ void prepare_xplane(const Tensor& x, const MoeDispatch& dispatch, const MoeExper
     const bool resident_tail_skip = !cpu && (source.tail_skip_rank > 0 || source.draft_prune_threshold > 0.0F) &&
                                     source.staging_slots == 0 && source.fetch.request == nullptr && tokens >= 2 &&
                                     tokens <= kMaxColumns;
+    if (tokens <= kMaxColumns && passes * pass_jobs <= kXPlanePlanThreads) {
+        CUDA_CHECK(pdl::launch_consumer(
+            {dim3(1), dim3(kXPlanePlanThreads), 0, stream}, plan_map_xplane_kernel, dispatch, source,
+            static_cast<int>(top_k), static_cast<int>(max_jobs), static_cast<int>(pass_jobs), passes,
+            cpu ? static_cast<const std::int32_t*>(workspace.cpu_flags) : nullptr,
+            resident_tail_skip ? workspace.cpu_flags : nullptr, workspace.job_records, workspace.pass_tiles,
+            workspace.narrow_jobs, workspace.pass_narrow, workspace.entry_map, entries * 2));
+        with_a4_geometry(source.shape, [&]<class G>() {
+            CUDA_CHECK(pdl::launch_consumer(
+                {dim3(static_cast<unsigned>(tokens), static_cast<unsigned>(top_k)), dim3(G::kGateUpBlocks), 0, stream},
+                quantize_token_small_kernel<G>, static_cast<const std::uint16_t*>(x.data), static_cast<int>(top_k),
+                source.scales, static_cast<const std::int32_t*>(workspace.pass_tiles),
+                static_cast<const std::int32_t*>(workspace.pass_narrow), passes,
+                static_cast<const std::int32_t*>(workspace.entry_map), workspace.x_plane));
+        });
+        return;
+    }
     plan_kernel<<<1, kPlanThreads, 0, stream>>>(dispatch, source, top_k, max_jobs, pass_jobs, passes,
                                                 cpu ? workspace.cpu_flags : nullptr,
                                                 resident_tail_skip ? workspace.cpu_flags : nullptr, workspace.job_records,

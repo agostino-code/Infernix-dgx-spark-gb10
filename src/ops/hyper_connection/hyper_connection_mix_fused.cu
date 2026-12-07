@@ -73,6 +73,12 @@ void check_launch(cudaError_t error, const char* what) {
     }
 }
 
+template <class T>
+__device__ __forceinline__ T* after_wait_mutable(T* p) {
+    asm volatile("" : "+l"(p) :: "memory");
+    return p;
+}
+
 __device__ __forceinline__ float sigmoidf(float x) { return 1.0F / (1.0F + expf(-x)); }
 
 // The norm weight w is BF16, or FP32 (NVIDIA FP4-Local's trained norms); every kernel forms 1 + w in
@@ -151,6 +157,21 @@ struct Q8Codec {
         return {ld_nc_na_evict_first_vec<uint2>(p.codes + row * p.padded_k + k, policy),
                 half_bits_to_float(ld_nc_na<std::uint16_t>(p.scales + row * (p.padded_k / 32) * 2 + (k / 32) * 2))};
     }
+    // Warp-convergent load when row is warp-uniform and k = k_base_mul32 + lane * 8: only lane % 4 == 0
+    // issues the 2-byte scale load, cutting L1TEX scale requests by 4x.
+    __device__ static Chunk load_warp(const Params& p, std::int64_t row, int k_base_mul32, int lane, int valid_lanes,
+                                      std::uint64_t policy) {
+        const int k  = k_base_mul32 + lane * 8;
+        float scale0 = 0.0F;
+        if ((lane & 3) == 0 && lane < valid_lanes) {
+            scale0 = half_bits_to_float(ld_nc_na<std::uint16_t>(p.scales + row * (p.padded_k / 32) * 2 + (k / 32) * 2));
+        }
+        const float scale = __shfl_sync(0xFFFFFFFFU, scale0, lane & ~3);
+        const uint2 code  = lane < valid_lanes
+                                ? ld_nc_na_evict_first_vec<uint2>(p.codes + row * p.padded_k + k, policy)
+                                : make_uint2(0U, 0U);
+        return {code, scale};
+    }
     __device__ static void decode(const Chunk& c, float (&w)[8]) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -175,6 +196,20 @@ struct Q4Codec {
         return {ld_nc_na_evict_first_vec<std::uint32_t>(p.codes + row * (p.padded_k / 2) + (k / 2), policy),
                 ld_nc_na<std::uint16_t>(p.scales + row * (p.padded_k / 64) * 2 + (k / 64) * 2)};
     }
+    __device__ static Chunk load_warp(const Params& p, std::int64_t row, int k_base_mul64, int lane, int valid_lanes,
+                                      std::uint64_t policy) {
+        const int k          = k_base_mul64 + lane * 8;
+        std::uint16_t sbits0 = 0U;
+        if ((lane & 7) == 0 && lane < valid_lanes) {
+            sbits0 = ld_nc_na<std::uint16_t>(p.scales + row * (p.padded_k / 64) * 2 + (k / 64) * 2);
+        }
+        const auto sbits = static_cast<std::uint16_t>(__shfl_sync(0xFFFFFFFFU, static_cast<unsigned>(sbits0), lane & ~7));
+        const std::uint32_t code =
+            lane < valid_lanes
+                ? ld_nc_na_evict_first_vec<std::uint32_t>(p.codes + row * (p.padded_k / 2) + (k / 2), policy)
+                : 0U;
+        return {code, sbits};
+    }
     __device__ static void decode(const Chunk& c, float (&w)[8]) {
         Q4SimtDecodeAtom::decode_eight(c.code, c.scale_bits, w);
     }
@@ -191,6 +226,10 @@ struct Bf16Codec {
     };
     __device__ static Chunk load(const Params& p, std::int64_t row, int k, std::uint64_t policy) {
         return {ld_nc_na_evict_first_vec<uint4>(p.data + row * p.stride + k, policy)};
+    }
+    __device__ static Chunk load_warp(const Params& p, std::int64_t row, int k_base, int lane, int valid_lanes,
+                                      std::uint64_t policy) {
+        return lane < valid_lanes ? load(p, row, k_base + lane * 8, policy) : Chunk{};
     }
     __device__ static void decode(const Chunk& c, float (&w)[8]) {
         const float2 a = bf16x2_bits_to_float2(c.bits.x), b = bf16x2_bits_to_float2(c.bits.y);
@@ -217,6 +256,8 @@ __global__ __launch_bounds__(kDownThreads, MinBlocks) void hc_down_partials_kern
     constexpr int kOwned = kHidden / kDownThreads; // features d = threadIdx.x + kDownThreads * j a thread scales
     constexpr int chunks = kChunks<kHidden>;
     static_assert(kHidden % kDownThreads == 0);
+    static_assert(kHidden % 32 == 0 || !std::is_same_v<Codec, Q8Codec>);
+    static_assert(kHidden % 64 == 0 || !std::is_same_v<Codec, Q4Codec>);
 
     // 1. Weights first: this warp's row of the stream's K slice and the thread's norm weights (1 + w),
     // before any activation.
@@ -224,7 +265,9 @@ __global__ __launch_bounds__(kDownThreads, MinBlocks) void hc_down_partials_kern
     const std::int64_t source = live ? row : 0;
     typename Codec::Chunk chunk[chunks];
 #pragma unroll
-    for (int m = 0; m < chunks; ++m) { chunk[m] = Codec::load(down, source, s * kHidden + m * 256 + lane * 8, weight_policy); }
+    for (int m = 0; m < chunks; ++m) {
+        chunk[m] = Codec::load_warp(down, source, s * kHidden + m * 256, lane, 32, weight_policy);
+    }
     const Norm* w = norm_weight + static_cast<std::int64_t>(s) * kHidden;
     float w_bias[kOwned];
 #pragma unroll
@@ -234,6 +277,13 @@ __global__ __launch_bounds__(kDownThreads, MinBlocks) void hc_down_partials_kern
     // partials only after this grid completes.
     pdl::trigger_dependents();
     pdl::wait_for_dependencies();
+    const auto* __restrict__ residual_r = pdl::after_wait_restrict(residual);
+    const bf16* __restrict__ py_r       = nullptr;
+    const float* __restrict__ pinj_r    = nullptr;
+    if constexpr (Pending) {
+        py_r   = pdl::after_wait_restrict(pending_y);
+        pinj_r = pdl::after_wait_restrict(pending_inject);
+    }
     // Lanes 4-7 of each quarter warp read a chunk's two float4 halves of Rn in the other order, so a
     // quarter warp's eight 16-byte reads cover all 32 banks.
     const int first_half = (lane >> 2) & 1;
@@ -241,19 +291,19 @@ __global__ __launch_bounds__(kDownThreads, MinBlocks) void hc_down_partials_kern
     if constexpr (PassColumns == 1) {
         // Single-column decode specialization (columns == 1; columns >= 2 routes to v4).
         constexpr int kSlices = (kHidden + kDownThreads * 8 - 1) / (kDownThreads * 8);
-        const bf16* r         = residual + static_cast<std::int64_t>(s) * kHidden;
+        const bf16* r         = residual_r + static_cast<std::int64_t>(s) * kHidden;
         uint4 values[kSlices];
         uint4 ys[Pending ? kSlices : 1];
 #pragma unroll
         for (int h = 0; h < kSlices; ++h) {
             const int i = static_cast<int>(threadIdx.x) * 8 + kDownThreads * 8 * h;
             if (i < kHidden) {
-                values[h] = load_ldg<uint4>(r + i);
-                if constexpr (Pending) { ys[h] = load_ldg<uint4>(pending_y + i); }
+                values[h] = load_vec<uint4>(r + i);
+                if constexpr (Pending) { ys[h] = load_vec<uint4>(py_r + i); }
             }
         }
         if constexpr (Pending) {
-            const float inject = pending_inject[s];
+            const float inject = pinj_r[s];
 #pragma unroll
             for (int h = 0; h < kSlices; ++h) {
                 const int i = static_cast<int>(threadIdx.x) * 8 + kDownThreads * 8 * h;
@@ -326,14 +376,14 @@ __global__ __launch_bounds__(kDownThreads, MinBlocks) void hc_down_partials_kern
             uint4 ys[Pending ? PassColumns : 1][kSlices];
 #pragma unroll
             for (int c = 0; c < PassColumns; ++c) {
-                const bf16* r = residual + static_cast<std::int64_t>(c0 + c) * width + static_cast<std::int64_t>(s) * kHidden;
+                const bf16* r = residual_r + static_cast<std::int64_t>(c0 + c) * width + static_cast<std::int64_t>(s) * kHidden;
 #pragma unroll
                 for (int h = 0; h < kSlices; ++h) {
                     const int i = static_cast<int>(threadIdx.x) * 8 + kDownThreads * 8 * h;
                     if (c < pass && i < kHidden) {
-                        values[c][h] = load_ldg<uint4>(r + i);
+                        values[c][h] = load_vec<uint4>(r + i);
                         if constexpr (Pending) {
-                            ys[c][h] = load_ldg<uint4>(pending_y + static_cast<std::int64_t>(c0 + c) * kHidden + i);
+                            ys[c][h] = load_vec<uint4>(py_r + static_cast<std::int64_t>(c0 + c) * kHidden + i);
                         }
                     }
                 }
@@ -342,7 +392,7 @@ __global__ __launch_bounds__(kDownThreads, MinBlocks) void hc_down_partials_kern
 #pragma unroll
                 for (int c = 0; c < PassColumns; ++c) {
                     if (c < pass) {
-                        const float inject = pending_inject[static_cast<std::int64_t>(c0 + c) * kStreams + s];
+                        const float inject = pinj_r[static_cast<std::int64_t>(c0 + c) * kStreams + s];
 #pragma unroll
                         for (int h = 0; h < kSlices; ++h) {
                             const int i = static_cast<int>(threadIdx.x) * 8 + kDownThreads * 8 * h;
@@ -442,9 +492,154 @@ __global__ __launch_bounds__(kDownThreads, MinBlocks) void hc_down_partials_kern
 
 // Pending: as K1a's, and each residual value it reads (every one of the call, once) is written back with
 // the inject applied, as hyper_connection_inject would have left it. The residual is written only then.
+// Dedicated single-column up+collapse kernel: 256 threads (8 warps x 2 features = 16 features/CTA)
+// so H=2048 launches 128 CTAs (1 full wave across 48 SMs at 3 CTAs/SM instead of 64 CTAs = 0.67 waves),
+// preloads all 8 (row, stream) weight chunks of chunk 0 plus norm weights before pdl::wait_for_dependencies(),
+// and evaluates the 4 stream sigmoids in parallel across lanes 0..3 while preserving exact s=0..3 sum order.
+constexpr int kUpC1Warps   = 8;
+constexpr int kUpC1Threads = kUpC1Warps * 32;
+
+template <int kHidden, class Codec, class Norm, bool Pending>
+__global__ __launch_bounds__(kUpC1Threads, std::is_same_v<Codec, Bf16Codec> ? 2 : 3) void hc_up_collapse_c1_kernel(
+    const float* partial, const float* inv_in, bf16* residual,
+    const Norm* __restrict__ norm_weight, typename Codec::Params up, int rank, int down_rows,
+    float* __restrict__ inject, bf16* __restrict__ x, const bf16* pending_y,
+    const float* pending_inject) {
+    constexpr int kRowsPerWarp = 2;
+    extern __shared__ __align__(16) float dyn_smem[];
+    auto* m   = dyn_smem;        // [rank]
+    auto* inv = dyn_smem + rank; // [kStreams]
+    __shared__ float rs_smem[kUpC1Warps][kRowsPerWarp][kStreams];
+    const int tid                       = static_cast<int>(threadIdx.x);
+    const int lane                      = tid & 31, warp = tid >> 5;
+    const int d0                        = (static_cast<int>(blockIdx.x) * kUpC1Warps + warp) * kRowsPerWarp;
+    const int slane                     = lane < kStreams ? lane : 0;
+    const int chunks                    = rank / 8;
+    const int valid0                    = min(chunks, 32);
+    const std::uint64_t weight_policy   = l2_evict_first_policy();
+    static_assert(kHidden % 8 == 0);
+    // Codec::load_warp loads along `rank`: rank <= 256 (chunks <= 32), padded to 32 (Q8) / 64 (Q4).
+
+    // 1. Preload all 8 (r, s) weight chunks of c0 and norm_weight in lanes 0..3 before PDL wait.
+    typename Codec::Chunk chunk0[kRowsPerWarp][kStreams];
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+        const int dr = d0 + r < kHidden ? (d0 + r) : 0;
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+            chunk0[r][s] = Codec::load_warp(up, static_cast<std::int64_t>(s) * kHidden + dr, 0, lane, valid0, weight_policy);
+        }
+    }
+    float wb_lane[kRowsPerWarp];
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+        const int dr = d0 + r < kHidden ? (d0 + r) : 0;
+        wb_lane[r]   = lane < kStreams ? (1.0F + norm_value(norm_weight[static_cast<std::int64_t>(slane) * kHidden + dr])) : 0.0F;
+    }
+    pdl::trigger_dependents();
+    pdl::wait_for_dependencies();
+
+    if (lane < kStreams) {
+        if constexpr (Pending) {
+            bf16* res_rw                      = after_wait_mutable(residual);
+            const auto* __restrict__ py_r     = pdl::after_wait_restrict(pending_y);
+            const auto* __restrict__ pinj_r   = pdl::after_wait_restrict(pending_inject);
+#pragma unroll
+            for (int r = 0; r < kRowsPerWarp; ++r) {
+                const int dr  = d0 + r;
+                const bool ok = dr < kHidden;
+                bf16* at      = res_rw + static_cast<std::int64_t>(slane) * kHidden + (ok ? dr : 0);
+                const bf16 value = hc_injected(__bfloat162float(*at), pinj_r[slane],
+                                               __bfloat162float(py_r[ok ? dr : 0]));
+                if (ok) { *at = value; }
+                rs_smem[warp][r][lane] = __bfloat162float(value);
+            }
+        } else {
+            const auto* __restrict__ res_r = pdl::after_wait_restrict(static_cast<const bf16*>(residual));
+#pragma unroll
+            for (int r = 0; r < kRowsPerWarp; ++r) {
+                const int dr  = d0 + r;
+                const bool ok = dr < kHidden;
+                rs_smem[warp][r][lane] =
+                    ok ? __bfloat162float(res_r[static_cast<std::int64_t>(slane) * kHidden + dr]) : 0.0F;
+            }
+        }
+    }
+    const int first_half    = (lane >> 2) & 1;
+    const float inv_streams = 1.0F / static_cast<float>(kStreams);
+    {
+        const auto* __restrict__ part_r = pdl::after_wait_restrict(partial);
+        for (int k = tid; k < down_rows; k += kUpC1Threads) {
+            float z = 0.0F;
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) { z += part_r[static_cast<std::int64_t>(s) * down_rows + k]; }
+            const float v = z * inv_streams;
+            if (k < rank) {
+                m[k] = v * sigmoidf(v);
+            } else if (inject != nullptr && blockIdx.x == 0) {
+                inject[k - rank] = 2.0F * sigmoidf(v);
+            }
+        }
+    }
+    if (tid < kStreams) {
+        const auto* __restrict__ inv_r = pdl::after_wait_restrict(inv_in);
+        inv[tid]                       = inv_r[tid];
+    }
+    __syncthreads();
+    if (d0 >= kHidden) { return; }
+
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+        const int dr = d0 + r;
+        if (dr >= kHidden) { continue; }
+        float acc[kStreams];
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) { acc[s] = 0.0F; }
+        if (lane < valid0) {
+            const float4* half = reinterpret_cast<const float4*>(m + lane * 8);
+            const float4 p = half[first_half], q = half[first_half ^ 1];
+            const float4 a = first_half ? q : p, b = first_half ? p : q;
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) {
+                float wv[8];
+                Codec::decode(chunk0[r][s], wv);
+                acc[s] = fmaf(wv[0], a.x, acc[s]);
+                acc[s] = fmaf(wv[1], a.y, acc[s]);
+                acc[s] = fmaf(wv[2], a.z, acc[s]);
+                acc[s] = fmaf(wv[3], a.w, acc[s]);
+                acc[s] = fmaf(wv[4], b.x, acc[s]);
+                acc[s] = fmaf(wv[5], b.y, acc[s]);
+                acc[s] = fmaf(wv[6], b.z, acc[s]);
+                acc[s] = fmaf(wv[7], b.w, acc[s]);
+            }
+        }
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) { acc[s] = warp_sum(acc[s]); }
+        // Parallel sigmoid across lanes 0..3, then exact s=0..3 accumulation in lane 0.
+        float my_acc = acc[0];
+        if (lane == 1) { my_acc = acc[1]; }
+        if (lane == 2) { my_acc = acc[2]; }
+        if (lane == 3) { my_acc = acc[3]; }
+        const float my_sig = lane < kStreams ? sigmoidf(my_acc) : 0.0F;
+        const float my_rn  = lane < kStreams ? (rs_smem[warp][r][slane] * inv[slane] * wb_lane[r]) : 0.0F;
+        float sig_all[kStreams], rn_all[kStreams];
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+            sig_all[s] = __shfl_sync(0xFFFFFFFFU, my_sig, s);
+            rn_all[s]  = __shfl_sync(0xFFFFFFFFU, my_rn, s);
+        }
+        if (lane == 0) {
+            float sum = 0.0F;
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) { sum += sig_all[s] * rn_all[s]; }
+            x[dr] = __float2bfloat16_rn(sum * inv_streams);
+        }
+    }
+}
+
 template <int kHidden, class Codec, class Norm, bool Pending, int Columns = 0, int MinBlocks = 1>
 __global__ __launch_bounds__(kUpThreads, MinBlocks) void hc_up_collapse_kernel(
-    const float* partial, const float* inv_in, bf16* __restrict__ residual,
+    const float* partial, const float* inv_in, bf16* residual,
     const Norm* __restrict__ norm_weight, typename Codec::Params up, int rank, int down_rows, int columns,
     float* __restrict__ inject, bf16* __restrict__ x, const bf16* pending_y,
     const float* pending_inject) {
@@ -459,6 +654,7 @@ __global__ __launch_bounds__(kUpThreads, MinBlocks) void hc_up_collapse_kernel(
     const bool live = d < kHidden;
     constexpr int width   = kStreams * kHidden;
     const int chunks    = rank / 8;
+    static_assert(kHidden % 8 == 0);
     const std::uint64_t weight_policy = l2_evict_first_policy();
 
     if constexpr (Columns == 1) {
@@ -468,45 +664,61 @@ __global__ __launch_bounds__(kUpThreads, MinBlocks) void hc_up_collapse_kernel(
         const int slane = lane < kStreams ? lane : 0;
         constexpr int kPreloadStreams = kStreams / 2;
         typename Codec::Chunk chunk0[kPreloadStreams];
+        const int valid0 = min(chunks, 32);
+        const int valid1 = max(0, chunks - 32);
 #pragma unroll
         for (int s = 0; s < kPreloadStreams; ++s) {
             const std::int64_t row = static_cast<std::int64_t>(s) * kHidden + (d0 < kHidden ? d0 : 0);
-            chunk0[s]              = lane < chunks ? Codec::load(up, row, lane * 8, weight_policy) : typename Codec::Chunk{};
+            chunk0[s]              = Codec::load_warp(up, row, 0, lane, valid0, weight_policy);
         }
         pdl::trigger_dependents();
         pdl::wait_for_dependencies();
         if (lane < kStreams) {
+            if constexpr (Pending) {
+                bf16* res_rw                    = after_wait_mutable(residual);
+                const auto* __restrict__ py_r   = pdl::after_wait_restrict(pending_y);
+                const auto* __restrict__ pinj_r = pdl::after_wait_restrict(pending_inject);
 #pragma unroll
-            for (int r = 0; r < kRowsPerWarp; ++r) {
-                const int dr  = d0 + r;
-                const bool ok = dr < kHidden;
-                bf16* at      = residual + static_cast<std::int64_t>(slane) * kHidden + (ok ? dr : 0);
-                float rv_s    = 0.0F;
-                if constexpr (Pending) {
-                    const bf16 value = hc_injected(__bfloat162float(*at), pending_inject[slane],
-                                                   __bfloat162float(pending_y[ok ? dr : 0]));
+                for (int r = 0; r < kRowsPerWarp; ++r) {
+                    const int dr  = d0 + r;
+                    const bool ok = dr < kHidden;
+                    bf16* at      = res_rw + static_cast<std::int64_t>(slane) * kHidden + (ok ? dr : 0);
+                    const bf16 value = hc_injected(__bfloat162float(*at), pinj_r[slane],
+                                                   __bfloat162float(py_r[ok ? dr : 0]));
                     if (ok) { *at = value; }
-                    rv_s = __bfloat162float(value);
-                } else {
-                    rv_s = ok ? __bfloat162float(*at) : 0.0F;
+                    rs_smem[warp][r][lane] = __bfloat162float(value);
                 }
-                rs_smem[warp][r][lane] = rv_s;
+            } else {
+                const auto* __restrict__ res_r = pdl::after_wait_restrict(static_cast<const bf16*>(residual));
+#pragma unroll
+                for (int r = 0; r < kRowsPerWarp; ++r) {
+                    const int dr  = d0 + r;
+                    const bool ok = dr < kHidden;
+                    rs_smem[warp][r][lane] =
+                        ok ? __bfloat162float(res_r[static_cast<std::int64_t>(slane) * kHidden + dr]) : 0.0F;
+                }
             }
         }
         const int first_half    = (lane >> 2) & 1;
         const float inv_streams = 1.0F / static_cast<float>(kStreams);
-        for (int k = static_cast<int>(threadIdx.x); k < down_rows; k += kUpThreads) {
-            float z = 0.0F;
+        {
+            const auto* __restrict__ part_r = pdl::after_wait_restrict(partial);
+            for (int k = static_cast<int>(threadIdx.x); k < down_rows; k += kUpThreads) {
+                float z = 0.0F;
 #pragma unroll
-            for (int s = 0; s < kStreams; ++s) { z += partial[static_cast<std::int64_t>(s) * down_rows + k]; }
-            const float v = z * inv_streams;
-            if (k < rank) {
-                m[k] = v * sigmoidf(v);
-            } else if (inject != nullptr && blockIdx.x == 0) {
-                inject[k - rank] = 2.0F * sigmoidf(v);
+                for (int s = 0; s < kStreams; ++s) { z += part_r[static_cast<std::int64_t>(s) * down_rows + k]; }
+                const float v = z * inv_streams;
+                if (k < rank) {
+                    m[k] = v * sigmoidf(v);
+                } else if (inject != nullptr && blockIdx.x == 0) {
+                    inject[k - rank] = 2.0F * sigmoidf(v);
+                }
             }
         }
-        if (threadIdx.x < kStreams) { inv[threadIdx.x] = inv_in[threadIdx.x]; }
+        if (threadIdx.x < kStreams) {
+            const auto* __restrict__ inv_r = pdl::after_wait_restrict(inv_in);
+            inv[threadIdx.x]               = inv_r[threadIdx.x];
+        }
         __syncthreads();
         if (d0 >= kHidden) { return; }
 
@@ -517,46 +729,58 @@ __global__ __launch_bounds__(kUpThreads, MinBlocks) void hc_up_collapse_kernel(
             float acc[kStreams];
 #pragma unroll
             for (int s = 0; s < kStreams; ++s) { acc[s] = 0.0F; }
-            if (lane < chunks) {
-                const float4* half = reinterpret_cast<const float4*>(m + lane * 8);
-                const float4 p = half[first_half], q = half[first_half ^ 1];
-                const float4 a = first_half ? q : p, b = first_half ? p : q;
+            if (valid0 > 0) {
+                float4 a = make_float4(0.0F, 0.0F, 0.0F, 0.0F), b = a;
+                if (lane < chunks) {
+                    const float4* half = reinterpret_cast<const float4*>(m + lane * 8);
+                    const float4 p = half[first_half], q = half[first_half ^ 1];
+                    a = first_half ? q : p;
+                    b = first_half ? p : q;
+                }
 #pragma unroll
                 for (int s = 0; s < kStreams; ++s) {
                     const std::int64_t row = static_cast<std::int64_t>(s) * kHidden + dr;
                     const auto ch =
-                        (r == 0 && s < kPreloadStreams) ? chunk0[s] : Codec::load(up, row, lane * 8, weight_policy);
-                    float wv[8];
-                    Codec::decode(ch, wv);
-                    acc[s] = fmaf(wv[0], a.x, acc[s]);
-                    acc[s] = fmaf(wv[1], a.y, acc[s]);
-                    acc[s] = fmaf(wv[2], a.z, acc[s]);
-                    acc[s] = fmaf(wv[3], a.w, acc[s]);
-                    acc[s] = fmaf(wv[4], b.x, acc[s]);
-                    acc[s] = fmaf(wv[5], b.y, acc[s]);
-                    acc[s] = fmaf(wv[6], b.z, acc[s]);
-                    acc[s] = fmaf(wv[7], b.w, acc[s]);
+                        (r == 0 && s < kPreloadStreams) ? chunk0[s] : Codec::load_warp(up, row, 0, lane, valid0, weight_policy);
+                    if (lane < chunks) {
+                        float wv[8];
+                        Codec::decode(ch, wv);
+                        acc[s] = fmaf(wv[0], a.x, acc[s]);
+                        acc[s] = fmaf(wv[1], a.y, acc[s]);
+                        acc[s] = fmaf(wv[2], a.z, acc[s]);
+                        acc[s] = fmaf(wv[3], a.w, acc[s]);
+                        acc[s] = fmaf(wv[4], b.x, acc[s]);
+                        acc[s] = fmaf(wv[5], b.y, acc[s]);
+                        acc[s] = fmaf(wv[6], b.z, acc[s]);
+                        acc[s] = fmaf(wv[7], b.w, acc[s]);
+                    }
                 }
             }
-            const int c1 = lane + 32;
-            if (c1 < chunks) {
-                const float4* half = reinterpret_cast<const float4*>(m + c1 * 8);
-                const float4 p = half[first_half], q = half[first_half ^ 1];
-                const float4 a = first_half ? q : p, b = first_half ? p : q;
+            if (valid1 > 0) {
+                const int c1 = lane + 32;
+                float4 a = make_float4(0.0F, 0.0F, 0.0F, 0.0F), b = a;
+                if (c1 < chunks) {
+                    const float4* half = reinterpret_cast<const float4*>(m + c1 * 8);
+                    const float4 p = half[first_half], q = half[first_half ^ 1];
+                    a = first_half ? q : p;
+                    b = first_half ? p : q;
+                }
 #pragma unroll
                 for (int s = 0; s < kStreams; ++s) {
                     const std::int64_t row = static_cast<std::int64_t>(s) * kHidden + dr;
-                    const auto chunk1      = Codec::load(up, row, c1 * 8, weight_policy);
-                    float wv[8];
-                    Codec::decode(chunk1, wv);
-                    acc[s] = fmaf(wv[0], a.x, acc[s]);
-                    acc[s] = fmaf(wv[1], a.y, acc[s]);
-                    acc[s] = fmaf(wv[2], a.z, acc[s]);
-                    acc[s] = fmaf(wv[3], a.w, acc[s]);
-                    acc[s] = fmaf(wv[4], b.x, acc[s]);
-                    acc[s] = fmaf(wv[5], b.y, acc[s]);
-                    acc[s] = fmaf(wv[6], b.z, acc[s]);
-                    acc[s] = fmaf(wv[7], b.w, acc[s]);
+                    const auto ch1         = Codec::load_warp(up, row, 256, lane, valid1, weight_policy);
+                    if (c1 < chunks) {
+                        float wv[8];
+                        Codec::decode(ch1, wv);
+                        acc[s] = fmaf(wv[0], a.x, acc[s]);
+                        acc[s] = fmaf(wv[1], a.y, acc[s]);
+                        acc[s] = fmaf(wv[2], a.z, acc[s]);
+                        acc[s] = fmaf(wv[3], a.w, acc[s]);
+                        acc[s] = fmaf(wv[4], b.x, acc[s]);
+                        acc[s] = fmaf(wv[5], b.y, acc[s]);
+                        acc[s] = fmaf(wv[6], b.z, acc[s]);
+                        acc[s] = fmaf(wv[7], b.w, acc[s]);
+                    }
                 }
             }
 #pragma unroll
@@ -599,20 +823,31 @@ __global__ __launch_bounds__(kUpThreads, MinBlocks) void hc_up_collapse_kernel(
         pdl::trigger_dependents();
         pdl::wait_for_dependencies();
         float r_held[2];
+        if constexpr (Pending) {
+            bf16* res_rw                    = after_wait_mutable(residual);
+            const auto* __restrict__ py_r   = pdl::after_wait_restrict(pending_y);
+            const auto* __restrict__ pinj_r = pdl::after_wait_restrict(pending_inject);
 #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int e = lane + 32 * h, t = e / kStreams, s = e - t * kStreams;
-            bf16* at    = residual + static_cast<std::int64_t>(t) * width + static_cast<std::int64_t>(s) * kHidden + dl;
-            if constexpr (Pending) {
-                r_held[h] = 0.0F;
+            for (int h = 0; h < 2; ++h) {
+                const int e = lane + 32 * h, t = e / kStreams, s = e - t * kStreams;
+                bf16* at    = res_rw + static_cast<std::int64_t>(t) * width + static_cast<std::int64_t>(s) * kHidden + dl;
+                r_held[h]   = 0.0F;
                 if (t < columns) {
-                    const bf16 value = hc_injected(__bfloat162float(*at), pending_inject[static_cast<std::int64_t>(t) * kStreams + s],
-                                                   __bfloat162float(pending_y[static_cast<std::int64_t>(t) * kHidden + dl]));
+                    const bf16 value = hc_injected(__bfloat162float(*at), pinj_r[static_cast<std::int64_t>(t) * kStreams + s],
+                                                   __bfloat162float(py_r[static_cast<std::int64_t>(t) * kHidden + dl]));
                     if (live) { *at = value; }
                     r_held[h] = __bfloat162float(value);
                 }
-            } else {
-                r_held[h] = t < columns ? __bfloat162float(*at) : 0.0F;
+            }
+        } else {
+            const auto* __restrict__ res_r = pdl::after_wait_restrict(static_cast<const bf16*>(residual));
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int e = lane + 32 * h, t = e / kStreams, s = e - t * kStreams;
+                r_held[h]   = t < columns
+                                  ? __bfloat162float(res_r[static_cast<std::int64_t>(t) * width +
+                                                           static_cast<std::int64_t>(s) * kHidden + dl])
+                                  : 0.0F;
             }
         }
         // Lanes 4-7 of each quarter warp read a chunk's two float4 halves of m in the other order, so a
@@ -621,20 +856,26 @@ __global__ __launch_bounds__(kUpThreads, MinBlocks) void hc_up_collapse_kernel(
 
         // 2. z = sum_s partial[s] in order s = 0..S-1; m = SiLU(z / S); CTA 0 writes the injects.
         const float inv_streams = 1.0F / static_cast<float>(kStreams);
+        {
+            const auto* __restrict__ part_r = pdl::after_wait_restrict(partial);
 #pragma unroll 4
-        for (int i = static_cast<int>(threadIdx.x); i < down_rows * columns; i += kUpThreads) {
-            const int k = i / columns, t = i - k * columns;
-            float z     = 0.0F;
+            for (int i = static_cast<int>(threadIdx.x); i < down_rows * columns; i += kUpThreads) {
+                const int k = i / columns, t = i - k * columns;
+                float z     = 0.0F;
 #pragma unroll
-            for (int s = 0; s < kStreams; ++s) { z += partial[(static_cast<std::int64_t>(s) * down_rows + k) * columns + t]; }
-            const float v = z * inv_streams;
-            if (k < rank) {
-                m[t * rank + k] = v * sigmoidf(v);
-            } else if (inject != nullptr && blockIdx.x == 0) {
-                inject[static_cast<std::int64_t>(t) * kStreams + (k - rank)] = 2.0F * sigmoidf(v);
+                for (int s = 0; s < kStreams; ++s) { z += part_r[(static_cast<std::int64_t>(s) * down_rows + k) * columns + t]; }
+                const float v = z * inv_streams;
+                if (k < rank) {
+                    m[t * rank + k] = v * sigmoidf(v);
+                } else if (inject != nullptr && blockIdx.x == 0) {
+                    inject[static_cast<std::int64_t>(t) * kStreams + (k - rank)] = 2.0F * sigmoidf(v);
+                }
             }
         }
-        for (int i = static_cast<int>(threadIdx.x); i < kStreams * columns; i += kUpThreads) { inv[i] = inv_in[i]; }
+        {
+            const auto* __restrict__ inv_r = pdl::after_wait_restrict(inv_in);
+            for (int i = static_cast<int>(threadIdx.x); i < kStreams * columns; i += kUpThreads) { inv[i] = inv_r[i]; }
+        }
         __syncthreads();
         if (!live) { return; }
 
@@ -760,7 +1001,9 @@ __device__ __forceinline__ float warp_sum8_transposed(const float (&v)[8], int l
 // column, GB10 candidate 2026-10-30) measured 3..8 % slower at the widths this branch now serves
 // (T = 2..3) and neutral at 4..8, so the pass loop stays.
 template <int kHidden, class Codec, class Norm, bool Pending, int ExactColumns = 0>
-__global__ __launch_bounds__(kDownThreads, (ExactColumns >= 2 && ExactColumns <= 4) ? 2 : 1) void hc_down_partials_v4_kernel(
+__global__ __launch_bounds__(
+    kDownThreads,
+    (ExactColumns >= 2 && ExactColumns <= 4) ? 2 : 1) void hc_down_partials_v4_kernel(
     const bf16* residual, const Norm* __restrict__ norm_weight, typename Codec::Params down, int rows,
     int columns, float eps, float* __restrict__ partial, float* __restrict__ inv_out,
     const bf16* pending_y, const float* pending_inject) {
@@ -777,18 +1020,18 @@ __global__ __launch_bounds__(kDownThreads, (ExactColumns >= 2 && ExactColumns <=
     constexpr int kSlices = (kHidden + kDownThreads * 8 - 1) / (kDownThreads * 8);
     constexpr int kPlane  = kHidden / 8; // float4s per plane of one column
     static_assert(kHidden % 8 == 0);
+    static_assert(kHidden % 32 == 0 || !std::is_same_v<Codec, Q8Codec>);
+    static_assert(kHidden % 64 == 0 || !std::is_same_v<Codec, Q4Codec>);
 
-    // 1. Weights first: the warp's rows of the stream's K slice, and the norm weights of the 8-element
-    // groups this thread stages (i = 8 tid + 8 kDownThreads h, the same elements K1a's thread sums).
-    constexpr int kPreloadChunks = ExactColumns == 4 ? 1 : (ExactColumns == 3 ? 2 : (chunks / 2));
+    // 1. Weights first: preload m=0 chunks before PDL wait; software-pipeline m+1 on H<=2048 where register headroom allows.
+    constexpr bool kPipeWeights = ExactColumns > 0 && kHidden <= 2048 && !std::is_same_v<Codec, Bf16Codec>;
     const std::uint64_t weight_policy = l2_evict_first_policy();
-    typename Codec::Chunk chunk0[kPreloadChunks];
-    {
-        const std::int64_t source = row0 < rows ? row0 : 0;
-#pragma unroll
-        for (int m = 0; m < kPreloadChunks; ++m) {
-            chunk0[m] = Codec::load(down, source, s * kHidden + m * 256 + lane * 8, weight_policy);
-        }
+    const std::int64_t src0           = row0 < rows ? row0 : 0;
+    const std::int64_t src1           = (row0 + 1) < rows ? (row0 + 1) : 0;
+    typename Codec::Chunk cur0        = Codec::load_warp(down, src0, s * kHidden, lane, 32, weight_policy);
+    typename Codec::Chunk cur1{};
+    if constexpr (kPipeWeights) {
+        cur1 = Codec::load_warp(down, src1, s * kHidden, lane, 32, weight_policy);
     }
     const Norm* w = norm_weight + static_cast<std::int64_t>(s) * kHidden;
     NormGroup<Norm> w_bits[kSlices];
@@ -799,6 +1042,13 @@ __global__ __launch_bounds__(kDownThreads, (ExactColumns >= 2 && ExactColumns <=
     }
     pdl::trigger_dependents();
     pdl::wait_for_dependencies();
+    const auto* __restrict__ residual_r = pdl::after_wait_restrict(residual);
+    const bf16* __restrict__ py_r       = nullptr;
+    const float* __restrict__ pinj_r    = nullptr;
+    if constexpr (Pending) {
+        py_r   = pdl::after_wait_restrict(pending_y);
+        pinj_r = pdl::after_wait_restrict(pending_inject);
+    }
 
     const int n_cols = ExactColumns > 0 ? ExactColumns : columns;
 #pragma unroll 1
@@ -809,20 +1059,20 @@ __global__ __launch_bounds__(kDownThreads, (ExactColumns >= 2 && ExactColumns <=
         uint4 values[kColumns][kSlices];
 #pragma unroll
         for (int c = 0; c < kColumns; ++c) {
-            const bf16* r = residual + static_cast<std::int64_t>(c0 + c) * width + static_cast<std::int64_t>(s) * kHidden;
+            const bf16* r = residual_r + static_cast<std::int64_t>(c0 + c) * width + static_cast<std::int64_t>(s) * kHidden;
             float inject  = 0.0F;
             if constexpr (Pending) {
                 if (ExactColumns > 0 || c < pass) {
-                    inject = pending_inject[static_cast<std::int64_t>(c0 + c) * kStreams + s];
+                    inject = pinj_r[static_cast<std::int64_t>(c0 + c) * kStreams + s];
                 }
             }
 #pragma unroll
             for (int h = 0; h < kSlices; ++h) {
                 const int i = static_cast<int>(threadIdx.x) * 8 + kDownThreads * 8 * h;
                 if ((ExactColumns > 0 || c < pass) && i < kHidden) {
-                    uint4 v = load_ldg<uint4>(r + i);
+                    uint4 v = load_vec<uint4>(r + i);
                     if constexpr (Pending) {
-                        const uint4 y = load_ldg<uint4>(pending_y + static_cast<std::int64_t>(c0 + c) * kHidden + i);
+                        const uint4 y = load_vec<uint4>(py_r + static_cast<std::int64_t>(c0 + c) * kHidden + i);
                         v             = injected8(v, y, inject);
                     }
                     values[c][h] = v;
@@ -899,18 +1149,23 @@ __global__ __launch_bounds__(kDownThreads, (ExactColumns >= 2 && ExactColumns <=
         for (int m = 0; m < chunks; ++m) {
             const int g = m * 32 + lane;
             float wv[RowsPerWarp][8];
-            if (m < kPreloadChunks) {
-                Codec::decode(chunk0[m], wv[0]);
-            } else {
-                const std::int64_t source = row0 < rows ? row0 : 0;
-                Codec::decode(Codec::load(down, source, s * kHidden + m * 256 + lane * 8, weight_policy), wv[0]);
-            }
-            if constexpr (RowsPerWarp > 1) {
-#pragma unroll
-                for (int r = 1; r < RowsPerWarp; ++r) {
-                    const std::int64_t source = row0 + r < rows ? row0 + r : 0;
-                    Codec::decode(Codec::load(down, source, s * kHidden + m * 256 + lane * 8, weight_policy), wv[r]);
+            if constexpr (kPipeWeights) {
+                typename Codec::Chunk nxt0{}, nxt1{};
+                if (m + 1 < chunks) {
+                    nxt0 = Codec::load_warp(down, src0, s * kHidden + (m + 1) * 256, lane, 32, weight_policy);
+                    nxt1 = Codec::load_warp(down, src1, s * kHidden + (m + 1) * 256, lane, 32, weight_policy);
                 }
+                Codec::decode(cur0, wv[0]);
+                Codec::decode(cur1, wv[1]);
+                cur0 = nxt0;
+                cur1 = nxt1;
+            } else {
+                if (m == 0) {
+                    Codec::decode(cur0, wv[0]);
+                } else {
+                    Codec::decode(Codec::load_warp(down, src0, s * kHidden + m * 256, lane, 32, weight_policy), wv[0]);
+                }
+                Codec::decode(Codec::load_warp(down, src1, s * kHidden + m * 256, lane, 32, weight_policy), wv[1]);
             }
 #pragma unroll
             for (int c = 0; c < kColumns; ++c) {
@@ -967,8 +1222,11 @@ constexpr int kUpV4MaxSmem = static_cast<int>(
 template <int kHidden, class Codec, class Norm, bool Pending, int ExactColumns = 0>
 __global__ __launch_bounds__(
     kUpV4Threads,
-    (std::is_same_v<Codec, Q8Codec> || std::is_same_v<Codec, Q4Codec>) && (ExactColumns >= 2 && ExactColumns <= 4) ? 2 : 1) void hc_up_collapse_v4_kernel(
-    const float* partial, const float* inv_in, bf16* __restrict__ residual,
+    ((std::is_same_v<Codec, Q8Codec> || std::is_same_v<Codec, Q4Codec>) &&
+     (ExactColumns >= 2 && ExactColumns <= 4))
+        ? 2
+        : 1) void hc_up_collapse_v4_kernel(
+    const float* partial, const float* inv_in, bf16* residual,
     const Norm* __restrict__ norm_weight, typename Codec::Params up, int rank, int down_rows, int columns,
     float* __restrict__ inject, bf16* __restrict__ x, const bf16* pending_y,
     const float* pending_inject) {
@@ -988,6 +1246,7 @@ __global__ __launch_bounds__(
     const int d0   = static_cast<int>(blockIdx.x) * kUpFeatures;
     constexpr int width = kStreams * kHidden;
     const int chunks    = rank / 8;
+    static_assert(kHidden % 8 == 0);
 
     // 1. Weights first: the warp's 8 rows (s/2 = stream, d0 + warp + 8*(s%2)), chunks lane and lane + 32.
     const std::uint64_t weight_policy = l2_evict_first_policy();
@@ -998,8 +1257,8 @@ __global__ __launch_bounds__(
         const std::int64_t row = static_cast<std::int64_t>(q >> 1) * kHidden + (d < kHidden ? d : 0);
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            const int c = lane + 32 * h;
-            chunk[q][h] = c < chunks ? Codec::load(up, row, c * 8, weight_policy) : typename Codec::Chunk{};
+            const int valid = max(0, min(32, chunks - 32 * h));
+            chunk[q][h]     = Codec::load_warp(up, row, 256 * h, lane, valid, weight_policy);
         }
     }
     // The collapse thread of (token te, feature de) and its norm weights (1 + w).
@@ -1013,22 +1272,30 @@ __global__ __launch_bounds__(
     }
     pdl::trigger_dependents();
     pdl::wait_for_dependencies();
-    const bool collapses = de < kHidden && te < n_cols;
+    const bool collapses            = de < kHidden && te < n_cols;
     float r[kStreams];
+    if constexpr (Pending) {
+        bf16* res_rw                    = after_wait_mutable(residual);
+        const auto* __restrict__ py_r   = pdl::after_wait_restrict(pending_y);
+        const auto* __restrict__ pinj_r = pdl::after_wait_restrict(pending_inject);
 #pragma unroll
-    for (int s = 0; s < kStreams; ++s) {
-        bf16* at = residual + static_cast<std::int64_t>(te) * width + static_cast<std::int64_t>(s) * kHidden + de;
-        if constexpr (Pending) {
-            // Every (column, stream, feature) belongs to one collapse thread: it reads and writes it back.
-            r[s] = 0.0F;
+        for (int s = 0; s < kStreams; ++s) {
+            bf16* at = res_rw + static_cast<std::int64_t>(te) * width + static_cast<std::int64_t>(s) * kHidden + de;
+            r[s]     = 0.0F;
             if (collapses) {
-                const bf16 value = hc_injected(__bfloat162float(*at), pending_inject[static_cast<std::int64_t>(te) * kStreams + s],
-                                               __bfloat162float(pending_y[static_cast<std::int64_t>(te) * kHidden + de]));
+                const bf16 value = hc_injected(__bfloat162float(*at), pinj_r[static_cast<std::int64_t>(te) * kStreams + s],
+                                               __bfloat162float(py_r[static_cast<std::int64_t>(te) * kHidden + de]));
                 *at  = value;
                 r[s] = __bfloat162float(value);
             }
-        } else {
-            r[s] = collapses ? __bfloat162float(__ldg(at)) : 0.0F;
+        }
+    } else {
+        const auto* __restrict__ res_r = pdl::after_wait_restrict(static_cast<const bf16*>(residual));
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+            const bf16* at =
+                res_r + static_cast<std::int64_t>(te) * width + static_cast<std::int64_t>(s) * kHidden + de;
+            r[s] = collapses ? __bfloat162float(*at) : 0.0F;
         }
     }
 
@@ -1036,22 +1303,28 @@ __global__ __launch_bounds__(
     // 4 (k / 8) + k % 4; CTA 0 writes the injects.
     const float inv_streams = 1.0F / static_cast<float>(kStreams);
     const int half          = rank / 2;
+    {
+        const auto* __restrict__ part_r = pdl::after_wait_restrict(partial);
 #pragma unroll 4
-    for (int i = tid; i < down_rows * n_cols; i += kUpV4Threads) {
-        const int k = i / n_cols, t = i - k * n_cols;
-        float z     = 0.0F;
+        for (int i = tid; i < down_rows * n_cols; i += kUpV4Threads) {
+            const int k = i / n_cols, t = i - k * n_cols;
+            float z     = 0.0F;
 #pragma unroll
-        for (int s = 0; s < kStreams; ++s) {
-            z += __ldg(partial + (static_cast<std::int64_t>(s) * down_rows + k) * n_cols + t);
-        }
-        const float v = z * inv_streams;
-        if (k < rank) {
-            m[t * rank + ((k >> 2) & 1) * half + (k >> 3) * 4 + (k & 3)] = v * sigmoidf(v);
-        } else if (inject != nullptr && blockIdx.x == 0) {
-            inject[static_cast<std::int64_t>(t) * kStreams + (k - rank)] = 2.0F * sigmoidf(v);
+            for (int s = 0; s < kStreams; ++s) {
+                z += part_r[(static_cast<std::int64_t>(s) * down_rows + k) * n_cols + t];
+            }
+            const float v = z * inv_streams;
+            if (k < rank) {
+                m[t * rank + ((k >> 2) & 1) * half + (k >> 3) * 4 + (k & 3)] = v * sigmoidf(v);
+            } else if (inject != nullptr && blockIdx.x == 0) {
+                inject[static_cast<std::int64_t>(t) * kStreams + (k - rank)] = 2.0F * sigmoidf(v);
+            }
         }
     }
-    for (int i = tid; i < kStreams * n_cols; i += kUpV4Threads) { inv[i] = __ldg(inv_in + i); }
+    {
+        const auto* __restrict__ inv_r = pdl::after_wait_restrict(inv_in);
+        for (int i = tid; i < kStreams * n_cols; i += kUpV4Threads) { inv[i] = inv_r[i]; }
+    }
     __syncthreads();
 
     // 3. Per token, the warp's 8 rows in the lane-chunk order, one transposed butterfly, and lane
@@ -1198,7 +1471,8 @@ void launch_down_v4(const Tensor& residual, const Tensor& norm_weight, typename 
         const cudaError_t e4 = cudaFuncSetAttribute(hc_down_partials_v4_kernel<kHidden, Codec, Norm, Fold, 4>,
                                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                     static_cast<int>(kDownSharedBytes<kHidden>));
-        const cudaError_t error = e0 != cudaSuccess ? e0 : (e2 != cudaSuccess ? e2 : (e3 != cudaSuccess ? e3 : e4));
+        const cudaError_t error =
+            e0 != cudaSuccess ? e0 : (e2 != cudaSuccess ? e2 : (e3 != cudaSuccess ? e3 : e4));
         if (error != cudaSuccess) {
             throw std::runtime_error(std::string("hyper_connection_mix: shared memory: ") + cudaGetErrorString(error));
         }
@@ -1366,21 +1640,28 @@ __global__ __launch_bounds__(kDownMmaThreads, TCap == 8 ? 2 : 1) void hc_down_pa
         }
     }
     pdl::wait_for_dependencies();
+    const auto* __restrict__ residual_r = pdl::after_wait_restrict(residual);
+    const bf16* __restrict__ py_r       = nullptr;
+    const float* __restrict__ pinj_r    = nullptr;
+    if constexpr (Pending) {
+        py_r   = pdl::after_wait_restrict(pending_y);
+        pinj_r = pdl::after_wait_restrict(pending_inject);
+    }
 
     // 2. Stage raw BF16 residual (or injected residual) into swizzled SMEM while computing sum_sq.
 #pragma unroll 1
     for (int c = 0; c < columns; ++c) {
-        const bf16* r  = residual + static_cast<std::int64_t>(c) * width + static_cast<std::int64_t>(s) * kHidden;
+        const bf16* r  = residual_r + static_cast<std::int64_t>(c) * width + static_cast<std::int64_t>(s) * kHidden;
         float sum_sq   = 0.0F;
         float inject_c = 0.0F;
-        if constexpr (Pending) { inject_c = pending_inject[static_cast<std::int64_t>(c) * kStreams + s]; }
+        if constexpr (Pending) { inject_c = pinj_r[static_cast<std::int64_t>(c) * kStreams + s]; }
 #pragma unroll
         for (int h = 0; h < kNormOwned; ++h) {
             const int i = (tid + kDownMmaThreads * h) * 8;
             if (i < kHidden) {
-                uint4 val = load_ldg<uint4>(r + i);
+                uint4 val = load_vec<uint4>(r + i);
                 if constexpr (Pending) {
-                    const uint4 yv = load_ldg<uint4>(pending_y + static_cast<std::int64_t>(c) * kHidden + i);
+                    const uint4 yv = load_vec<uint4>(py_r + static_cast<std::int64_t>(c) * kHidden + i);
                     val            = injected8(val, yv, inject_c);
                 }
                 const int grp = i >> 6;
@@ -1547,7 +1828,7 @@ __global__ __launch_bounds__(kDownMmaThreads, TCap == 8 ? 2 : 1) void hc_down_pa
 // W_up Q4 weights once into SMEM, computes u = W_up m_bf16 via mma_bf16, and collapses residual.
 template <int kHidden, class Norm, bool Pending, int TCap>
 __global__ __launch_bounds__(kUpMmaThreads, 4) void hc_up_collapse_q4_mma_kernel(
-    const bf16* m_in, const float* inv_in, bf16* __restrict__ residual,
+    const bf16* m_in, const float* inv_in, bf16* residual,
     const Norm* __restrict__ norm_weight, Q4Codec::Params up, int rank, int columns, bf16* __restrict__ x,
     const bf16* pending_y, const float* pending_inject) {
     static_assert(TCap == 8 || TCap == 16);
@@ -1607,6 +1888,8 @@ __global__ __launch_bounds__(kUpMmaThreads, 4) void hc_up_collapse_q4_mma_kernel
     cp_commit();
     pdl::trigger_dependents();
     pdl::wait_for_dependencies();
+    const auto* __restrict__ m_r   = pdl::after_wait_restrict(m_in);
+    const auto* __restrict__ inv_r = pdl::after_wait_restrict(inv_in);
 
     // 2. Stage BF16 m and inv.
     const int total_m_chunks = groups * TCap * 8;
@@ -1618,12 +1901,12 @@ __global__ __launch_bounds__(kUpMmaThreads, 4) void hc_up_collapse_q4_mma_kernel
         bf16* dst    = m_smem + (static_cast<std::size_t>(g) * TCap + c) * 64 + hc_mma_swizzle64(c, k8 * 8);
         if (c < columns) {
             cp_async<16, Cache::ca>(
-                dst, m_in + static_cast<std::int64_t>(c) * rank + static_cast<std::int64_t>(g) * 64 + k8 * 8);
+                dst, m_r + static_cast<std::int64_t>(c) * rank + static_cast<std::int64_t>(g) * 64 + k8 * 8);
         } else {
             store_vec(dst, make_uint4(0U, 0U, 0U, 0U));
         }
     }
-    if (tid < kStreams * columns) { inv_smem[tid] = __ldg(inv_in + tid); }
+    if (tid < kStreams * columns) { inv_smem[tid] = inv_r[tid]; }
     cp_commit();
     cp_wait<0>();
     __syncthreads();
@@ -1679,7 +1962,18 @@ __global__ __launch_bounds__(kUpMmaThreads, 4) void hc_up_collapse_q4_mma_kernel
     }
     __syncthreads();
 
-    constexpr float inv_streams = 1.0F / static_cast<float>(kStreams);
+    constexpr float inv_streams        = 1.0F / static_cast<float>(kStreams);
+    bf16* res_rw                       = nullptr;
+    const bf16* __restrict__ res_r     = nullptr;
+    const bf16* __restrict__ py_r      = nullptr;
+    const float* __restrict__ pinj_r   = nullptr;
+    if constexpr (Pending) {
+        res_rw = after_wait_mutable(residual);
+        py_r   = pdl::after_wait_restrict(pending_y);
+        pinj_r = pdl::after_wait_restrict(pending_inject);
+    } else {
+        res_r = pdl::after_wait_restrict(static_cast<const bf16*>(residual));
+    }
 #pragma unroll
     for (int p = 0; p < TCap / 8; ++p) {
         const int te = p * 8 + (tid >> 4);
@@ -1687,16 +1981,18 @@ __global__ __launch_bounds__(kUpMmaThreads, 4) void hc_up_collapse_q4_mma_kernel
             float sum = 0.0F;
 #pragma unroll
             for (int s = 0; s < kStreams; ++s) {
-                bf16* at = residual + static_cast<std::int64_t>(te) * width + static_cast<std::int64_t>(s) * kHidden + de;
                 float rv;
                 if constexpr (Pending) {
+                    bf16* at = res_rw + static_cast<std::int64_t>(te) * width + static_cast<std::int64_t>(s) * kHidden + de;
                     const bf16 value = hc_injected(
-                        __bfloat162float(*at), pending_inject[static_cast<std::int64_t>(te) * kStreams + s],
-                        __bfloat162float(pending_y[static_cast<std::int64_t>(te) * kHidden + de]));
+                        __bfloat162float(*at), pinj_r[static_cast<std::int64_t>(te) * kStreams + s],
+                        __bfloat162float(py_r[static_cast<std::int64_t>(te) * kHidden + de]));
                     *at = value;
                     rv  = __bfloat162float(value);
                 } else {
-                    rv = __bfloat162float(__ldg(at));
+                    const bf16* at =
+                        res_r + static_cast<std::int64_t>(te) * width + static_cast<std::int64_t>(s) * kHidden + de;
+                    rv = __bfloat162float(*at);
                 }
                 const float rn = rv * inv_smem[s * columns + te] * w_bias[s];
                 sum += sigmoidf(u_smem[te * u_stride + s * kUpMmaFeatures + fe]) * rn;
@@ -1803,8 +2099,11 @@ void launch(const Tensor& residual, const Tensor& norm_weight, typename Codec::P
              static_cast<std::size_t>(kStreams) * kSimtMaxColumns) *
             sizeof(float));
         constexpr int kUp1Smem = static_cast<int>((kMaxRank + kStreams) * sizeof(float));
-        const cudaError_t e2_1 = cudaFuncSetAttribute(hc_up_collapse_kernel<kHidden, Codec, Norm, Fold, 1, 2>,
-                                                      cudaFuncAttributeMaxDynamicSharedMemorySize, kUp1Smem);
+        const cudaError_t e2_1c = cudaFuncSetAttribute(hc_up_collapse_c1_kernel<kHidden, Codec, Norm, Fold>,
+                                                       cudaFuncAttributeMaxDynamicSharedMemorySize, kUp1Smem);
+        const cudaError_t e2_1k = cudaFuncSetAttribute(hc_up_collapse_kernel<kHidden, Codec, Norm, Fold, 1, 2>,
+                                                       cudaFuncAttributeMaxDynamicSharedMemorySize, kUp1Smem);
+        const cudaError_t e2_1  = e2_1c != cudaSuccess ? e2_1c : e2_1k;
         const cudaError_t e2 = cudaFuncSetAttribute(hc_up_collapse_kernel<kHidden, Codec, Norm, Fold>,
                                                     cudaFuncAttributeMaxDynamicSharedMemorySize, kUpMaxSmem);
         const cudaError_t e3_0 = cudaFuncSetAttribute(hc_up_collapse_v4_kernel<kHidden, Codec, Norm, Fold, 0>,
@@ -1825,9 +2124,7 @@ void launch(const Tensor& residual, const Tensor& norm_weight, typename Codec::P
                                        ? e1
                                        : (e1_wide != cudaSuccess
                                               ? e1_wide
-                                              : (e2_1 != cudaSuccess
-                                                     ? e2_1
-                                                     : (e2 != cudaSuccess ? e2 : e3)))));
+                                              : (e2_1 != cudaSuccess ? e2_1 : (e2 != cudaSuccess ? e2 : e3)))));
         }
         return true;
     }();
@@ -1843,8 +2140,7 @@ void launch(const Tensor& residual, const Tensor& norm_weight, typename Codec::P
     // Rn for the columns of one pass only, so narrow decode fits beside another CTA on its SM.
     const std::size_t rn_bytes =
         static_cast<std::size_t>(std::min(columns, kPassColumns)) * kHidden * sizeof(float);
-    // Two or more columns take v4's read scheduling (above); the v4 K1a reads the norm weights as
-    // 16-byte vectors.
+    // Vectorized norm-weight loads require 16-byte alignment; T >= 2 takes v4 when aligned.
     const bool v4 = columns >= 2 && reinterpret_cast<std::uintptr_t>(norm_weight.data) % 16 == 0;
     if (v4) {
         launch_down_v4<kHidden, Codec, Norm, Fold>(residual, norm_weight, down, down_rows, streams, eps, partial, inv,
@@ -1902,13 +2198,25 @@ void launch(const Tensor& residual, const Tensor& norm_weight, typename Codec::P
          static_cast<std::size_t>(streams) * static_cast<std::size_t>(columns)) *
         sizeof(float);
     if (columns == 1) {
-        check_launch(pdl::launch_consumer({dim3((kHidden + kUpFeatures * 2 - 1) / (kUpFeatures * 2)), dim3(kUpThreads), up_smem, stream},
-                                          hc_up_collapse_kernel<kHidden, Codec, Norm, Fold, 1, 2>,
-                                          static_cast<const float*>(partial), static_cast<const float*>(inv),
-                                          residual_data, static_cast<const Norm*>(norm_weight.data), up, rank,
-                                          down_rows, columns,
-                                          inject != nullptr ? static_cast<float*>(inject->data) : nullptr,
-                                          static_cast<bf16*>(x.data), pending.y, pending.inject),
+        if constexpr (kHidden <= 2048) {
+            if (rank <= 256) {
+                check_launch(pdl::launch_consumer(
+                                 {dim3((kHidden + kUpC1Warps * 2 - 1) / (kUpC1Warps * 2)), dim3(kUpC1Threads), up_smem,
+                                  stream},
+                                 hc_up_collapse_c1_kernel<kHidden, Codec, Norm, Fold>, static_cast<const float*>(partial),
+                                 static_cast<const float*>(inv), residual_data, static_cast<const Norm*>(norm_weight.data),
+                                 up, rank, down_rows, inject != nullptr ? static_cast<float*>(inject->data) : nullptr,
+                                 static_cast<bf16*>(x.data), pending.y, pending.inject),
+                             "up collapse c1");
+                return;
+            }
+        }
+        check_launch(pdl::launch_consumer(
+                         {dim3((kHidden + kUpFeatures * 2 - 1) / (kUpFeatures * 2)), dim3(kUpThreads), up_smem, stream},
+                         hc_up_collapse_kernel<kHidden, Codec, Norm, Fold, 1, 2>, static_cast<const float*>(partial),
+                         static_cast<const float*>(inv), residual_data, static_cast<const Norm*>(norm_weight.data), up,
+                         rank, down_rows, columns, inject != nullptr ? static_cast<float*>(inject->data) : nullptr,
+                         static_cast<bf16*>(x.data), pending.y, pending.inject),
                      "up collapse");
     } else {
         check_launch(pdl::launch_consumer({dim3((kHidden + kUpFeatures - 1) / kUpFeatures), dim3(kUpThreads), up_smem, stream},

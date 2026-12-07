@@ -5,6 +5,7 @@
 // only in speed: a shape selector may choose a different instance per width without changing bits.
 
 #include "core/device.h"
+#include "core/pdl.cuh"
 #include "core/tensor.h"
 #include "core/weight.h"
 #include "ops/linear/bf16/bf16_launch.h"
@@ -53,7 +54,7 @@ __device__ __forceinline__ void skinny_accumulate(const __nv_bfloat16* __restric
 // CTAs instead of N / 16, and each lane issues all of its chunk loads before the first FMA.
 template <int Tokens, int Warps, int RowsPerWarp, int Preload, class Out>
 __global__ void __launch_bounds__(Warps * 32)
-    bf16_skinny_gemv_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ weight,
+    bf16_skinny_gemv_kernel(const __nv_bfloat16* x, const __nv_bfloat16* __restrict__ weight,
                             Out* __restrict__ out, std::int32_t N, std::int32_t K) {
     const std::int32_t lane   = static_cast<std::int32_t>(threadIdx.x % 32);
     const std::int32_t warp   = static_cast<std::int32_t>(threadIdx.x / 32);
@@ -76,17 +77,27 @@ __global__ void __launch_bounds__(Warps * 32)
                 for (int r = 0; r < RowsPerWarp; ++r) { loaded[i][r] = __ldcs(rows[r] + chunk); }
             }
         }
+        pdl::enter();
+        const auto* __restrict__ x_r = pdl::after_wait_restrict(x);
 #pragma unroll
         for (int i = 0; i < Preload; ++i) {
             const std::int32_t chunk = lane + 32 * i;
-            if (chunk < chunks) { skinny_accumulate<Tokens, RowsPerWarp>(x, K, chunk, loaded[i], sums); }
+            if (chunk < chunks) { skinny_accumulate<Tokens, RowsPerWarp>(x_r, K, chunk, loaded[i], sums); }
         }
     } else {
-        for (std::int32_t chunk = lane; chunk < chunks; chunk += 32) {
+        uint4 w0[RowsPerWarp]{};
+        if (lane < chunks) {
+#pragma unroll
+            for (int r = 0; r < RowsPerWarp; ++r) { w0[r] = __ldcs(rows[r] + lane); }
+        }
+        pdl::enter();
+        const auto* __restrict__ x_r = pdl::after_wait_restrict(x);
+        if (lane < chunks) { skinny_accumulate<Tokens, RowsPerWarp>(x_r, K, lane, w0, sums); }
+        for (std::int32_t chunk = lane + 32; chunk < chunks; chunk += 32) {
             uint4 w[RowsPerWarp];
 #pragma unroll
             for (int r = 0; r < RowsPerWarp; ++r) { w[r] = __ldcs(rows[r] + chunk); }
-            skinny_accumulate<Tokens, RowsPerWarp>(x, K, chunk, w, sums);
+            skinny_accumulate<Tokens, RowsPerWarp>(x_r, K, chunk, w, sums);
         }
     }
 #pragma unroll
@@ -113,14 +124,14 @@ void launch_bf16_skinny_gemv(const Tensor& x, const Weight& weight, Tensor& out,
     const auto* xs = static_cast<const __nv_bfloat16*>(x.data);
     const auto* ws = static_cast<const __nv_bfloat16*>(weight.qdata);
     // FP32 output: a vocabulary head's logits (the runtime-shape fallback is its BF16 route).
+    const pdl::LaunchConfig cfg{grid, dim3(static_cast<unsigned>(Warps * 32)), 0, stream};
     if (out.dtype == DType::FP32) {
-        bf16_skinny_gemv_kernel<Tokens, Warps, RowsPerWarp, Preload><<<grid, Warps * 32, 0, stream>>>(
-            xs, ws, static_cast<float*>(out.data), weight.n, weight.k);
+        CUDA_CHECK(pdl::launch_consumer(cfg, bf16_skinny_gemv_kernel<Tokens, Warps, RowsPerWarp, Preload, float>, xs, ws,
+                                        static_cast<float*>(out.data), weight.n, weight.k));
     } else {
-        bf16_skinny_gemv_kernel<Tokens, Warps, RowsPerWarp, Preload><<<grid, Warps * 32, 0, stream>>>(
-            xs, ws, static_cast<__nv_bfloat16*>(out.data), weight.n, weight.k);
+        CUDA_CHECK(pdl::launch_consumer(cfg, bf16_skinny_gemv_kernel<Tokens, Warps, RowsPerWarp, Preload, __nv_bfloat16>,
+                                        xs, ws, static_cast<__nv_bfloat16*>(out.data), weight.n, weight.k));
     }
-    CUDA_CHECK(cudaGetLastError());
 }
 
 // The instance <Warps, RowsPerWarp, Preload> for a call of `tokens` columns (1..8). Preload > 0 must

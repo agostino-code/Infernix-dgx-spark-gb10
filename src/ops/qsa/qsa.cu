@@ -687,7 +687,7 @@ __global__ void __launch_bounds__(kAttentionThreads,
     const bool is_side  = use_tree && local > trees[seq].main_depth && local < trees[seq].nodes;
     const int p         = !is_live ? base_p
                                    : (is_side ? (base_p + static_cast<int>(trees[seq].depth[local])) : positions[t]);
-    const int count     = counts[t];
+    const int count     = pdl::after_wait_restrict(counts)[t];
     const int total     = attended_count(count, ratio, p);
     const int per_split = (total + splits - 1) / splits;
     const int begin = split * per_split, end = min(total, begin + per_split);
@@ -707,8 +707,8 @@ __global__ void __launch_bounds__(kAttentionThreads,
         }
         return;
     }
-    const std::int32_t* table = tables + static_cast<std::int64_t>(table_rows[t / width]) * table_stride;
-    const std::int32_t* list  = selected + static_cast<std::size_t>(t) * top_blocks;
+    const std::int32_t* table              = tables + static_cast<std::int64_t>(table_rows[t / width]) * table_stride;
+    const std::int32_t* __restrict__ list  = pdl::after_wait_restrict(selected) + static_cast<std::size_t>(t) * top_blocks;
 
     extern __shared__ __align__(16) unsigned char smem[];
     float* qs      = reinterpret_cast<float*>(smem + Shared::kQ); // [Group][2][32][4]
@@ -1380,23 +1380,23 @@ __host__ __device__ constexpr std::size_t sparse_gqa_columns_smem_bytes() {
     return static_cast<std::size_t>(Total > Partial ? Total : Partial);
 }
 
-template <KvCacheStorage Storage, int N, int Parts, int ClusterSplits = 1>
+template <KvCacheStorage Storage, int N, int Parts, int ClusterSplits = 1, int GroupHeads = 12>
 __global__ void __launch_bounds__(Parts * 32)
-    sparse_gqa_columns_kernel(const bf16* __restrict__ q, int heads, int kv_heads, PagedKVLayerView kv,
+    sparse_gqa_columns_kernel(const bf16* q, int heads, int kv_heads, PagedKVLayerView kv,
                               QsaPageSpaces spaces, const std::int32_t* __restrict__ tables, int table_stride,
                               const std::int32_t* __restrict__ table_rows,
                               const std::int32_t* __restrict__ positions, int width, int ratio,
-                              const std::int32_t* __restrict__ selected, const std::int32_t* __restrict__ counts,
-                              int top_blocks, int splits, float scale, const bf16* __restrict__ gate,
+                              const std::int32_t* selected, const std::int32_t* counts,
+                              int top_blocks, int splits, float scale, const bf16* gate,
                               std::int64_t gate_col_stride, float* __restrict__ partial, bf16* __restrict__ out,
                               const SpeculativeTreeRow* __restrict__ trees) {
     static_assert((N == 16 || N == 32) && (Parts == 2 || Parts == 4));
     static_assert(ClusterSplits == 1 || ClusterSplits == 2 || ClusterSplits == 4);
+    static_assert(GroupHeads >= 1 && GroupHeads <= 16);
     using Shape                           = ColumnsShape<Storage>;
     constexpr bool Quantized              = Storage != KvCacheStorage::BFloat16;
     constexpr bool RotatedValue           = Shape::Value == ColumnsCode::Nvfp4;
     constexpr int Threads                 = Parts * 32;
-    constexpr int GroupHeads              = 12;
     constexpr int OutCols                 = kHeadDim / Parts / 8;
     constexpr int kClusterPartialStride   = kHeadDim + 4;
     constexpr float Log2E                 = 1.4426950408889634074f;
@@ -1417,7 +1417,7 @@ __global__ void __launch_bounds__(Parts * 32)
     const bool is_side  = use_tree && local > trees[seq].main_depth && local < trees[seq].nodes;
     const int p         = !is_live ? base_p
                                    : (is_side ? (base_p + static_cast<int>(trees[seq].depth[local])) : positions[t]);
-    const int count     = counts[t];
+    const int count     = pdl::after_wait_restrict(counts)[t];
     const int total     = attended_count(count, ratio, p);
     if (total <= 0) {
         if (splits == 1 || (ClusterSplits > 1 && split == 0)) {
@@ -1466,12 +1466,13 @@ __global__ void __launch_bounds__(Parts * 32)
     auto* meta_words = reinterpret_cast<unsigned*>(
         raw_scales + N * (KRow::ScaleSlot > VRow::ScaleSlot ? KRow::ScaleSlot : VRow::ScaleSlot));
 
-    // Stage 12 query heads (padded to 16 MMA rows) into ks, load into registers qf[16][4], then free ks.
+    // Stage GroupHeads query heads (padded to 16 MMA rows) into ks, load into registers qf[16][4], then free ks.
+    const auto* __restrict__ q_r = pdl::after_wait_restrict(q);
     if constexpr (Quantized) {
         for (int r = warp; r < 16; r += Parts) {
             float vals[8]{};
             if (r < GroupHeads) {
-                const bf16* q_src = q + (static_cast<std::size_t>(t) * heads + kv_head * GroupHeads + r) * kHeadDim;
+                const bf16* q_src = q_r + (static_cast<std::size_t>(t) * heads + kv_head * GroupHeads + r) * kHeadDim;
 #pragma unroll
                 for (int i = 0; i < 8; ++i) { vals[i] = __bfloat162float(q_src[lane + 32 * i]); }
                 normalized_hadamard_d256_inplace(vals, lane);
@@ -1489,7 +1490,7 @@ __global__ void __launch_bounds__(Parts * 32)
             std::uint16_t* q_dst  = ks + r * kHeadDim + (d ^ ((r & 7) << 3));
             if (r < GroupHeads) {
                 const bf16* q_src =
-                    q + (static_cast<std::size_t>(t) * heads + kv_head * GroupHeads + r) * kHeadDim + d;
+                    q_r + (static_cast<std::size_t>(t) * heads + kv_head * GroupHeads + r) * kHeadDim + d;
                 cp_async<16>(q_dst, q_src);
             } else {
                 store_vec(q_dst, make_int4(0, 0, 0, 0));
@@ -1510,8 +1511,8 @@ __global__ void __launch_bounds__(Parts * 32)
     }
     __syncthreads();
 
-    const std::int32_t* table = tables + static_cast<std::int64_t>(table_rows[t / width]) * table_stride;
-    const std::int32_t* list  = selected + static_cast<std::size_t>(t) * top_blocks;
+    const std::int32_t* table              = tables + static_cast<std::int64_t>(table_rows[t / width]) * table_stride;
+    const std::int32_t* __restrict__ list  = pdl::after_wait_restrict(selected) + static_cast<std::size_t>(t) * top_blocks;
 
     auto stage_plane = [&]<bool IsKey>(int k0) {
         constexpr ColumnsCode C  = IsKey ? Shape::Key : Shape::Value;
@@ -1767,6 +1768,8 @@ __global__ void __launch_bounds__(Parts * 32)
     state[0].finish();
     state[1].finish();
     float* partial_rows = reinterpret_cast<float*>(smem);
+    const bf16* __restrict__ gate_r = nullptr;
+    if constexpr (ClusterSplits == 1) { gate_r = pdl::after_wait_restrict(gate); }
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
         const int h = gid + j * 8;
@@ -1793,7 +1796,7 @@ __global__ void __launch_bounds__(Parts * 32)
                     const std::int64_t g_idx = static_cast<std::int64_t>(t) * gate_col_stride + head_idx * kHeadDim + d;
                     *reinterpret_cast<__nv_bfloat162*>(
                         out + (static_cast<std::size_t>(t) * heads + head_idx) * kHeadDim + d) =
-                        apply_qsa_gate_pair(pair, gate, g_idx);
+                        apply_qsa_gate_pair(pair, gate_r, g_idx);
                 }
             } else {
                 *reinterpret_cast<float2*>(slot + d) = make_float2(x, y);
@@ -1820,7 +1823,7 @@ __global__ void __launch_bounds__(Parts * 32)
                 for (int p_i = 0; p_i < 4; ++p_i) {
                     const __nv_bfloat162 pair = __floats2bfloat162_rn(vals[2 * p_i], vals[2 * p_i + 1]);
                     *reinterpret_cast<__nv_bfloat162*>(dst + 2 * p_i) =
-                        apply_qsa_gate_pair(pair, gate, g_base + 2 * p_i);
+                        apply_qsa_gate_pair(pair, gate_r, g_base + 2 * p_i);
                 }
             }
         }
@@ -1837,7 +1840,8 @@ __global__ void __launch_bounds__(Parts * 32)
         auto cluster = cooperative_groups::this_cluster();
         cluster.sync();
         if (split == 0) {
-            float* partial_rows = reinterpret_cast<float*>(smem);
+            const auto* __restrict__ gate_r = pdl::after_wait_restrict(gate);
+            float* partial_rows             = reinterpret_cast<float*>(smem);
             for (int h = warp; h < GroupHeads; h += Parts) {
                 float ms[ClusterSplits];
                 float ls[ClusterSplits];
@@ -1893,7 +1897,7 @@ __global__ void __launch_bounds__(Parts * 32)
                 for (int p_i = 0; p_i < 4; ++p_i) {
                     const __nv_bfloat162 pair = __floats2bfloat162_rn(vals[2 * p_i], vals[2 * p_i + 1]);
                     *reinterpret_cast<__nv_bfloat162*>(dst + 2 * p_i) =
-                        apply_qsa_gate_pair(pair, gate, g_base + 2 * p_i);
+                        apply_qsa_gate_pair(pair, gate_r, g_base + 2 * p_i);
                 }
             }
         }
@@ -1903,8 +1907,8 @@ __global__ void __launch_bounds__(Parts * 32)
 
 template <bool RotateValues>
 __global__ void __launch_bounds__(128)
-    sparse_gqa_merge_warp_kernel(const float* __restrict__ partial, int heads, int splits,
-                                 const bf16* __restrict__ gate, std::int64_t gate_col_stride,
+    sparse_gqa_merge_warp_kernel(const float* partial, int heads, int splits,
+                                 const bf16* gate, std::int64_t gate_col_stride,
                                  bf16* __restrict__ out) {
     pdl::enter();
     const int tid  = static_cast<int>(threadIdx.x);
@@ -1913,17 +1917,18 @@ __global__ void __launch_bounds__(128)
     const int head = static_cast<int>(blockIdx.x) * 4 + warp;
     const int t    = static_cast<int>(blockIdx.y);
     if (head >= heads) { return; }
+    const auto* __restrict__ partial_r = pdl::after_wait_restrict(partial);
 
     __shared__ float weights[4][48];
     float m = -CUDART_INF_F;
     for (int s = lane; s < splits; s += 32) {
-        const float* slot = partial + ((static_cast<std::size_t>(t) * splits + s) * heads + head) * (kHeadDim + 2);
+        const float* slot = partial_r + ((static_cast<std::size_t>(t) * splits + s) * heads + head) * (kHeadDim + 2);
         m                 = fmaxf(m, slot[kHeadDim]);
     }
     m = ops::warp_max(m, 0xffffffffu);
     float sum = 0.0f;
     for (int s = lane; s < splits; s += 32) {
-        const float* slot = partial + ((static_cast<std::size_t>(t) * splits + s) * heads + head) * (kHeadDim + 2);
+        const float* slot = partial_r + ((static_cast<std::size_t>(t) * splits + s) * heads + head) * (kHeadDim + 2);
         const float ms    = slot[kHeadDim];
         const float ls    = slot[kHeadDim + 1];
         const float w     = (ms == -CUDART_INF_F || ls <= 0.0f) ? 0.0f : exp2_approx(ms - m);
@@ -1939,7 +1944,7 @@ __global__ void __launch_bounds__(128)
             const float w = weights[warp][s];
             if (w == 0.0f) { continue; }
             const float* slot =
-                partial + ((static_cast<std::size_t>(t) * splits + s) * heads + head) * (kHeadDim + 2) + lane * 8;
+                partial_r + ((static_cast<std::size_t>(t) * splits + s) * heads + head) * (kHeadDim + 2) + lane * 8;
             const float2 a = load_vec<float2>(slot);
             const float2 b = load_vec<float2>(slot + 2);
             const float2 c = load_vec<float2>(slot + 4);
@@ -1959,12 +1964,13 @@ __global__ void __launch_bounds__(128)
         if constexpr (RotateValues) { normalized_hadamard_d256_contiguous_inplace(vals, lane); }
     }
 
-    bf16* dst                 = out + (static_cast<std::size_t>(t) * heads + head) * kHeadDim + lane * 8;
-    const std::int64_t g_base = static_cast<std::int64_t>(t) * gate_col_stride + head * kHeadDim + lane * 8;
+    const auto* __restrict__ gate_r = pdl::after_wait_restrict(gate);
+    bf16* dst                       = out + (static_cast<std::size_t>(t) * heads + head) * kHeadDim + lane * 8;
+    const std::int64_t g_base       = static_cast<std::int64_t>(t) * gate_col_stride + head * kHeadDim + lane * 8;
 #pragma unroll
     for (int p_i = 0; p_i < 4; ++p_i) {
         const __nv_bfloat162 pair = __floats2bfloat162_rn(vals[2 * p_i], vals[2 * p_i + 1]);
-        *reinterpret_cast<__nv_bfloat162*>(dst + 2 * p_i) = apply_qsa_gate_pair(pair, gate, g_base + 2 * p_i);
+        *reinterpret_cast<__nv_bfloat162*>(dst + 2 * p_i) = apply_qsa_gate_pair(pair, gate_r, g_base + 2 * p_i);
     }
 }
 
@@ -2276,7 +2282,9 @@ void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& lay
                                    layer.kv.storage == KvCacheStorage::Nvfp4Group16 ||
                                    layer.kv.storage == KvCacheStorage::Fp8KeyNvfp4Value);
     const bool tiny_simt = (batch.width == 1 && max_context <= 64) || max_context <= 8;
-    if (columns <= kSmallCallColumns && geometry.heads == 24 && geometry.kv_heads == 2 && scalar_kv && !tiny_simt) {
+    const bool mma_group =
+        geometry.kv_heads == 2 && (geometry.heads == 24 || (geometry.heads == 16 && allow_fast_paths));
+    if (columns <= kSmallCallColumns && mma_group && scalar_kv && !tiny_simt) {
         static const int sms = [] {
             int device = 0, count = 0;
             if (cudaGetDevice(&device) != cudaSuccess ||
@@ -2318,7 +2326,7 @@ void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& lay
         const dim3 mma_grid(static_cast<unsigned>(mma_splits), static_cast<unsigned>(geometry.kv_heads),
                             static_cast<unsigned>(columns));
         const bool use_cluster_merge = (mma_splits == 2 || mma_splits == 4);
-        const auto launch_cols = [&]<KvCacheStorage Storage, int N, int Parts>() {
+        const auto launch_cols = [&]<KvCacheStorage Storage, int N, int Parts, int GroupHeads>() {
             constexpr std::size_t smem_bytes = sparse_gqa_columns_smem_bytes<Storage, N>();
             static_assert(smem_bytes <= 48 * 1024, "columns tile fits in default 48 KiB SMEM");
             const auto launch_cluster = [&]<int ClusterSplits>() {
@@ -2341,7 +2349,7 @@ void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& lay
                 config.attrs            = attributes;
                 config.numAttrs         = count;
                 return cudaLaunchKernelEx(
-                    &config, sparse_gqa_columns_kernel<Storage, N, Parts, ClusterSplits>,
+                    &config, sparse_gqa_columns_kernel<Storage, N, Parts, ClusterSplits, GroupHeads>,
                     static_cast<const bf16*>(q.data), geometry.heads, geometry.kv_heads, layer.kv, layer.spaces,
                     tables, stride, rows, pos, batch.width, geometry.ratio,
                     static_cast<const std::int32_t*>(ws.selected), static_cast<const std::int32_t*>(ws.counts),
@@ -2355,22 +2363,30 @@ void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& lay
                            ? launch_cluster.template operator()<4>()
                            : pdl::launch_consumer(
                                  {mma_grid, dim3(Parts * 32), smem_bytes, stream},
-                                 sparse_gqa_columns_kernel<Storage, N, Parts, 1>, static_cast<const bf16*>(q.data),
-                                 geometry.heads, geometry.kv_heads, layer.kv, layer.spaces, tables, stride, rows, pos,
-                                 batch.width, geometry.ratio, static_cast<const std::int32_t*>(ws.selected),
+                                 sparse_gqa_columns_kernel<Storage, N, Parts, 1, GroupHeads>,
+                                 static_cast<const bf16*>(q.data), geometry.heads, geometry.kv_heads, layer.kv,
+                                 layer.spaces, tables, stride, rows, pos, batch.width, geometry.ratio,
+                                 static_cast<const std::int32_t*>(ws.selected),
                                  static_cast<const std::int32_t*>(ws.counts), top_blocks, mma_splits, scale, gate_ptr,
                                  gate_col_stride, ws.partial, static_cast<bf16*>(out.data), trees_p));
             if (error != cudaSuccess) {
                 throw std::runtime_error(std::string("qsa mma columns: ") + cudaGetErrorString(error));
             }
         };
+        const auto dispatch_group = [&]<KvCacheStorage Storage, int N, int Parts>() {
+            if (geometry.heads == 16) {
+                launch_cols.template operator()<Storage, N, Parts, 8>();
+            } else {
+                launch_cols.template operator()<Storage, N, Parts, 12>();
+            }
+        };
         const auto dispatch_cols = [&]<KvCacheStorage Storage>() {
             if (key_rows == 16) {
-                launch_cols.template operator()<Storage, 16, 2>();
+                dispatch_group.template operator()<Storage, 16, 2>();
             } else if (parts == 4) {
-                launch_cols.template operator()<Storage, 32, 4>();
+                dispatch_group.template operator()<Storage, 32, 4>();
             } else {
-                launch_cols.template operator()<Storage, 32, 2>();
+                dispatch_group.template operator()<Storage, 32, 2>();
             }
         };
         switch (layer.kv.storage) {
