@@ -6711,6 +6711,10 @@ private:
         bool any_branch_gate = false;
         for (std::int32_t b = 0; b < batch; ++b) {
             configs[b]      = lanes_[lanes[b]].sampling;
+            // The verification's target distribution is its own DRY site: the loop repeats through the
+            // accepted terminal tokens, and the plain sample's config (which carries the dry list) never
+            // reaches this acceptance. Build it from the committed output here, like the draft sampler.
+            configs[b].dry  = lane_dry_list(lanes[b]);
             configs[b].mask = grammar_mask(static_cast<std::size_t>(b), drafts_[b]);
             if (!c_.lossless && grammar_ != nullptr) {
                 const auto ft                    = grammar_->forbidden_token(static_cast<std::size_t>(b));
