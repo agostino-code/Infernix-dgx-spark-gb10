@@ -947,6 +947,10 @@ struct ThinkingControlOptions {
     // not this model-origin budget.
     std::optional<std::uint32_t> budget;
     ReasoningLoopAction loop = ReasoningLoopAction::Off;
+    // The content (answer) stream's degeneration guard: a run of the same non-alphanumeric character
+    // (a long dash/equals/whitespace period) stops the request instead of running on. The same word
+    // measure also catches a repeated content passage. Off by default.
+    ReasoningLoopAction content_guard = ReasoningLoopAction::Off;
     bool end_turn_in_thinking = false;
 };
 

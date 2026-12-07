@@ -139,6 +139,9 @@ struct ServeOptions {
     // --reasoning-loop off|stop|conclude: the reasoning-loop guard for thinking requests without a
     // token constraint (conclude by default to prevent runaway circular thinking).
     infernix::ReasoningLoopAction reasoning_loop = infernix::ReasoningLoopAction::Conclude;
+    // The answer stream's degeneration guard (--content-guard): a long run of one character (a
+    // periodic content tail) stops the request. Off by default.
+    infernix::ReasoningLoopAction content_guard = infernix::ReasoningLoopAction::Off;
     int default_max_tokens = kDefaultMaxTokens;
     bool enable_cors       = false; // send permissive CORS headers for browser UIs
     bool log_colours       = false; // --log-colours on|off: colour the console stats lines

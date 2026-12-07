@@ -117,6 +117,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--thinking-budget-message"},
     ServeOptionArity{"--no-thinking-answer-room", false},
     ServeOptionArity{"--reasoning-loop"},
+    ServeOptionArity{"--content-guard"},
     ServeOptionArity{"--vision", false},
     ServeOptionArity{"--vision-offload"},
     ServeOptionArity{"--vision-max-merged"},
@@ -391,6 +392,10 @@ std::string serve_usage_text(const char* argv0) {
            "                             repeat 12-word passages seen 3 times; stop ends the\n"
            "                             reply as length, conclude closes the thinking with\n"
            "                             the thinking-budget message and lets the model answer\n"
+           "  --content-guard MODE       off (default) or stop: the answer stream is checked every 512\n"
+           "                             content tokens, and a periodic tail (the last 2,048 characters one\n"
+           "                             period of at most 64 repeated, a run of dashes or equals) stops\n"
+           "                             the reply as length\n"
            "  --model-id ID              override the artifact metadata.name reported by\n"
            "                             the server\n"
            "  --any-model-name           serve OpenAI requests whatever model name they\n"
@@ -1105,6 +1110,15 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 options.reasoning_loop = infernix::ReasoningLoopAction::Conclude;
             } else {
                 throw std::invalid_argument("--reasoning-loop must be off, stop or conclude");
+            }
+        } else if (arg == "--content-guard") {
+            const std::string_view value = require_value("--content-guard");
+            if (value == "off") {
+                options.content_guard = infernix::ReasoningLoopAction::Off;
+            } else if (value == "stop") {
+                options.content_guard = infernix::ReasoningLoopAction::Stop;
+            } else {
+                throw std::invalid_argument("--content-guard must be off or stop");
             }
         } else if (arg == "--vision") {
             options.enable_vision = true;
