@@ -1047,7 +1047,6 @@ constexpr std::string_view kParameterOpen = "<parameter=";
 constexpr std::string_view kValueEnd      = "\n</parameter>";
 constexpr std::string_view kJsonValueEnd  = "</parameter>\n";
 constexpr std::string_view kCallClose     = "</function>\n</tool_call>";
-constexpr std::string_view kQuotedClose   = "\n</parameter>\n</function>\n</tool_call>";
 
 // A JSON string's characters without its quotes. Valid UTF-8 escapes character by character, so
 // the pieces of a value concatenate to the encoding of the whole.
@@ -1085,22 +1084,11 @@ public:
         flush_string();
     }
 
-    // Closes a tentative call close at the end of generation when all required parameters were
-    // emitted (and no parallel separator/opener prefix remains unfinished unless interrupted).
-    void finalize(bool interrupted) {
-        if (!invalid_ && can_complete_tentative_close(interrupted)) {
-            end_raw_value();
-            complete_call();
-        }
-    }
-
     [[nodiscard]] Status status() const noexcept {
         if (invalid_) { return Status::Invalid; }
-        if ((phase_ == Phase::Opener && matched_ == 0 && !sep_seen_ && !calls_.empty()) ||
-            can_complete_tentative_close(false)) {
-            return Status::Complete;
-        }
-        return Status::Incomplete;
+        return phase_ == Phase::Opener && matched_ == 0 && !sep_seen_ && !calls_.empty()
+                   ? Status::Complete
+                   : Status::Incomplete;
     }
 
     [[nodiscard]] std::vector<GeneratedToolCall>& calls() noexcept { return calls_; }
@@ -1118,10 +1106,7 @@ private:
         ParameterName,
         ValueStart,     // the `\n` after the name's `>`
         Value,
-        RawValueAfterClose,  // `\n` + `<p` (next parameter) or `</` (tentative call close)
-        TentativeCallClose,  // `</function>\n</tool_call>` after a raw value's `\n</parameter>`
-        AfterTentativeClose, // call end or quoted_close continuation inside the raw value
-        ValueClose,          // what follows a strict JSON value's terminator
+        ValueClose,     // what follows the value's terminator
     };
     enum class ValueMode : std::uint8_t { String, Json, Buffered };
 
@@ -1135,11 +1120,6 @@ private:
         return true;
     }
 
-    [[nodiscard]] bool can_complete_tentative_close(bool interrupted) const noexcept {
-        return phase_ == Phase::AfterTentativeClose && all_required_present() &&
-               (interrupted || (!sep_seen_ && opener_matched_ == 0));
-    }
-
     // Matches the next byte of `text`; true once all of it has matched.
     bool match(std::string_view text, char byte) {
         if (byte != text[matched_]) {
@@ -1151,18 +1131,6 @@ private:
         return true;
     }
 
-    void resume_quoted_close(char byte) {
-        const bool had_sep            = sep_seen_;
-        const std::size_t held_opener = opener_matched_;
-        sep_seen_                     = false;
-        opener_matched_               = 0;
-        phase_                        = Phase::Value;
-        value_.append(kQuotedClose);
-        if (had_sep) { value_byte('\n'); }
-        for (std::size_t index = 0; index < held_opener; ++index) { value_byte(kToolCallOpen[index]); }
-        value_byte(byte);
-    }
-
     void step(char byte, bool is_tool_call) {
         switch (phase_) {
         case Phase::Opener:
@@ -1170,6 +1138,8 @@ private:
                 invalid_ = true;
             } else if (!calls_.empty() && matched_ == 0 && !sep_seen_ && byte == '\n') {
                 sep_seen_ = true;
+            } else if (matched_ == 0 && !is_tool_call) {
+                invalid_ = true;
             } else if (match(kFirstOpener, byte)) {
                 sep_seen_ = false;
                 phase_ = Phase::FunctionName;
@@ -1235,66 +1205,10 @@ private:
             }
             return;
         case Phase::Value: value_byte(byte); return;
-        case Phase::RawValueAfterClose:
-            if (matched_ == 0) {
-                if (byte != '\n') {
-                    invalid_ = true;
-                    return;
-                }
-                matched_ = 1;
-            } else if (matched_ == 1) {
-                if (byte != '<') {
-                    invalid_ = true;
-                    return;
-                }
-                matched_ = 2;
-            } else if (byte == kParameterOpen[1]) {
-                end_raw_value();
-                phase_   = Phase::ParameterOpen;
-                matched_ = 2;
-            } else if (byte == kCallClose[1]) {
-                phase_   = Phase::TentativeCallClose;
-                matched_ = 2;
-            } else {
-                invalid_ = true;
-            }
-            return;
-        case Phase::TentativeCallClose:
-            if (match(kCallClose, byte)) {
-                phase_          = Phase::AfterTentativeClose;
-                matched_        = 0;
-                sep_seen_       = false;
-                opener_matched_ = 0;
-            }
-            return;
-        case Phase::AfterTentativeClose:
-            if (is_tool_call) {
-                if (contract_.parallel && opener_matched_ == 0 && all_required_present()) {
-                    const bool had_sep = sep_seen_;
-                    end_raw_value();
-                    complete_call();
-                    sep_seen_ = had_sep;
-                    step(byte, true);
-                } else {
-                    invalid_ = true;
-                }
-                return;
-            }
-            if (!sep_seen_ && opener_matched_ == 0 && byte == '\n') {
-                sep_seen_ = true;
-                return;
-            }
-            if (opener_matched_ < kToolCallOpen.size() && byte == kToolCallOpen[opener_matched_]) {
-                if (++opener_matched_ == kToolCallOpen.size()) {
-                    invalid_ = true;
-                    return;
-                }
-                return;
-            }
-            resume_quoted_close(byte);
-            return;
         case Phase::ValueClose:
-            if (match(kJsonValueEnd, byte)) { phase_ = Phase::Parameters; }
+            if (match(mode_ == ValueMode::Json ? kJsonValueEnd : std::string_view("\n"), byte)) {
+                phase_ = Phase::Parameters;
+            }
             return;
         }
     }
@@ -1311,6 +1225,10 @@ private:
     }
 
     void complete_call() {
+        if (!all_required_present()) {
+            invalid_ = true;
+            return;
+        }
         emit("}");
         deltas_.back().complete = true;
         calls_.push_back(std::move(call_));
@@ -1416,13 +1334,12 @@ private:
             emit(std::string_view(&byte, 1));
             return;
         }
-        // A raw value pauses at `\n</parameter>`; `\n` occurs in it only at its start. Whether it
-        // closed or quoted closing tool tags is resolved once the following tag/token is seen.
+        // A raw value ends at its first `\n</parameter>`; `\n` occurs in it only at its start.
         if (byte == kValueEnd[held_]) {
             if (++held_ == kValueEnd.size()) {
-                held_    = 0;
-                matched_ = 0;
-                phase_   = Phase::RawValueAfterClose;
+                held_ = 0;
+                end_raw_value();
+                phase_ = Phase::ValueClose;
             }
             return;
         }
@@ -1436,7 +1353,6 @@ private:
     }
 
     void end_raw_value() {
-        phase_ = Phase::Value;
         if (mode_ == ValueMode::String) {
             flush_string(true);
             emit("\"");
@@ -1504,8 +1420,7 @@ private:
     ValueMode mode_          = ValueMode::String;
     // A JSON or buffered value; a string value's bytes not yet published.
     std::string value_;
-    std::size_t held_           = 0; // a raw value's bytes matching its terminator so far
-    std::size_t opener_matched_ = 0; // `<tool_call>` bytes held after a tentative call close
+    std::size_t held_ = 0; // a raw value's bytes matching its terminator so far
     bool quoted_      = false;
     bool escaped_     = false;
     int depth_        = 0;
@@ -1513,6 +1428,38 @@ private:
     std::vector<ToolCallDelta> deltas_;
     ToolCallParseDiagnostics diagnostics_;
 };
+
+namespace {
+
+std::string_view strip_leading_space(std::string_view raw) noexcept {
+    const std::size_t first = raw.find_first_not_of(" \t\r\f\v");
+    return first == std::string_view::npos ? std::string_view{} : raw.substr(first);
+}
+
+// A CommonMark fence opener run (` or ~ of length >= 3 not closed by a matching run on the same
+// line, which would instead be inline code).
+std::pair<char, std::uint32_t> fence_opener_run(std::string_view raw) {
+    const std::string_view line = strip_leading_space(raw);
+    if (line.empty() || (line[0] != '`' && line[0] != '~')) { return {'\0', 0}; }
+    const char lead = line[0];
+    std::size_t run = 0;
+    while (run < line.size() && line[run] == lead) { ++run; }
+    if (run < 3 || line.substr(run).find(std::string(run, lead)) != std::string_view::npos) {
+        return {'\0', 0};
+    }
+    return {lead, static_cast<std::uint32_t>(run)};
+}
+
+// A CommonMark fence closer: at least max(3, min_run) of `fence` followed only by whitespace.
+bool closes_fence(std::string_view raw, char fence, std::uint32_t min_run) noexcept {
+    const std::string_view line = strip_leading_space(raw);
+    std::size_t run             = 0;
+    while (run < line.size() && line[run] == fence) { ++run; }
+    if (run < std::max<std::uint32_t>(3, min_run)) { return false; }
+    return line.substr(run).find_first_not_of(" \t\r\f\v") == std::string_view::npos;
+}
+
+} // namespace
 
 void MarkdownCodeTracker::feed(std::string_view text) {
     for (const char byte : text) {
@@ -1525,20 +1472,15 @@ void MarkdownCodeTracker::feed(std::string_view text) {
 }
 
 void MarkdownCodeTracker::end_line() {
-    std::string_view line(line_);
-    const std::size_t first = line.find_first_not_of(" \t\r\f\v");
-    line = first == std::string_view::npos ? std::string_view{} : line.substr(first);
-    const auto run_of_three = [](std::string_view text, char fence) {
-        return text.size() >= 3 && text[0] == fence && text[1] == fence && text[2] == fence;
-    };
+    const std::string_view line = strip_leading_space(line_);
     if (fence_ != '\0') {
-        if (run_of_three(line, fence_)) { fence_ = '\0'; }
-    } else if (!line.empty() && (line[0] == '`' || line[0] == '~') && run_of_three(line, line[0]) &&
-               line.substr(3).find(std::string(3, line[0])) == std::string_view::npos) {
-        // A ``` or ~~~ opener whose run is not closed on the same line (that is inline code).
-        fence_ = line[0];
-        fence_run_ = 0;
-        while (fence_run_ < line.size() && line[fence_run_] == line[0]) { ++fence_run_; }
+        if (closes_fence(line_, fence_, fence_run_)) {
+            fence_     = '\0';
+            fence_run_ = 0;
+        }
+    } else if (const auto [lead, run] = fence_opener_run(line_); lead != '\0') {
+        fence_     = lead;
+        fence_run_ = run;
     } else if (line.empty()) {
         ticks_ = 0; // a blank line ends the paragraph and any inline code left open in it
     } else {
@@ -1548,7 +1490,7 @@ void MarkdownCodeTracker::end_line() {
 }
 
 bool MarkdownCodeTracker::in_code() const noexcept {
-    return fence_ != '\0' ||
+    return fence_ != '\0' || fence_opener_run(line_).first != '\0' ||
            (ticks_ + static_cast<std::uint32_t>(std::count(line_.begin(), line_.end(), '`'))) % 2 == 1;
 }
 
@@ -1849,7 +1791,6 @@ ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish(FinishReason reaso
         const bool interrupted = reason == FinishReason::OutputLimit ||
                                  reason == FinishReason::ContextCapacity ||
                                  reason == FinishReason::Cancelled;
-        stream_->finalize(interrupted);
         const auto status = stream_->status();
         if (status == ConstrainedToolStream::Status::Invalid ||
             (!interrupted && status != ConstrainedToolStream::Status::Complete))

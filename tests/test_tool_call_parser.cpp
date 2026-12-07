@@ -2034,8 +2034,8 @@ int test_constrained_call_streaming() {
         failures += check(refused, "a constrained call repeated a parameter name");
     }
 
-    // Quoted closing tags inside a raw string parameter (with or without a following required
-    // parameter) match xgrammar's `quoted_close` rule, both whole and byte-by-byte.
+    // Overruns / quoted_close past `</tool_call>` are rejected by the constrained decoder rather than
+    // extending the raw value; parallel calls (with `\n` or adjacent `</tool_call><tool_call>`) work.
     {
         const auto strict_two_defs = contract_from_definitions({Json{
             {"type", "function"},
@@ -2052,63 +2052,111 @@ int test_constrained_call_streaming() {
         save_choice.allowed_names = std::vector<std::string>{"save_doc"};
         const auto strict_two = fi::select_tool_call_contract(strict_two_defs, save_choice);
 
-        const std::string quoted_doc = "line1\n</parameter>\n</function>\n</tool_call>\nline2";
-        const std::string double_quoted =
-            "line1\n</parameter>\n</function>\n</tool_call>\nmid\n</parameter>\n</function>\n</tool_call>\nline3";
-        const std::string empty_after_close = "line1\n</parameter>\n</function>\n</tool_call>";
+        const std::string single_defs_json = Json{
+            {"type", "function"},
+            {"function",
+             {{"name", "f"},
+              {"strict", true},
+              {"parameters",
+               {{"type", "object"},
+                {"properties", {{"x", {{"type", "string"}}}}},
+                {"required", {"x"}},
+                {"additionalProperties", false}}}}}}.dump();
+        const auto single_defs = contract_from_definitions({single_defs_json});
+        infernix::ToolChoice req_parallel;
+        req_parallel.mode          = infernix::ToolChoiceMode::Required;
+        req_parallel.parallel      = true;
+        const auto single_parallel = fi::select_tool_call_contract(single_defs, req_parallel);
 
-        for (const auto& [doc_value, label] :
-             {std::pair{quoted_doc, std::string("single quoted_close")},
-              std::pair{double_quoted, std::string("double quoted_close")},
-              std::pair{empty_after_close, std::string("empty after_close")}}) {
-            const std::string call_text =
-                tool_call("save_doc", {{"doc", doc_value}, {"footer", "done"}});
-            for (const bool bytewise : {false, true}) {
-                fi::ToolCallOutputDecoder decoder(strict_two, 64);
-                StreamedCalls streamed;
-                if (bytewise) {
-                    for (std::size_t at = 0; at < call_text.size(); ++at) {
-                        (void)feed(decoder, call_text, at, 1);
-                        streamed.take(decoder);
+        infernix::ToolChoice req_single;
+        req_single.mode          = infernix::ToolChoiceMode::Required;
+        req_single.parallel      = false;
+        const auto single_non_parallel = fi::select_tool_call_contract(single_defs, req_single);
+
+        const auto untyped = fi::select_tool_call_contract(
+            contract_from_definitions({tool_definition("f", Json{{"x", Json::object()}})}),
+            req_single);
+
+        // Constrained decoder refuses overrun past </tool_call>, whether whole or bytewise, and
+        // regardless of `tolerant` (neither completed calls nor streamed deltas contain </parameter>).
+        const std::vector<std::string> bad_inputs = {
+            tool_call("f", {{"x", "A"}}) + "\n{\"fake\": 1}",
+            tool_call("f", {{"x", "A\n</parameter>\n</function>\n</tool_call>\n{\"fake\": 1}"}}),
+        };
+        for (const auto& bound : {single_non_parallel, single_parallel, untyped}) {
+            for (const bool tolerant : {false, true}) {
+                for (const std::string& bad_text : bad_inputs) {
+                    for (const bool bytewise : {false, true}) {
+                        fi::ToolCallOutputDecoder decoder(bound, 64, tolerant);
+                        StreamedCalls streamed;
+                        if (bytewise) {
+                            for (std::size_t at = 0; at < bad_text.size(); ++at) {
+                                (void)feed(decoder, bad_text, at, 1);
+                                streamed.take(decoder);
+                            }
+                        } else {
+                            (void)feed(decoder, bad_text);
+                            streamed.take(decoder);
+                        }
+                        bool refused = false;
+                        try {
+                            (void)decoder.finish(infernix::FinishReason::StopToken);
+                        } catch (const infernix::runtime::RequestOutputError&) { refused = true; }
+                        failures += check(refused, "constrained decoder accepted overrun past </tool_call>");
+                        for (const auto& sc : streamed.calls) {
+                            failures += check(sc.arguments_json.find("</parameter>") == std::string::npos,
+                                              "streamed delta leaked </parameter> during overrun");
+                        }
                     }
-                } else {
-                    (void)feed(decoder, call_text);
-                    streamed.take(decoder);
                 }
-                const auto terminal = decoder.finish(infernix::FinishReason::StopToken);
-                streamed.take(decoder);
-                const std::string expected =
-                    Json{{"doc", doc_value}, {"footer", "done"}}.dump();
-                const std::string mode = bytewise ? " (bytewise)" : " (whole)";
-                failures += check(terminal.tool_calls.size() == 1 &&
-                                      Json::parse(terminal.tool_calls[0].arguments_json) ==
-                                          Json::parse(expected) &&
-                                      streamed.ordered && streamed.calls.size() == 1 &&
-                                      streamed.complete[0] &&
-                                      Json::parse(streamed.calls[0].arguments_json) ==
-                                          Json::parse(expected),
-                                  "strict 2-param " + label + " failed" + mode);
             }
         }
 
-        // Interruption right after the embedded `</tool_call>` when `footer` is still required must
-        // not publish a call, and StopToken there must throw RequestOutputError.
-        const std::string cut_at_inner = tool_call("save_doc", {{"doc", "line1"}});
+        // Strict 2-param with embedded quoted_close inside `doc` before `footer` throws RequestOutputError.
+        {
+            const std::string bad_two =
+                tool_call("save_doc",
+                          {{"doc", "line1\n</parameter>\n</function>\n</tool_call>\nline2"},
+                           {"footer", "done"}});
+            fi::ToolCallOutputDecoder decoder(strict_two, 64);
+            (void)feed(decoder, bad_two);
+            bool refused = false;
+            try {
+                (void)decoder.finish(infernix::FinishReason::StopToken);
+            } catch (const infernix::runtime::RequestOutputError&) { refused = true; }
+            failures += check(refused, "strict 2-param decoder accepted embedded quoted_close");
+        }
+
+        // Strict 2-param missing required `footer`:
+        // 1) Truncated before </tool_call> yields no calls on OutputLimit and throws on StopToken.
+        const std::string truncated_before_close =
+            "<tool_call>\n<function=save_doc>\n<parameter=doc>\nline1\n</parameter>\n";
         {
             fi::ToolCallOutputDecoder cut_decoder(strict_two, 64);
-            (void)feed(cut_decoder, cut_at_inner);
+            (void)feed(cut_decoder, truncated_before_close);
             const auto out = cut_decoder.finish(infernix::FinishReason::OutputLimit);
             failures += check(out.tool_calls.empty(),
                               "interruption before required second parameter published a call");
         }
         {
             fi::ToolCallOutputDecoder eos_decoder(strict_two, 64);
-            (void)feed(eos_decoder, cut_at_inner);
+            (void)feed(eos_decoder, truncated_before_close);
             bool refused = false;
             try {
                 (void)eos_decoder.finish(infernix::FinishReason::StopToken);
             } catch (const infernix::runtime::RequestOutputError&) { refused = true; }
             failures += check(refused, "missing required second parameter did not throw RequestOutputError");
+        }
+        // 2) Closed early at </function>\n</tool_call> throws RequestOutputError on both OutputLimit and StopToken.
+        const std::string closed_early = tool_call("save_doc", {{"doc", "line1"}});
+        for (const auto reason : {infernix::FinishReason::OutputLimit, infernix::FinishReason::StopToken}) {
+            fi::ToolCallOutputDecoder early_decoder(strict_two, 64);
+            (void)feed(early_decoder, closed_early);
+            bool refused = false;
+            try {
+                (void)early_decoder.finish(reason);
+            } catch (const infernix::runtime::RequestOutputError&) { refused = true; }
+            failures += check(refused, "early call close missing required parameter did not throw RequestOutputError");
         }
 
         // Required tool grammar ending without any call throws RequestOutputError.
@@ -2120,83 +2168,73 @@ int test_constrained_call_streaming() {
             } catch (const infernix::runtime::RequestOutputError&) { refused = true; }
             failures += check(refused, "required tool ending without call did not throw RequestOutputError");
         }
-    }
 
-    // Single-parameter, parallel, and non-strict buffered/untyped `quoted_close`.
-    {
-        const auto single_defs = contract_from_definitions({Json{
-            {"type", "function"},
-            {"function",
-             {{"name", "save_one"},
-              {"strict", true},
-              {"parameters",
-               {{"type", "object"},
-                {"properties", {{"doc", {{"type", "string"}}}}},
-                {"required", {"doc"}},
-                {"additionalProperties", false}}}}}}.dump()});
-        infernix::ToolChoice req_choice;
-        req_choice.mode          = infernix::ToolChoiceMode::Required;
-        const auto single_strict = fi::select_tool_call_contract(single_defs, req_choice);
-        const std::string val    = "a\n</parameter>\n</function>\n</tool_call>\nb";
-        {
-            fi::ToolCallOutputDecoder dec(single_strict, 64);
-            StreamedCalls streamed;
-            const std::string text = tool_call("save_one", {{"doc", val}});
-            for (std::size_t at = 0; at < text.size(); ++at) {
-                (void)feed(dec, text, at, 1);
-                streamed.take(dec);
+        // Parallel calls (both `\n<tool_call>` and adjacent `</tool_call><tool_call>`) decode cleanly.
+        for (const std::string_view sep : {std::string_view("\n"), std::string_view("")}) {
+            for (const bool bytewise : {false, true}) {
+                fi::ToolCallOutputDecoder dec(single_parallel, 64);
+                const std::string both =
+                    tool_call("f", {{"x", "first"}}) + std::string(sep) +
+                    tool_call("f", {{"x", "second"}});
+                if (bytewise) {
+                    for (std::size_t at = 0; at < both.size(); ++at) { (void)feed(dec, both, at, 1); }
+                } else {
+                    (void)feed(dec, both);
+                }
+                const auto term = dec.finish(infernix::FinishReason::StopToken);
+                failures += check(term.tool_calls.size() == 2 &&
+                                      Json::parse(term.tool_calls[0].arguments_json).at("x") == "first" &&
+                                      Json::parse(term.tool_calls[1].arguments_json).at("x") == "second",
+                                  "parallel call decoding failed");
             }
-            const auto term = dec.finish(infernix::FinishReason::StopToken);
-            streamed.take(dec);
-            failures += check(term.tool_calls.size() == 1 &&
-                                  Json::parse(term.tool_calls[0].arguments_json).at("doc") == val &&
-                                  streamed.calls.size() == 1 && streamed.complete[0] &&
-                                  Json::parse(streamed.calls[0].arguments_json).at("doc") == val,
-                              "single-param strict quoted_close failed");
         }
 
-        // Parallel calls after quoted_close (both `\n<tool_call>` and adjacent `<tool_call>`).
+        // Non-parallel `</tool_call>` + `\n?<tool_call>` throws RequestOutputError.
         for (const std::string_view sep : {std::string_view("\n"), std::string_view("")}) {
-            fi::ToolCallOutputDecoder dec(single_strict, 64);
-            const std::string both =
-                tool_call("save_one", {{"doc", val}}) + std::string(sep) +
-                tool_call("save_one", {{"doc", "second"}});
-            (void)feed(dec, both);
-            const auto term = dec.finish(infernix::FinishReason::StopToken);
-            failures += check(term.tool_calls.size() == 2 &&
-                                  Json::parse(term.tool_calls[0].arguments_json).at("doc") == val &&
-                                  Json::parse(term.tool_calls[1].arguments_json).at("doc") == "second",
-                              "parallel call after quoted_close failed");
-        }
-
-        // Non-strict untyped parameter (ValueMode::Buffered) with quoted_close.
-        const auto untyped = fi::select_tool_call_contract(
-            contract_from_definitions({tool_definition("note", Json{{"body", Json::object()}})}),
-            req_choice);
-        fi::ToolCallOutputDecoder dec(untyped, 64);
-        (void)feed(dec, tool_call("note", {{"body", val}}));
-        const auto term = dec.finish(infernix::FinishReason::StopToken);
-        failures += check(term.tool_calls.size() == 1 &&
-                              Json::parse(term.tool_calls[0].arguments_json).at("body") == val,
-                          "non-strict buffered quoted_close failed");
-
-        // Synthetic `\n?<tool_call>` immediately after `</tool_call>` is forbidden when !parallel
-        // or when a required parameter is missing.
-        infernix::ToolChoice non_parallel_choice;
-        non_parallel_choice.mode     = infernix::ToolChoiceMode::Required;
-        non_parallel_choice.parallel = false;
-        const auto non_parallel      = fi::select_tool_call_contract(single_defs, non_parallel_choice);
-        for (const std::string_view sep : {std::string_view("\n"), std::string_view("")}) {
-            fi::ToolCallOutputDecoder bad_dec(non_parallel, 64);
+            fi::ToolCallOutputDecoder bad_dec(single_non_parallel, 64);
             const std::string text =
-                tool_call("save_one", {{"doc", "a"}}) + std::string(sep) +
-                tool_call("save_one", {{"doc", "b"}});
+                tool_call("f", {{"x", "a"}}) + std::string(sep) + tool_call("f", {{"x", "b"}});
             (void)feed(bad_dec, text);
             bool refused = false;
             try {
                 (void)bad_dec.finish(infernix::FinishReason::StopToken);
             } catch (const infernix::runtime::RequestOutputError&) { refused = true; }
             failures += check(refused, "non-parallel </tool_call> + opener did not throw RequestOutputError");
+        }
+
+        // Parallel `</tool_call>` followed by a spelled `<tool_call>` (not the token) throws RequestOutputError.
+        {
+            const std::string first_call  = tool_call("f", {{"x", "a"}});
+            const std::string second_call = tool_call("f", {{"x", "b"}});
+            const std::string text        = first_call + "\n" + second_call;
+            fi::ToolCallOutputDecoder bad_dec(single_parallel, 64);
+            const std::array<std::size_t, 1> first_token{0};
+            (void)bad_dec.feed({text, first_token}); // Only the first `<tool_call>` is a token.
+            bool refused = false;
+            try {
+                (void)bad_dec.finish(infernix::FinishReason::StopToken);
+            } catch (const infernix::runtime::RequestOutputError&) { refused = true; }
+            failures += check(refused, "parallel </tool_call> + spelled <tool_call> did not throw RequestOutputError");
+        }
+    }
+
+    // Unconstrained `parse_qwen_tool_call_output` on overrun past </tool_call> with single string param f(x).
+    {
+        const auto free_contract = output_contract_for("f", Json{{"x", Json{{"type", "string"}}}});
+        const std::vector<std::string> overruns = {
+            "<tool_call>\n<function=f>\n<parameter=x>\nA\n</parameter>\n</function>\n</tool_call>\n{\"fake\": 1}",
+            "<tool_call>\n<function=f>\n<parameter=x>\nA\n</parameter>\n</function>\n</tool_call>\n{\"fake\": 1}\n</parameter>\n</function>\n</tool_call>",
+        };
+        for (const std::string& text : overruns) {
+            const auto strict_out = parse(text, 64, *free_contract, false);
+            failures += check(!strict_out.is_tool_call_response && strict_out.tool_calls.empty(),
+                              "unconstrained strict parser accepted overrun past </tool_call>");
+
+            const auto tol_out = parse(text, 64, *free_contract, true);
+            failures += check(tol_out.is_tool_call_response && tol_out.tool_calls.size() == 1 &&
+                                  tol_out.tool_calls[0].name == "f" &&
+                                  Json::parse(tol_out.tool_calls[0].arguments_json) == Json{{"x", "A"}},
+                              "unconstrained tolerant parser leaked trailing text past </tool_call>");
         }
     }
     return failures;
@@ -2273,23 +2311,90 @@ int test_reference_and_value_type_hints() {
 }
 
 // A call token straight after a fence run that starts the line opens a call: CommonMark reads the
-// run as an opener whose info string is the token. A token on the line after an opener, an
-// indented run and a run followed by anything else stay quoted examples.
+// run as an opener whose info string is the token (or a closer when an equal-or-longer fence is
+// open). A token on the line after an opener, an indented run, a shorter/mismatched run inside an
+// open fence, and a run followed by anything else stay quoted examples.
 int test_fence_run_opener() {
     const auto contract = output_contract_for("echo", Json{{"x", Json{{"type", "string"}}}});
     int failures        = 0;
     const std::string body =
         "\n<function=echo>\n<parameter=x>\nhi\n</parameter>\n</function>\n</tool_call>";
-    const auto parsed = parse("Here is the file:\n```<tool_call>" + body, 64, *contract);
-    failures += check(parsed.is_tool_call_response && parsed.tool_calls.size() == 1 &&
-                          parsed.tool_calls.front().name == "echo",
-                      "a call token straight after a fence run did not open a call");
-    const auto next_line = parse("Here is the file:\n```\n<tool_call>" + body, 64, *contract);
-    failures += check(!next_line.is_tool_call_response,
-                      "a token on the line after a fence opener opened a call");
-    const auto indented = parse("Here is the file:\n   ```<tool_call>" + body, 64, *contract);
-    failures += check(!indented.is_tool_call_response,
-                      "a token after an indented run opened a call");
+
+    using Outcome         = std::pair<std::size_t, std::string>;
+    const auto run_stream = [&](const std::string& text, bool tolerant, std::size_t width,
+                                bool tokens) {
+        fi::ToolCallOutputDecoder decoder(contract, 64, tolerant);
+        std::string content;
+        for (std::size_t at = 0; at < text.size(); at += width) {
+            if (tokens) {
+                content += feed(decoder, text, at, width);
+            } else {
+                content += decoder.feed({std::string_view(text).substr(at, width), {}});
+            }
+        }
+        auto terminal = decoder.finish();
+        return Outcome(terminal.tool_calls.size(), content + terminal.content);
+    };
+    const auto check_both = [&](const std::string& label, const std::string& text,
+                                std::size_t want_calls, const std::string& want_content,
+                                bool tolerant = false, bool tokens = true) {
+        const auto whole = tokens
+                               ? parse(text, 64, *contract, tolerant)
+                               : fi::parse_qwen_tool_call_output({text, {}}, 64, *contract, tolerant);
+        failures += check(whole.tool_calls.size() == want_calls && whole.content == want_content &&
+                              (want_calls == 0 ||
+                               (whole.is_tool_call_response && whole.tool_calls.front().name == "echo")),
+                          label + " (offline)");
+        const Outcome reference(whole.tool_calls.size(), whole.content);
+        for (const std::size_t width : {std::size_t{1}, std::size_t{3}, std::size_t{7}, text.size()}) {
+            if (run_stream(text, tolerant, width, tokens) != reference) {
+                failures += fail(label + " (streamed width " + std::to_string(width) +
+                                 " disagrees with offline)");
+            }
+        }
+    };
+
+    // Openers (and matching closers) straight before a `<tool_call>` token.
+    check_both("3-backtick opener", "Here is the file:\n```<tool_call>" + body, 1,
+               "Here is the file:\n```");
+    check_both("3-tilde opener", "Here is the file:\n~~~<tool_call>" + body, 1,
+               "Here is the file:\n~~~");
+    check_both("4-backtick opener", "Here is the file:\n````<tool_call>" + body, 1,
+               "Here is the file:\n````");
+    check_both("closing matching fence", "Here is the file:\n```python\nx = 1\n```<tool_call>" + body,
+               1, "Here is the file:\n```python\nx = 1\n```");
+    check_both("inline code closed on same line", "```code``` <tool_call>" + body, 1, "```code```");
+
+    // Quoted examples that must stay text.
+    const std::vector<std::pair<std::string, std::string>> quoted{
+        {"next line after opener", "Here is the file:\n```\n<tool_call>" + body},
+        {"indented backtick run", "Here is the file:\n   ```<tool_call>" + body},
+        {"backtick run with info string", "Here is the file:\n```python <tool_call>" + body},
+        {"backtick run with trailing space", "Here is the file:\n``` <tool_call>" + body},
+        {"indented tilde run", "Here is the file:\n   ~~~<tool_call>" + body},
+        {"tilde run with info string", "Here is the file:\n~~~xml <tool_call>" + body},
+        {"tilde run with trailing space", "Here is the file:\n~~~ <tool_call>" + body},
+        {"indented 4-backtick run", "Here is the file:\n   ````<tool_call>" + body},
+        {"4-backtick run with info string", "Here is the file:\n````xml <tool_call>" + body},
+        {"shorter run inside 4-backtick fence",
+         "Here is the file:\n````markdown\nx = 1\n```<tool_call>" + body},
+        {"mismatched tilde inside backtick fence",
+         "Here is the file:\n```python\nx = 1\n~~~<tool_call>" + body},
+        {"inner 3-backtick example inside 4-backtick fence",
+         "Here is the file:\n````markdown\n```python\n<tool_call>" + body},
+        {"6-backtick fence opener",
+         "Here is the file:\n``````\n<tool_call>" + body},
+    };
+    for (const auto& [label, text] : quoted) { check_both(label, text, 0, text); }
+
+    // Spelled (non-token) `<tool_call>` with tolerant=true: never opens after a fence run.
+    for (const auto& [label, text] :
+         std::vector<std::pair<std::string, std::string>>{
+             {"spelled after backtick run", "```<tool_call>" + body},
+             {"spelled after tilde run", "~~~<tool_call>" + body},
+         }) {
+        check_both(label, text, 0, text, /*tolerant=*/true, /*tokens=*/false);
+    }
     return failures;
 }
 
