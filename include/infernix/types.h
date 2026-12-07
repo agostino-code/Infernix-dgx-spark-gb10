@@ -863,6 +863,13 @@ struct SamplingPreset {
     float min_p             = 0.0F;
     float presence_penalty  = 0.0F;
     float frequency_penalty = 0.0F;
+    // DRY (Don't Repeat Yourself): a sequence-aware repetition penalty. 0 disables it; otherwise a
+    // token that would continue an n-gram repeated earlier is penalized by
+    // multiplier * base^(match - allowed_length) (llama.cpp's DRY).
+    float dry_multiplier    = 0.0F;
+    float dry_base          = 1.75F;
+    std::int32_t dry_allowed_length = 2;
+    std::int32_t dry_penalty_last_n = -1; // -1: the whole output history
 };
 
 struct ModelSamplingDefaults {
@@ -884,6 +891,10 @@ struct SamplingOverrides {
     std::optional<float> min_p;
     std::optional<float> presence_penalty;
     std::optional<float> frequency_penalty;
+    std::optional<float> dry_multiplier;
+    std::optional<float> dry_base;
+    std::optional<std::int32_t> dry_allowed_length;
+    std::optional<std::int32_t> dry_penalty_last_n;
     std::optional<std::uint64_t> seed;
 };
 
@@ -895,6 +906,10 @@ struct ResolvedSamplingParameters {
     float min_p             = 0.0F;
     float presence_penalty  = 0.0F;
     float frequency_penalty = 0.0F;
+    float dry_multiplier    = 0.0F;
+    float dry_base          = 1.75F;
+    std::int32_t dry_allowed_length = 2;
+    std::int32_t dry_penalty_last_n = -1;
     std::uint64_t seed      = 0;
 };
 

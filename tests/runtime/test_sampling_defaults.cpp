@@ -56,6 +56,36 @@ int main() {
         .presence_penalty = 1.5F,
     };
 
+    // DRY: the last four tokens repeat the first four, so the token after the earlier occurrence (5)
+    // is penalized by multiplier * base^(4 - allowed_length).
+    const std::vector<infernix::TokenId> history{1, 2, 3, 4, 5, 1, 2, 3, 4};
+    const auto dry = infernix::runtime::dry_penalties(history, -1, 2, 1.75F, 0.8F);
+    failures += check(dry.size() == 1 && dry.front().token == 5 &&
+                          std::fabs(dry.front().penalty - 0.8F * 1.75F * 1.75F) < 1e-4F,
+                      "DRY did not penalize the repeated suffix's continuation");
+    const std::vector<infernix::TokenId> unique{1, 2, 3, 4, 5, 6, 7, 8};
+    failures += check(infernix::runtime::dry_penalties(unique, -1, 2, 1.75F, 0.8F).empty(),
+                      "DRY penalized a non-repeated history");
+    // A sequence breaker inside the repeated suffix caps the match below the allowed length.
+    std::vector<std::uint8_t> breakers(8, 0);
+    breakers[3] = 1;
+    failures += check(infernix::runtime::dry_penalties(history, -1, 2, 1.75F, 0.8F, breakers).empty(),
+                      "a sequence breaker did not cap the DRY match");
+    // A constrained output (or temperature 0) drops the preset's DRY; a caller's override still applies.
+    infernix::ModelSamplingDefaults dry_defaults;
+    dry_defaults.thinking = infernix::SamplingPreset{.temperature = 1.0F, .top_k = 20, .dry_multiplier = 0.8F};
+    dry_defaults.non_thinking = dry_defaults.thinking;
+    failures += check(infernix::runtime::resolve_sampling(dry_defaults, infernix::SamplingMode::Thinking, {}, true)
+                              .dry_multiplier == 0.0F,
+                      "a constrained output kept the preset's DRY");
+    infernix::SamplingOverrides dry_override;
+    dry_override.dry_multiplier     = 0.8F;
+    dry_override.dry_allowed_length = 3;
+    const auto dry_resolved = infernix::runtime::resolve_sampling(
+        dry_defaults, infernix::SamplingMode::Thinking, dry_override, false);
+    failures += check(dry_resolved.dry_multiplier == 0.8F && dry_resolved.dry_allowed_length == 3,
+                      "the DRY override did not reach the resolved parameters");
+
     failures +=
         check(same_preset(dense.thinking, dense_thinking), "Dense thinking defaults mismatch");
     failures += check(same_preset(dense.non_thinking, dense_non_thinking),
