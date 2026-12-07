@@ -11,6 +11,7 @@
 #include "core/device.h"
 #include "core/gdn_replay_records.h"
 #include "core/temporary_switches.h"
+#include "runtime/contract/sampling.h"
 #include "core/layout.h"
 #include "core/link_probe.h"
 #include "core/linear_attention_state.h"
@@ -560,6 +561,10 @@ inline ops::SamplingConfig translate(const ResolvedSamplingParameters& s) {
     out.min_p             = s.min_p;
     out.presence_penalty  = s.presence_penalty;
     out.frequency_penalty = s.frequency_penalty;
+    out.dry_multiplier    = s.dry_multiplier;
+    out.dry_base          = s.dry_base;
+    out.dry_allowed_length = s.dry_allowed_length;
+    out.dry_penalty_last_n = s.dry_penalty_last_n;
     out.seed              = s.seed;
     return out;
 }
@@ -7824,6 +7829,10 @@ private:
             auto* configs = reinterpret_cast<ops::SamplingConfig*>(mtp_host(mtp_io_.configs));
             for (std::size_t b = 0; b < lanes.size(); ++b) {
                 configs[b] = lanes_[lanes[b]].sampling;
+                // The drafts are the model's proposals: DRY penalizes a draft that would continue a
+                // repeated n-gram of the committed output (the pre-round history), so the accepted
+                // tokens do not reproduce the loop.
+                configs[b].dry = lane_dry_list(lanes[b]);
                 if (configs[b].temperature > 0.0F) {
                     const float pen   = std::fabs(configs[b].presence_penalty) + std::fabs(configs[b].frequency_penalty);
                     const float scale = pen > 0.0F ? std::min(1.0F, 0.88F + 0.08F * pen) : 0.88F;
@@ -8036,6 +8045,61 @@ private:
     }
 
     // Samples the next token of each row from compact screened-head candidates or read_logits into pending_tokens_.
+    // Builds the per-token breaker mask (once) and the per-lane DRY buffers from the tokenizer: a
+    // token whose text carries a newline, quote or punctuation is a sequence breaker, as llama.cpp's
+    // DRY reads them, so a match never crosses one.
+    void ensure_dry_resources() {
+        if (dry_breakers_built_) { return; }
+        dry_breakers_.assign(static_cast<std::size_t>(token_domain_), 0);
+        const auto& tokenizer = parameters_.model.resources().tokenizer;
+        if (tokenizer) {
+            static constexpr std::string_view kBreakers[] = {
+                "\n", ":", "\"", "*", "+", "-", "/", "(", ")", "[", "]", "{", "}", "=", ",", ".", ";"};
+            for (std::int32_t id = 0; id < token_domain_; ++id) {
+                std::string_view text;
+                try {
+                    text = tokenizer->decode_token_bytes(id);
+                } catch (const std::exception&) {
+                    continue;
+                }
+                for (const auto breaker : kBreakers) {
+                    if (text.find(breaker) != std::string_view::npos) {
+                        dry_breakers_[static_cast<std::size_t>(id)] = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        dry_host_           = PinnedHostBuffer(kMaximumConcurrency * kDryStrideBytes);
+        dry_list_           = DeviceBuffer(kMaximumConcurrency * kDryStrideBytes);
+        dry_breakers_built_ = true;
+    }
+
+    // The lane's DRY list for this step's sampling, or null when DRY is off (the default). The list
+    // is built from the output history only (the prompt's own repeats are not the loop).
+    const std::int32_t* lane_dry_list(std::uint32_t lane_index) {
+        const Lane& lane = lanes_[lane_index];
+        if (!(lane.sampling.dry_multiplier > 0.0F)) { return nullptr; }
+        ensure_dry_resources();
+        const std::size_t begin = std::min<std::size_t>(lane.prompt_tokens, lane.history.size());
+        const std::span<const TokenId> output(lane.history.data() + begin, lane.history.size() - begin);
+        const auto list = runtime::dry_penalties(output, lane.sampling.dry_penalty_last_n,
+                                                 lane.sampling.dry_allowed_length, lane.sampling.dry_base,
+                                                 lane.sampling.dry_multiplier, dry_breakers_);
+        auto* host            = static_cast<std::int32_t*>(dry_host_.data()) + lane_index * kDryStrideI32;
+        const std::size_t count = std::min(list.size(), kDryMaxEntries);
+        host[0]               = static_cast<std::int32_t>(count);
+        auto* amounts         = reinterpret_cast<float*>(host + 1 + count);
+        for (std::size_t i = 0; i < count; ++i) {
+            host[1 + i] = list[i].token;
+            amounts[i]  = list[i].penalty;
+        }
+        upload_pinned(static_cast<std::byte*>(dry_list_.p) + lane_index * kDryStrideBytes, host,
+                      (1 + 2 * count) * sizeof(std::int32_t), device_.stream);
+        return reinterpret_cast<const std::int32_t*>(static_cast<const std::byte*>(dry_list_.p) +
+                                                     lane_index * kDryStrideBytes);
+    }
+
     void sample(std::span<const std::uint32_t> lanes, std::span<const std::int32_t> positions, bool compact = false) {
         const cudaStream_t s = device_.stream;
         const auto batch     = static_cast<std::int32_t>(lanes.size());
@@ -8047,6 +8111,7 @@ private:
         bool any_branch_gate   = false;
         for (std::int32_t b = 0; b < batch; ++b) {
             configs[b]          = lanes_[lanes[b]].sampling;
+            configs[b].dry      = lane_dry_list(lanes[b]);
             configs[b].mask     = grammar_mask(static_cast<std::size_t>(b), {});
             if (!c_.lossless && grammar_ != nullptr) {
                 const auto ft                    = grammar_->forbidden_token(static_cast<std::size_t>(b));
@@ -8656,6 +8721,15 @@ private:
     PinnedHostBuffer io_host_{1}, host_sampled_{1}, host_configs_{1};
     PinnedHostBuffer penalty_host_{1};    // a lane's penalty counts, staged for upload_pinned
     PinnedHostBuffer constraint_pinned_{1}; // constraint_'s image: the staged parts, for upload_pinned
+    // DRY (llama.cpp's sequence-aware repetition penalty): the per-lane device list and its pinned
+    // staging, and the per-token breaker mask (built once, when a request first enables DRY).
+    static constexpr std::size_t kDryMaxEntries  = 64;
+    static constexpr std::size_t kDryStrideI32   = 1 + 2 * kDryMaxEntries; // count + tokens + amounts
+    static constexpr std::size_t kDryStrideBytes = kDryStrideI32 * sizeof(std::int32_t);
+    PinnedHostBuffer dry_host_{1};
+    DeviceBuffer dry_list_;
+    std::vector<std::uint8_t> dry_breakers_;
+    bool dry_breakers_built_ = false;
     IoLayout io_layout_;
     std::unique_ptr<LinearAttentionStatePool> gdn_;
     prefix::KvPageGeometry kv_geometry_;

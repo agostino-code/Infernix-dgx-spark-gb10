@@ -137,6 +137,10 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--min-p"},
     ServeOptionArity{"--presence-penalty"},
     ServeOptionArity{"--frequency-penalty"},
+    ServeOptionArity{"--dry-multiplier"},
+    ServeOptionArity{"--dry-base"},
+    ServeOptionArity{"--dry-allowed-length"},
+    ServeOptionArity{"--dry-penalty-last-n"},
     ServeOptionArity{"--seed"},
     ServeOptionArity{"--greedy", false},
     ServeOptionArity{"--log-level"},
@@ -608,6 +612,10 @@ std::string serve_usage_text(const char* argv0) {
            "  --min-p F                  minimum token probability (0-1)\n"
            "  --presence-penalty F       -2 to 2\n"
            "  --frequency-penalty F      -2 to 2\n"
+           "  --dry-multiplier F         DRY sequence repetition penalty strength (0 = off; try 0.8)\n"
+           "  --dry-base F               DRY penalty growth per repeated token (default 1.75)\n"
+           "  --dry-allowed-length N     DRY match length ignored before penalizing (default 2)\n"
+           "  --dry-penalty-last-n N     DRY look-back window in tokens (default -1 = whole output)\n"
            "  --seed N                   fixed random seed\n"
            "  --greedy                   force temperature 0 (exact argmax)\n"
            "  --no-thinking              disable the thinking mode (enabled by default)\n"
@@ -1163,6 +1171,24 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--frequency-penalty") {
             options.sampling_overrides.frequency_penalty = parse_float_in(
                 require_value("--frequency-penalty"), "frequency-penalty", -2.0f, 2.0f);
+        } else if (arg == "--dry-multiplier") {
+            options.sampling_overrides.dry_multiplier =
+                parse_float_in(require_value("--dry-multiplier"), "dry-multiplier", 0.0f, 100.0f);
+        } else if (arg == "--dry-base") {
+            const float base =
+                parse_float_in(require_value("--dry-base"), "dry-base", 1.0f, 10.0f);
+            if (!(base > 1.0f)) { throw std::invalid_argument("dry-base must be > 1"); }
+            options.sampling_overrides.dry_base = base;
+        } else if (arg == "--dry-allowed-length") {
+            const int allowed =
+                parse_nonnegative_int(require_value("--dry-allowed-length"), "dry-allowed-length");
+            if (allowed < 1 || allowed > 64) {
+                throw std::invalid_argument("dry-allowed-length must be in [1,64]");
+            }
+            options.sampling_overrides.dry_allowed_length = allowed;
+        } else if (arg == "--dry-penalty-last-n") {
+            options.sampling_overrides.dry_penalty_last_n =
+                parse_nonnegative_int(require_value("--dry-penalty-last-n"), "dry-penalty-last-n");
         } else if (arg == "--seed") {
             options.sampling_overrides.seed = parse_u64(require_value("--seed"), "seed");
         } else if (arg == "--greedy") {
