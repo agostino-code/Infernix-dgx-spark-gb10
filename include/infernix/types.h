@@ -279,9 +279,14 @@ enum class FastPath : std::uint8_t {
     // within rounding of the walk, not bit-identical; records unchanged.
     GdnTreeClosedForm,
     GumbelSampling,
+    // Qwen4-35B-A3B's MTP rounds of two or more rows (--spec mtp, one MTP chain per row): every row drafts one
+    // chain length chosen before drafting from the rows' per-position acceptance against the measured cost of
+    // such rounds; a plain round where drafting does not pay. The shared length couples the rows, so a request's
+    // tokens depend on the rows it shares its rounds with. Without it rounds of two or more rows decode plain.
+    MtpRows,
 };
 
-inline constexpr std::array<FastPath, 43> kFastPaths{
+inline constexpr std::array<FastPath, 44> kFastPaths{
     FastPath::PromptPv8,           FastPath::DecodeSplit64,
     FastPath::Q8SlicedK,           FastPath::GdnConvFused,
     FastPath::QsaPrepareFused,     FastPath::Fp8A8Pair,
@@ -304,7 +309,7 @@ inline constexpr std::array<FastPath, 43> kFastPaths{
     FastPath::ScreenedLmHead,      FastPath::Fp16GdnState,
     FastPath::Bf16GdnState,        FastPath::BlockVerification,
     FastPath::UniverTrees,         FastPath::GdnTreeClosedForm,
-    FastPath::GumbelSampling};
+    FastPath::GumbelSampling, FastPath::MtpRows};
 
 [[nodiscard]] constexpr const char* fast_path_name(FastPath path) noexcept {
     switch (path) {
@@ -351,6 +356,7 @@ inline constexpr std::array<FastPath, 43> kFastPaths{
     case FastPath::UniverTrees: return "univer-trees";
     case FastPath::GdnTreeClosedForm: return "gdn-tree-closed-form";
     case FastPath::GumbelSampling: return "gumbel-sampling";
+    case FastPath::MtpRows: return "mtp-rows";
     }
     return "unknown";
 }
