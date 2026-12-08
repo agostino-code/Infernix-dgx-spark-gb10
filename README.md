@@ -55,10 +55,10 @@ Start the server with any `.infernix` artifact:
   --host 0.0.0.0 --port 8000
 ```
 
-Or launch the `Qwen3.8-Flash-Next` (`FastQ-RHT16`) or `Qwen4-35B-A3B` (`FastQ-RHT16`) preset via [`tools/run_server.sh`](tools/run_server.sh) or [`tools/run_qwen4_35b.sh`](tools/run_qwen4_35b.sh):
+Or launch the `Qwen3.8-Flash-Next` (`FastQ-RHT16`) or `Qwen4-35B-A3B` (`FastQ-RHT16`) preset via [`tools/run_qwen3.8_fn.sh`](tools/run_qwen3.8_fn.sh) or [`tools/run_qwen4_35b.sh`](tools/run_qwen4_35b.sh):
 
 ```bash
-./tools/run_server.sh fastq
+./tools/run_qwen3.8_fn.sh fastq
 ./tools/run_qwen4_35b.sh
 SPEC_BACKEND=dflash2 ./tools/run_qwen4_35b.sh
 ```

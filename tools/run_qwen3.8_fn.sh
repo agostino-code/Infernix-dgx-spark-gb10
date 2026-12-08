@@ -1,30 +1,23 @@
 #!/usr/bin/env bash
 #
-# run_server.sh
+# run_qwen3.8_fn.sh
 #
-# Builds infernix-serve and starts it for a selected model on DGX Spark GB10.
+# Builds infernix-serve and starts it for a selected Qwen3.8-Flash-Next model on DGX Spark GB10.
 # Automatically sets --model-id to the commit hash so benchmarks (such as tool-eval-bench)
 # can target the exact build version.
 #
 # Usage:
-#   ./tools/run_server.sh [options] <model_alias>
+#   ./tools/run_qwen3.8_fn.sh [options] <model_alias>
 #
 # Model aliases:
-#   fastq       Qwen3.8-Flash-Next NVIDIA FP4-Local-Infernix-FastQ-RHT16 (FastQ-v5 + GdnInRHT16, default; alias: fastq-rht16)
-#   fastq-v5    Qwen3.8-Flash-Next NVIDIA FP4-Local-Infernix-FastQ-v5 (FastQ-v4 + OutputHeadQ8)
-#   fastq-v4    Qwen3.8-Flash-Next NVIDIA FP4-Local-Infernix-FastQ-v4 (HC8 + SharedNVFP4 + GdnOutNVFP4 + MidGdnNVFP4)
-#   fastq-v3    Qwen3.8-Flash-Next NVIDIA FP4-Local-Infernix-FastQ-v3 (HC8 + SharedNVFP4 + GdnOutNVFP4)
-#   fastq-v2    Qwen3.8-Flash-Next NVIDIA FP4-Local-Infernix-FastQ (HC8 + SharedNVFP4)
+#   fastq       Qwen3.8-Flash-Next NVIDIA FP4-Local-Infernix-FastQ-RHT16 (default; alias: fastq-rht16)
 #   dense8      Qwen3.8-Flash-Next NVIDIA NVFP4 Dense8-Infernix
-#   nvfp4       Qwen3.8-Flash-Next Local NVFP4-W4Dense (F4-Local-NVPF4-Dense)
 #   iqs_3       Qwen3.8-Flash-Next GSQ-RCO IQ3_S-Infernix  (aliases: iq3s, iq3_s)
-#   local-f4    Qwen3.8-Flash-Next NVIDIA FP4-Local-Infernix-New
-#   hc4-w4dense Qwen3.8-Flash-Next NVIDIA FP4-Local-Infernix-HC4-W4Dense (alias: hc4)
 #
 # Examples:
-#   ./tools/run_server.sh dense8
-#   ./tools/run_server.sh --port 8000 nvfp4
-#   ./tools/run_server.sh --max-concurrency 8 iqs_3
+#   ./tools/run_qwen3.8_fn.sh fastq
+#   ./tools/run_qwen3.8_fn.sh --port 8000 dense8
+#   ./tools/run_qwen3.8_fn.sh --max-concurrency 8 iqs_3
 #
 # Options:
 #   --port PORT         Listen port (default: 8000)
@@ -38,7 +31,7 @@
 # Environment overrides:
 #   MODEL_PATH / NGRAM_PATH / NGRAM_RESIDENCY / NGRAM_CACHE_MIB (default: 16384)
 #   KV_DTYPE (default: int8; set k8v4 for >512K KV or RAM-resident N-gram)
-#   VISION (default: 0 for hc4, 1 for local-f4)
+#   VISION (default: 1 for fastq, 0 for dense8/iqs_3)
 #   SPEC_BACKEND (default: mtp; set dflash2 to use draft model), NGRAM_DRAFT_TOKENS (default: 31),
 #   NGRAM_MIN_MATCH (default: 8), INFERNIX_NGRAM_WIDTH_COST (optional override)
 #   THINKING_FLAG (default: empty), REASONING_EFFORT (default: medium)
@@ -134,55 +127,11 @@ case "${MODEL_ALIAS}" in
         EXPERT_A4_DEFAULT=1
         VISION_DEFAULT=1
         ;;
-    fastq-v5)
-        MODEL_DIR="${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v5"
-        MODEL_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v5.infernix"
-        NGRAM_PATH="${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v5/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram"
-        NGRAM_RESIDENCY="${NGRAM_RESIDENCY:-volume}"
-        SPEC_BACKEND="${SPEC_BACKEND:-mtp}"
-        EXPERT_A4_DEFAULT=1
-        VISION_DEFAULT=1
-        ;;
-    fastq-v4)
-        MODEL_DIR="${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v4"
-        MODEL_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v4.infernix"
-        NGRAM_PATH="${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v5/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram"
-        NGRAM_RESIDENCY="${NGRAM_RESIDENCY:-volume}"
-        SPEC_BACKEND="${SPEC_BACKEND:-mtp}"
-        EXPERT_A4_DEFAULT=1
-        VISION_DEFAULT=1
-        ;;
-    fastq-v3)
-        MODEL_DIR="${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v3"
-        MODEL_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v3.infernix"
-        NGRAM_PATH="${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v5/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram"
-        NGRAM_RESIDENCY="${NGRAM_RESIDENCY:-volume}"
-        SPEC_BACKEND="${SPEC_BACKEND:-mtp}"
-        EXPERT_A4_DEFAULT=1
-        VISION_DEFAULT=1
-        ;;
-    fastq-v2)
-        MODEL_DIR="${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ"
-        MODEL_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ.infernix"
-        NGRAM_PATH="${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-v5/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram"
-        NGRAM_RESIDENCY="${NGRAM_RESIDENCY:-volume}"
-        SPEC_BACKEND="${SPEC_BACKEND:-mtp}"
-        EXPERT_A4_DEFAULT=1
-        VISION_DEFAULT=1
-        ;;
     dense8)
         MODEL_DIR="${MODELS_DIR}/Qwen3.8-Flash-Next-Nvidia-Dense8-Infernix"
         MODEL_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Dense8-Infernix-00001-of-00003.infernix"
         NGRAM_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Infernix.ngram"
         NGRAM_RESIDENCY="${NGRAM_RESIDENCY:-volume}"
-        EXPERT_A4_DEFAULT=0
-        VISION_DEFAULT=0
-        ;;
-    nvfp4)
-        MODEL_DIR="${MODELS_DIR}/Qwen3.8-Flash-Next-F4-Local-NVPF4-Dense"
-        MODEL_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-Local-NVFP4-W4Dense.infernix"
-        NGRAM_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-Local-NVFP4.ngram"
-        NGRAM_RESIDENCY="${NGRAM_RESIDENCY:-auto}"
         EXPERT_A4_DEFAULT=0
         VISION_DEFAULT=0
         ;;
@@ -194,26 +143,9 @@ case "${MODEL_ALIAS}" in
         EXPERT_A4_DEFAULT=0
         VISION_DEFAULT=0
         ;;
-    local-f4)
-        MODEL_DIR="${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix"
-        MODEL_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-00001-of-00003.infernix"
-        NGRAM_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram"
-        NGRAM_RESIDENCY="${NGRAM_RESIDENCY:-volume}"
-        EXPERT_A4_DEFAULT=1
-        VISION_DEFAULT=1
-        ;;
-    hc4-w4dense|hc4)
-        MODEL_DIR="${MODELS_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-HC4-W4Dense"
-        MODEL_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-HC4-W4Dense.infernix"
-        NGRAM_PATH="${MODEL_DIR}/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram"
-        NGRAM_RESIDENCY="${NGRAM_RESIDENCY:-volume}"
-        SPEC_BACKEND="${SPEC_BACKEND:-mtp}"
-        EXPERT_A4_DEFAULT=1
-        VISION_DEFAULT=1
-        ;;
     *)
         echo "Error: Unknown model alias '${MODEL_ALIAS}'." >&2
-        echo "Available aliases: fastq (fastq-rht16), fastq-v5, fastq-v4, fastq-v3, fastq-v2, dense8, nvfp4, iqs_3 (iq3s/iq3_s), local-f4, hc4-w4dense (hc4)" >&2
+        echo "Available aliases: fastq (fastq-rht16), dense8, iqs_3 (iq3s/iq3_s)" >&2
         exit 1
         ;;
 esac
@@ -330,6 +262,9 @@ exec "${BINARY_PATH}" "${MODEL_PATH}" \
     --min-p 0.1 \
     --top-k 20 \
     --lm-head-draft \
+    --fast-path screened-lm-head \
+    --fast-path mxfp8-a8 \
+    --fast-path bf16-gdn-state \
     --prefill-chunk "${PREFILL_CHUNK}" \
     --kv-capacity "${KV_CAPACITY}" \
     --default-max-tokens 32768 \
