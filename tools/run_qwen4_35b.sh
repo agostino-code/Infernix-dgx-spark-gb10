@@ -27,10 +27,10 @@
 #   KV_DTYPE (default: int8), KV_CAPACITY (default: 524288), PREFILL_CHUNK (default: 16384)
 #   HOST_CONTEXT_MIB (default: 4096)
 #   VISION (default: 1)
-#   SPEC_BACKEND (default: dflash2; set mtp to use MTP), DRAFT_TOKENS (default: auto), NGRAM_DRAFT_TOKENS (default: 31), NGRAM_MIN_MATCH (default: 8)
+#   SPEC_BACKEND (default: mtp; set dflash2 to use DFlash2), DRAFT_TOKENS (default: auto), NGRAM_DRAFT_TOKENS (default: 31), NGRAM_MIN_MATCH (default: 8)
 #   INFERNIX_NGRAM_WIDTH_COST (optional override)
 #   THINKING_FLAG (default: empty), REASONING_EFFORT (default: high), REASONING_LOOP (default: conclude)
-#   RESTORE_TOOL_REASONING (default: 1), CHAT_TEMPLATE_PATH (default: empty -> use bundled template)
+#   RESTORE_TOOL_REASONING (default: 1), CHAT_TEMPLATE_PATH (default: tools/chat_templates/qwen4_35b-a3b.jinja)
 #   EXPERT_TAIL_SKIP (default: 0)
 #   INFERNIX_DRAFT_EXPERT_PRUNE (default: 0.10; set 0.0 for exact top-8 draft verify)
 #   SKIP_BUILD=1 to skip rebuilding infernix-serve

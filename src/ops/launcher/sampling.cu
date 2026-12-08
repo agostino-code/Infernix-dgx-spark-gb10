@@ -40,10 +40,11 @@ void sample_batch(const Logit* logits, Tensor& out, std::int32_t token_domain, s
                   std::int32_t purpose, DeviceSpan workspace, cudaStream_t stream) {
     const SamplingWorkspaceLayout layout = make_sampling_workspace_layout(token_domain, batch);
     if (!layout.multiblock) {
-        sample_row_kernel<Logit, SamplerRowSchedule, Full>
-            <<<static_cast<unsigned int>(batch), SamplerRowSchedule::kSamplerBlock, 0, stream>>>(
-                logits, static_cast<std::int32_t*>(out.data), configs, positions, purpose,
-                token_domain, physical_rows);
+        CUDA_CHECK(pdl::launch_consumer(
+            {dim3(static_cast<unsigned int>(batch)), dim3(SamplerRowSchedule::kSamplerBlock), 0, stream},
+            sample_row_kernel<Logit, SamplerRowSchedule, Full>, logits,
+            static_cast<std::int32_t*>(out.data), configs, positions, purpose, token_domain,
+            physical_rows));
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -54,20 +55,23 @@ void sample_batch(const Logit* logits, Tensor& out, std::int32_t token_domain, s
     const dim3 partial_grid(static_cast<unsigned int>(partial_blocks),
                             static_cast<unsigned int>(batch));
     if constexpr (Full) {
-        sampling_partial_topk_full_kernel<Logit, SamplerParallelSchedule>
-            <<<partial_grid, SamplerParallelSchedule::kSamplerBlock, 0, stream>>>(
-                logits, configs, positions, purpose, token_domain, physical_rows, scratch);
+        CUDA_CHECK(pdl::launch_consumer(
+            {partial_grid, dim3(SamplerParallelSchedule::kSamplerBlock), 0, stream},
+            sampling_partial_topk_full_kernel<Logit, SamplerParallelSchedule>, logits, configs,
+            positions, purpose, token_domain, physical_rows, scratch));
     } else {
-        sampling_partial_topk_kernel<Logit, SamplerParallelSchedule, true>
-            <<<partial_grid, SamplerParallelSchedule::kSamplerBlock, 0, stream>>>(
-                logits, configs, token_domain, physical_rows, scratch);
+        CUDA_CHECK(pdl::launch_consumer(
+            {partial_grid, dim3(SamplerParallelSchedule::kSamplerBlock), 0, stream},
+            sampling_partial_topk_kernel<Logit, SamplerParallelSchedule, true>, logits, configs,
+            token_domain, physical_rows, scratch));
     }
     CUDA_CHECK(cudaGetLastError());
     const dim3 group_grid(static_cast<unsigned int>(groups), static_cast<unsigned int>(batch));
-    sampling_group_finalize_sample_kernel<SamplerParallelSchedule, true, Full>
-        <<<group_grid, SamplerParallelSchedule::kSamplerGroupBlock, 0, stream>>>(
-            static_cast<std::int32_t*>(out.data), configs, positions, purpose, token_domain,
-            partial_blocks, groups, scratch);
+    CUDA_CHECK(pdl::launch_consumer(
+        {group_grid, dim3(SamplerParallelSchedule::kSamplerGroupBlock), 0, stream},
+        sampling_group_finalize_sample_kernel<SamplerParallelSchedule, true, Full>,
+        static_cast<std::int32_t*>(out.data), configs, positions, purpose, token_domain,
+        partial_blocks, groups, scratch));
     CUDA_CHECK(cudaGetLastError());
 }
 

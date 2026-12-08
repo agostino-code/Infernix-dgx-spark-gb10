@@ -601,6 +601,12 @@ struct ResumeStateImpl {
     GateTraffic gate;
 };
 
+struct SampleCall {
+    bool compact         = false;
+    bool prestaged       = false;
+    bool any_branch_gate = false;
+};
+
 class ProgramImpl {
 public:
     enum class Phase : std::uint8_t { Free, Prefill, Decode, Finishable };
@@ -2922,7 +2928,7 @@ public:
             const std::int32_t positions[] = {begin + width - 1};
             // The readout reads the logits before the sampler's constraints mask them.
             if (!lane.readout.empty()) { out.readout = read_prompt_frontier(lane); }
-            sample(lanes, positions, compact);
+            sample(lanes, positions, {.compact = compact});
             {
                 if (track_routes()) {
                 const nvtx::ScopedRange residency_range(nvtx::Name::PrefillResidency, nvtx::Category::Moe,
@@ -3359,7 +3365,19 @@ public:
         if (use_mapped_cache_ple()) { volume_.unpin_slots(); }
         if (!direct_ple) { prepare_decode_ngram_rows(round_lanes, round_positions); }
         const bool gated = !direct_ple && graph.executable.ready() && !volume_.cached(row_ids_);
+        bool any_grammar_constrained = false;
+        if (grammar_ != nullptr) {
+            for (std::int32_t b = 0; b < batch; ++b) {
+                if (grammar_->constrained(static_cast<std::size_t>(b))) {
+                    any_grammar_constrained = true;
+                    break;
+                }
+            }
+        }
+        const bool prestaged = !gated && !any_grammar_constrained;
         stage_decode(round_lanes, round_positions);
+        bool pre_any_branch_gate = false;
+        if (prestaged) { pre_any_branch_gate = stage_sampling_configs(round_lanes); }
         const std::uint32_t word = next_gate_word();
         if (!direct_ple && !gated) {
             read_prepared_decode_ngram_rows(round_lanes);
@@ -3372,7 +3390,8 @@ public:
         }
         // The route download stays in run_decode (GB10 placement, guarded by track_routes()).
         for (std::int32_t b = 0; b < batch; ++b) { ++lanes_[lanes[b]].state_tokens; }
-        sample(round_lanes, round_positions, use_screened_compact(screened));
+        sample(round_lanes, round_positions,
+               {.compact = use_screened_compact(screened), .prestaged = prestaged, .any_branch_gate = pre_any_branch_gate});
         deferred_ = {.columns = batch, .tokens = 1, .live = false, .pending = true};
         runtime::ExecutionTiming timing;
         timing.submit_host_ns = elapsed_ns(start);
@@ -8135,19 +8154,16 @@ private:
                                                      lane_index * kDryStrideBytes);
     }
 
-    void sample(std::span<const std::uint32_t> lanes, std::span<const std::int32_t> positions, bool compact = false) {
+
+    bool stage_sampling_configs(std::span<const std::uint32_t> lanes) {
         const cudaStream_t s = device_.stream;
         const auto batch     = static_cast<std::int32_t>(lanes.size());
-        // The sampler reads the FP32 logits, or BF16 (design §16.5); a constraint masks them in place (the prompt
-        // readout has read them first).
-        Tensor logits = read_logits(batch);
-        auto* configs          = static_cast<ops::SamplingConfig*>(host_configs_.data());
-        auto* sample_positions = reinterpret_cast<std::int32_t*>(host_io() + io_layout_.positions);
-        bool any_branch_gate   = false;
+        auto* configs        = static_cast<ops::SamplingConfig*>(host_configs_.data());
+        bool any_branch_gate = false;
         for (std::int32_t b = 0; b < batch; ++b) {
-            configs[b]          = lanes_[lanes[b]].sampling;
-            configs[b].dry      = lane_dry_list(lanes[b]);
-            configs[b].mask     = grammar_mask(static_cast<std::size_t>(b), {});
+            configs[b]      = lanes_[lanes[b]].sampling;
+            configs[b].dry  = lane_dry_list(lanes[b]);
+            configs[b].mask = grammar_mask(static_cast<std::size_t>(b), {});
             if (!c_.lossless && grammar_ != nullptr) {
                 const auto ft                    = grammar_->forbidden_token(static_cast<std::size_t>(b));
                 configs[b].forbidden_token       = ft.token;
@@ -8157,10 +8173,25 @@ private:
                 configs[b].branch_mask_words     = branch_tool >= 0 ? const_cast<std::uint32_t*>(configs[b].mask.words) : nullptr;
                 any_branch_gate = any_branch_gate || branch_tool >= 0;
             }
-            sample_positions[b] = positions[b];
         }
         upload_pinned(configs_.p, configs, sizeof(ops::SamplingConfig) * batch, s);
-        upload_pinned(sample_pos_.p, sample_positions, 4ULL * batch, s);
+        return any_branch_gate;
+    }
+
+    // Samples the next token of each row from compact screened-head candidates or read_logits into pending_tokens_.
+    void sample(std::span<const std::uint32_t> lanes, std::span<const std::int32_t> positions, SampleCall call = {}) {
+        const cudaStream_t s = device_.stream;
+        const auto batch     = static_cast<std::int32_t>(lanes.size());
+        // The sampler reads the FP32 logits, or BF16 (design §16.5); a constraint masks them in place (the prompt
+        // readout has read them first).
+        Tensor logits        = read_logits(batch);
+        bool any_branch_gate = call.any_branch_gate;
+        if (!call.prestaged) {
+            any_branch_gate        = stage_sampling_configs(lanes);
+            auto* sample_positions = reinterpret_cast<std::int32_t*>(host_io() + io_layout_.positions);
+            for (std::int32_t b = 0; b < batch; ++b) { sample_positions[b] = positions[b]; }
+            upload_pinned(sample_pos_.p, sample_positions, 4ULL * batch, s);
+        }
         const bool constrained = stage_constraints(lanes, 1);
         if (constrained) { constrain(logits, nullptr); }
         if (any_branch_gate) {
@@ -8168,8 +8199,10 @@ private:
                                               static_cast<const ops::SamplingConfig*>(configs_.p), s);
         }
         Tensor out(sampled_.p, DType::I32, {batch});
-        Tensor logical(sample_pos_.p, DType::I32, {batch});
-        if (compact && !constrained) {
+        Tensor logical(call.prestaged ? static_cast<void*>(static_cast<std::byte*>(io_device_.p) + io_layout_.positions)
+                                      : sample_pos_.p,
+                       DType::I32, {batch});
+        if (call.compact && !constrained) {
             const Tensor c_ids(compact_ids_.p, DType::I32, {kCompactCap, batch});
             const Tensor c_logits(compact_logits_.p, DType::FP32, {kCompactCap, batch});
             const Tensor c_counts(compact_counts_.p, DType::I32, {batch});

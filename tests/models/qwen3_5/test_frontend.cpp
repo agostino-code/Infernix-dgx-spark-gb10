@@ -575,6 +575,30 @@ int test_declared_frontend_semantics() {
                   "unsupported declared tokenizer algorithm was accepted");
     }
     source.tokenizer_json = tokenizer.dump();
+    // Qwen4 checkpoints with tiktoken vocabularies declare normalizer=null and ignore_merges=true:
+    // no NFC composition, and unmerged multi-byte vocab tokens match whole words directly.
+    {
+        auto q4 = tokenizer;
+        q4["normalizer"]            = nullptr;
+        q4["model"]["ignore_merges"] = true;
+        q4["model"]["vocab"]["Cafe"] = 2001;
+        const fi::Tokenizer qwen4_tok(
+            {q4.dump(), source.tokenizer_config_json, source.generation_config_json});
+        failures += check(
+            qwen4_tok.encode("Cafe e\xcc\x81") ==
+                std::vector<int>{2001, fixture_byte_token(' '), fixture_byte_token('e'),
+                                 fixture_byte_token(0xcc), fixture_byte_token(0x81)},
+            "null-normalizer ignore_merges=true tokenizer should preserve NFD bytes and match whole vocab words");
+
+        auto mismatched_q4                     = q4;
+        mismatched_q4["model"]["ignore_merges"] = false;
+        failures += check(
+            throws_invalid_argument([&] {
+                (void)fi::Tokenizer(
+                    {mismatched_q4.dump(), source.tokenizer_config_json, source.generation_config_json});
+            }),
+            "null normalizer with ignore_merges=false was accepted");
+    }
     for (auto member : {&FrontendResources::preprocessor_config_json,
                         &FrontendResources::video_preprocessor_config_json}) {
         auto original = nlohmann::json::parse(source.*member);

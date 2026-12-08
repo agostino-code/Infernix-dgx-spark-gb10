@@ -20,7 +20,11 @@ constexpr std::int32_t kSkinnySmallNPreload = 16; // chunks per lane: K <= 4096
 
 template <int Tokens>
 void bf16_skinny_gemv(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
-    if (weight.n <= kSkinnySmallNRows && weight.k <= 8 * 32 * kSkinnySmallNPreload) {
+    // <=96 rows with K<=2048 (e.g. Qwen4-35B GDN control [64, 2048]): 4 warps/CTA gives <=24 CTAs on GB10
+    // so pdl::enter() triggers recurrent_batch_update_kernel immediately, with exact Preload=8 (no wasted regs).
+    if (weight.n <= 96 && weight.k <= 8 * 32 * 8) {
+        launch_bf16_skinny_gemv<Tokens, 4, 1, 8>(x, weight, out, stream);
+    } else if (weight.n <= kSkinnySmallNRows && weight.k <= 8 * 32 * kSkinnySmallNPreload) {
         launch_bf16_skinny_gemv<Tokens, 2, 1, kSkinnySmallNPreload>(x, weight, out, stream);
     } else {
         launch_bf16_skinny_gemv<Tokens, 8, 2, 0>(x, weight, out, stream);

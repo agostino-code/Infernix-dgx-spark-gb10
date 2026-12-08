@@ -229,21 +229,14 @@ NON_SPECIAL_OUTPUT_MARKERS = (
 )
 
 
-def _normalize_qwen_tokenizer_pipeline(tokenizer: dict) -> bool:
-    """Ensure tokenizer.json carries the NFC normalizer and merge behavior expected by QwenTokenizer."""
-    changed = False
-    if tokenizer.get("normalizer") is None:
-        tokenizer["normalizer"] = {"type": "NFC"}
-        changed = True
-    model = tokenizer.get("model")
-    if isinstance(model, dict) and model.get("ignore_merges") is True:
-        model["ignore_merges"] = False
-        changed = True
-    return changed
-
-
 def _normalize_output_marker_tokens(tokenizer: dict, config: dict) -> tuple[bool, bool]:
-    """Ensure tool/thinking marker tags are non-special added tokens (as required by frontend.cpp)."""
+    """Ensure tool/thinking marker tags are non-special added tokens (as required by frontend.cpp).
+
+    Tiktoken-backed Qwen4 checkpoints mark <think>/<tool_call>/<tool_response> tags special=true
+    in added_tokens and additional_special_tokens, whereas Infernix Frontend, XGrammar, and
+    OutputSession require special=false and enforce user/tool data anti-injection via Jinja
+    literal_spans.
+    """
     tok_changed = False
     cfg_changed = False
     markers = set(NON_SPECIAL_OUTPUT_MARKERS)
@@ -330,12 +323,6 @@ def load_resources(
         )
     marker_cfg_changed = False
     if model_family == "qwen4_exp":
-        if _normalize_qwen_tokenizer_pipeline(tokenizer_json):
-            tok_changed = True
-            print(
-                "normalized tokenizer.json pipeline (normalizer=NFC, ignore_merges=false)",
-                flush=True,
-            )
         marker_tok_changed, marker_cfg_changed = _normalize_output_marker_tokens(
             tokenizer_json, tokenizer_config
         )

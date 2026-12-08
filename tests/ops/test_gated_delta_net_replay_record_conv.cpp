@@ -40,6 +40,7 @@ std::vector<std::uint16_t> bf16_bits(std::size_t count, std::uint32_t seed, floa
 }
 
 struct Case {
+    std::int32_t value_heads;
     std::int32_t width;
     std::int32_t batch;
     bool fp16_state;
@@ -47,23 +48,26 @@ struct Case {
 };
 
 int run_case(const Case& c, std::uint32_t seed) {
+    const std::int32_t Hv = c.value_heads;
+    const std::int32_t C  = kDim * (2 * kQkHeads + Hv);
     const std::int32_t W = c.width, B = c.batch, T = W * B;
-    const std::string label = "replay_record_conv W=" + std::to_string(W) + " B=" + std::to_string(B) +
-                              (c.fp16_state ? " fp16-state" : " fp32-state") + (c.a_direct ? " a-direct" : "");
+    const std::string label = "replay_record_conv Hv=" + std::to_string(Hv) + " W=" + std::to_string(W) +
+                              " B=" + std::to_string(B) + (c.fp16_state ? " fp16-state" : " fp32-state") +
+                              (c.a_direct ? " a-direct" : "");
 
     // The producer's input, from which a from_states convolution writes the op's qkv: x drawn wide enough that
     // silu sees both signs and saturation, and the control rows reach softplus's linear branch.
-    const std::vector<std::uint16_t> source_bits = bf16_bits(static_cast<std::size_t>(kChannels) * T, seed, -3.0F, 3.0F);
-    const std::vector<std::uint16_t> weight_bits = bf16_bits(static_cast<std::size_t>(kChannels) * 4, seed + 1, -0.9F, 0.9F);
+    const std::vector<std::uint16_t> source_bits = bf16_bits(static_cast<std::size_t>(C) * T, seed, -3.0F, 3.0F);
+    const std::vector<std::uint16_t> weight_bits = bf16_bits(static_cast<std::size_t>(C) * 4, seed + 1, -0.9F, 0.9F);
     const std::vector<std::uint16_t> history_bits =
-        bf16_bits(static_cast<std::size_t>(kChannels) * 3 * kSlots, seed + 2, -2.0F, 2.0F);
-    std::vector<std::uint16_t> ab_bits = bf16_bits(static_cast<std::size_t>(2 * kValueHeads) * T, seed + 3, -4.0F, 4.0F);
+        bf16_bits(static_cast<std::size_t>(C) * 3 * kSlots, seed + 2, -2.0F, 2.0F);
+    std::vector<std::uint16_t> ab_bits = bf16_bits(static_cast<std::size_t>(2 * Hv) * T, seed + 3, -4.0F, 4.0F);
     ab_bits[0] = f32_to_bf16(24.0F); // a + dt_bias above softplus's threshold
     ab_bits[1] = 0x8000U;
-    std::vector<float> a_log(kValueHeads), dt_bias(kValueHeads);
+    std::vector<float> a_log(Hv), dt_bias(Hv);
     fill_uniform(a_log, seed + 4, c.a_direct ? -6.0F : -1.5F, c.a_direct ? -0.05F : 1.5F);
     fill_uniform(dt_bias, seed + 5, -1.0F, 1.0F);
-    std::vector<float> state(static_cast<std::size_t>(kDim) * kDim * kValueHeads * kSlots);
+    std::vector<float> state(static_cast<std::size_t>(kDim) * kDim * Hv * kSlots);
     fill_uniform(state, seed + 6, -0.05F, 0.05F);
     std::vector<std::int32_t> initial(static_cast<std::size_t>(B));
     for (std::int32_t row = 0; row < B; ++row) { initial[static_cast<std::size_t>(row)] = (row * 5 + 3) % kSlots; }
@@ -79,8 +83,8 @@ int run_case(const Case& c, std::uint32_t seed) {
     DeviceBuffer initial_d = to_device(initial);
 
     const std::size_t qk_elements    = static_cast<std::size_t>(kDim) * kQkHeads * T;
-    const std::size_t value_elements = static_cast<std::size_t>(kDim) * kValueHeads * T;
-    const std::size_t gate_elements  = static_cast<std::size_t>(kValueHeads) * T;
+    const std::size_t value_elements = static_cast<std::size_t>(kDim) * Hv * T;
+    const std::size_t gate_elements  = static_cast<std::size_t>(Hv) * T;
     DeviceBuffer q(qk_elements * 2), k(qk_elements * 2), v(value_elements * 2);
     DeviceBuffer g(gate_elements * 4), beta(gate_elements * 4);
     struct Outputs {
@@ -91,24 +95,24 @@ int run_case(const Case& c, std::uint32_t seed) {
     Outputs got{DeviceBuffer(value_elements * 2), DeviceBuffer(qk_elements * 2), DeviceBuffer(value_elements * 2),
                 DeviceBuffer(gate_elements * 8)};
 
-    const Tensor t_source(source.p, DType::BF16, {kChannels, W, B});
-    Tensor t_qkv(qkv.p, DType::BF16, {kChannels, W, B});
-    const Tensor t_weight(weight.p, DType::BF16, {kChannels, 4});
-    const Tensor t_history(history.p, DType::BF16, {kChannels, 3, kSlots});
-    const Tensor t_ab(ab.p, DType::BF16, {2 * kValueHeads, T});
-    const Tensor t_a = t_ab.slice(0, 0, kValueHeads), t_b = t_ab.slice(0, kValueHeads, kValueHeads);
-    const Tensor t_a_log(a_log_d.p, DType::FP32, {kValueHeads});
-    const Tensor t_dt(dt_d.p, DType::FP32, {kValueHeads});
-    Tensor t_states(states.p, c.fp16_state ? DType::FP16 : DType::FP32, {kDim, kDim, kValueHeads, kSlots});
+    const Tensor t_source(source.p, DType::BF16, {C, W, B});
+    Tensor t_qkv(qkv.p, DType::BF16, {C, W, B});
+    const Tensor t_weight(weight.p, DType::BF16, {C, 4});
+    const Tensor t_history(history.p, DType::BF16, {C, 3, kSlots});
+    const Tensor t_ab(ab.p, DType::BF16, {2 * Hv, T});
+    const Tensor t_a = t_ab.slice(0, 0, Hv), t_b = t_ab.slice(0, Hv, Hv);
+    const Tensor t_a_log(a_log_d.p, DType::FP32, {Hv});
+    const Tensor t_dt(dt_d.p, DType::FP32, {Hv});
+    Tensor t_states(states.p, c.fp16_state ? DType::FP16 : DType::FP32, {kDim, kDim, Hv, kSlots});
     const Tensor t_initial(initial_d.p, DType::I32, {B});
     Tensor t_q(q.p, DType::BF16, {kDim * kQkHeads, T}), t_k(k.p, DType::BF16, {kDim * kQkHeads, T});
-    Tensor t_v(v.p, DType::BF16, {kDim * kValueHeads, T});
-    Tensor t_g(g.p, DType::FP32, {kValueHeads, T}), t_beta(beta.p, DType::FP32, {kValueHeads, T});
+    Tensor t_v(v.p, DType::BF16, {kDim * Hv, T});
+    Tensor t_g(g.p, DType::FP32, {Hv, T}), t_beta(beta.p, DType::FP32, {Hv, T});
     const auto tensors = [&](Outputs& o) {
-        return std::vector<Tensor>{Tensor(o.out.p, DType::BF16, {kDim, kValueHeads, W, B}),
+        return std::vector<Tensor>{Tensor(o.out.p, DType::BF16, {kDim, Hv, W, B}),
                                    Tensor(o.key.p, DType::BF16, {kDim, kQkHeads, W, B}),
-                                   Tensor(o.value.p, DType::BF16, {kDim, kValueHeads, W, B}),
-                                   Tensor(o.gate.p, DType::FP32, {2, kValueHeads, W, B})};
+                                   Tensor(o.value.p, DType::BF16, {kDim, Hv, W, B}),
+                                   Tensor(o.gate.p, DType::FP32, {2, Hv, W, B})};
     };
     std::vector<Tensor> ref_t = tensors(ref), got_t = tensors(got);
     const float scale         = 1.0F / std::sqrt(static_cast<float>(kDim));
@@ -135,8 +139,8 @@ int run_case(const Case& c, std::uint32_t seed) {
         ops::gdn_gating(t_a, t_b, t_a_log, t_dt, t_g, t_beta, stream);
     }
     ops::gated_delta_net_replay_record(t_q.view({kDim, kQkHeads, W, B}), t_k.view({kDim, kQkHeads, W, B}),
-                                       t_v.view({kDim, kValueHeads, W, B}), t_g.view({kValueHeads, W, B}),
-                                       t_beta.view({kValueHeads, W, B}), scale, t_states, Tensor{}, t_initial,
+                                       t_v.view({kDim, Hv, W, B}), t_g.view({Hv, W, B}),
+                                       t_beta.view({Hv, W, B}), scale, t_states, Tensor{}, t_initial,
                                        ref_t[1], ref_t[2], ref_t[3], ref_t[0], stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const std::vector<std::uint16_t> qkv_bits = from_device<std::uint16_t>(qkv, source_bits.size());
@@ -214,14 +218,16 @@ INFERNIX_OP_TEST(gated_delta_net_replay_record_conv) {
         return 77;
     }
     int failures = expect_rejected(48, ops::kGdnReplayConvMaxWidth + 1) + expect_rejected(48, 1) +
-                   expect_rejected(32, 8);
+                   expect_rejected(32, 1) + expect_rejected(24, 8);
     std::uint32_t seed = 4100U;
     for (std::int32_t width = 2; width <= ops::kGdnReplayConvMaxWidth; ++width) {
-        failures += run_case({width, 1, false, false}, seed += 16);
-        failures += run_case({width, 1, false, true}, seed += 16);
+        failures += run_case({48, width, 1, false, false}, seed += 16);
+        failures += run_case({48, width, 1, false, true}, seed += 16);
     }
-    for (const Case c : {Case{4, 8, false, true}, Case{16, 8, false, false}, Case{9, 3, true, true},
-                         Case{8, 2, true, false}, Case{5, 5, false, true}}) {
+    for (const Case c : {Case{48, 4, 8, false, true}, Case{48, 16, 8, false, false}, Case{48, 9, 3, true, true},
+                         Case{48, 8, 2, true, false}, Case{48, 5, 5, false, true},
+                         Case{32, 2, 1, false, false}, Case{32, 5, 1, false, true}, Case{32, 16, 2, false, false},
+                         Case{32, 32, 1, true, true}, Case{32, 4, 4, true, false}}) {
         failures += run_case(c, seed += 16);
     }
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gated_delta_net_replay_record_conv\n";

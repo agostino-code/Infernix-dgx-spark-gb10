@@ -132,7 +132,7 @@ public:
     explicit Tokenizer(TokenizerResources resources);
 
     std::vector<int> encode(std::string_view text, EncodeOptions options = {}) const;
-    // Literal spans suppress added-token recognition without splitting ordinary NFC/BPE runs.
+    // Literal spans suppress added-token recognition without splitting ordinary BPE runs.
     BoundaryEncodedText
     encode_with_boundaries(std::string_view text, std::span<const std::size_t> byte_boundaries,
                            EncodeOptions options                         = {},
@@ -159,13 +159,24 @@ public:
         return byte_token_ids_[byte];
     }
 
+    // Transparent string hashing, so a pre-tokenized word (a view into the input) is looked up without a copy.
+    struct WordHash {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view word) const noexcept { return std::hash<std::string_view>{}(word); }
+    };
+    using WordTable = std::unordered_map<std::string, int, WordHash, std::equal_to<>>;
+
 private:
+    bool nfc_ = true;
     std::vector<std::string> decoded_token_bytes_;
     std::vector<bool> valid_token_ids_;
     std::vector<bool> special_token_ids_;
     std::unordered_map<std::string, int> vocab_token_to_id_;
     BpeMergeTable bpe_merge_rules_;
     std::array<int, 256> byte_token_ids_{};
+    // model.ignore_merges: a pre-tokenized word that is itself a vocabulary token (its raw bytes here) is emitted
+    // as that token without merging. Empty when the model merges every word.
+    WordTable whole_words_;
     std::vector<AddedToken> added_tokens_;
     std::array<std::vector<std::size_t>, 256> added_token_candidates_;
     std::vector<int> default_stop_token_ids_;
