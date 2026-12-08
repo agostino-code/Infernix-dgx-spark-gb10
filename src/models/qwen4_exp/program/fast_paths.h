@@ -43,7 +43,11 @@ struct FastPathConfiguration {
     KvCacheStorage kv  = KvCacheStorage::Int8Group64;
     std::uint32_t hidden = kFlashNextHidden; // the model geometry, by its hidden width
 
-    bool operator==(const FastPathConfiguration&) const = default;
+    // The qualifications stay per kernel configuration (dense family, expert precision, KV format); the geometry is
+    // read by a path that cares (mtp-rows, the 2,048-hidden Qwen4-35B-A3B's), not by the equality.
+    bool operator==(const FastPathConfiguration& other) const {
+        return dense == other.dense && a4_experts == other.a4_experts && kv == other.kv;
+    }
 };
 
 // For example "Q8 dense, 4-bit expert activations, int8 KV".
