@@ -3340,6 +3340,11 @@ public:
             }
             dflash_round_ = neural && width > 1;
         }
+        if (kUpstreamMultiRowModel && batch >= 2) {
+            rows_last_         = batch;
+            rows_last_width_   = width > 1 ? width : 1;
+            rows_last_drafted_ = pair_k > 0;
+        }
         if (batch == 1) {
             last_round_verify_k_   = width > 1 ? extents[0] : 0;
             last_round_draft_exec_ = mtp_ ? mtp_executed_[0] : 0;
@@ -7523,6 +7528,12 @@ private:
                                                  dim(c_.moe.experts), dim(c_.moe.top_k), prior_dense_equiv(),
                                                  prior_mtp_step_cost());
         }
+        // The Wallawalla47 model's rows cycles: a round of as many rows as the previous one measures it.
+        if (kUpstreamMultiRowModel && rows_last_ >= 2 && batch == rows_last_) {
+            record_rows_cycle(rows_last_, rows_last_width_,
+                              std::chrono::duration<double>(start - last_round_start_).count());
+            rows_last_ = 0;
+        }
         last_round_start_      = start;
         last_round_verify_k_   = -1;
         last_round_draft_exec_ = 0;
@@ -7574,7 +7585,14 @@ private:
         for (std::int32_t b = 0; b < batch; ++b) {
             if (!lanes_[lanes[b]].mtp_live) { return 0; }
         }
-        const std::int32_t most = std::min(kMultiRowMaxDrafts, mtp_k_);
+        if (kUpstreamMultiRowModel) {
+            return mtp_rows_length(std::span<const std::uint32_t>(lanes.data(), static_cast<std::size_t>(batch)),
+                                   batch);
+        }
+        // A round never past kRowsMaxColumns columns: past 8 a call leaves the narrow decode routes (the upstream's
+        // rows cap, 2026-12-04; the same rule here), so K stays within kRowsMaxColumns / batch - 1 a row.
+        const std::int32_t most = std::max(
+            0, std::min({kMultiRowMaxDrafts, mtp_k_, kRowsMaxColumns / batch - 1}));
         if (!options_.auto_draft_length || most <= 0) { return std::max(0, most); }
         std::int32_t best         = 0;
         double best_score         = static_cast<double>(batch);
@@ -7607,6 +7625,72 @@ private:
             }
         }
         if (++pair_policy_rounds_ % kProbeInterval == 0) { best = std::min(best + 1, most); }
+        return best;
+    }
+
+    // Wallawalla47's measured-cost model (kUpstreamMultiRowModel): rows_ceiling/rows_cost/
+    // record_rows_cycle/mtp_rows_length as the upstream writes them, the priors the 5090's until each
+    // (rows, width) pair has kRowsTimeSamples cycles recorded by the decode.
+    [[nodiscard]] std::int32_t rows_ceiling(std::int32_t rows) const noexcept {
+        return std::max(0, std::min(neural_k(), kRowsMaxColumns / rows - 1));
+    }
+    [[nodiscard]] double rows_cost(std::int32_t rows, std::int32_t width) const noexcept {
+        if (width <= 1) { return 1.0; }
+        const RowsCycles& c = rows_cycles_[static_cast<std::size_t>(rows)];
+        const auto w        = static_cast<std::size_t>(width);
+        if (c.samples[1] >= kRowsTimeSamples && c.samples[w] >= kRowsTimeSamples && c.seconds[1] > 0.0) {
+            return c.seconds[w] / c.seconds[1];
+        }
+        const auto r = static_cast<std::size_t>(rows);
+        if (r < kRowsCostPrior.size() && w < kRowsCostPrior[0].size() && kRowsCostPrior[r][w] > 0.0) {
+            return kRowsCostPrior[r][w];
+        }
+        return 1.0 + 0.45 * static_cast<double>(width - 1);
+    }
+    void record_rows_cycle(std::int32_t rows, std::int32_t width, double seconds) {
+        if (rows < 1 || rows > kRowsRowLimit || width < 1 || width > kRowsColumnLimit) { return; }
+        RowsCycles& c = rows_cycles_[static_cast<std::size_t>(rows)];
+        auto& mean    = c.seconds[static_cast<std::size_t>(width)];
+        auto& n       = c.samples[static_cast<std::size_t>(width)];
+        if (n >= kRowsTimeSamples ? seconds > kRowsGapRatio * mean : seconds > kRowsFirstCycleSeconds) { return; }
+        mean = n == 0 ? seconds : n < kRowsTimeSamples ? mean + (seconds - mean) / static_cast<double>(n + 1)
+                                                       : (1.0 - kRowsTimeWeight) * mean + kRowsTimeWeight * seconds;
+        n    = std::min<std::uint32_t>(n + 1U, 1U << 30);
+    }
+    std::int32_t mtp_rows_length(std::span<const std::uint32_t> lanes, std::int32_t rows) {
+        const std::int32_t cap = rows_ceiling(rows);
+        bool live              = false;
+        for (const std::uint32_t lane : lanes) { live = live || drafter_live(lanes_[lane]); }
+        if (!live || cap <= 0) { return 0; }
+        if (!options_.auto_draft_length) { return cap; }
+        RowsCycles& c = rows_cycles_[static_cast<std::size_t>(rows)];
+        if (c.samples[1] < kRowsTimeSamples && ++c.gated % kRowsProbe == 0) {
+            ++c.plain;
+            ++c.widths[1];
+            return 0;
+        }
+        std::array<double, kMaximumConcurrency> reach{};
+        reach.fill(1.0);
+        double tokens = static_cast<double>(rows), best_score = tokens, best_drafting = 0.0;
+        std::int32_t best = 0;
+        for (std::int32_t k = 1; k <= cap; ++k) {
+            for (std::int32_t b = 0; b < rows; ++b) {
+                const Lane& lane = lanes_[lanes[static_cast<std::size_t>(b)]];
+                if (!drafter_live(lane)) { continue; }
+                auto& r = reach[static_cast<std::size_t>(b)];
+                r *= lane.mtp_accept[static_cast<std::size_t>(k - 1)];
+                tokens += r;
+            }
+            const double score = tokens / rows_cost(rows, 1 + k);
+            best_drafting      = std::max(best_drafting, score);
+            if (score > best_score) { best_score = score; best = k; }
+        }
+        const double gain   = best_drafting / static_cast<double>(rows);
+        const double weight = std::max(kRowsGainWeight, 1.0 / static_cast<double>(c.rounds + 1));
+        c.gain              = c.rounds == 0 ? gain : (1.0 - weight) * c.gain + weight * gain;
+        if (++c.rounds % kProbeInterval == 0) { best = std::min(best + 1, cap); }
+        if (best == 0) { ++c.plain; }
+        ++c.widths[static_cast<std::size_t>(1 + best)];
         return best;
     }
 
@@ -9232,6 +9316,38 @@ private:
     // fast exit, and periodic probing in choose_multirow_draft_length, shared drafts at batch >= 3
     // amortize dense and MoE weight reads across the batch.
     static inline const double kMultiRowDrafts = policy_double("INFERNIX_MULTIROW_DRAFTS", 1.0);
+    // Wallawalla47's measured-cost model (INFERNIX_MULTIROW_MODEL=1): a round of n rows at W columns costs its
+    // measured cycle against a plain round's of n rows, with the 5090's priors until each width has samples. The
+    // analytic choose_multirow_draft_length stays the default; this is the A/B's alternative.
+    static inline const bool kUpstreamMultiRowModel = policy_double("INFERNIX_MULTIROW_MODEL", 0.0) > 0.5;
+    static constexpr std::int32_t kRowsMaxColumns         = 8;
+    static constexpr std::int32_t kRowsColumnLimit        = 16;
+    static constexpr std::int32_t kRowsRowLimit           = kRowsColumnLimit / 2;
+    static constexpr std::uint64_t kRowsProbe             = 8;
+    static constexpr double kRowsGainWeight               = 0.02;
+    static constexpr double kRowsGainFloor                = 0.95;
+    static constexpr std::uint64_t kRowsGateRounds        = 64;
+    static constexpr std::uint32_t kRowsTimeSamples       = 3;
+    static constexpr double kRowsTimeWeight               = 0.1;
+    static constexpr double kRowsGapRatio                 = 1.5;
+    static constexpr double kRowsFirstCycleSeconds        = 0.5;
+    static constexpr std::array<std::array<double, kRowsColumnLimit + 1>, kRowsRowLimit + 1> kRowsCostPrior{{
+        {},
+        {},
+        {0.0, 1.0, 1.37, 1.55, 1.89, 0.0, 0.0, 0.0, 0.0},
+        {0.0, 1.0, 1.36, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0},
+        {0.0, 1.0, 1.44, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0},
+    }};
+    struct RowsCycles {
+        std::array<double, kRowsColumnLimit + 1> seconds{};
+        std::array<std::uint32_t, kRowsColumnLimit + 1> samples{};
+        double gain          = 0.0;
+        std::uint64_t rounds = 0, gated = 0, plain = 0;
+        std::array<std::uint64_t, kRowsColumnLimit + 1> widths{};
+    };
+    std::array<RowsCycles, kRowsRowLimit + 1> rows_cycles_{};
+    std::int32_t rows_last_ = 0, rows_last_width_ = 0;
+    bool rows_last_drafted_ = false;
     std::uint64_t pair_policy_rounds_            = 0;
     bool plain_round_ = false;
 
