@@ -151,10 +151,13 @@ __launch_bounds__(S::kSamplerBlock) __global__
                            const SamplingConfig* configs, const std::int32_t* logical_positions,
                            std::int32_t purpose, std::int32_t token_domain,
                            std::int32_t physical_rows) {
-    pdl::enter();
     const int row            = static_cast<int>(blockIdx.x);
     const std::int64_t base  = static_cast<std::int64_t>(row) * physical_rows;
     const int tid            = threadIdx.x;
+    pdl::enter();
+    logits            = pdl::after_wait_restrict(logits);
+    configs           = pdl::after_wait_restrict(configs);
+    logical_positions = pdl::after_wait_restrict(logical_positions);
     const SamplingConfig cfg = configs[row];
 
     __shared__ float red_val[S::kSamplerBlock];
@@ -345,11 +348,14 @@ __device__ __forceinline__ void sampling_partial_topk_body(const Logit* logits, 
                                                            const std::int32_t* logical_positions, std::int32_t purpose,
                                                            std::int32_t token_domain, std::int32_t physical_rows,
                                                            SamplingWorkspace workspace) {
-    pdl::enter();
     const int col            = static_cast<int>(blockIdx.y);
     const int partial        = static_cast<int>(blockIdx.x);
-    const SamplingConfig cfg = cfg_ptr[col];
+    pdl::wait_for_dependencies();
     if (partial == 0 && threadIdx.x == 0) { workspace.group_done[col] = 0; }
+    logits  = pdl::after_wait_restrict(logits);
+    cfg_ptr = pdl::after_wait_restrict(cfg_ptr);
+    if constexpr (Full) { logical_positions = pdl::after_wait_restrict(logical_positions); }
+    const SamplingConfig cfg = cfg_ptr[col];
 
     using SortStorage = std::conditional_t<WarpTiles, SchedulePartialTopKStorage<S>,
                                            typename SchedulePartialSort<S>::TempStorage>;
@@ -467,10 +473,13 @@ __launch_bounds__(S::kSamplerGroupBlock) __global__ void sampling_group_finalize
     std::int32_t* out, const SamplingConfig* cfg_ptr, const std::int32_t* logical_positions,
     std::int32_t purpose, std::int32_t token_domain, std::int32_t partial_blocks,
     std::int32_t group_count, SamplingWorkspace workspace) {
-    pdl::enter();
     const int group          = static_cast<int>(blockIdx.x);
     const int col            = static_cast<int>(blockIdx.y);
     const int tid            = threadIdx.x;
+    pdl::enter();
+    cfg_ptr           = pdl::after_wait_restrict(cfg_ptr);
+    logical_positions = pdl::after_wait_restrict(logical_positions);
+    asm volatile("" : "+l"(workspace.partial_keys), "+l"(workspace.group_done) :: "memory");
     const SamplingConfig cfg = cfg_ptr[col];
     __shared__ typename ScheduleGroupSort<S>::TempStorage sort_storage;
     __shared__ float cand_val[kSamplerCandidateCap];

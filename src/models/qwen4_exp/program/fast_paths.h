@@ -18,13 +18,15 @@ struct LoadOptions;
 
 namespace infernix::models::qwen4_exp {
 
+struct TextConfig;
+
 namespace execution {
 class Parameters;
 }
 
 // The dense kernels an artifact's GDN q/k/v/z projection runs: one family per kernel set, so every
 // GGUF block format (one exact A16 kernel family, design 19.3.25) is one configuration.
-enum class DenseKernels : std::uint8_t { Bf16, Q8, Fp8Row, Nvfp4, Ggml, Mxfp8, Other };
+enum class DenseKernels : std::uint8_t { Bf16, Q8, Fp8Row, Nvfp4, Ggml, Mxfp8, Mxfp6, Other };
 
 [[nodiscard]] DenseKernels dense_kernels(QType qtype) noexcept;
 
@@ -69,8 +71,14 @@ struct FastPathSelection {
     [[nodiscard]] bool request_invariant() const noexcept;
 };
 
+[[nodiscard]] bool expert_a4_residual_decode_supported(const TextConfig& text,
+                                                       const models::LoadOptions& load) noexcept;
+
 // The qualified paths that apply when options.fast_paths is set, plus every
 // options.fast_path_candidates entry (qualification runs), which must apply.
+[[nodiscard]] FastPathSelection select_fast_paths(const FastPathConfiguration& configuration, const TextConfig& text,
+                                                  const models::LoadOptions& load, bool has_output_head_screen,
+                                                  const EngineOptions& options);
 [[nodiscard]] FastPathSelection select_fast_paths(const execution::Parameters& parameters,
                                                   const EngineOptions& options);
 

@@ -304,8 +304,8 @@ validate_fold_rows(const GdnReplayRecords& records, LinearAttentionStateAllLayer
     return packed;
 }
 
-// gated_delta_net_replay_record_conv: the geometry comes from the records (Hq = 16, Hv = 48, width 2..16,
-// 1..8 rows); outputs are pairwise disjoint and disjoint from every input.
+// gated_delta_net_replay_record_conv: the geometry comes from the records (Hq = 16, Hv in {32, 48},
+// width 2..32, 1..8 rows); outputs are pairwise disjoint and disjoint from every input.
 void validate_replay_record_conv(const Tensor& qkv, const Tensor& conv_weight, const Tensor& conv_states,
                                  const Tensor& a, const Tensor& b, const Tensor& a_log, const Tensor& dt_bias,
                                  float scale, const Tensor& states, const Tensor& initial_slots,
@@ -316,7 +316,7 @@ void validate_replay_record_conv(const Tensor& qkv, const Tensor& conv_weight, c
     const std::int32_t value_heads = value_record.ne[1];
     const std::int32_t width       = key_record.ne[2];
     const std::int32_t rows        = key_record.ne[3];
-    if (qk_heads != 16 || value_heads != 48 || width < 2 ||
+    if (qk_heads != 16 || (value_heads != 32 && value_heads != 48) || width < 2 ||
         width > detail::gated_delta_net::kRecordConvMaxWidth || rows <= 0 || rows > kMaximumRows) {
         throw std::invalid_argument(std::string(kOp) + ": unsupported geometry");
     }

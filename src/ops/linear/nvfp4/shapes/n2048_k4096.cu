@@ -11,7 +11,7 @@ using Gemv =
 
 Nvfp4Launch select_a16(int tokens) {
     if (tokens == 1) return nvfp4_linear_a16_gemv<Geometry, Gemv>;
-    if (tokens <= 8) return nvfp4_linear_a16_sliced_k<Geometry, Nvfp4SlicedInstance<8, 8, 2>>;
+    if (tokens <= 8) return nvfp4_linear_a16_sliced_k_dyn<Geometry, Nvfp4SlicedInstance<8, 8, 2>>;
     if (tokens <= 16) return nvfp4_linear_a16_sliced_k<Geometry, Nvfp4SlicedInstance<16, 8, 2, 2>>;
     if (tokens <= 24) return nvfp4_linear_a16_sliced_k<Geometry, Nvfp4SlicedInstance<24, 4, 2>>;
     if (tokens <= 48) return nvfp4_linear_a16_mma<Geometry, Nvfp4A16MmaSchedule<32, 16, 128, 16, 8, 2, 3>>;
@@ -29,5 +29,12 @@ bool uses_a4(std::int32_t, std::int32_t) { return false; }
 } // namespace
 
 const Nvfp4LinearShape kNvfp4N2048K4096{
-    2048, 4096, launch_a16, nullptr, uses_a4, nullptr, 0};
+    2048,
+    4096,
+    launch_a16,
+    nullptr,
+    uses_a4,
+    launch_nvfp4_a4_pair_r64,
+    65,
+    nvfp4_linear_a16_gemv_rht16<Geometry, Gemv>};
 } // namespace infernix::ops::detail

@@ -3715,9 +3715,14 @@ void launch_pass(int columns, const bf16* x, const MoeDispatch& dispatch, const 
     }
     if (source.activation == moe::ExpertActivation::kA16) {
         auto* h_plane = reinterpret_cast<std::uint16_t*>(layout.h_rows);
-        if (source.narrow_a16 == moe::NarrowA16::kA4Residual) { // Flash-Next's geometry (moe_experts checks)
-            launch_expert_pass_a4r(x, dispatch, source, top_k, job_records, flags, base, jobs, h_plane, outputs, stream,
-                                   phase, part);
+        if (source.narrow_a16 == moe::NarrowA16::kA4Residual) {
+            if (source.shape == moe::kQwen4_35BShape) {
+                launch_expert_pass_a4r_omma(x, dispatch, source, top_k, job_records, flags, base, jobs, h_plane,
+                                            outputs, stream, phase, part);
+            } else {
+                launch_expert_pass_a4r(x, dispatch, source, top_k, job_records, flags, base, jobs, h_plane, outputs,
+                                       stream, phase, part);
+            }
             return;
         }
         moe::with_expert_geometry(source.shape, [&]<class G>() {
@@ -4572,13 +4577,18 @@ __device__ __forceinline__ void store_combine_next_norm(uint4 r_packed, const vo
 template <bool kMasked, bool kWriteMean = false, CombineNextNorm kNorm = CombineNextNorm::kNone>
 __launch_bounds__(320, kWriteMean ? 2 : (kNorm != CombineNextNorm::kNone ? 3 : 4))
     __global__ void combine_inject_vec8_kernel(
-        const bf16* __restrict__ outputs, const float* __restrict__ weights, const float* __restrict__ shared_gate,
-        const bf16* __restrict__ shared, const float* __restrict__ inject, int hidden, int top_k, int streams,
+        const bf16* outputs, const float* weights, const float* shared_gate,
+        const bf16* shared, const float* inject, int hidden, int top_k, int streams,
         int columns, bf16* __restrict__ residual, MoeColumnMask mask, bf16* __restrict__ mean_out,
         std::int64_t mean_pitch, int mean_first, const void* __restrict__ next_norm_weight,
         bf16* __restrict__ next_norm_out, float next_norm_eps) {
     static_assert(!(kWriteMean && kNorm != CombineNextNorm::kNone));
     pdl::enter();
+    const auto* __restrict__ outputs_r     = pdl::after_wait_restrict(outputs);
+    const auto* __restrict__ weights_r     = pdl::after_wait_restrict(weights);
+    const auto* __restrict__ shared_gate_r = pdl::after_wait_restrict(shared_gate);
+    const auto* __restrict__ shared_r      = pdl::after_wait_restrict(shared);
+    const auto* __restrict__ inject_r      = pdl::after_wait_restrict(inject);
     __shared__ float norm_scratch[2][10];
     const int d = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
     const int t = blockIdx.y;
@@ -4620,17 +4630,17 @@ __launch_bounds__(320, kWriteMean ? 2 : (kNorm != CombineNextNorm::kNone ? 3 : 4
     }
     float sum[8] = {0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
     for (int k = 0; k < top_k; ++k) {
-        const float w = weights[static_cast<std::size_t>(t) * top_k + k];
+        const float w = weights_r[static_cast<std::size_t>(t) * top_k + k];
         if (w == 0.0F) { continue; }
         const uint4 packed = *reinterpret_cast<const uint4*>(
-            outputs + (static_cast<std::size_t>(t) * top_k + k) * hidden + d);
+            outputs_r + (static_cast<std::size_t>(t) * top_k + k) * hidden + d);
         const bf16* o = reinterpret_cast<const bf16*>(&packed);
 #pragma unroll
         for (int j = 0; j < 8; ++j) { sum[j] += w * __bfloat162float(o[j]); }
     }
     {
-        const float wg     = shared_gate[t];
-        const uint4 packed = *reinterpret_cast<const uint4*>(shared + static_cast<std::size_t>(t) * hidden + d);
+        const float wg     = shared_gate_r[t];
+        const uint4 packed = *reinterpret_cast<const uint4*>(shared_r + static_cast<std::size_t>(t) * hidden + d);
         const bf16* sh     = reinterpret_cast<const bf16*>(&packed);
 #pragma unroll
         for (int j = 0; j < 8; ++j) { sum[j] += wg * __bfloat162float(sh[j]); }
@@ -4641,7 +4651,7 @@ __launch_bounds__(320, kWriteMean ? 2 : (kNorm != CombineNextNorm::kNone ? 3 : 4
     const bool write_mean = kWriteMean && t >= mean_first;
     float mean[kWriteMean ? 8 : 1] = {};
     for (int s = 0; s < streams; ++s) {
-        const float inj      = inject[static_cast<std::size_t>(t) * streams + s];
+        const float inj      = inject_r[static_cast<std::size_t>(t) * streams + s];
         const std::size_t sd = static_cast<std::size_t>(s) * hidden + d;
         uint4* r_ptr         = reinterpret_cast<uint4*>(residual + static_cast<std::size_t>(t) * width + sd);
         uint4 r_packed       = *r_ptr;
@@ -5061,9 +5071,10 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
                 (source.staging_slots == 0 || source.staging_base != nullptr),
             "experts source is incomplete");
     require(source.narrow_a16 != moe::NarrowA16::kA4Residual ||
-                (source.activation == moe::ExpertActivation::kA16 && !ggml && source.shape == moe::kFlashNextShape &&
+                (source.activation == moe::ExpertActivation::kA16 && !ggml &&
+                 (source.shape == moe::kFlashNextShape || source.shape == moe::kQwen4_35BShape) &&
                  source.wide_a16 != moe::WideA16::kLossless),
-            "experts: the two-term A4 narrow route needs an NVFP4 W4A16 bank of Flash-Next's geometry");
+            "experts: the two-term A4 narrow route needs an NVFP4 W4A16 bank of Flash-Next or Qwen4-35B geometry");
     require(source.narrow_a16 != moe::NarrowA16::kA8 ||
                 (source.activation == moe::ExpertActivation::kA16 && !ggml && source.wide_a16 != moe::WideA16::kLossless),
             "experts: the 8-bit activation route (--a8-activations) takes NVFP4 W4A16 banks off the lossless route");
@@ -5229,9 +5240,12 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
     MoeExpertSource unlanded = source; // landing is for forked calls only
     unlanded.landing         = nullptr;
     unlanded.landing_slots   = 0;
+    const bool a4r_35b_direct =
+        source.activation == moe::ExpertActivation::kA16 && source.narrow_a16 == moe::NarrowA16::kA4Residual &&
+        source.shape == moe::kQwen4_35BShape;
     const bool unstaged_direct =
         source.staging_slots == 0 && source.fetch.request == nullptr &&
-        source.activation == moe::ExpertActivation::kA4 && !ggml &&
+        (source.activation == moe::ExpertActivation::kA4 || a4r_35b_direct) && !ggml &&
         source.ggml.gate_up_format != QType::FP8_E4M3FN_B128;
     for (int base = 0; base < max_jobs; base += pass_jobs) {
         const int jobs = std::min(pass_jobs, max_jobs - base);
@@ -5354,11 +5368,24 @@ void moe_combine_inject(const Tensor& outputs, const MoeRouting& routing, const 
                            aligned_16(residual_io) &&
                            (mean_out == nullptr || (mean_pitch % 8 == 0 && aligned_16(mean_out)));
     if (vec8_base) {
-        const int vec_elems = hidden / 8;
-        const int threads   = (vec_elems <= 320 && vec_elems % 32 == 0) ? vec_elems : kThreads;
-        const pdl::LaunchConfig cfg{dim3((vec_elems + threads - 1) / threads, columns), dim3(threads), 0, stream};
-        const bool fused_next_norm = want_next_norm && mean_out == nullptr && vec_elems == threads &&
+        const int vec_elems      = hidden / 8;
+        const int norm_threads   = (vec_elems <= 320 && vec_elems % 32 == 0) ? vec_elems : kThreads;
+        const bool fused_next_norm = want_next_norm && mean_out == nullptr && vec_elems == norm_threads &&
                                      aligned_16(next_norm_weight->data) && aligned_16(next_norm_out->data);
+        // When next_norm is not fused, spread CTAs across up to 24 SMs (<= sm_count()/2 on GB10 so
+        // pdl::enter() triggers the next HyperConnection mixer immediately while combine runs) while
+        // keeping 128-bit uint4 vector loads/stores.
+        int threads = norm_threads;
+        if (!fused_next_norm && vec_elems % 32 == 0) {
+            if (columns <= 3 && (vec_elems / 32) * columns <= 24) {
+                threads = 32;
+            } else if (vec_elems % 64 == 0 && columns <= 6 && (vec_elems / 64) * columns <= 24) {
+                threads = 64;
+            } else if (vec_elems % 128 == 0 && columns <= 12 && (vec_elems / 128) * columns <= 24) {
+                threads = 128;
+            }
+        }
+        const pdl::LaunchConfig cfg{dim3((vec_elems + threads - 1) / threads, columns), dim3(threads), 0, stream};
         const void* nn_w   = fused_next_norm ? next_norm_weight->data : nullptr;
         bf16*       nn_out = fused_next_norm ? static_cast<bf16*>(next_norm_out->data) : nullptr;
         auto launch_vec8 = [&](auto kernel) {

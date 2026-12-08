@@ -218,3 +218,87 @@ def test_defective_prefix_semantics_are_normalized(tmp_path):
     # Untouched source fields are preserved, not dropped.
     assert stored["eos_token"] == "<|im_end|>"
     assert stored["tokenizer_class"] == "Qwen2Tokenizer"
+
+
+def test_qwen4_exp_preserves_tiktoken_pipeline_and_normalizes_output_markers(tmp_path):
+    compat = tmp_path / "tokenizer-compat"
+    compat.mkdir()
+    tok = {
+        "normalizer": None,
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [
+                {
+                    "type": "Split",
+                    "pattern": {"Regex": STD_QWEN_SPLIT_PATTERN},
+                    "behavior": "Isolated",
+                    "invert": False,
+                },
+                {"type": "ByteLevel", "add_prefix_space": False, "use_regex": False},
+            ],
+        },
+        "model": {"type": "BPE", "ignore_merges": True, "vocab": {"a": 0}, "merges": []},
+        "added_tokens": [
+            {
+                "id": 1,
+                "content": "<|im_end|>",
+                "single_word": False,
+                "lstrip": False,
+                "rstrip": False,
+                "normalized": False,
+                "special": True,
+            },
+            {
+                "id": 2,
+                "content": "<tool_call>",
+                "single_word": False,
+                "lstrip": False,
+                "rstrip": False,
+                "normalized": False,
+                "special": True,
+            },
+            {
+                "id": 3,
+                "content": "<think>",
+                "single_word": False,
+                "lstrip": False,
+                "rstrip": False,
+                "normalized": False,
+                "special": True,
+            },
+        ],
+    }
+    (compat / "tokenizer.json").write_text(json.dumps(tok))
+    (compat / "chat_template.jinja").write_text("{{ messages }}")
+    (tmp_path / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "add_bos_token": False,
+                "add_prefix_space": False,
+                "pad_token": "<|endoftext|>",
+                "additional_special_tokens": ["<|im_end|>", "<tool_call>", "<think>"],
+                "added_tokens_decoder": {
+                    str(t["id"]): {k: t[k] for k in ("content", "single_word", "lstrip", "rstrip", "normalized", "special")}
+                    for t in tok["added_tokens"]
+                },
+            }
+        )
+    )
+    (tmp_path / "generation_config.json").write_text("{}")
+
+    references, payloads, count, special = load_resources(
+        tmp_path, vocab_size=4, model_family="qwen4_exp"
+    )
+    stored_tok = json.loads(payloads[references["text"]["tokenizer.json"]])
+    stored_cfg = json.loads(payloads[references["text"]["tokenizer_config.json"]])
+    assert stored_tok["normalizer"] is None
+    assert stored_tok["model"]["ignore_merges"] is True
+    by_id = {t["id"]: t for t in stored_tok["added_tokens"]}
+    assert by_id[1]["special"] is True
+    assert by_id[2]["special"] is False
+    assert by_id[3]["special"] is False
+    assert stored_cfg["additional_special_tokens"] == ["<|im_end|>"]
+    assert stored_cfg["added_tokens_decoder"]["1"]["special"] is True
+    assert stored_cfg["added_tokens_decoder"]["2"]["special"] is False
+    assert stored_cfg["added_tokens_decoder"]["3"]["special"] is False
+    assert (count, special) == (4, (1,))

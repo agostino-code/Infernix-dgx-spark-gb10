@@ -29,7 +29,12 @@ constexpr std::int64_t kMaxTokenId = 1'000'000;
 constexpr std::string_view kQwenSplitPattern =
     R"qwen((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)qwen";
 
-void validate_pipeline(const Json& root, const Json& model) {
+struct PipelineConfig {
+    bool nfc           = true;
+    bool ignore_merges = false;
+};
+
+PipelineConfig validate_pipeline(const Json& root, const Json& model) {
     const auto require = [](bool valid, const char* field) {
         if (!valid) {
             throw std::invalid_argument(std::string("tokenizer.json ") + field +
@@ -39,9 +44,16 @@ void validate_pipeline(const Json& root, const Json& model) {
     const auto type = [](const Json& value, const char* name) {
         return value.is_object() && value.contains("type") && value["type"] == name;
     };
-    // Omitted pipeline descriptions use the architecture's fixed tokenizer semantics.
-    // An explicit description must agree with the implemented transformations.
-    if (root.contains("normalizer")) { require(type(root["normalizer"], "NFC"), "normalizer"); }
+    // Omitted pipeline descriptions use the architecture's fixed NFC + merged-BPE semantics.
+    // Qwen4 checkpoints with tiktoken vocabularies declare normalizer=null and ignore_merges=true.
+    bool nfc = true;
+    if (root.contains("normalizer")) {
+        if (root["normalizer"].is_null()) {
+            nfc = false;
+        } else {
+            require(type(root["normalizer"], "NFC"), "normalizer");
+        }
+    }
     if (root.contains("pre_tokenizer")) {
         const auto& pre = root["pre_tokenizer"];
         require(type(pre, "Sequence") && pre.contains("pretokenizers") &&
@@ -68,7 +80,14 @@ void validate_pipeline(const Json& root, const Json& model) {
     for (const char* field : {"continuing_subword_prefix", "end_of_word_suffix"}) {
         require(!model.contains(field) || model[field].is_null() || model[field] == "", field);
     }
-    require(model.value("ignore_merges", Json(false)) == false, "model.ignore_merges");
+    require(!model.contains("byte_fallback") ||
+                (model["byte_fallback"].is_boolean() && !model["byte_fallback"].get<bool>()),
+            "model.byte_fallback");
+    require(!model.contains("ignore_merges") || model["ignore_merges"].is_boolean(),
+            "model.ignore_merges");
+    const bool ignore_merges = model.value("ignore_merges", false);
+    require(ignore_merges == !nfc, "model.ignore_merges");
+    return PipelineConfig{.nfc = nfc, .ignore_merges = ignore_merges};
 }
 
 struct VocabMetadata {
@@ -600,7 +619,8 @@ std::array<int, 256> load_byte_token_ids(const std::unordered_map<std::string, i
 
 bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalized,
                                const BpeMergeTable& merge_rules,
-                               const std::array<int, 256>& byte_token_ids, std::size_t max_tokens,
+                               const std::array<int, 256>& byte_token_ids,
+                               const Tokenizer::WordTable& whole_words, std::size_t max_tokens,
                                BpeScratch& scratch, std::vector<std::size_t>* token_ends = nullptr,
                                std::vector<BpeWordEnd>* word_ends = nullptr) {
     if (normalized.empty()) { return true; }
@@ -609,6 +629,19 @@ bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalize
     for (std::size_t begin = 0; begin < normalized.size();) {
         const std::size_t end = qwen_word_end(normalized, begin);
         const std::string_view word(normalized.data() + begin, end - begin);
+        if (!whole_words.empty()) {
+            if (const auto whole = whole_words.find(word); whole != whole_words.end()) {
+                ids.push_back(whole->second);
+                if (token_ends != nullptr) { token_ends->push_back(end); }
+                if (ids.size() == max_tokens) { return false; }
+                if (word_ends != nullptr) {
+                    word_ends->push_back(
+                        BpeWordEnd{.normalized_offset = end, .token_frontier = ids.size()});
+                }
+                begin = end;
+                continue;
+            }
+        }
         auto& nodes = scratch.nodes;
         nodes.clear();
         nodes.reserve(word.size());
@@ -698,7 +731,8 @@ struct IndexedByteBoundary {
 bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
                           std::size_t text_offset, std::span<const IndexedByteBoundary> boundaries,
                           const BpeMergeTable& merge_rules,
-                          const std::array<int, 256>& byte_token_ids, std::size_t max_tokens,
+                          const std::array<int, 256>& byte_token_ids,
+                          const Tokenizer::WordTable& whole_words, bool nfc, std::size_t max_tokens,
                           BpeScratch& scratch) {
     const std::size_t token_base = encoded.input_ids.size();
     if (text.empty()) {
@@ -709,7 +743,9 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
         return true;
     }
 
-    const std::string normalized = uni::normalize_nfc(text);
+    std::string nfc_text;
+    if (nfc) { nfc_text = uni::normalize_nfc(text); }
+    const std::string_view normalized = nfc ? std::string_view(nfc_text) : text;
     const bool has_internal_boundary =
         std::any_of(boundaries.begin(), boundaries.end(), [&](IndexedByteBoundary boundary) {
             const std::size_t local = boundary.offset - text_offset;
@@ -719,7 +755,7 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
     std::vector<BpeWordEnd> word_ends;
     if (has_internal_boundary) { token_ends.reserve(normalized.size()); }
     if (!append_normalized_bpe_ids(encoded.input_ids, normalized, merge_rules, byte_token_ids,
-                                   max_tokens, scratch,
+                                   whole_words, max_tokens, scratch,
                                    has_internal_boundary ? &token_ends : nullptr,
                                    has_internal_boundary ? &word_ends : nullptr)) {
         return false;
@@ -734,6 +770,9 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
         return true;
     }
 
+    const auto normalize = [nfc](std::string_view part) {
+        return nfc ? uni::normalize_nfc(part) : std::string(part);
+    };
     std::vector<std::size_t> normalized_boundaries(boundaries.size());
     std::string independently_normalized;
     independently_normalized.reserve(normalized.size());
@@ -741,14 +780,13 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
     for (std::size_t request = 0; request < boundaries.size(); ++request) {
         const std::size_t raw_end = boundaries[request].offset - text_offset;
         if (raw_end != raw_begin) {
-            independently_normalized +=
-                uni::normalize_nfc(text.substr(raw_begin, raw_end - raw_begin));
+            independently_normalized += normalize(text.substr(raw_begin, raw_end - raw_begin));
             raw_begin = raw_end;
         }
         normalized_boundaries[request] = independently_normalized.size();
     }
     if (raw_begin != text.size()) {
-        independently_normalized += uni::normalize_nfc(text.substr(raw_begin));
+        independently_normalized += normalize(text.substr(raw_begin));
     }
 
     if (independently_normalized != normalized) {
@@ -805,8 +843,9 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
     const Json root = read_json_asset(resources.tokenizer_json, tokenizer_label);
     const Json tokenizer_config =
         read_json_asset(resources.tokenizer_config_json, tokenizer_config_label);
-    const Json& model = require_object_field(root, "model", tokenizer_label);
-    validate_pipeline(root, model);
+    const Json& model              = require_object_field(root, "model", tokenizer_label);
+    const PipelineConfig pipeline  = validate_pipeline(root, model);
+    nfc_                           = pipeline.nfc;
 
     VocabMetadata vocab_metadata = load_vocab(model, tokenizer_label);
     decoded_token_bytes_         = std::move(vocab_metadata.id_to_token);
@@ -845,6 +884,14 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
     bpe_merge_rules_        = load_bpe_merge_rules(model, tokenizer_label, vocab_token_to_id_);
     byte_token_ids_         = load_byte_token_ids(vocab_token_to_id_);
     default_stop_token_ids_ = load_default_stop_token_ids(resources.generation_config_json);
+    if (pipeline.ignore_merges) {
+        whole_words_.reserve(vocab_token_to_id_.size());
+        for (std::size_t index = 0; index < decoded_token_bytes_.size(); ++index) {
+            if (valid_token_ids_[index] && !added_token_ids[index]) {
+                whole_words_.emplace(decoded_token_bytes_[index], static_cast<int>(index));
+            }
+        }
+    }
 }
 
 std::vector<int> Tokenizer::encode(std::string_view text, EncodeOptions options) const {
@@ -890,7 +937,8 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
             append_ordinary_text(encoded, text.substr(begin, end - begin), begin,
                                  std::span<const IndexedByteBoundary>(boundaries)
                                      .subspan(boundary_cursor, request_end - boundary_cursor),
-                                 bpe_merge_rules_, byte_token_ids_, options.max_tokens, scratch);
+                                 bpe_merge_rules_, byte_token_ids_, whole_words_, nfc_,
+                                 options.max_tokens, scratch);
         boundary_cursor = request_end;
         return complete;
     };

@@ -4,6 +4,7 @@
 #include "ops/linear/q8/q8_instances.cuh"
 #include "ops/linear/q8/q8_mma_launch.cuh"
 #include "ops/linear/q8/q8_shapes.h"
+#include "ops/linear/q8/q8_sliced_k_launch.cuh"
 #include "ops/linear/q8/q8_stream_launch.cuh"
 #include "ops/linear/qsa_group.h"
 
@@ -12,8 +13,14 @@ namespace {
 // Qwen4-35B-A3B QSA input projection [9856, 2048]: register-streamed route up to 8 columns,
 // MMA tiles beyond (modeled on Flash-Next's [13952, 2560] Q8 table).
 template <int MaxCols, int ColsPerPass>
-using Stream     = Q8A16StreamSchedule<2048, 2, 1, 8, MaxCols, ColsPerPass, Q8StreamX::Global, 1>;
-using TmaHot96   = Q8A16TmaMmaSchedule<64, 96, 64, 16, 2, 8, 2048>;
+using Stream       = Q8A16StreamSchedule<2048, 2, 1, 8, MaxCols, ColsPerPass, Q8StreamX::Global, 1>;
+using FastSliced8  = Q8A16SlicedKMmaSchedule<8, 4, 2, 4, Q8ScaleAccess::Shared, Cache::ca, Cache::cg,
+                                             Q8ActivationStage::RuntimeActive, 2048>;
+using FastSliced16 = Q8A16SlicedKMmaSchedule<16, 8, 2, 2, Q8ScaleAccess::Shared, Cache::ca, Cache::cg,
+                                             Q8ActivationStage::RuntimeActive, 2048>;
+using FastSliced32 = Q8A16SlicedKMmaSchedule<32, 8, 1, 2, Q8ScaleAccess::Shared, Cache::ca, Cache::cg,
+                                             Q8ActivationStage::RuntimeActive, 2048>;
+using TmaHot96     = Q8A16TmaMmaSchedule<64, 96, 64, 16, 2, 8, 2048>;
 using TmaBulk128 = Q8A16TmaMmaSchedule<64, 128, 64, 16, 2, 8, 2048>;
 using TmaK32     = Q8A16TmaK32Schedule<8, 2048>;
 
@@ -63,6 +70,32 @@ void launch_routes(const Q8LinearOperands& operands, Output output, cudaStream_t
     if (tokens <= 512) return launch_q8_a16_mma<q8_instances::MmaR64x32T128K64A2>(operands, output, epilogue, stream);
     launch_q8_a16_mma<q8_instances::MmaR128x64T128K64A1>(operands, output, epilogue, stream);
 }
+template <class Output>
+void launch_fast_routes(const Q8LinearOperands& operands, Output output, cudaStream_t stream) {
+    const LinearIdentityEpilogue epilogue{};
+    const std::int32_t tokens = operands.tokens;
+    if (tokens <= 1) return launch_q8_a16_stream<Stream<4, 4>>(operands, output, epilogue, stream);
+    if (operands.k == 2048 && operands.padded_k == 2048 && operands.rows % 64 == 0) {
+        if (tokens <= 8) {
+            return launch_q8_a16_sliced_k_mma<FastSliced8>(operands, output, epilogue, stream, {},
+                                                           pdl::Dependency::Programmatic);
+        }
+        if (tokens <= 16) {
+            return launch_q8_a16_sliced_k_mma<FastSliced16>(operands, output, epilogue, stream, {},
+                                                            pdl::Dependency::Programmatic);
+        }
+        if (tokens <= 32) {
+            return launch_q8_a16_sliced_k_mma<FastSliced32>(operands, output, epilogue, stream, {},
+                                                            pdl::Dependency::Programmatic);
+        }
+    }
+    launch_routes(operands, output, stream);
+}
+
+void launch_linear_fast(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
+    launch_fast_routes(q8_linear_operands(x, weight),
+                       LinearBf16Output{static_cast<__nv_bfloat16*>(out.data), out.ne[0]}, stream);
+}
 } // namespace
 
 Q8Launch select_q8_n9856_k2048(std::int32_t tokens) {
@@ -82,12 +115,20 @@ Q8Launch select_q8_n9856_k2048(std::int32_t tokens) {
     return tma_k32;
 }
 
+Q8Launch select_q8_n9856_k2048_fast(std::int32_t tokens) {
+    if (tokens >= 2 && tokens <= 32) return launch_linear_fast;
+    return select_q8_n9856_k2048(tokens);
+}
+
 void q8_qsa_group_n9856_k2048(const Tensor& x, const Weight& w, const QsaGroupParts& parts,
                               LinearRoutes routes, WorkspaceArena* workspace, cudaStream_t stream) {
-    (void)routes;
     (void)workspace;
     const LinearBf16SegmentedOutput<4096, 4096, 512, 512, 512, 128> output{
         {parts.data[0], parts.data[1], parts.data[2], parts.data[3], parts.data[4], parts.data[5]}};
+    if (has_route(routes, LinearRoutes::Q8SlicedK)) {
+        launch_fast_routes(q8_linear_operands(x, w), output, stream);
+        return;
+    }
     launch_routes(q8_linear_operands(x, w), output, stream);
 }
 
