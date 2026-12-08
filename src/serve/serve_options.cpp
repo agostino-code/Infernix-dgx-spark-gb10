@@ -148,9 +148,16 @@ constexpr std::array kServeOptionArities{
 };
 
 const ServeOptionArity* find_option(std::string_view name) noexcept {
+    // The command line passes a long option as written (`--decode-share`); a --config key names it
+    // without the leading dashes (`decode-share`). Match either form against the stored long names,
+    // so every option the CLI accepts is accepted from a recipe too.
+    const auto matches = [&](const ServeOptionArity& option) {
+        return option.name == name ||
+               (name.size() + 2 == option.name.size() && option.name.substr(0, 2) == "--" &&
+                option.name.substr(2) == name);
+    };
     const auto found =
-        std::find_if(kServeOptionArities.begin(), kServeOptionArities.end(),
-                     [&](const ServeOptionArity& option) { return option.name == name; });
+        std::find_if(kServeOptionArities.begin(), kServeOptionArities.end(), matches);
     return found == kServeOptionArities.end() ? nullptr : &*found;
 }
 
