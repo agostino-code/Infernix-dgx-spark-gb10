@@ -14,6 +14,10 @@ reasoning-effort = "high"
 # Recover a complete tool call the model emits with a malformed wrapper (a bare <invoke>
 # block): without this the call reaches the client as text and the tool loop stalls.
 tolerant-tool-calls = true
+# The sampling temperature a request that sets none runs at (the serving default): a
+# mixed serving wants the model to vary, where the exact recipe's reproducible route
+# keeps the client's own.
+temperature = 0.65
 expert-a4-activations = false
 # DRY (sequence repetition penalty): a draft that would continue a repeated n-gram is penalized, so a
 # reasoning loop stops instead of running to the token cap. 0 = off (the default elsewhere).
