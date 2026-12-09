@@ -20,7 +20,7 @@ presence-penalty = 0.0
 expert-a4-activations = false
 # DRY (sequence repetition penalty): a draft that would continue a repeated n-gram is
 # penalized, so a reasoning loop stops instead of running to the token cap. 0 = off.
-dry-multiplier = 0.4
+dry-multiplier = 0.8
 # Only a 3+-token sequence counts as a repeat: a natural two-word phrase ("of the",
 # "di un") is not a loop, and penalising it pulls the model off what it was asked to
 # keep. dry-base 1.75 grows the penalty with the match length.

@@ -22,7 +22,7 @@ presence-penalty = 0.0
 expert-a4-activations = false
 # DRY (sequence repetition penalty): a draft that would continue a repeated n-gram is penalized, so a
 # reasoning loop stops instead of running to the token cap. 0 = off (the default elsewhere).
-dry-multiplier = 0.4
+dry-multiplier = 0.8
 dry-allowed-length = 3
 dry-penalty-last-n = 64
 vision = true
