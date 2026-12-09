@@ -19,7 +19,10 @@ top-p = 0.95
 top-k = 20
 min-p = 0.0
 presence-penalty = 0.0
-expert-a4-activations = false
+# Routed experts on NVIDIA-calibrated 4-bit activations: measured +7.1% decode (c4), +9.0% (c1)
+# and +11.4% prefill on the GB10, at +0.77% perplexity (4.81811 vs 4.78139 on
+# ninfer-ppl-1m-v1 quick) and bits that differ from A16 — see the quality gate for scored work.
+expert-a4-activations = true
 # DRY (sequence repetition penalty): a draft that would continue a repeated n-gram is penalized, so a
 # reasoning loop stops instead of running to the token cap. 0 = off (the default elsewhere).
 dry-multiplier = 0.8
