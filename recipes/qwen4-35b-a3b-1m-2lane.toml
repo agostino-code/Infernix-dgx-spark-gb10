@@ -30,6 +30,9 @@ dry-allowed-length = 3
 # llama.cpp's default window: only the last 64 tokens are scanned, so a long
 # session does not penalise repetitions from hundreds of tokens ago.
 dry-penalty-last-n = 64
+# Stop the answer when it degenerates into a repetition loop ("Let me run it. Executing."
+# repeated) instead of burning the whole token budget to the cap: checked every 512 tokens.
+content-guard = "stop"
 vision = true
 max-context = 1048576
 max-concurrency = 2
