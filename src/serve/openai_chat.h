@@ -103,6 +103,9 @@ private:
     bool admitted_                          = false;
     bool progress_started_                  = false;
     bool content_started_                   = false;
+    // The role note has not been written yet: start() writes nothing and the first delta carries it,
+    // so a client that times the first chunk (llama-benchy, vLLM's bench) sees a token, not a marker.
+    bool role_pending_                      = false;
     bool finished_                          = false;
 };
 
