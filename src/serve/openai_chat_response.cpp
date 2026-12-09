@@ -272,7 +272,12 @@ OpenAIChatStream::OpenAIChatStream(OpenAIChatResponseIdentity identity, bool inc
 std::string OpenAIChatStream::start() {
     if (started_ || finished_) { throw std::logic_error("OpenAI Chat stream already started"); }
     started_ = true;
-    return chunk(identity_, Json{{"role", "assistant"}, {"content", ""}}, nullptr, include_usage_);
+    // The role rides on the first delta instead of a chunk of its own: a client that measures
+    // time-to-first-token on the first chunk otherwise reads the marker as the first token and
+    // reports a prompt-processing rate no prefill produced. finish() writes the role alone when the
+    // answer emits no token at all.
+    role_pending_ = true;
+    return {};
 }
 
 void OpenAIChatStream::note_start(const infernix::GenerationStart& start) {
@@ -346,6 +351,11 @@ std::string OpenAIChatStream::reasoning_delta(const std::string& text) {
         throw std::logic_error("invalid OpenAI Chat reasoning delta state");
     }
     reasoning_ += text;
+    if (role_pending_) {
+        role_pending_ = false;
+        return chunk(identity_, Json{{"role", "assistant"}, {"reasoning_content", text}, {"reasoning", text}},
+                     nullptr, include_usage_, live_timings_json());
+    }
     if (!timings_per_token_ && !reasoning_prefix_.empty()) {
         std::string result;
         result.reserve(reasoning_prefix_.size() + 4 + text.size() * 4 + reasoning_mid_.size() +
@@ -371,6 +381,11 @@ std::string OpenAIChatStream::content_delta(const std::string& text) {
     }
     content_started_ = true;
     content_ += text;
+    if (role_pending_) {
+        role_pending_ = false;
+        return chunk(identity_, Json{{"role", "assistant"}, {"content", text}}, nullptr, include_usage_,
+                     live_timings_json());
+    }
     if (!timings_per_token_ && !content_prefix_.empty()) {
         std::string result;
         result.reserve(content_prefix_.size() + 2 + text.size() * 2 + content_suffix_.size());
@@ -437,6 +452,11 @@ std::vector<std::string> OpenAIChatStream::finish(const GenerationOutcome& outco
     const Json final_timings  = timings_json(outcome_timings(outcome));
     const Json output_timings = timings_per_token_ ? final_timings : Json(nullptr);
     std::vector<std::string> events;
+    if (role_pending_) {
+        role_pending_ = false;
+        events.push_back(chunk(identity_, Json{{"role", "assistant"}, {"content", ""}}, nullptr,
+                               include_usage_));
+    }
     const std::string reasoning_suffix = outcome.reasoning.substr(reasoning_.size());
     if (!reasoning_suffix.empty()) {
         if (content_started_) {
