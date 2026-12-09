@@ -490,6 +490,25 @@ penalties do not catch because every pass varies a little.
   `reasoning_loop_coverage`) record each firing. It can mistake a long, deliberately repeated
   checklist for a loop; keep it off where the thinking legitimately repeats whole passages.
 
+`--tool-loop-guard off|on` (default `off`) guards a conversation whose history ends in the same tool
+step over and over, which an agent client re-sends while a failing call is retried: the model, shown
+the same history, keeps choosing it.
+- **Step.** One assistant turn's tool calls with the results that answer them. Two steps are equal
+  when they call the same functions with the same arguments (JSON compared after parsing, so key
+  order and spacing do not count, and call ids never count) and got the same results (text and error
+  flag). A call whose result changes, such as a poll making progress, is a different step and never
+  counts, and a result carrying an image or a video ends the comparison there.
+- **Firing.** When a step, or a cycle of up to four steps, has repeated 3, 6 or 12 times in a row,
+  then every 24 more. Only the turn a cycle completes on fires.
+- **What changes.** That request alone, not the conversation: a note appended to its latest tool
+  result saying how often the result came back unchanged, thinking turned on where the request left
+  it to the server's default (an explicit `enable_thinking`, effort or template kwarg stands), and
+  the presence penalty raised to at least 1.5. The client's next turn carries the reply but not the
+  note, so later turns count from the same history.
+- The request log records each firing (`tool_loop_guard` as `{period, repeats}`, `null` when it did
+  not fire) and the startup line prints the option's value. A request with a token constraint is
+  left alone, since it owns every output step.
+
 For Chat Completions, `reasoning_effort: "none"` requests disabled thinking. The selected template
 interprets the other standard values (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
 Conflicting explicit `enable_thinking` and effort values return `conflicting_template_option`.
@@ -1300,6 +1319,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--no-thinking-answer-room` | without a budget, thinking may use all of `max_tokens` (by default, from `max_tokens` 1,024, it closes early enough to leave a quarter for the answer) | answer room on |
 | `--thinking-budget-message S` | text committed when a thinking budget ends thinking, replacing Qwen's early-close guidance; the close marker is appended when `S` lacks it | Qwen guidance |
 | `--reasoning-loop MODE` | `off`, `stop` or `conclude`: reasoning-loop guard for thinking requests without a token constraint (details under [OpenAI Chat Completions](#openai-chat-completions)) | `conclude` |
+| `--tool-loop-guard MODE` | `off` or `on`: cross-turn guard for a conversation whose history ends in the same tool call and result (details under [OpenAI Chat Completions](#openai-chat-completions)) | `off` |
 | `--vision` | enable media input and load Vision GPU allocations | off |
 | `--vision-offload auto\|on\|off` | keep the vision tower in pinned system RAM and borrow Device memory only while encoding; `on` requires `--vision`. `auto` is on for Qwen3.8-Flash-Next (the expert cache lends the encode memory) and off for Qwen3.5 | `auto` |
 | `--vision-max-merged N` | merged vision tokens per image or video, `64..32768` | `32768` |
