@@ -18,10 +18,29 @@ A from-scratch C++20/CUDA single-GPU inference engine retuned for the **NVIDIA D
 | **Qwen3.8-Flash-Next** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ](https://huggingface.co/eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ) | `FastQ-RHT16` (`69.999 GiB`), `--vision`, `--expert-a4-activations`, PLE n-gram volume, MTP. |
 | **Qwen4-35B-A3B** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix) | `FastQ-RHT16` (`21.2 GiB`), `--vision`, `--expert-a4-activations`, PLE n-gram volume, MTP, DFlash2. |
 | **Qwen4-35B-A3B DFlash2** | `Qwen4ExpForCausalLM` (draft) | [eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix) | Companion DFlash2 draft artifact (`525 MiB`) for `Qwen4-35B-A3B` via `--spec dflash2 --draft-model`. |
+| **Qwen3.8-Flash-Next abliterated** | `Qwen4ExpForCausalLM` | [wallawalla47/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix](https://huggingface.co/wallawalla47/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix) | The Huihui-abliterated conversion of the Flash-Next FP4 artifact (3 shards, `~72 GiB`), `--vision`, `--expert-a4-activations`, the shared PLE n-gram volume, MTP. |
 | **Inkling 2 Mini** | — | [wallawalla47/Inkling-2-Mini-Infernix](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix) | Pre-converted `.infernix` artifact. |
 | **Qwen3.5 / Qwen3.6 / Qwen3.8** | `Qwen3_5ForCausalLM`, `Qwen3_5MoeForCausalLM` | [huggingface.co/wallawalla47](https://huggingface.co/wallawalla47) | Dense and MoE checkpoints. |
 
 Other `.infernix` artifacts for **Qwen3.5**, **Qwen3.6**, and **Qwen3.8** can be found at [https://huggingface.co/wallawalla47](https://huggingface.co/wallawalla47).
+
+### Download
+
+[`tools/download_models.sh`](tools/download_models.sh) fetches the artifacts above into `models/` (or `--dest`):
+
+```bash
+./tools/download_models.sh                            # every artifact
+./tools/download_models.sh --qwen                     # Qwen3.8-Flash-Next FastQ-RHT16 + its n-gram volume
+./tools/download_models.sh --qwen4                    # Qwen4-35B-A3B NVFP4 FastQ-RHT16 + its n-gram volume
+./tools/download_models.sh --qwen38fn-uncensored      # Qwen3.8-Flash-Next abliterated (Huihui)
+./tools/download_models.sh --inkling2                 # Inkling 2 Mini + its DFlash2 drafter
+./tools/download_models.sh --check                    # verify what is present; download nothing
+DEST=/data/models ./tools/download_models.sh --qwen4   # another destination
+```
+
+Each flag names the model it fetches. The uncensored flag names its base model (`--qwen38fn-uncensored`)
+on purpose: another uncensored model gets a flag of its own rather than widening this one, so a
+download never mixes artifacts from different models.
 
 ## Quick Start
 

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Download the artifacts this fork serves into models/ (or --dest).
 #
-#   ./tools/download_models.sh                 # every model (Qwen3.8 FastQ, Qwen4-35B-A3B, uncensored Flash-Next, Inkling 2 Mini + drafter)
+#   ./tools/download_models.sh                 # every model (Qwen3.8 FastQ, Qwen4-35B-A3B, Qwen3.8-Flash-Next uncensored, Inkling 2 Mini + drafter)
 #   ./tools/download_models.sh --qwen          # Qwen3.8-Flash-Next FastQ-RHT16 and its n-gram volume
 #   ./tools/download_models.sh --qwen4         # Qwen4-35B-A3B NVFP4 FastQ-RHT16 and its n-gram volume
-#   ./tools/download_models.sh --uncensored    # Qwen3.8-Flash-Next uncensored (Huihui) and the shared n-gram volume
+#   ./tools/download_models.sh --qwen38fn-uncensored    # Qwen3.8-Flash-Next uncensored (Huihui) and the shared n-gram volume
 #   ./tools/download_models.sh --inkling2      # Inkling 2 Mini and its DFlash2 drafter
 #   ./tools/download_models.sh --check         # verify what is present (names and sizes); download nothing
 #   DEST=/data/models ./tools/download_models.sh
@@ -22,7 +22,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST="${DEST:-${REPO_ROOT}/models}"
 WANT_QWEN=1
 WANT_QWEN4=1
-WANT_UNCENSORED=1
+WANT_QWEN38FN_UNCENSORED=1
 WANT_INKLING2=1
 CHECK=0
 
@@ -30,11 +30,11 @@ usage() { awk 'NR>1 { if ($0 ~ /^#/) { sub(/^# ?/, ""); print } else exit }' "$0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --qwen)        WANT_QWEN=1; WANT_QWEN4=0; WANT_UNCENSORED=0; WANT_INKLING2=0; shift ;;
-        --qwen4)       WANT_QWEN=0; WANT_QWEN4=1; WANT_UNCENSORED=0; WANT_INKLING2=0; shift ;;
-        --uncensored)  WANT_QWEN=0; WANT_QWEN4=0; WANT_UNCENSORED=1; WANT_INKLING2=0; shift ;;
-        --inkling2)    WANT_QWEN=0; WANT_QWEN4=0; WANT_UNCENSORED=0; WANT_INKLING2=1; shift ;;
-        --all)         WANT_QWEN=1; WANT_QWEN4=1; WANT_UNCENSORED=1; WANT_INKLING2=1; shift ;;
+        --qwen)        WANT_QWEN=1; WANT_QWEN4=0; WANT_QWEN38FN_UNCENSORED=0; WANT_INKLING2=0; shift ;;
+        --qwen4)       WANT_QWEN=0; WANT_QWEN4=1; WANT_QWEN38FN_UNCENSORED=0; WANT_INKLING2=0; shift ;;
+        --qwen38fn-uncensored)  WANT_QWEN=0; WANT_QWEN4=0; WANT_QWEN38FN_UNCENSORED=1; WANT_INKLING2=0; shift ;;
+        --inkling2)    WANT_QWEN=0; WANT_QWEN4=0; WANT_QWEN38FN_UNCENSORED=0; WANT_INKLING2=1; shift ;;
+        --all)         WANT_QWEN=1; WANT_QWEN4=1; WANT_QWEN38FN_UNCENSORED=1; WANT_INKLING2=1; shift ;;
         --check)     CHECK=1; shift ;;
         --dest)      DEST="${2:?--dest needs a directory}"; shift 2 ;;
         -h|--help)   usage; exit 0 ;;
@@ -44,11 +44,11 @@ done
 
 QWEN_REPO="eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ"
 QWEN4_REPO="eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix"
-UNCENSORED_REPO="wallawalla47/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix"
+QWEN38FN_UNCENSORED_REPO="wallawalla47/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix"
 INKLING_REPO="wallawalla47/Inkling-2-Mini-Infernix"
 QWEN_DIR="$DEST/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix"
 QWEN4_DIR="$DEST/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix"
-UNCENSORED_DIR="$DEST/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix"
+QWEN38FN_UNCENSORED_DIR="$DEST/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix"
 INKLING_DIR="$DEST/Inkling-2-Mini-Infernix"
 
 check_file() { # path expected-bytes label
@@ -84,12 +84,12 @@ check_qwen4() {
     return $ok
 }
 
-check_uncensored() {
+check_qwen38fn_uncensored() {
     local ok=0
-    check_file "$UNCENSORED_DIR/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix-00001-of-00003.infernix" 32000000000 "Uncensored Flash-Next shard 0" || ok=1
-    check_file "$UNCENSORED_DIR/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix-00002-of-00003.infernix" 32000000000 "Uncensored Flash-Next shard 1" || ok=1
-    check_file "$UNCENSORED_DIR/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix-00003-of-00003.infernix" 13375558912 "Uncensored Flash-Next shard 2" || ok=1
-    check_file "$UNCENSORED_DIR/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix-00001-of-00003.infernix.conversion.json" 945710 "Uncensored Flash-Next conversion report" || ok=1
+    check_file "$QWEN38FN_UNCENSORED_DIR/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix-00001-of-00003.infernix" 32000000000 "Uncensored Flash-Next shard 0" || ok=1
+    check_file "$QWEN38FN_UNCENSORED_DIR/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix-00002-of-00003.infernix" 32000000000 "Uncensored Flash-Next shard 1" || ok=1
+    check_file "$QWEN38FN_UNCENSORED_DIR/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix-00003-of-00003.infernix" 13375558912 "Uncensored Flash-Next shard 2" || ok=1
+    check_file "$QWEN38FN_UNCENSORED_DIR/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix-00001-of-00003.infernix.conversion.json" 945710 "Uncensored Flash-Next conversion report" || ok=1
     check_file "$QWEN_DIR/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram" 29127258112 "Qwen n-gram volume (shared)" || ok=1
     return $ok
 }
@@ -105,7 +105,7 @@ if [[ $CHECK -eq 1 ]]; then
     status=0
     if [[ $WANT_QWEN -eq 1 ]]; then check_qwen || status=1; fi
     if [[ $WANT_QWEN4 -eq 1 ]]; then check_qwen4 || status=1; fi
-    if [[ $WANT_UNCENSORED -eq 1 ]]; then check_uncensored || status=1; fi
+    if [[ $WANT_QWEN38FN_UNCENSORED -eq 1 ]]; then check_qwen38fn_uncensored || status=1; fi
     if [[ $WANT_INKLING2 -eq 1 ]]; then check_inkling2 || status=1; fi
     exit $status
 fi
@@ -132,9 +132,9 @@ if [[ $WANT_QWEN4 -eq 1 ]]; then
     echo "== $QWEN4_REPO -> $QWEN4_DIR"
     hf download "$QWEN4_REPO" --local-dir "$QWEN4_DIR"
 fi
-if [[ $WANT_UNCENSORED -eq 1 ]]; then
-    echo "== $UNCENSORED_REPO -> $UNCENSORED_DIR"
-    hf download "$UNCENSORED_REPO" --local-dir "$UNCENSORED_DIR"
+if [[ $WANT_QWEN38FN_UNCENSORED -eq 1 ]]; then
+    echo "== $QWEN38FN_UNCENSORED_REPO -> $QWEN38FN_UNCENSORED_DIR"
+    hf download "$QWEN38FN_UNCENSORED_REPO" --local-dir "$QWEN38FN_UNCENSORED_DIR"
     ensure_ngram
 fi
 if [[ $WANT_INKLING2 -eq 1 ]]; then
@@ -146,6 +146,6 @@ echo
 status=0
 if [[ $WANT_QWEN -eq 1 ]]; then check_qwen || status=1; fi
 if [[ $WANT_QWEN4 -eq 1 ]]; then check_qwen4 || status=1; fi
-if [[ $WANT_UNCENSORED -eq 1 ]]; then check_uncensored || status=1; fi
+if [[ $WANT_QWEN38FN_UNCENSORED -eq 1 ]]; then check_qwen38fn_uncensored || status=1; fi
 if [[ $WANT_INKLING2 -eq 1 ]]; then check_inkling2 || status=1; fi
 exit $status
