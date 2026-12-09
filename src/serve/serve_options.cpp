@@ -117,6 +117,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--thinking-budget-message"},
     ServeOptionArity{"--no-thinking-answer-room", false},
     ServeOptionArity{"--reasoning-loop"},
+    ServeOptionArity{"--tool-loop-guard"},
     ServeOptionArity{"--content-guard"},
     ServeOptionArity{"--vision", false},
     ServeOptionArity{"--vision-offload"},
@@ -399,6 +400,12 @@ std::string serve_usage_text(const char* argv0) {
            "                             repeat 12-word passages seen 3 times; stop ends the\n"
            "                             reply as length, conclude closes the thinking with\n"
            "                             the thinking-budget message and lets the model answer\n"
+           "  --tool-loop-guard MODE     off (default) or on: when a conversation ends in\n"
+           "                             the same tool call and result (or a cycle of up\n"
+           "                             to 4) 3, 6 or 12 times in a row, then every 24\n"
+           "                             more, the reply gets a note on the latest tool\n"
+           "                             result, thinking on (unless the request chose)\n"
+           "                             and a presence penalty of at least 1.5\n"
            "  --content-guard MODE       off (default) or stop: the answer stream is checked every 256\n"
            "                             content tokens, and a periodic tail (the last 2,048 characters one\n"
            "                             period of at most 64 repeated, a run of dashes or equals) stops\n"
@@ -1118,6 +1125,12 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             } else {
                 throw std::invalid_argument("--reasoning-loop must be off, stop or conclude");
             }
+        } else if (arg == "--tool-loop-guard") {
+            const std::string_view value = require_value("--tool-loop-guard");
+            if (value != "on" && value != "off") {
+                throw std::invalid_argument("--tool-loop-guard must be on or off");
+            }
+            options.tool_loop_guard = value == "on";
         } else if (arg == "--content-guard") {
             const std::string_view value = require_value("--content-guard");
             if (value == "off") {
