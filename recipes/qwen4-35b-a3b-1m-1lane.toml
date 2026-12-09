@@ -26,7 +26,7 @@ dry-multiplier = 0.8
 dry-allowed-length = 3
 dry-penalty-last-n = 64
 # Stop the answer when it degenerates into a repetition loop ("Let me run it. Executing."
-# repeated) instead of burning the whole token budget to the cap: checked every 512 tokens.
+# repeated) instead of burning the whole token budget to the cap: checked every 256 tokens.
 content-guard = "stop"
 vision = true
 max-context = 1048576

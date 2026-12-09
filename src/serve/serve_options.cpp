@@ -399,7 +399,7 @@ std::string serve_usage_text(const char* argv0) {
            "                             repeat 12-word passages seen 3 times; stop ends the\n"
            "                             reply as length, conclude closes the thinking with\n"
            "                             the thinking-budget message and lets the model answer\n"
-           "  --content-guard MODE       off (default) or stop: the answer stream is checked every 512\n"
+           "  --content-guard MODE       off (default) or stop: the answer stream is checked every 256\n"
            "                             content tokens, and a periodic tail (the last 2,048 characters one\n"
            "                             period of at most 64 repeated, a run of dashes or equals) stops\n"
            "                             the reply as length\n"
