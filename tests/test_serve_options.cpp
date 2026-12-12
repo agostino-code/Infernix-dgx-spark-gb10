@@ -54,6 +54,12 @@ std::string write_config(const std::string& text) {
 
 int main() {
     int failures       = 0;
+    try {
+        const auto dry = parse({"infernix-serve", "model.ninfer", "--dry-penalty-last-n", "-1"});
+        failures += check(dry.sampling_overrides.dry_penalty_last_n == -1, "DRY whole-history sentinel lost");
+    } catch (const std::invalid_argument&) {
+        failures += check(false, "DRY whole-history sentinel rejected");
+    }
     failures += check(parse({"infernix-serve", "model.ninfer"}).rope_yarn_factor == 1.0F,
                       "serving YaRN must default off");
     for (const auto* host : {"127.0.0.1", "127.1.2.3", "localhost", "::1", "[::1]"}) {

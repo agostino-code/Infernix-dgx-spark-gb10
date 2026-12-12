@@ -454,7 +454,8 @@ public:
                                                             : PrefixExecutionTracker::Phase::Off;
         semantic.budget = thinking.budget;
         semantic.loop   = thinking.loop;
-        semantic.content_guard = thinking.content_guard;
+        // A grammar may require arbitrary runs inside structured data.
+        semantic.content_guard = content_constrained_ ? ReasoningLoopAction::Off : thinking.content_guard;
         // The semantic tracker counts the model's own thinking tokens for every response that starts
         // in thinking: the request log reports that count (model_thinking_tokens), so it must run
         // without a budget too (NInfer Neroued/ninfer#373; it used to stay 0 unless a budget was
@@ -753,7 +754,8 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
                 impl_->preview_semantic.control_pending = false;
             }
         } else if (impl_->preview_semantic.content_guard != ReasoningLoopAction::Off &&
-                   !impl_->preview_semantic.content_detected) {
+                   !impl_->preview_semantic.content_detected && !impl_->preview_state.in_tool_call &&
+                   token != impl_->markers.tool_call) {
             // The answer stream's guard: the periodic tail reads the last 2,048 content characters,
             // so a run of one character (a dash/equals/whitespace period) fires within it.
             ++impl_->preview_semantic.content_tokens;

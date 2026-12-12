@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace infernix::runtime {
 namespace {
@@ -54,44 +56,34 @@ std::vector<DryPenalty> dry_penalties(std::span<const TokenId> history, std::int
     std::vector<DryPenalty> out;
     const std::size_t n = history.size();
     if (multiplier <= 0.0F || n < 2) { return out; }
-    // The look-back scan is O(window^2); bound the default whole-history window so one step stays
-    // cheap (a loop repeats within a few hundred tokens, not the whole context).
-    constexpr std::size_t kMaxWindow = 1024;
-    const std::size_t window =
-        last_n < 0 ? std::min(n, kMaxWindow) : std::min(n, static_cast<std::size_t>(last_n));
-    const std::size_t begin   = n - window;
+    const std::size_t window = last_n < 0 ? n : std::min(n, static_cast<std::size_t>(last_n));
     const std::size_t allowed = static_cast<std::size_t>(std::max(allowed_length, 1));
-    std::size_t best           = 0;
-    std::vector<TokenId> continuations;
+    if (window <= allowed) { return out; }
     const auto is_breaker = [&](TokenId token) {
         return !breakers.empty() && static_cast<std::size_t>(token) < breakers.size() && breakers[token];
     };
-    // e ends an earlier occurrence of the current suffix: h[e-m..e) == h[n-m..n); its continuation
-    // is h[e]. The longest match wins; every occurrence of that length contributes its token. A
-    // sequence breaker on either side ends the match (as llama.cpp's DRY does).
-    for (std::size_t e = begin + 1; e < n; ++e) {
-        std::size_t m = 0;
-        while (m < e && m < n && !is_breaker(history[e - 1 - m]) && !is_breaker(history[n - 1 - m]) &&
-               history[e - 1 - m] == history[n - 1 - m]) {
-            ++m;
+    // Z matches on the reversed window: z[i] is the suffix length before continuation
+    // history[n-i]. Reusing the rightmost match keeps even a constant history linear.
+    const auto token = [&](std::size_t i) { return history[n - 1 - i]; };
+    if (is_breaker(token(0))) { return out; }
+    std::vector<std::size_t> z(window);
+    std::size_t left = 0, right = 0, best = 0;
+    for (std::size_t i = 1; i <= window - allowed; ++i) {
+        auto& m = z[i];
+        if (i < right) { m = std::min(right - i, z[i - left]); }
+        while (m < window - i && token(m) == token(i + m) && !is_breaker(token(m))) { ++m; }
+        if (i + m > right) {
+            left  = i;
+            right = i + m;
         }
-        if (m < allowed) { continue; }
-        if (m > best) {
-            best = m;
-            continuations.assign(1, history[e]);
-        } else if (m == best) {
-            continuations.push_back(history[e]);
-        }
+        best = std::max(best, m);
     }
     if (best < allowed) { return out; }
-    const float penalty = multiplier * std::pow(base, static_cast<float>(best - allowed));
-    for (const TokenId token : continuations) {
-        const auto it = std::find_if(out.begin(), out.end(), [&](const DryPenalty& p) { return p.token == token; });
-        if (it == out.end()) {
-            out.push_back({token, penalty});
-        } else {
-            it->penalty = std::max(it->penalty, penalty);
-        }
+    const float penalty = std::min(std::numeric_limits<float>::max(),
+                                   multiplier * std::pow(base, static_cast<float>(best - allowed)));
+    std::unordered_set<TokenId> seen;
+    for (std::size_t i = window - best; i > 0; --i) {
+        if (z[i] == best && seen.insert(history[n - i]).second) { out.push_back({history[n - i], penalty}); }
     }
     return out;
 }

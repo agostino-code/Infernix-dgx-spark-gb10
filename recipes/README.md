@@ -93,18 +93,16 @@ of the pool. `--plan` prints a recipe's requirement before any weights load.
 | `qwen4-35b-a3b-262k-1lane.toml` | 262,144 | 1 | int8 | A4 | 16,384 | `auto` |
 | `qwen4-35b-a3b-1m-1lane.toml` | 1,048,576 (native) | 1 | int8 | A4 | 16,384 | `auto` |
 | `qwen4-35b-a3b-1m-2lane.toml` | 1,048,576 (native) | 2 | int8 | A4 | 16,384 | `auto` |
+| `qwen4-35b-a3b-1m-4lane.toml` | 1,048,576 (native) | 4 | int8 | A4 | 16,384 | `auto` |
 | `qwen4-35b-a3b-524k-2lane.toml` | 524,288 | 2 | int8 | A4 | 16,384 | `auto` |
 | `qwen4-35b-a3b-262k-4lane-524k-pool.toml` | 262,144 | 4 | int8 | A4 | 16,384 | 524,288 |
 | `qwen4-35b-a3b-262k-8lane-524k-pool.toml` | 262,144 | 8 | int8 | A4 | 16,384 | 524,288 |
 | `qwen4-35b-a3b-exact.toml` | 262,144 | 1 | bf16 | A16 | 16,384 | `auto` |
 
-The recipes mirror the artifact's `tools/run_qwen4_35b.sh` serving profile: `--vision`,
-`expert-a4-activations = true`, MTP + n-gram drafts (`draft-tokens = "auto"`, 31 drafts, min-match 8,
-`lm-head-draft`), `default-max-tokens = 32768`, and `reasoning-effort = "high"` (pass
-`--reasoning-effort medium` or `low` for shorter thinking). They keep the fork's config-file
-convention and so omit the launcher's sampling flags (they equal the model's own thinking preset) and
-its optional `--preserve-thinking`/`--restore-tool-reasoning`/`--tolerant-tool-calls` (the server's
-defaults). The n-gram table (~19 GiB) stays in RAM
+The non-exact Qwen4 recipes set `default-max-tokens = 65536`, high reasoning effort, A4 experts,
+and DRY with multiplier 0.8 and a 64-token window. They configure MTP and n-gram proposals, but
+active DRY uses plain decoding for the shared batch to recompute the penalty after each token.
+Set `dry-multiplier = 0` to allow speculation without DRY. The n-gram table (~19 GiB) stays in RAM
 (`ngram-residency = "ram"`), and the chat template is the one bundled in the artifact, so no
 `chat-template` key is needed. `qwen4-35b-a3b-exact.toml` is the deterministic reference route: BF16
 KV, no speculation or n-gram drafts, `reproducible = true`, 16-bit expert activations, and the launcher

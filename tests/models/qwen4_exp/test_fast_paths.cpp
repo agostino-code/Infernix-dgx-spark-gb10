@@ -1170,7 +1170,12 @@ int main() {
         failures += check(!q::fast_path_applies(FastPath::MtpRows, dense8, mtp),
                           "mtp-rows is the 2,048-hidden geometry's, not the 2,560 one's");
         failures += check(q::fast_path_qualified(FastPath::MtpRows, qwen4_35b),
-                          "mtp-rows is qualified for the Qwen4-35B's Q8/A4/INT8 configuration");
+                          "mtp-rows is qualified for the Qwen4-35B's Q8/A16/INT8 configuration");
+        failures += check(!q::fast_path_qualified(FastPath::MtpRows,
+                              {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, q::kFlashNextHidden}),
+                          "mtp-rows qualification must not extend to Flash-Next");
+        selection.paths = {FastPath::MtpRows};
+        failures += check(!selection.request_invariant(), "shared MTP draft lengths couple requests");
         failures += check(!q::fast_path_qualified(FastPath::MtpRows, {DenseKernels::Fp8Row, false, KvCacheStorage::Int8Group64}),
                           "mtp-rows has no FP8 dense route");
         failures += check(infernix::parse_fast_path("mtp-rows") == FastPath::MtpRows, "mtp-rows parses");

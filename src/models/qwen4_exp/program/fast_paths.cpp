@@ -1160,7 +1160,8 @@ bool fast_path_qualified(FastPath path, const FastPathConfiguration& configurati
     // --fast-path gdn-f16-accumulate.
     if (path == FastPath::GdnF16Accumulate) { return false; }
     return std::any_of(kQualified.begin(), kQualified.end(), [&](const Qualification& entry) {
-        return entry.path == path && entry.configuration == configuration;
+         return entry.path == path && entry.configuration == configuration &&
+             (path != FastPath::MtpRows || entry.configuration.hidden == configuration.hidden);
     });
 }
 
@@ -1177,7 +1178,7 @@ bool FastPathSelection::request_invariant() const noexcept {
         // between requests. ggml-bf16-prefill routes a prompt's GGUF projections by its calls' widths, whose
         // boundaries prefix-cache resumes move; f16-accumulate-prefill likewise its FP8 and MXFP8 projections,
         // and router-mma the router. screened-lm-head screens a round only when every row of it may be screened.
-        return path == FastPath::AdaptiveSpeculation || path == FastPath::DFlash2Pairs ||
+        return path == FastPath::AdaptiveSpeculation || path == FastPath::MtpRows || path == FastPath::DFlash2Pairs ||
                path == FastPath::FreeCacheResume || path == FastPath::Preemption || path == FastPath::Q8SlicedK ||
                path == FastPath::ExpertA4Residual || path == FastPath::ExpertA4Residual3 ||
                path == FastPath::ExpertA4ResidualDecode || path == FastPath::ExpertA4OmmaNarrow ||

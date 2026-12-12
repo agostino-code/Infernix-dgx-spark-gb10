@@ -3262,6 +3262,17 @@ int test_reasoning_loop_guard(const Frontend& frontend) {
         const auto decision = run(session, tokens, 1'000'000);
         failures += check(decision.finish_reason == infernix::FinishReason::OutputLimit,
                           "content guard did not stop a dash run");
+        auto tool = frontend.make_output_session(
+            thinking_prompt(frontend), {}, {},
+            infernix::ThinkingControlOptions{.content_guard = infernix::ReasoningLoopAction::Stop});
+        auto call = fixture_tokens("Reasoning.\n");
+        call.push_back(kFixtureThinkCloseToken);
+        call.push_back(kFixtureToolCallToken);
+        const auto argument = fixture_tokens("\n<function=write>\n<parameter=text>\n");
+        call.insert(call.end(), argument.begin(), argument.end());
+        call.insert(call.end(), dashes.begin(), dashes.end());
+        failures += check(!run(tool, call, 1'000'000).finished(),
+                          "answer guard truncated a tool argument");
     }
     return failures;
 }

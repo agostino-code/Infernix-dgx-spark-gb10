@@ -2,6 +2,7 @@
 
 #include "models/qwen3_5/frontend/frontend.h"
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <limits>
@@ -36,6 +37,56 @@ int main() {
     using infernix::models::Architecture;
     using infernix::models::qwen3_5::default_sampling;
     int failures     = 0;
+    {
+        using infernix::runtime::dry_penalties;
+        const std::vector<infernix::TokenId> history{1, 2, 9, 1, 2};
+        failures += check(dry_penalties(history, 4, 2, 2, 1).empty(), "DRY read before the window");
+        const auto exact = dry_penalties(history, 5, 2, 2, 1);
+        failures += check(exact.size() == 1 && exact[0].token == 9 && exact[0].penalty == 1,
+                          "DRY skipped a match at the window boundary");
+        auto distant = history;
+        distant.insert(distant.begin() + 3, 1024, 7);
+        const auto whole = dry_penalties(distant, -1, 2, 2, 1);
+        failures += check(whole.size() == 1 && whole[0].token == 9, "DRY truncated whole output history");
+        failures += check(dry_penalties(std::span(history).first(4), -1, 2, 2, 1).empty(),
+                          "DRY used a continuation before the draft prefix was committed");
+        std::vector<infernix::TokenId> ties;
+        for (int i = 1; i <= 80; ++i) { ties.insert(ties.end(), {0, i}); }
+        ties.push_back(0);
+        failures += check(dry_penalties(ties, -1, 1, 2, 1).size() == 80, "DRY lost tied continuations");
+        const std::vector<infernix::TokenId> run(4096, 1);
+        const auto saturated = dry_penalties(run, -1, 1, 2, 1);
+        failures += check(saturated.size() == 1 && saturated.front().penalty == std::numeric_limits<float>::max(),
+                          "DRY overflowed on a long run");
+
+        // Compare every binary history of length eight to a direct backward scan of each window.
+        for (unsigned bits = 0; bits < 256; ++bits) {
+            std::vector<infernix::TokenId> h;
+            for (unsigned i = 0; i < 8; ++i) { h.push_back((bits >> i) & 1U); }
+            for (int window = 0; window <= 8; ++window) {
+                for (const std::uint8_t breaker : {0, 1}) {
+                    const std::uint8_t mask[] = {0, breaker};
+                    int best = 1;
+                    std::vector<infernix::TokenId> expected;
+                    for (int end = 8 - window; end < 8; ++end) {
+                        int length = 0;
+                        while (end - length > 8 - window && h[end - length - 1] == h[7 - length] &&
+                               !mask[h[7 - length]]) { ++length; }
+                        if (length > best) { best = length; expected.clear(); }
+                        if (length == best && std::find(expected.begin(), expected.end(), h[end]) == expected.end()) {
+                            expected.push_back(h[end]);
+                        }
+                    }
+                    const auto actual = dry_penalties(h, window, 1, 2, 1, mask);
+                    bool same = actual.size() == expected.size();
+                    for (std::size_t i = 0; same && i < actual.size(); ++i) {
+                        same = actual[i].token == expected[i] && actual[i].penalty == std::ldexp(1.0F, best - 1);
+                    }
+                    if (!same) { return check(false, "DRY disagreed with direct suffix scan"); }
+                }
+            }
+        }
+    }
     const auto dense = default_sampling(Architecture::Qwen3_5);
     const auto moe   = default_sampling(Architecture::Qwen3_5Moe);
 

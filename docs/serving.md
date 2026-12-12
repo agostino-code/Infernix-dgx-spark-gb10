@@ -508,7 +508,9 @@ options override server defaults set with `--no-thinking`, `--reasoning-effort` 
 `--preserve-thinking`. Unspecified thinking, effort and preservation options use the template's
 defaults.
 
-Streaming begins with an assistant-role chunk, sends separate reasoning and content deltas, then a
+The first output delta (reasoning, content or tool call) carries the assistant role. Only an empty
+response sends a standalone role. Use `return_progress` for admission before output. Separate
+reasoning and content deltas are followed by a
 finish-reason chunk and `[DONE]`. When `stream_options.include_usage` is true, a final empty
 `choices` chunk contains completed usage. Aggregate and streamed usage include cached prompt tokens
 and reasoning-token details; choices carry `logprobs: null` when log probabilities were not
@@ -1325,6 +1327,10 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--min-p F` | process-level min-p override | unset |
 | `--presence-penalty F` | process-level presence-penalty override | unset |
 | `--frequency-penalty F` | process-level frequency-penalty override | unset |
+| `--dry-multiplier F` | Qwen4Exp repetition penalty; 0 disables it. Active DRY uses plain decode for the shared batch because verification cannot recompute penalties for each draft prefix. Other model families reject active DRY. | `0` |
+| `--dry-base F` | Exponential penalty growth factor, greater than 1 | `1.75` |
+| `--dry-allowed-length N` | Minimum matched suffix length, 1–64 | `2` |
+| `--dry-penalty-last-n N` | Output tokens considered; `-1` includes the whole output, `0` disables the window | `-1` |
 | `--seed N` | fixed seed when a request omits one | fresh random seed per request |
 | `--greedy` | force exact argmax for all requests | off |
 

@@ -70,6 +70,7 @@ public:
 
 private:
     nlohmann::json live_timings_json() const;
+    std::string output_chunk(nlohmann::json delta, const nlohmann::json& timings);
 
     struct StreamedCall {
         std::string id;

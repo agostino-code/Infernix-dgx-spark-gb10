@@ -1208,8 +1208,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             }
             options.sampling_overrides.dry_allowed_length = allowed;
         } else if (arg == "--dry-penalty-last-n") {
+            const char* value = require_value("--dry-penalty-last-n");
             options.sampling_overrides.dry_penalty_last_n =
-                parse_nonnegative_int(require_value("--dry-penalty-last-n"), "dry-penalty-last-n");
+                std::string_view(value) == "-1" ? -1 : parse_nonnegative_int(value, "dry-penalty-last-n");
         } else if (arg == "--seed") {
             options.sampling_overrides.seed = parse_u64(require_value("--seed"), "seed");
         } else if (arg == "--greedy") {

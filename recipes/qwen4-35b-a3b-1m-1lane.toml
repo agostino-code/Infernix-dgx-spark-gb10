@@ -4,9 +4,7 @@
 # fixed-size state), so the whole window fits even at BF16; INT8 KV keeps more memory for prefill and
 # the draft. Prefilling a full window is
 # still minutes of work: size client timeouts accordingly. kv-capacity = "auto" sizes the pool to the
-# window. The routed experts run with 16-bit activations (A16) for maximum decode quality; the A4
-# mirror (qwen4-35b-a3b-1m-1lane-a4.toml) runs NVIDIA-calibrated 4-bit activations for faster prefill
-# and decode at ~3.2 points less top agreement.
+# window. The routed experts use NVIDIA-calibrated 4-bit activations (A4).
 reasoning-effort = "high"
 # Recover a complete tool call the model emits with a malformed wrapper (a bare <invoke>
 # block): without this the call reaches the client as text and the tool loop stalls.
@@ -23,8 +21,7 @@ presence-penalty = 0.0
 # and +11.4% prefill on the GB10, at +0.77% perplexity (4.81811 vs 4.78139 on
 # ninfer-ppl-1m-v1 quick) and bits that differ from A16 — see the quality gate for scored work.
 expert-a4-activations = true
-# DRY (sequence repetition penalty): a draft that would continue a repeated n-gram is penalized, so a
-# reasoning loop stops instead of running to the token cap. 0 = off (the default elsewhere).
+# DRY penalizes repeated continuations in plain decode. Set dry-multiplier = 0 to allow speculation.
 dry-multiplier = 0.8
 dry-allowed-length = 3
 dry-penalty-last-n = 64

@@ -731,9 +731,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // The fast paths qualified for this configuration (docs/maintainer/model-quality.md section 6.7).
     const models::qwen4_exp::FastPathSelection fast = models::qwen4_exp::select_fast_paths(instance->parameters, options);
     program_options.fast_paths        = fast.forward();
-    // Two-row speculative rounds: MTP's (adaptive-speculation) or DFlash2's (dflash2-pairs); each
-    // applies only to its drafter.
+    // Explicit mtp-rows candidates must work even with automatic fast paths disabled.
     program_options.pair_speculation  = fast.selected(FastPath::AdaptiveSpeculation) ||
+                                        fast.selected(FastPath::MtpRows) ||
                                         fast.selected(FastPath::DFlash2Pairs);
     program_options.free_cache_resume = fast.selected(FastPath::FreeCacheResume);
     program_options.preemption        = fast.selected(FastPath::Preemption);

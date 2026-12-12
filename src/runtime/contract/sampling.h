@@ -7,6 +7,12 @@
 
 namespace infernix::runtime {
 
+// A match needs room for both the suffix and an earlier continuation.
+[[nodiscard]] inline bool dry_active(const auto& sampling) noexcept {
+    return sampling.dry_multiplier > 0.0F &&
+           (sampling.dry_penalty_last_n < 0 || sampling.dry_penalty_last_n > sampling.dry_allowed_length);
+}
+
 // One token a DRY step penalizes, and its subtracted logit (llama.cpp's DRY: a token that would
 // continue an n-gram repeated earlier is penalized by multiplier * base^(match - allowed_length)).
 struct DryPenalty {
