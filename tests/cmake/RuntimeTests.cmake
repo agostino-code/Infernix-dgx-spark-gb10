@@ -35,6 +35,12 @@ infernix_add_test(infernix_inkling2_kv_fit_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_inkling2_kv_fit.cpp"
   LIBRARIES infernix_engine infernix_core infernix::json)
 
+# Inkling 2's normalization with the cache disabled resolves the hybrid fields the serve side reads
+# unconditionally (metrics, the request log, the operational log): device_snapshot_slots is 0, not empty.
+infernix_add_test(infernix_inkling2_cache_disabled_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_inkling2_cache_disabled.cpp"
+  LIBRARIES infernix_engine infernix_core infernix::json)
+
 infernix_add_test(infernix_sampling_defaults_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_sampling_defaults.cpp"
   LIBRARIES infernix_engine infernix_core)

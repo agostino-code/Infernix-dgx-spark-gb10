@@ -509,7 +509,11 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
         hybrid.tap_ladder_tokens = hybrid.tap_ladder_tokens.value_or(std::max<std::uint32_t>(4096U, 2U * options.prefill_chunk));
         hybrid.tap_min_gap_tokens = hybrid.tap_min_gap_tokens.value_or(std::max<std::uint32_t>(1024U, options.prefill_chunk));
     } else {
-        cache.host_capacity_bytes = 0U;
+        // The serve side reads the slots unconditionally (metrics.cpp's device_state_capacity_slots gauge,
+        // request_log.cpp's write_server_start, operational_log.cpp's context line): a disabled cache keeps
+        // none, resolved to 0 as the Qwen families' normalization does, not left empty.
+        cache.host_capacity_bytes          = 0U;
+        cache.hybrid.device_snapshot_slots = 0U;
     }
     SpeculativeOptions& spec = options.speculative;
     if (spec.backend_auto) {
