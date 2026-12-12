@@ -493,6 +493,10 @@ public:
         configs_           = DeviceBuffer(sizeof(ops::SamplingConfig) * kMaxSampleRows);
         positions_         = DeviceBuffer(4 * kMaxSampleRows);
         sampled_           = DeviceBuffer(4 * kMaxSampleRows);
+        // Gather target for a non-identity sample: a round has at most kMaxDraftColumns rows a lane, allocated once
+        // for the lanes this Program runs (never during a capture).
+        gathered_rows_     = lanes_.size() * static_cast<std::size_t>(kMaxDraftColumns);
+        gathered_          = DeviceBuffer(static_cast<std::size_t>(vocab_) * 4 * gathered_rows_);
         if (const std::uint64_t bytes = mask_bytes(o_, static_cast<std::uint64_t>(vocab_)); bytes != 0) {
             masks_ = DeviceBuffer(bytes);
             host_masks_.emplace(bytes);
@@ -2943,7 +2947,6 @@ private:
     // Engine's order for one sample.
     PendingBatch decode_lossless(std::span<const SequenceHandle> sequences, runtime::TokenMaskProvider* masks,
                                  Clock::time_point start) {
-        if (gathered_.bytes == 0) { gathered_ = DeviceBuffer(static_cast<std::size_t>(vocab_) * 4 * kMaximumConcurrency); }
         auto* gathered = static_cast<float*>(gathered_.p);
         std::vector<std::uint32_t> rows;
         std::vector<std::int32_t> identity;
@@ -4487,9 +4490,8 @@ private:
         bool identity = true;
         for (std::size_t i = 0; i < rows; ++i) { identity = identity && logit_rows[i] == static_cast<std::int32_t>(i); }
         if (!identity) {
-            // Plain rounds only (at most a row a lane): a verify call samples its columns in order.
-            if (rows > kMaximumConcurrency) { throw std::logic_error("Inkling 2: a gathered sample of more than 8 rows"); }
-            if (gathered_.bytes == 0) { gathered_ = DeviceBuffer(static_cast<std::size_t>(vocab_) * 4 * kMaximumConcurrency); }
+            // `gathered_` holds a round's rows: kMaxDraftColumns a lane (a multi-row verify round's non-sparse columns exceed 8).
+            if (rows > gathered_rows_) { throw std::logic_error("Inkling 2: a gathered sample of more rows than the lanes' columns"); }
             for (std::size_t i = 0; i < rows; ++i) {
                 CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(gathered_.p) + i * vocab_,
                                            logits + static_cast<std::size_t>(logit_rows[i]) * vocab_,
@@ -4750,6 +4752,7 @@ private:
     std::array<std::unique_ptr<qwen3_5::detail::NgramProposer>, kMaximumConcurrency> ngrams_;
     std::array<std::size_t, kMaximumConcurrency> ngram_indexed_{};
     DeviceBuffer images_, counts_, configs_, positions_, sampled_, gathered_, sparse_io_;
+    std::size_t gathered_rows_ = 0;
     DeviceBuffer score_hidden_; // ScoreOptions::prompt_hidden_states: BF16 [layers][H]
     StateView view_;
     WorkspaceArena sampling_;

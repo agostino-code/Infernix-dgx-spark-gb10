@@ -66,6 +66,17 @@ infernix_add_test(infernix_inkling2_engine_real_test
 set_tests_properties(infernix_inkling2_engine_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
   LABELS "gpu;real" TIMEOUT 1800)
 
+# A split DFlash2 verify round (the >8-row gathered-sample regression): with 4 concurrent requests, one sampled at
+# the model default temperature and three greedy, the sparse-eligible row verifies by block acceptance while the
+# greedy rows gather their non-contiguous verify columns for plain sampling — a gathered sample spanning more than
+# the sampler's old 8-row cap; all four requests keep their solo tokens and multi-row rounds draft extra rows.
+# Skips without INFERNIX_INKLING2_ARTIFACT.
+infernix_add_test(infernix_inkling2_dspark_greedy_rows_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dspark_greedy_rows_real.cpp"
+  LIBRARIES infernix_engine)
+set_tests_properties(infernix_inkling2_dspark_greedy_rows_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
+  LABELS "gpu;real" TIMEOUT 1800)
+
 # The prefix cache on a real artifact: a resumed request's output equals a cold run's bit for bit (every KV format,
 # chunks of 100, a decoded prefix, DSpark, a Host-tier restore); skips without INFERNIX_INKLING2_ARTIFACT.
 infernix_add_test(infernix_inkling2_prefix_cache_real_test
