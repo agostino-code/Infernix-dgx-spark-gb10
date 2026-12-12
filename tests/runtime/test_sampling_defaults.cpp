@@ -86,6 +86,20 @@ int main() {
                 }
             }
         }
+        // Also verify reusable DryScratch across many calls including generation wrap-around.
+        infernix::runtime::DryScratch scratch;
+        scratch.generation = std::numeric_limits<std::uint32_t>::max() - 2U;
+        std::vector<infernix::runtime::DryPenalty> reused;
+        for (int iter = 0; iter < 6; ++iter) {
+            dry_penalties(ties, -1, 1, 2, 1, {}, scratch, reused);
+            const auto expected_ties = dry_penalties(ties, -1, 1, 2, 1);
+            bool same = reused.size() == expected_ties.size();
+            for (std::size_t i = 0; same && i < reused.size(); ++i) {
+                same = reused[i].token == expected_ties[i].token &&
+                       reused[i].penalty == expected_ties[i].penalty;
+            }
+            failures += check(same, "DRY scratch overload mismatched across generation wrap");
+        }
     }
     const auto dense = default_sampling(Architecture::Qwen3_5);
     const auto moe   = default_sampling(Architecture::Qwen3_5Moe);

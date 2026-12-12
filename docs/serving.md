@@ -1327,7 +1327,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--min-p F` | process-level min-p override | unset |
 | `--presence-penalty F` | process-level presence-penalty override | unset |
 | `--frequency-penalty F` | process-level frequency-penalty override | unset |
-| `--dry-multiplier F` | Qwen4Exp repetition penalty; 0 disables it. Active DRY uses plain decode for the shared batch because verification cannot recompute penalties for each draft prefix. Other model families reject active DRY. | `0` |
+| `--dry-multiplier F` | Qwen4Exp repetition penalty; 0 disables it. Active DRY computes per-column penalties during linear speculative verification (MTP, DFlash2, and n-gram). Other model families reject active DRY. | `0` |
 | `--dry-base F` | Exponential penalty growth factor, greater than 1 | `1.75` |
 | `--dry-allowed-length N` | Minimum matched suffix length, 1–64 | `2` |
 | `--dry-penalty-last-n N` | Output tokens considered; `-1` includes the whole output, `0` disables the window | `-1` |

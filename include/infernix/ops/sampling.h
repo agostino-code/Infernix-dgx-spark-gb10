@@ -46,9 +46,13 @@ struct SamplingConfig {
     unsigned long long seed    = 0;
     std::int32_t* token_counts = nullptr; // device [token_domain] i32, or null
     // DRY (llama.cpp's sequence-aware repetition penalty): a device buffer a step's host fills with
-    // [int32 count, int32 token * count, float amount * count], or null. The Op subtracts each listed
-    // token's amount from its adjusted logit before truncation.
-    const std::int32_t* dry = nullptr;
+    // [int32 count, int32 token * count, float amount * count] (when dry_multi_column == 0), or
+    // [int32 off[0..cols-1], col0_data..., col1_data..., ...] (when dry_multi_column != 0, indexed
+    // by verification column / tree-node index `col`, where each column at dry + off[col] uses
+    // the single-column format), or null. The Op subtracts each listed token's amount before
+    // truncation.
+    const std::int32_t* dry     = nullptr;
+    std::int32_t dry_multi_column = 0;
     // The host-side DRY parameters (off when dry_multiplier <= 0): the program computes the dry list
     // with these and the token history each step.
     float dry_multiplier            = 0.0f;

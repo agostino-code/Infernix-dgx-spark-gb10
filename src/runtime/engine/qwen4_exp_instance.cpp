@@ -736,6 +736,12 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                                         fast.selected(FastPath::MtpRows) ||
                                         fast.selected(FastPath::DFlash2Pairs);
     program_options.free_cache_resume = fast.selected(FastPath::FreeCacheResume);
+    if (cache.enabled && !program_options.free_cache_resume &&
+        cache.hybrid.next_turn_prefill_quiet.value_or(std::chrono::milliseconds{0}).count() != 0) {
+        throw std::invalid_argument(
+            "Qwen3.8-Flash-Next's idle next-turn prefill requires the free-cache-resume fast path "
+            "(not qualified on " + models::qwen4_exp::describe(fast.configuration) + ")");
+    }
     program_options.preemption        = fast.selected(FastPath::Preemption);
     program_options.sampled_mtp_drafts = fast.selected(FastPath::SampledMtpDrafts);
     program_options.sampled_dflash_drafts =

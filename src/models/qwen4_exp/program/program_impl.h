@@ -985,7 +985,8 @@ public:
                (static_cast<std::size_t>(c.ple.ngram.ngram_size) + 2ULL * heads) * sizeof(std::uint64_t) +
                (o.ngram_table && o.ngram_table->fp8_scale ? sizeof(std::uint16_t) : 0) +
                (o.ngram_table && o.ngram_table->nvfp4_scale ? sizeof(std::uint32_t) : 0) + constraint_bytes(lanes, W) +
-               grammar_mask_bytes(d.token_domain, lanes, W) + d.score_residuals + d.score_logits + d.score_logits16 +
+               grammar_mask_bytes(d.token_domain, lanes, W) + dry_bytes(d.token_domain, lanes) +
+               d.score_residuals + d.score_logits + d.score_logits16 +
                d.score_io;
         b.residency            = ExpertResidency::table_bytes(expert_layout(c), d.columns);
         b.expert_record_stride = d.record_stride;
@@ -1368,6 +1369,14 @@ public:
         constraint_pinned_ = PinnedHostBuffer(constraint_bytes(lanes, max_width_));
         allocate(grammar_masks_, grammar_mask_bytes(token_domain_, lanes, max_width_), allocated);
         grammar_host_ = PinnedHostBuffer(grammar_mask_bytes(token_domain_, lanes, max_width_));
+        dry_stride_   = dry_stride(token_domain_);
+        allocate(dry_list_, dry_bytes(token_domain_, lanes), allocated);
+        dry_host_ = PinnedHostBuffer(dry_bytes(token_domain_, lanes));
+        dry_memo_epoch_.assign(kMaximumConcurrency, 0);
+        dry_memo_size_.assign(kMaximumConcurrency, 0);
+        dry_memo_valid_.assign(kMaximumConcurrency, 0);
+        dry_scratch_.seen_stamp.assign(static_cast<std::size_t>(token_domain_), 0U);
+        dry_out_.reserve(256);
         if (options_.causal_scoring) {
             allocate(score_residuals_, plan_.score_residuals, allocated);
             allocate(score_logits_, plan_.score_logits, allocated);
@@ -2973,7 +2982,6 @@ public:
         if (replay_clock_) { replay_clock_->begin(device_.stream); } // ends after its commit (end_round_clock)
         std::array<std::uint32_t, kMaximumConcurrency> lanes{};
         std::array<std::int32_t, kMaximumConcurrency> positions{};
-        bool needs_dry = false;
         for (std::int32_t b = 0; b < batch; ++b) {
             lanes[b]   = lane_of(sequences[b]);
             Lane& lane = lanes_[lanes[b]];
@@ -2981,7 +2989,6 @@ public:
                 throw std::logic_error("Qwen4Exp: decode row is not at a committed frontier");
             }
             positions[b] = static_cast<std::int32_t>(lane.state_tokens);
-            needs_dry |= runtime::dry_active(lane.sampling);
         }
         // Proposals: a round verifies 1 + the longest row's drafts; a row may draft at most one token
         // fewer than it may still emit, so every verified position lies in its reservation. A longer
@@ -2996,20 +3003,19 @@ public:
         //   --draft-tokens auto, the round's one width is chosen after it (dflash2_pair_width);
         // - otherwise two or more rows decode plain (one draft each measured slower at four rows).
         // A plain round's W = 1 catch-up keeps each drafter current.
-        // Verification shares one config per row across every column. A draft can change
-        // the next DRY list, so use width one for the entire shared batch in that case.
-        const bool pair_round = !needs_dry && options_.pair_speculation &&
+        // Verification stages per-column DRY penalty lists when DRY is active.
+        const bool pair_round = options_.pair_speculation &&
                                 (batch == 2 ? (mtp_ || dflash2_) : (dflash2_ && batch > 2 && batch <= dflash2_rows_));
         std::int32_t pair_k = 0;
         if (pair_round) {
             pair_k = dflash2_ ? std::min(kDFlashPairMaxDrafts, neural_k())
                               : (batch == 2 ? choose_pair_draft_length(lanes_[lanes[0]], lanes_[lanes[1]])
                                             : std::min(kMultiRowMaxDrafts, neural_k()));
-        } else if (!needs_dry && mtp_ && batch >= 3 && options_.pair_speculation && kMultiRowDrafts > 0.5) {
+        } else if (mtp_ && batch >= 3 && options_.pair_speculation && kMultiRowDrafts > 0.5) {
             pair_k = choose_multirow_draft_length(lanes, batch);
         }
-        const bool speculate = !needs_dry &&
-            (batch == 1 || (options_.pair_speculation && (pair_k > 0 || options_.ngram_draft_tokens > 0)));
+        const bool speculate =
+            batch == 1 || (options_.pair_speculation && (pair_k > 0 || options_.ngram_draft_tokens > 0));
         std::array<std::int32_t, kMaximumConcurrency> wanted{};
         std::int32_t steps = 0;
         if (mtp_ || dflash2_) {
@@ -3347,6 +3353,14 @@ public:
                 for (std::int32_t b = 0; b < batch; ++b) { neural = neural || (!from_ngram_[b] && extents[b] > 0); }
             }
             dflash_round_ = neural && width > 1;
+        }
+        if (width > 1) {
+            prestage_verify_dry(std::span<const std::uint32_t>(lanes.data(), batch),
+                                std::span<std::int32_t>(extents.data(), batch), width);
+            if (width <= 1) {
+                dflash_round_      = false;
+                mtp_sampled_round_ = false;
+            }
         }
         if (kUpstreamMultiRowModel && batch >= 2) {
             rows_last_         = batch;
@@ -6454,7 +6468,8 @@ private:
         bool any_constrained           = false;
         for (std::int32_t b = 0; b < batch; ++b) {
             const Lane& lane = lanes_[lanes[b]];
-            if (lane.constraint != nullptr || (grammar_ != nullptr && grammar_->constrained(static_cast<std::size_t>(b)))) {
+            if (lane.constraint != nullptr || runtime::dry_active(lane.sampling) ||
+                (grammar_ != nullptr && grammar_->constrained(static_cast<std::size_t>(b)))) {
                 any_constrained = true;
                 break;
             }
@@ -6730,7 +6745,7 @@ private:
                 !c_.lossless && grammar_ != nullptr &&
                 grammar_->forbidden_token(static_cast<std::size_t>(b)).token >= 0;
             need_target = !(s_cfg.temperature > 0.0F) && s_cfg.presence_penalty == 0.0F &&
-                          s_cfg.frequency_penalty == 0.0F && !has_forbidden;
+                          s_cfg.frequency_penalty == 0.0F && !runtime::dry_active(s_cfg) && !has_forbidden;
         }
         if (need_target) { ops::argmax(logits, target, token_domain_, s); }
         if (constrained) { constrain(logits, &target); }
@@ -6742,9 +6757,15 @@ private:
         }
         auto* configs        = static_cast<ops::SamplingConfig*>(host_configs_.data());
         bool any_branch_gate = false;
+        const bool prestaged_dry = verify_dry_prestaged_;
+        verify_dry_prestaged_    = false;
         for (std::int32_t b = 0; b < batch; ++b) {
-            configs[b]      = lanes_[lanes[b]].sampling;
-            configs[b].mask = grammar_mask(static_cast<std::size_t>(b), drafts_[b]);
+            configs[b]                 = lanes_[lanes[b]].sampling;
+            const DrySpec dry          = prestaged_dry ? staged_verify_dry_[static_cast<std::size_t>(b)]
+                                                       : lane_dry_list(lanes[b], drafts_[b]);
+            configs[b].dry             = dry.ptr;
+            configs[b].dry_multi_column = dry.multi_column;
+            configs[b].mask            = grammar_mask(static_cast<std::size_t>(b), drafts_[b]);
             if (!c_.lossless && grammar_ != nullptr) {
                 const auto ft                    = grammar_->forbidden_token(static_cast<std::size_t>(b));
                 configs[b].forbidden_token       = ft.token;
@@ -7959,7 +7980,9 @@ private:
         if (sampled) {
             auto* configs = reinterpret_cast<ops::SamplingConfig*>(mtp_host(mtp_io_.configs));
             for (std::size_t b = 0; b < lanes.size(); ++b) {
-                configs[b] = lanes_[lanes[b]].sampling;
+                configs[b]                  = lanes_[lanes[b]].sampling;
+                configs[b].dry              = lane_dry_list(lanes[b], stream);
+                configs[b].dry_multi_column = 0;
                 if (configs[b].temperature > 0.0F) {
                     const float pen   = std::fabs(configs[b].presence_penalty) + std::fabs(configs[b].frequency_penalty);
                     const float scale = pen > 0.0F ? std::min(1.0F, 0.88F + 0.08F * pen) : 0.88F;
@@ -8172,10 +8195,10 @@ private:
     }
 
     // Samples the next token of each row from compact screened-head candidates or read_logits into pending_tokens_.
-    // Builds the per-token breaker mask (once) and the per-lane DRY buffers from the tokenizer: a
-    // token whose text carries a newline, quote or punctuation is a sequence breaker, as llama.cpp's
-    // DRY reads them, so a match never crosses one.
-    void ensure_dry_resources() {
+    // Builds the per-token breaker mask (once) from the tokenizer: a token whose text carries a
+    // newline, quote or punctuation is a sequence breaker, as llama.cpp's DRY reads them, so a
+    // match never crosses one.
+    void ensure_dry_breakers() {
         if (dry_breakers_built_) { return; }
         dry_breakers_.assign(static_cast<std::size_t>(token_domain_), 0);
         const auto& tokenizer = parameters_.model.resources().tokenizer;
@@ -8197,47 +8220,128 @@ private:
                 }
             }
         }
-        // Every distinct vocabulary token can continue a tied suffix in a long history.
-        dry_stride_ = 1 + 2 * static_cast<std::size_t>(token_domain_);
-        const auto bytes = options_.max_concurrency * dry_stride_ * sizeof(std::int32_t);
-        dry_host_           = PinnedHostBuffer(bytes);
-        dry_list_           = DeviceBuffer(bytes);
-        dry_memo_epoch_.assign(kMaximumConcurrency, 0);
-        dry_memo_size_.assign(kMaximumConcurrency, 0);
-        dry_memo_valid_.assign(kMaximumConcurrency, 0);
         dry_breakers_built_ = true;
     }
 
+    struct DrySpec {
+        const std::int32_t* ptr   = nullptr;
+        std::int32_t multi_column = 0;
+    };
+
     // The lane's DRY list for this step's sampling, or null when DRY is off (the default). The list
     // is built from the output history only (the prompt's own repeats are not the loop).
-    const std::int32_t* lane_dry_list(std::uint32_t lane_index) {
+    const std::int32_t* lane_dry_list(std::uint32_t lane_index, cudaStream_t stream) {
         const Lane& lane = lanes_[lane_index];
         if (!runtime::dry_active(lane.sampling)) { return nullptr; }
-        ensure_dry_resources();
+        ensure_dry_breakers();
         // A commit appends history; a new binding changes the epoch.
         if (!dry_memo_valid_[lane_index] || dry_memo_epoch_[lane_index] != lane.epoch ||
             dry_memo_size_[lane_index] != lane.history.size()) {
             const std::size_t begin = std::min<std::size_t>(lane.prompt_tokens, lane.history.size());
             const std::span<const TokenId> output(lane.history.data() + begin, lane.history.size() - begin);
-            const auto list = runtime::dry_penalties(output, lane.sampling.dry_penalty_last_n,
-                                                     lane.sampling.dry_allowed_length, lane.sampling.dry_base,
-                                                     lane.sampling.dry_multiplier, dry_breakers_);
+            runtime::dry_penalties(output, lane.sampling.dry_penalty_last_n,
+                                   lane.sampling.dry_allowed_length, lane.sampling.dry_base,
+                                   lane.sampling.dry_multiplier, dry_breakers_, dry_scratch_, dry_out_);
             auto* host = static_cast<std::int32_t*>(dry_host_.data()) + lane_index * dry_stride_;
-            const std::size_t count = list.size();
-            if (count > dry_breakers_.size()) { throw std::logic_error("DRY list exceeds token domain"); }
+            const std::size_t count = dry_out_.size();
+            if (1 + 2 * count > dry_stride_) { throw std::logic_error("DRY list exceeds token domain"); }
             host[0]               = static_cast<std::int32_t>(count);
             auto* amounts         = reinterpret_cast<float*>(host + 1 + count);
             for (std::size_t i = 0; i < count; ++i) {
-                host[1 + i] = list[i].token;
-                amounts[i]  = list[i].penalty;
+                host[1 + i] = dry_out_[i].token;
+                amounts[i]  = dry_out_[i].penalty;
             }
             upload_pinned(static_cast<std::int32_t*>(dry_list_.p) + lane_index * dry_stride_, host,
-                          (1 + 2 * count) * sizeof(std::int32_t), device_.stream);
+                          (1 + 2 * count) * sizeof(std::int32_t), stream);
             dry_memo_epoch_[lane_index] = lane.epoch;
             dry_memo_size_[lane_index]  = lane.history.size();
             dry_memo_valid_[lane_index] = 1;
         }
         return static_cast<const std::int32_t*>(dry_list_.p) + lane_index * dry_stride_;
+    }
+
+    // Per-column DRY lists for linear speculative verification (columns 0..drafts.size()):
+    // [off_0..off_K, count_0, tokens_0..., amounts_0..., ...]. When multi-column packing would
+    // exceed `dry_stride_`, `*extents_out` / `*drafts_out` are truncated to the columns that fit
+    // (or cleared to fall back to single-column DRY, which always fits in `1 + 2 * token_domain_`).
+    DrySpec pack_lane_dry_list(std::uint32_t lane_index, std::vector<TokenId>& drafts_vec,
+                               std::int32_t* extent_out, cudaStream_t stream) {
+        const Lane& lane = lanes_[lane_index];
+        if (!runtime::dry_active(lane.sampling)) { return {}; }
+        if (drafts_vec.empty()) { return {lane_dry_list(lane_index, stream), 0}; }
+        ensure_dry_breakers();
+        const std::size_t begin = std::min<std::size_t>(lane.prompt_tokens, lane.history.size());
+        dry_seq_.assign(lane.history.data() + begin, lane.history.data() + lane.history.size());
+
+        const std::size_t cols = 1 + drafts_vec.size();
+        auto* host             = static_cast<std::int32_t*>(dry_host_.data()) + lane_index * dry_stride_;
+        std::size_t offset     = cols;
+        std::size_t packed_cols = cols;
+        for (std::size_t c = 0; c < cols; ++c) {
+            if (c > 0) { dry_seq_.push_back(drafts_vec[c - 1]); }
+            runtime::dry_penalties(dry_seq_, lane.sampling.dry_penalty_last_n,
+                                   lane.sampling.dry_allowed_length, lane.sampling.dry_base,
+                                   lane.sampling.dry_multiplier, dry_breakers_, dry_scratch_, dry_out_);
+            const std::size_t count     = dry_out_.size();
+            const std::size_t col_words = 1 + 2 * count;
+            if (offset + col_words > dry_stride_) {
+                if (c <= 1) {
+                    drafts_vec.clear();
+                    if (extent_out != nullptr) { *extent_out = 0; }
+                    return {lane_dry_list(lane_index, stream), 0};
+                }
+                packed_cols = c;
+                drafts_vec.resize(c - 1);
+                if (extent_out != nullptr) { *extent_out = static_cast<std::int32_t>(c - 1); }
+                break;
+            }
+            host[c]       = static_cast<std::int32_t>(offset);
+            host[offset]  = static_cast<std::int32_t>(count);
+            auto* tokens  = host + offset + 1;
+            auto* amounts = reinterpret_cast<float*>(host + offset + 1 + count);
+            for (std::size_t i = 0; i < count; ++i) {
+                tokens[i]  = dry_out_[i].token;
+                amounts[i] = dry_out_[i].penalty;
+            }
+            offset += col_words;
+        }
+        (void)packed_cols;
+        // Device buffer now holds the multi-column layout rather than the single-column memo.
+        dry_memo_valid_[lane_index] = 0;
+        auto* dev                   = static_cast<std::int32_t*>(dry_list_.p) + lane_index * dry_stride_;
+        upload_pinned(dev, host, offset * sizeof(std::int32_t), stream);
+        return {dev, 1};
+    }
+
+    DrySpec lane_dry_list(std::uint32_t lane_index, std::vector<TokenId>& drafts_vec) {
+        return pack_lane_dry_list(lane_index, drafts_vec, nullptr, device_.stream);
+    }
+
+    void prestage_verify_dry(std::span<const std::uint32_t> lanes, std::span<std::int32_t> extents,
+                             std::int32_t& width) {
+        verify_dry_prestaged_ = false;
+        staged_verify_dry_.fill({});
+        if (width <= 1) { return; }
+        const auto batch = static_cast<std::int32_t>(lanes.size());
+        bool any_dry     = false;
+        for (std::int32_t b = 0; b < batch; ++b) {
+            if (runtime::dry_active(lanes_[lanes[b]].sampling)) {
+                any_dry = true;
+                break;
+            }
+        }
+        if (!any_dry) {
+            verify_dry_prestaged_ = true;
+            return;
+        }
+        std::int32_t widest = 1;
+        for (std::int32_t b = 0; b < batch; ++b) {
+            staged_verify_dry_[static_cast<std::size_t>(b)] =
+                pack_lane_dry_list(lanes[b], drafts_[b], &extents[b], device_.stream);
+            widest = std::max(widest, 1 + extents[b]);
+        }
+        width                 = widest;
+        verify_dry_prestaged_ = true;
     }
 
 
@@ -8247,9 +8351,10 @@ private:
         auto* configs        = static_cast<ops::SamplingConfig*>(host_configs_.data());
         bool any_branch_gate = false;
         for (std::int32_t b = 0; b < batch; ++b) {
-            configs[b]      = lanes_[lanes[b]].sampling;
-            configs[b].dry  = lane_dry_list(lanes[b]);
-            configs[b].mask = grammar_mask(static_cast<std::size_t>(b), {});
+            configs[b]                  = lanes_[lanes[b]].sampling;
+            configs[b].dry              = lane_dry_list(lanes[b], s);
+            configs[b].dry_multi_column = 0;
+            configs[b].mask             = grammar_mask(static_cast<std::size_t>(b), {});
             if (!c_.lossless && grammar_ != nullptr) {
                 const auto ft                    = grammar_->forbidden_token(static_cast<std::size_t>(b));
                 configs[b].forbidden_token       = ft.token;
@@ -8809,6 +8914,15 @@ private:
     // (TokenMaskProvider); the sampler and draft acceptance read them through the row's sampling
     // config. Sampling and acceptance run on the host-launched path after each forward, where every
     // row's drafts are known, so no graph split is needed.
+    // Sized for single-column worst case (1 + 2 * token_domain, <= 15.2 MiB pinned host across
+    // 8 lanes inside kProgramPinnedAllowance). Multi-column speculative verification shares the
+    // same per-lane stride and caps draft width before verify() if packed columns ever fill it.
+    static std::size_t dry_stride(std::int32_t token_domain) noexcept {
+        return 1ULL + 2ULL * static_cast<std::size_t>(token_domain);
+    }
+    static std::size_t dry_bytes(std::int32_t token_domain, std::int32_t lanes) noexcept {
+        return sizeof(std::int32_t) * dry_stride(token_domain) * static_cast<std::size_t>(lanes);
+    }
     static std::size_t grammar_mask_bytes(std::int32_t token_domain, std::int32_t lanes, std::int32_t width) noexcept {
         return 4ULL * ((static_cast<std::size_t>(token_domain) + 31) / 32) * static_cast<std::size_t>(width) *
                static_cast<std::size_t>(lanes);
@@ -8887,6 +9001,11 @@ private:
     std::vector<std::uint8_t> dry_memo_valid_;
     std::vector<std::uint8_t> dry_breakers_;
     bool dry_breakers_built_ = false;
+    runtime::DryScratch dry_scratch_;
+    std::vector<runtime::DryPenalty> dry_out_;
+    std::vector<TokenId> dry_seq_;
+    std::array<DrySpec, kMaximumConcurrency> staged_verify_dry_{};
+    bool verify_dry_prestaged_ = false;
     IoLayout io_layout_;
     std::unique_ptr<LinearAttentionStatePool> gdn_;
     prefix::KvPageGeometry kv_geometry_;

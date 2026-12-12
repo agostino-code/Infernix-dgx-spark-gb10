@@ -41,10 +41,17 @@ __global__ void speculative_sample_sparse_drafts_kernel(const std::int32_t* rows
         cand[j] = next++;
         q[j]    = 0.0F;
     }
+    // Apply DRY only at draft step 0 (prior_steps == 0), where the committed output suffix matches
+    // the host-computed cfg.dry list; steps j >= 1 have a changed suffix and are verified with
+    // exact per-column DRY lists.
+    const std::int32_t* dry_col =
+        (prior_steps == 0 && cfg.dry != nullptr)
+            ? (cfg.dry_multi_column != 0 ? (cfg.dry + cfg.dry[0]) : cfg.dry)
+            : nullptr;
+    const bool dry_has_penalties = dry_col != nullptr && dry_col[0] > 0;
     const bool penalized =
-        (cfg.token_counts != nullptr || prior_steps > 0 || (cfg.dry != nullptr && cfg.dry[0] > 0)) &&
-        (cfg.presence_penalty != 0.0F || cfg.frequency_penalty != 0.0F ||
-         (cfg.dry != nullptr && cfg.dry[0] > 0));
+        (cfg.token_counts != nullptr || prior_steps > 0 || dry_has_penalties) &&
+        (cfg.presence_penalty != 0.0F || cfg.frequency_penalty != 0.0F || dry_has_penalties);
     float top_lp = lp[0];
     if (penalized) {
         const float lp0     = lp[0];
@@ -58,10 +65,10 @@ __global__ void speculative_sample_sparse_drafts_kernel(const std::int32_t* rows
             }
             // DRY: the draft must not continue a repeated n-gram of the committed output.
             float dry_pen = 0.0F;
-            if (cfg.dry != nullptr && cfg.dry[0] > 0) {
-                const int n                = cfg.dry[0];
-                const std::int32_t* tokens = cfg.dry + 1;
-                const float* amounts       = reinterpret_cast<const float*>(cfg.dry + 1 + n);
+            if (dry_has_penalties) {
+                const int n                = dry_col[0];
+                const std::int32_t* tokens = dry_col + 1;
+                const float* amounts       = reinterpret_cast<const float*>(dry_col + 1 + n);
                 for (int i = 0; i < n; ++i) {
                     if (tokens[i] == id) {
                         dry_pen = amounts[i];

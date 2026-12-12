@@ -23,7 +23,7 @@ presence-penalty = 0.0
 # and +11.4% prefill on the GB10, at +0.77% perplexity (4.81811 vs 4.78139 on
 # ninfer-ppl-1m-v1 quick) and bits that differ from A16 — see the quality gate for scored work.
 expert-a4-activations = true
-# DRY penalizes repeated continuations in plain decode. Set dry-multiplier = 0 to allow speculation.
+# DRY penalizes repeated continuations (verified column-by-column during speculative decoding too).
 dry-multiplier = 0.8
 # Only a 3+-token sequence counts as a repeat: a natural two-word phrase ("of the",
 # "di un") is not a loop, and penalising it pulls the model off what it was asked to

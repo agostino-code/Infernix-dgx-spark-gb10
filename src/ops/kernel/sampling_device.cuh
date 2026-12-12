@@ -258,12 +258,14 @@ __device__ __forceinline__ bool sampling_token_forbidden(int v, const SamplingCo
 
 __device__ __forceinline__ bool sampling_adjusts(const SamplingConfig& c) {
     return c.presence_penalty != 0.0f || c.frequency_penalty != 0.0f || c.reasoning_close >= 0 ||
-           c.forbidden_token >= 0 || (c.dry != nullptr && c.dry[0] > 0);
+           c.forbidden_token >= 0 ||
+           (c.dry != nullptr && (c.dry_multi_column != 0 || c.dry[0] > 0));
 }
 
 __device__ __forceinline__ float sampling_adjusted_logit(float raw, int v, const SamplingConfig& c,
                                                          const std::int32_t* overlay = nullptr,
-                                                         int overlay_len             = 0) {
+                                                         int overlay_len             = 0,
+                                                         int dry_column              = -1) {
     if (c.mask.words && !(c.mask.words[overlay_len * c.mask.stride + (v >> 5)] & (1u << (v & 31)))) {
         return -CUDART_INF_F;
     }
@@ -283,12 +285,17 @@ __device__ __forceinline__ float sampling_adjusted_logit(float raw, int v, const
         if (cnt > 0) { x -= c.presence_penalty; }
         if (c.frequency_penalty != 0.0f) { x -= c.frequency_penalty * static_cast<float>(cnt); }
     }
-    // DRY: [count][tokens][amounts] in one device buffer; the listed tokens are the continuations of a
-    // repeated n-gram (the host's dry_penalties).
+    // DRY: [count][tokens][amounts] per column in one device buffer; the listed tokens are the
+    // continuations of a repeated n-gram (the host's dry_penalties). When dry_multi_column != 0,
+    // c.dry starts with per-column offsets indexed by verification column (`dry_column`, or
+    // `overlay_len` for linear verification callers).
     if (c.dry != nullptr) {
-        const int count          = c.dry[0];
-        const std::int32_t* tokens = c.dry + 1;
-        const float* amounts       = reinterpret_cast<const float*>(c.dry + 1 + count);
+        const int col_idx = dry_column >= 0 ? dry_column : overlay_len;
+        const std::int32_t* dry_col =
+            c.dry_multi_column != 0 ? (c.dry + c.dry[col_idx]) : c.dry;
+        const int count            = dry_col[0];
+        const std::int32_t* tokens = dry_col + 1;
+        const float* amounts       = reinterpret_cast<const float*>(dry_col + 1 + count);
         for (int i = 0; i < count; ++i) {
             if (tokens[i] == v) {
                 x -= amounts[i];
@@ -612,13 +619,14 @@ __device__ inline void sampling_compact_build_support(
     const std::int32_t* compact_ids, const float* compact_logits, std::int32_t n,
     std::int32_t token_domain, const SamplingConfig& cfg, unsigned long long* sort_keys,
     float* cand_val, int* cand_idx, float* prob, int* n_support,
-    const std::int32_t* overlay = nullptr, int overlay_len = 0) {
+    const std::int32_t* overlay = nullptr, int overlay_len = 0, int dry_column = -1) {
     const int tid          = static_cast<int>(threadIdx.x);
     unsigned long long key = 0ull;
     if (tid < n) {
         const int id = compact_ids[tid];
         if (id >= 0 && id < token_domain) {
-            const float x = sampling_adjusted_logit(compact_logits[tid], id, cfg, overlay, overlay_len);
+            const float x =
+                sampling_adjusted_logit(compact_logits[tid], id, cfg, overlay, overlay_len, dry_column);
             key           = sampling_sort_key(x, id);
         }
     }
