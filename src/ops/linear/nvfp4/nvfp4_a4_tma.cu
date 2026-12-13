@@ -134,6 +134,9 @@ void launch_residual_r64(const Nvfp4A4Operands& p, __nv_bfloat16* output, cudaSt
 void launch_nvfp4_a4_residual_tma_linear(const Nvfp4A4Operands& p, __nv_bfloat16* output,
                                          cudaStream_t stream) {
     switch (p.k) {
+    case 512:
+        launch_residual<512>(p, output, stream);
+        return;
     case 2048:
         launch_residual<2048>(p, output, stream);
         return;
@@ -159,6 +162,9 @@ void launch_nvfp4_a4_residual_tma_linear(const Nvfp4A4Operands& p, __nv_bfloat16
 void launch_nvfp4_a4_residual_tma_linear_r64(const Nvfp4A4Operands& p, __nv_bfloat16* output,
                                              cudaStream_t stream) {
     switch (p.k) {
+    case 512:
+        launch_residual_r64<512>(p, output, stream);
+        return;
     case 2048:
         launch_residual_r64<2048>(p, output, stream);
         return;

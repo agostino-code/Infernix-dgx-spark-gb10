@@ -50,7 +50,8 @@ namespace infernix::ops {
 void hyper_connection_mix(const Tensor& residual, const Tensor& norm_weight, const Weight& down,
                           const Weight& up, LinearPolicy policy, std::int32_t streams,
                           std::int32_t rank, float eps, Tensor& x, Tensor* inject,
-                          WorkspaceArena& workspace, cudaStream_t stream);
+                          WorkspaceArena& workspace, cudaStream_t stream,
+                          LinearRoutes routes = LinearRoutes::Exact);
 
 /// hyper_connection_inject(y, pending_inject, residual) then hyper_connection_mix(residual, ...), with
 /// the same bits in x, inject and the residual (updated in place). Where the fused route serves the
@@ -60,7 +61,8 @@ void hyper_connection_mix(const Tensor& residual, const Tensor& norm_weight, con
 void hyper_connection_inject_mix(const Tensor& y, const Tensor& pending_inject, Tensor& residual,
                                  const Tensor& norm_weight, const Weight& down, const Weight& up,
                                  LinearPolicy policy, std::int32_t streams, std::int32_t rank, float eps,
-                                 Tensor& x, Tensor* inject, WorkspaceArena& workspace, cudaStream_t stream);
+                                 Tensor& x, Tensor* inject, WorkspaceArena& workspace, cudaStream_t stream,
+                                 LinearRoutes routes = LinearRoutes::Exact);
 /// hyper_connection_mix where the injection rows are their own projection: down [rank, S*H] and inject_rows
 /// [S, S*H] in different formats or parents (a GGUF import whose down is Q8_0 and whose inject rows are plain
 /// values, stored as the GGUF holds them). It runs the composed route: z's two parts by their own linears (each
@@ -92,7 +94,8 @@ void hyper_connection_norm(const Tensor& residual, const Tensor& weight, std::in
 void hyper_connection_mix_normalized(const Tensor& normalized, const Weight& down, const Weight& up,
                                      LinearPolicy policy, std::int32_t streams, std::int32_t rank,
                                      Tensor& x, Tensor* inject, WorkspaceArena& workspace,
-                                     cudaStream_t stream);
+                                     cudaStream_t stream,
+                                     LinearRoutes routes = LinearRoutes::Exact);
 /// The workspace hyper_connection_mix_split needs for every T in [1, max_tokens], and hyper_connection_mix over
 /// down alone (a call without injects).
 [[nodiscard]] std::size_t hyper_connection_mix_split_workspace_capacity_bytes(

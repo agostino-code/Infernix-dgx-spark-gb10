@@ -142,13 +142,14 @@ __global__ void __launch_bounds__(kThreads) inject_norm_kernel(const bf16* __res
 }
 
 constexpr int kVec8Threads = 320; // 320 * 8 = 2560
+constexpr int kVec8Threads2048 = 256; // 256 * 8 = 2048
 
-template <class Norm>
-__global__ void __launch_bounds__(kVec8Threads) norm_vec8_kernel(const bf16* __restrict__ residual,
+template <class Norm, int Threads = kVec8Threads>
+__global__ void __launch_bounds__(Threads) norm_vec8_kernel(const bf16* __restrict__ residual,
                                                                  const Norm* __restrict__ weight, int hidden,
                                                                  int width, float eps, bf16* __restrict__ out) {
     pdl::enter();
-    __shared__ float scratch[kVec8Threads / 32];
+    __shared__ float scratch[Threads / 32];
     const int s   = blockIdx.x;
     const int t   = gridDim.y > 1024 ? (static_cast<int>(gridDim.y) - 1 - static_cast<int>(blockIdx.y))
                                      : static_cast<int>(blockIdx.y);
@@ -188,15 +189,15 @@ __global__ void __launch_bounds__(kVec8Threads) norm_vec8_kernel(const bf16* __r
     *reinterpret_cast<uint4*>(y) = y_packed;
 }
 
-template <class Norm>
-__global__ void __launch_bounds__(kVec8Threads) inject_norm_vec8_kernel(const bf16* __restrict__ y_in,
+template <class Norm, int Threads = kVec8Threads>
+__global__ void __launch_bounds__(Threads) inject_norm_vec8_kernel(const bf16* __restrict__ y_in,
                                                                         const float* __restrict__ inject,
                                                                         bf16* __restrict__ residual,
                                                                         const Norm* __restrict__ weight, int hidden,
                                                                         int streams, int width, float eps,
                                                                         bf16* __restrict__ out) {
     pdl::enter();
-    __shared__ float scratch[kVec8Threads / 32];
+    __shared__ float scratch[Threads / 32];
     const int s     = blockIdx.x;
     const int t     = gridDim.y > 1024 ? (static_cast<int>(gridDim.y) - 1 - static_cast<int>(blockIdx.y))
                                        : static_cast<int>(blockIdx.y);
@@ -500,14 +501,22 @@ void hyper_connection_inject_norm(const Tensor& y, const Tensor& inject, Tensor&
     require(eps > 0, "norm epsilon must be positive");
     require(width / streams <= kThreads * kNormPerThread, "norm streams are wider than 4096");
     const int hidden = width / streams;
-    const bool vec8  = hidden == kVec8Threads * 8 && aligned_16(y.data) && aligned_16(residual.data) &&
-                      aligned_16(weight.data) && aligned_16(out.data);
+    const bool aligned =
+        aligned_16(y.data) && aligned_16(residual.data) && aligned_16(weight.data) && aligned_16(out.data);
+    const bool vec8_2560 = hidden == kVec8Threads * 8 && aligned;
+    const bool vec8_2048 = hidden == kVec8Threads2048 * 8 && aligned;
     const pdl::Dependency dep = columns <= 16 ? pdl::Dependency::Programmatic : pdl::Dependency::Serialized;
-    const pdl::LaunchConfig cfg{dim3(streams, columns), dim3(vec8 ? kVec8Threads : kThreads), 0, stream};
+    const pdl::LaunchConfig cfg{dim3(streams, columns),
+                                dim3(vec8_2560 ? kVec8Threads : (vec8_2048 ? kVec8Threads2048 : kThreads)), 0, stream};
     cudaError_t status = cudaSuccess;
     if (weight.dtype == DType::FP32) {
-        if (vec8) {
-            status = pdl::launch_with(dep, cfg, inject_norm_vec8_kernel<float>,
+        if (vec8_2560) {
+            status = pdl::launch_with(dep, cfg, inject_norm_vec8_kernel<float, kVec8Threads>,
+                                      static_cast<const bf16*>(y.data), static_cast<const float*>(inject.data),
+                                      static_cast<bf16*>(residual.data), static_cast<const float*>(weight.data),
+                                      hidden, streams, width, eps, static_cast<bf16*>(out.data));
+        } else if (vec8_2048) {
+            status = pdl::launch_with(dep, cfg, inject_norm_vec8_kernel<float, kVec8Threads2048>,
                                       static_cast<const bf16*>(y.data), static_cast<const float*>(inject.data),
                                       static_cast<bf16*>(residual.data), static_cast<const float*>(weight.data),
                                       hidden, streams, width, eps, static_cast<bf16*>(out.data));
@@ -523,8 +532,13 @@ void hyper_connection_inject_norm(const Tensor& y, const Tensor& inject, Tensor&
                                       hidden, streams, width, eps, static_cast<bf16*>(out.data));
         }
     } else {
-        if (vec8) {
-            status = pdl::launch_with(dep, cfg, inject_norm_vec8_kernel<bf16>,
+        if (vec8_2560) {
+            status = pdl::launch_with(dep, cfg, inject_norm_vec8_kernel<bf16, kVec8Threads>,
+                                      static_cast<const bf16*>(y.data), static_cast<const float*>(inject.data),
+                                      static_cast<bf16*>(residual.data), static_cast<const bf16*>(weight.data),
+                                      hidden, streams, width, eps, static_cast<bf16*>(out.data));
+        } else if (vec8_2048) {
+            status = pdl::launch_with(dep, cfg, inject_norm_vec8_kernel<bf16, kVec8Threads2048>,
                                       static_cast<const bf16*>(y.data), static_cast<const float*>(inject.data),
                                       static_cast<bf16*>(residual.data), static_cast<const bf16*>(weight.data),
                                       hidden, streams, width, eps, static_cast<bf16*>(out.data));
@@ -661,9 +675,10 @@ void hc_collapse(const Tensor& u, const Tensor& normalized, std::int32_t streams
 
 void hc_mix_from_normalized(const Tensor& normalized, const Weight& down, const Weight& up, LinearPolicy policy,
                             std::int32_t streams, std::int32_t rank, std::int32_t T, std::int32_t hidden,
-                            Tensor& x, Tensor* inject, WorkspaceArena& workspace, cudaStream_t stream) {
+                            Tensor& x, Tensor* inject, WorkspaceArena& workspace, cudaStream_t stream,
+                            LinearRoutes routes = LinearRoutes::Exact) {
     Tensor z = workspace.alloc(DType::BF16, {down.n, T});
-    linear(normalized, down, z, policy, workspace, stream);
+    linear(normalized, down, z, policy, workspace, stream, routes);
     Tensor m = workspace.alloc(DType::BF16, {rank, T});
     hyper_connection_gates(z, rank, streams, m, inject, stream);
     if (hc_up_collapse_supported(up, hidden, streams, T)) {
@@ -672,7 +687,7 @@ void hc_mix_from_normalized(const Tensor& normalized, const Weight& down, const 
         return;
     }
     Tensor u = workspace.alloc(DType::BF16, {up.n, T});
-    linear(m, up, u, policy, workspace, stream);
+    linear(m, up, u, policy, workspace, stream, routes);
     hc_collapse(u, normalized, streams, x, stream);
 }
 
@@ -690,19 +705,33 @@ void hyper_connection_norm(const Tensor& residual, const Tensor& weight, std::in
     require(eps > 0, "norm epsilon must be positive");
     require(width / streams <= kThreads * kNormPerThread, "norm streams are wider than 4096");
     const int hidden = width / streams;
-    const bool vec8  = hidden == kVec8Threads * 8 && aligned_16(residual.data) && aligned_16(weight.data) &&
-                      aligned_16(out.data);
-    if (vec8) {
+    const bool aligned = aligned_16(residual.data) && aligned_16(weight.data) && aligned_16(out.data);
+    const bool vec8_2560 = hidden == kVec8Threads * 8 && aligned;
+    const bool vec8_2048 = hidden == kVec8Threads2048 * 8 && aligned;
+    if (vec8_2560 || vec8_2048) {
         const pdl::Dependency dep = columns <= 16 ? pdl::Dependency::Programmatic : pdl::Dependency::Serialized;
-        const pdl::LaunchConfig cfg{dim3(streams, columns), dim3(kVec8Threads), 0, stream};
+        const pdl::LaunchConfig cfg{dim3(streams, columns),
+                                    dim3(vec8_2560 ? kVec8Threads : kVec8Threads2048), 0, stream};
         const cudaError_t status =
-            weight.dtype == DType::FP32
-                ? pdl::launch_with(dep, cfg, norm_vec8_kernel<float>,
-                                   static_cast<const bf16*>(residual.data), static_cast<const float*>(weight.data),
-                                   hidden, width, eps, static_cast<bf16*>(out.data))
-                : pdl::launch_with(dep, cfg, norm_vec8_kernel<bf16>,
-                                   static_cast<const bf16*>(residual.data), static_cast<const bf16*>(weight.data),
-                                   hidden, width, eps, static_cast<bf16*>(out.data));
+            vec8_2560
+                ? (weight.dtype == DType::FP32
+                       ? pdl::launch_with(dep, cfg, norm_vec8_kernel<float, kVec8Threads>,
+                                          static_cast<const bf16*>(residual.data),
+                                          static_cast<const float*>(weight.data), hidden, width, eps,
+                                          static_cast<bf16*>(out.data))
+                       : pdl::launch_with(dep, cfg, norm_vec8_kernel<bf16, kVec8Threads>,
+                                          static_cast<const bf16*>(residual.data),
+                                          static_cast<const bf16*>(weight.data), hidden, width, eps,
+                                          static_cast<bf16*>(out.data)))
+                : (weight.dtype == DType::FP32
+                       ? pdl::launch_with(dep, cfg, norm_vec8_kernel<float, kVec8Threads2048>,
+                                          static_cast<const bf16*>(residual.data),
+                                          static_cast<const float*>(weight.data), hidden, width, eps,
+                                          static_cast<bf16*>(out.data))
+                       : pdl::launch_with(dep, cfg, norm_vec8_kernel<bf16, kVec8Threads2048>,
+                                          static_cast<const bf16*>(residual.data),
+                                          static_cast<const bf16*>(weight.data), hidden, width, eps,
+                                          static_cast<bf16*>(out.data)));
         if (status != cudaSuccess) { check_launch("norm"); }
         return;
     }
@@ -737,7 +766,8 @@ bool hyper_connection_mix_is_fused(const Weight& down, const Weight& up, std::in
 
 void hyper_connection_mix_normalized(const Tensor& normalized, const Weight& down, const Weight& up,
                                      LinearPolicy policy, std::int32_t streams, std::int32_t rank, Tensor& x,
-                                     Tensor* inject, WorkspaceArena& workspace, cudaStream_t stream) {
+                                     Tensor* inject, WorkspaceArena& workspace, cudaStream_t stream,
+                                     LinearRoutes routes) {
     require(contiguous_2d(normalized, DType::BF16) && contiguous_2d(x, DType::BF16) && streams > 0 && rank > 0,
             "mix_normalized requires contiguous BF16 tensors");
     const std::int32_t T = normalized.ne[1], hidden = x.ne[0];
@@ -751,7 +781,7 @@ void hyper_connection_mix_normalized(const Tensor& normalized, const Weight& dow
     }
     auto scope = workspace.scope();
     detail::hc_mix_from_normalized(normalized, down, up, policy, streams, rank, T, hidden, x, inject, workspace,
-                                   stream);
+                                   stream, routes);
 }
 
 namespace {
@@ -776,7 +806,7 @@ void compose_up(const Tensor& m, const Weight& up_bf16, const Tensor& normalized
 void hyper_connection_mix(const Tensor& residual, const Tensor& norm_weight, const Weight& down,
                           const Weight& up, LinearPolicy policy, std::int32_t streams,
                           std::int32_t rank, float eps, Tensor& x, Tensor* inject,
-                          WorkspaceArena& workspace, cudaStream_t stream) {
+                          WorkspaceArena& workspace, cudaStream_t stream, LinearRoutes routes) {
     require(contiguous_2d(residual, DType::BF16) && contiguous_2d(x, DType::BF16) &&
                 (contiguous_2d(norm_weight, DType::BF16) || contiguous_2d(norm_weight, DType::FP32)) && streams > 0 &&
                 rank > 0,
@@ -800,13 +830,14 @@ void hyper_connection_mix(const Tensor& residual, const Tensor& norm_weight, con
     Tensor normalized = workspace.alloc(DType::BF16, {residual.ne[0], T});
     hyper_connection_norm(residual, norm_weight, streams, eps, normalized, stream);
     detail::hc_mix_from_normalized(normalized, down, up, policy, streams, rank, T, hidden, x, inject, workspace,
-                                   stream);
+                                   stream, routes);
 }
 
 void hyper_connection_inject_mix(const Tensor& y, const Tensor& pending_inject, Tensor& residual,
                                  const Tensor& norm_weight, const Weight& down, const Weight& up,
                                  LinearPolicy policy, std::int32_t streams, std::int32_t rank, float eps,
-                                 Tensor& x, Tensor* inject, WorkspaceArena& workspace, cudaStream_t stream) {
+                                 Tensor& x, Tensor* inject, WorkspaceArena& workspace, cudaStream_t stream,
+                                 LinearRoutes routes) {
     require(contiguous_2d(residual, DType::BF16) && contiguous_2d(x, DType::BF16) &&
                 (contiguous_2d(norm_weight, DType::BF16) || contiguous_2d(norm_weight, DType::FP32)) && streams > 0 &&
                 rank > 0,
@@ -833,7 +864,7 @@ void hyper_connection_inject_mix(const Tensor& y, const Tensor& pending_inject, 
     Tensor normalized = workspace.alloc(DType::BF16, {residual.ne[0], T});
     hyper_connection_inject_norm(y, pending_inject, residual, norm_weight, streams, eps, normalized, stream);
     detail::hc_mix_from_normalized(normalized, down, up, policy, streams, rank, T, hidden, x, inject, workspace,
-                                   stream);
+                                   stream, routes);
 }
 
 void hyper_connection_mix_split(const Tensor& residual, const Tensor& norm_weight, const Weight& down,

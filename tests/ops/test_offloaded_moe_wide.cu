@@ -1259,6 +1259,44 @@ void test_w4a4_35b(const char* name, int experts, int columns, int top_k, std::u
     std::printf("   35B W4A4 mean=%.3e worst=%.3e over2^-4=%ld\n", sum_err / entries, worst, over);
     check(over == 0, "Qwen4-35B W4A4: every entry within 2^-4 relative L2 of FP64 oracle");
 
+    // Verify fused BF16x2 scatter-accumulate epilogue (DownAccumEpilogue + narrow OMMA fused atomicAdd)
+    // against the exact FP64 weighted expert sum for every column (wide calls only: the fused route
+    // requires more than eight columns, routing weights, and the device-resident OMMA path).
+    if (columns > moe::kMaxColumns) {
+        const std::size_t fused_elements = static_cast<std::size_t>(G::kHidden) * columns;
+        std::uint16_t* d_fused           = nullptr;
+        cuda_check(cudaMalloc(&d_fused, fused_elements * sizeof(std::uint16_t)), "cudaMalloc fused");
+        cuda_check(cudaMemset(d_fused, 0xFF, fused_elements * sizeof(std::uint16_t)), "cudaMemset fused");
+        auto src_fused               = src;
+        src_fused.fused_combine_bf16 = d_fused;
+        src_fused.routing_weights    = d_weights;
+        infernix::ops::moe_experts(tx, dispatch, src_fused, top_k, jobs, d_ws, tout, nullptr);
+        cuda_check(cudaDeviceSynchronize(), "moe_experts 35B w4a4 fused_combine_bf16");
+        const auto got_fused = host_copy(d_fused, fused_elements);
+        const auto weights_h = host_copy(d_weights, static_cast<std::size_t>(entries));
+        double f_sum_err = 0.0, f_worst = 0.0;
+        long f_over = 0;
+        for (int col = 0; col < columns; ++col) {
+            std::vector<double> ref_sum(G::kHidden, 0.0);
+            for (int k = 0; k < top_k; ++k) {
+                const int entry = col * top_k + k;
+                const int e     = ids[static_cast<std::size_t>(entry)];
+                const double w  = static_cast<double>(weights_h[static_cast<std::size_t>(entry)]);
+                const auto ref  = fp64_expert<G>(bank[static_cast<std::size_t>(e)],
+                                                 &x[static_cast<std::size_t>(col) * G::kHidden]);
+                for (int r = 0; r < G::kHidden; ++r) { ref_sum[static_cast<std::size_t>(r)] += w * ref[static_cast<std::size_t>(r)]; }
+            }
+            const double err = error_against(&got_fused[static_cast<std::size_t>(col) * G::kHidden], ref_sum).relative_l2;
+            f_sum_err += err;
+            f_worst = std::max(f_worst, err);
+            if (err > 0x1p-4) { ++f_over; }
+        }
+        std::printf("   35B W4A4 fused_combine_bf16 mean=%.3e worst=%.3e over2^-4=%ld\n",
+                    f_sum_err / columns, f_worst, f_over);
+        check(f_over == 0, "Qwen4-35B W4A4 fused_combine_bf16: every column within 2^-4 relative L2 of FP64 oracle");
+        cudaFree(d_fused);
+    }
+
     cudaFree(d_out);
     cudaFree(d_ws);
     cudaFree(d_x);

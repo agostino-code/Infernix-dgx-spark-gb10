@@ -378,6 +378,9 @@ struct Call {
     const float* x_row_scale        = nullptr; // [T]
     std::uint8_t* h_terms_plane     = nullptr; // [entries][h_terms_row_bytes(shape, terms.h)]
     float* h_row_scale              = nullptr; // [entries]
+    // Optional fused W4A4 weighted scatter-accumulate into BF16 [H, T].
+    const float* routing_weights    = nullptr; // [entries]
+    void* fused_combine_bf16        = nullptr; // BF16 [H, T]
 };
 
 // Plans the call's wide work tiles in passes of `pass_jobs` jobs (the passes moe_experts stages),

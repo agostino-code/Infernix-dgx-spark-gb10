@@ -31,6 +31,9 @@ constexpr ShapeEntry shape(ShapeSelector select, ShapeSelector invariant) {
     return {Geometry::kOutputRows, Geometry::kInputRows, select, nullptr, invariant};
 }
 
+// Qwen4-35B-A3B hyper-connection down projection ([260, 8192] fused down+inject, [256, 8192] down)
+// is defined in shapes/n260_k8192.cu.
+
 constexpr std::array kShapes{
     shape<Q8N1024K2048>(select_q8_n1024_k2048),     shape<Q8N1024K5120>(select_q8_n1024_k5120),
     shape<Q8N2048K4096>(select_q8_n2048_k4096),     shape<Q8N2048K4608>(select_q8_n2048_k4608),
@@ -59,6 +62,9 @@ constexpr std::array kShapes{
     ShapeEntry{324, 10240, select_q8_n324_k10240},
     ShapeEntry{320, 10240, select_q8_n320_k10240, nullptr, select_q8_n320_k10240_invariant},
     ShapeEntry{10240, 320, select_q8_n10240_k320, nullptr, select_q8_n10240_k320_invariant},
+    // Qwen4-35B-A3B hyper-connection down projections ([260, 8192] and [256, 8192]).
+    ShapeEntry{260, 8192, select_q8_n260_k8192},
+    ShapeEntry{256, 8192, select_q8_n260_k8192},
     ShapeEntry{2560, 640, select_q8_n2560_k640, nullptr, select_q8_n2560_k640_invariant},
     // NInfer's tunings for its own 2560-wide groupings.
     shape<Q8N6144K2560>(select_q8_n6144_k2560),   shape<Q8N10240K2560>(select_q8_n10240_k2560),
@@ -150,9 +156,12 @@ void q8_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy pol
         q8_linear_f16acc(x, w, out, *workspace, stream);
         return;
     }
-    // The W8A8 prefill route (q8_a8.h): only the A8/A4 activation policies admit it, and only at
-    // prefill widths; A16Only, A16ColumnInvariant and the reproducible route keep the exact tiles.
-    if (allows_a8(policy) && q8_a8_admits(w.n, w.k, x.ne[1])) {
+    // The W8A8 prefill route (q8_a8.h): admitted by A8/A4 activation policies on every registered
+    // shape, or by the opt-in LinearRoutes::Q8A8 flag on high-N compute-bound shapes (N >= 4096,
+    // where quantize_x overhead is amortized across >= 32 row tiles; smaller-N shapes like
+    // [2048, 4096] measured slower than A16 on GB10). A16ColumnInvariant keeps exact tiles.
+    if ((allows_a8(policy) || (has_route(routes, LinearRoutes::Q8A8) && w.n >= 4096)) &&
+        !column_invariant(policy) && q8_a8_admits(w.n, w.k, x.ne[1])) {
         if (workspace == nullptr) {
             throw std::invalid_argument("q8 linear: the a8 prefill route requires caller workspace");
         }

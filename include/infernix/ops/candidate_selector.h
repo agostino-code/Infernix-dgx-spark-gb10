@@ -55,7 +55,7 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
                              const Tensor& base_positions, const SamplingConfig* configs,
                              Tensor& drafts, Tensor& proposal_q, Tensor* confidence,
                              WorkspaceArena& workspace, cudaStream_t stream, float edge_softcap = 0.0F,
-                             bool couple_draws = false);
+                             bool couple_draws = false, float draft_temp_cap = 0.0F);
 
 /**
  * Op: candidate_selector_tree
@@ -92,7 +92,8 @@ void candidate_selector_tree(const Tensor& candidate_ids, const Tensor& unary_sc
                              const SamplingConfig* configs, SpeculativeTreeShape shape,
                              Tensor& drafts, Tensor& column_candidates, Tensor& proposal_q,
                              Tensor& tree_rows, Tensor& tree_masks, Tensor& valid_columns,
-                             WorkspaceArena& workspace, cudaStream_t stream);
+                             WorkspaceArena& workspace, cudaStream_t stream,
+                             float draft_temp_cap = 0.0F);
 
 [[nodiscard]] std::size_t candidate_selector_tree_workspace_capacity_bytes(std::int32_t main_depth,
                                                                            std::int32_t min_batch,
@@ -115,7 +116,8 @@ void candidate_tree(const Tensor& candidate_ids, const Tensor& unary_scores,
                     const Tensor& base_positions, const Tensor& current_extents,
                     const SamplingConfig* configs, SpeculativeTreeShape shape, Tensor& drafts,
                     Tensor& column_candidates, Tensor& proposal_q, Tensor& tree_rows,
-                    Tensor& tree_masks, Tensor& valid_columns, cudaStream_t stream);
+                    Tensor& tree_masks, Tensor& valid_columns, cudaStream_t stream,
+                    float draft_temp_cap = 0.0F);
 
 /**
  * Op: candidate_chain_tree

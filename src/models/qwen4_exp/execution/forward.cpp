@@ -287,6 +287,14 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
             }
         }
     }
+    // DSpark16 captures `xa` (the attention hyper-connection mix output) directly at
+    // `target_capture_layer_ids` (layers 20,24,28,32,36 in Q4Plan::DRAFT_CAPTURE_LAYER_IDS), plus
+    // the final-mixer hyper-connection stream norms (batch.draft_hc4) at the end of the trunk.
+    if (const auto& dspark16 = parameters_.model.config().dspark16) {
+        draft_taps_                    = dspark16->target_capture_layer_ids;
+        draft_taps_from_attn_mix_      = true;
+        draft_taps_direct_layer_index_ = true;
+    }
     scan_ = ActivationScan::from_environment(config_.num_hidden_layers);
 }
 
@@ -435,6 +443,22 @@ void Forward::run_range(const ForwardBatch& batch, Tensor& logits, std::uint32_t
         layer(l, batch, residual, tap, pre_norm, next_norm_weight, next_norm_out);
         pre_norm = next_norm_out;
     }
+    // The DSpark16 fc_hc4 conditioning: the hyper-connection stream norms of the completed
+    // residual using the final mixer's norm (the reference's hn_buf with final_hc.hc_norm_w at
+    // drafter-context-store time), into the call's hc4 region. A full-range call only: a walk's
+    // spans capture through their own path.
+    if (first_layer == 0 && end_layer == config_.num_hidden_layers && batch.draft_hc4.data != nullptr) {
+        const std::int32_t n = batch.draft_hc4.ne[1];
+        if (n > T || batch.draft_hc4.ne[0] != W) {
+            throw std::invalid_argument("Qwen4Exp forward: DSpark16 hc4 features do not match the call");
+        }
+        Tensor hn = work_.alloc(DType::BF16, {W, n});
+        ops::hyper_connection_norm(residual.slice(1, T - n, n), parameters_.final_mixer.norm, S,
+                                   config_.rms_norm_eps, hn, device_.stream);
+        CUDA_CHECK(cudaMemcpy2DAsync(batch.draft_hc4.data, batch.draft_hc4.nb[1], hn.data, hn.nb[1],
+                                     2ULL * static_cast<std::size_t>(W), static_cast<std::size_t>(n),
+                                     cudaMemcpyDeviceToDevice, device_.stream));
+    }
     if (do_finish) { finish(batch, residual, &logits); }
 }
 
@@ -459,16 +483,22 @@ void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& resi
     if (config_.lossless) {
         if (tap != nullptr) { throw std::invalid_argument("Qwen4Exp forward: the lossless route takes no taps"); }
         check_lossless_call(batch);
-        try {
+        // A tapped non-causal DFlash2 layer's stream mean rides the fused combine's kernel (the try
+    // sets it when it applies): the call's last draft_features columns go straight into that tap's
+    // rows of the features, instead of a standalone hyper_connection_stream_mean re-reading the residual.
+    Tensor draft_mean;
+    const Tensor* draft_mean_ptr  = nullptr;
+    std::int32_t draft_mean_first = 0;
+    try {
             lossless_layer(layer, batch, residual);
         } catch (const std::exception& error) {
             throw std::runtime_error("qwen4_exp/layers/" + std::to_string(layer) + ": " + error.what());
         }
         return;
     }
-    // A tapped DFlash2 layer's stream mean rides the fused combine's kernel (the try sets it when
-    // it applies): the call's last draft_features columns go straight into that tap's rows of the
-    // features, instead of a standalone hyper_connection_stream_mean re-reading the residual.
+    // A tapped non-causal DFlash2 layer's stream mean rides the fused combine's kernel (the try
+    // sets it when it applies): the call's last draft_features columns go straight into that tap's
+    // rows of the features, instead of a standalone hyper_connection_stream_mean re-reading the residual.
     Tensor draft_mean;
     const Tensor* draft_mean_ptr  = nullptr;
     std::int32_t draft_mean_first = 0;
@@ -550,15 +580,17 @@ void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& resi
 }
 
 void Forward::capture_draft_attn_mix(std::uint32_t layer, const Tensor& xa, const Tensor& features) {
-    if (!draft_taps_from_attn_mix_ || layer == 0 || features.data == nullptr) { return; }
-    const auto& taps = draft_taps_;
-    const auto it    = std::find(taps.begin(), taps.end(), layer - 1U);
+    if (!draft_taps_from_attn_mix_ || features.data == nullptr) { return; }
+    if (!draft_taps_direct_layer_index_ && layer == 0) { return; }
+    const std::uint32_t tap_key = draft_taps_direct_layer_index_ ? layer : layer - 1U;
+    const auto& taps            = draft_taps_;
+    const auto it               = std::find(taps.begin(), taps.end(), tap_key);
     if (it == taps.end()) { return; }
     const std::int32_t H = dim(config_.hidden_size), T = xa.ne[1], n = features.ne[1];
     if (n <= 0) { return; }
     if (n > T || xa.dtype != DType::BF16 || features.dtype != DType::BF16 || xa.ne[0] != H ||
         features.ne[0] != H * static_cast<std::int32_t>(taps.size())) {
-        throw std::invalid_argument("Qwen4Exp forward: DFlash2 attn mix features do not match xa");
+        throw std::invalid_argument("Qwen4Exp forward: drafter attn mix features do not match xa");
     }
     const std::int32_t tap_idx = static_cast<std::int32_t>(it - taps.begin());
     const auto* src = static_cast<const std::byte*>(xa.data) + static_cast<std::size_t>(T - n) * xa.nb[1];
@@ -612,6 +644,12 @@ void Forward::layer_mixer(std::uint32_t layer, const ForwardBatch& batch, Tensor
     if (config_.lossless) { throw std::logic_error("Qwen4Exp forward: the lossless route runs no layer walks"); }
     const auto& block = parameters_.layers[layer];
     wait_layer(batch, layer);
+    // A tapped non-causal DFlash2 layer's stream mean rides the fused combine's kernel (the try
+    // sets it when it applies): the call's last draft_features columns go straight into that tap's
+    // rows of the features, instead of a standalone hyper_connection_stream_mean re-reading the residual.
+    Tensor draft_mean;
+    const Tensor* draft_mean_ptr  = nullptr;
+    std::int32_t draft_mean_first = 0;
     try {
         auto scope = work_.scope();
         Tensor ple_norm;
@@ -644,6 +682,12 @@ void Forward::layer_mixer(std::uint32_t layer, const ForwardBatch& batch, Tensor
 void Forward::layer_moe(std::uint32_t layer, const ForwardBatch& batch, const Tensor& xm, const Tensor& inject,
                         Tensor& residual, std::int32_t route_columns) {
     const cudaStream_t s = device_.stream;
+    // A tapped non-causal DFlash2 layer's stream mean rides the fused combine's kernel (the try
+    // sets it when it applies): the call's last draft_features columns go straight into that tap's
+    // rows of the features, instead of a standalone hyper_connection_stream_mean re-reading the residual.
+    Tensor draft_mean;
+    const Tensor* draft_mean_ptr  = nullptr;
+    std::int32_t draft_mean_first = 0;
     try {
         auto scope = work_.scope();
         Tensor ym  = moe(parameters_.layers[layer].moe, xm, layer, nullptr, &batch, route_columns);
@@ -790,11 +834,11 @@ Tensor Forward::mix(const HyperConnectionParameters& p, const Tensor& residual, 
     }
     if (pre_norm != nullptr && !ops::hyper_connection_mix_is_fused(p.down.weight, p.up.weight, H, S, rank, T)) {
         ops::hyper_connection_mix_normalized(*pre_norm, p.down.weight, p.up.weight, p.down.policy, S, rank, x,
-                                             inject_out, work_, s);
+                                             inject_out, work_, s, dense_routes());
         return x;
     }
     ops::hyper_connection_mix(residual, p.norm, p.down.weight, p.up.weight, p.down.policy, S, rank, config_.rms_norm_eps,
-                              x, inject_out, work_, s);
+                              x, inject_out, work_, s, dense_routes());
     return x;
 }
 
@@ -813,7 +857,7 @@ Tensor Forward::inject_mix(const HyperConnectionParameters& p, const Tensor& y, 
         return x;
     }
     ops::hyper_connection_inject_mix(y, pending, residual, p.norm, p.down.weight, p.up.weight, p.down.policy, S, rank,
-                                     config_.rms_norm_eps, x, p.combine ? inject : nullptr, work_, s);
+                                     config_.rms_norm_eps, x, p.combine ? inject : nullptr, work_, s, dense_routes());
     return x;
 }
 
@@ -1620,6 +1664,16 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
         }
         shared_s = experts_.shared_stream;
     }
+    const bool fused_combine =
+        fast_.expert_a4_omma_narrow && T >= 256 && inject != nullptr && routing.mask.valid == nullptr &&
+        source.activation == ops::offloaded_moe::ExpertActivation::kA4 && source.omma_narrow &&
+        (source.shape == ops::offloaded_moe::kQwen4_35BShape || source.shape == ops::offloaded_moe::kFlashNextShape) &&
+        source.staging_slots == 0 && source.fetch.request == nullptr && source.cpu.max_jobs == 0 &&
+        source.ggml.gate_up_format == QType::NVFP4_MUL && K >= 2 && (H % 8 == 0);
+    if (fused_combine) {
+        source.routing_weights    = static_cast<float*>(routing.weights.data);
+        source.fused_combine_bf16 = outputs.data;
+    }
     ops::moe_experts(x, dispatch, source, K, max_jobs, expert_ws.data, outputs, s, /*wait_for_cpu=*/false, planned,
                      /*x_prepared=*/early);
     if (streaming != nullptr && batch->release_stream) { streaming->after_experts(layer, s); }
@@ -1640,7 +1694,8 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
         CUDA_CHECK(cudaStreamWaitEvent(s, experts_.shared_events[1], 0));
     }
     if (inject != nullptr) {
-        ops::moe_combine_inject(outputs, routing, shared, *inject, *residual, s, stream_mean,
+        const Tensor combine_in = fused_combine ? Tensor(outputs.data, DType::BF16, {H, T}) : outputs;
+        ops::moe_combine_inject(combine_in, routing, shared, *inject, *residual, s, stream_mean,
                                 stream_mean_first_column, next_norm_weight, next_norm_out, config_.rms_norm_eps);
         return Tensor{};
     }
@@ -1713,6 +1768,12 @@ void Forward::mtp_block(const MtpCall& call, const Tensor& rows) {
     const auto& p        = *parameters_.mtp;
     const std::int32_t H = dim(config_.hidden_size), W = dim(config_.residual_width()), S = dim(config_.hc.streams);
     const std::int32_t T = call.batch * call.width;
+    // A tapped non-causal DFlash2 layer's stream mean rides the fused combine's kernel (the try
+    // sets it when it applies): the call's last draft_features columns go straight into that tap's
+    // rows of the features, instead of a standalone hyper_connection_stream_mean re-reading the residual.
+    Tensor draft_mean;
+    const Tensor* draft_mean_ptr  = nullptr;
+    std::int32_t draft_mean_first = 0;
     try {
         auto scope = work_.scope();
         // Input fusion: R = fc_hidden(per stream of RMSNorm_{S*H}(rows)) + fc_embedding(RMSNorm_H(embed(id))).

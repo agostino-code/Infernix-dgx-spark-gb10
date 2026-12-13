@@ -371,10 +371,11 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
     // block drafters propose their whole block: Qwen3.8-Flash-Next's DFlash2 7; the Qwen3.5 planner
     // resolves its DFlash and DFlash2 blocks per configuration (resolve_auto_draft_length).
     const bool block_drafter = options.speculative.backend == SpeculativeBackend::DFlash ||
-                               options.speculative.backend == SpeculativeBackend::DFlash2;
+                               options.speculative.backend == SpeculativeBackend::DFlash2 ||
+                               options.speculative.backend == SpeculativeBackend::DSpark16;
     if (options.speculative.draft_tokens_auto) {
         if (options.speculative.backend != SpeculativeBackend::Mtp && !block_drafter) {
-            throw std::invalid_argument("--draft-tokens auto requires --spec mtp, dflash, dflash2 or auto");
+            throw std::invalid_argument("--draft-tokens auto requires --spec mtp, dflash, dflash2, dspark16 or auto");
         }
         if (options.speculative.draft_tokens == 0 && (qwen4_exp || !block_drafter)) {
             options.speculative.draft_tokens = qwen4_exp ? 7U : 5U;

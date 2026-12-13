@@ -115,11 +115,13 @@ struct A8Routes {
     // codec (ops::offloaded_moe::WideA16::kA8, which needs their 8-bit narrow route), in place of
     // expert-a4-residual's A4 terms, ggml-bf16-prefill's BF16 tiles or the exact route.
     bool ggml_dense_prefill = false;
+    bool q8_dense_prefill   = false;
     bool mxfp8_dense        = false;
     bool experts_prefill    = false;
 
     [[nodiscard]] bool any() const noexcept {
-        return ggml_dense || ggml_experts || nvfp4_experts || ggml_dense_prefill || mxfp8_dense || experts_prefill;
+        return ggml_dense || ggml_experts || nvfp4_experts || ggml_dense_prefill || q8_dense_prefill ||
+               mxfp8_dense || experts_prefill;
     }
     // Adds the routes to the Forward's flags.
     void apply(execution::ForwardFastPaths& fast) const noexcept;

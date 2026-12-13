@@ -97,6 +97,9 @@ enum class LinearRoutes : std::uint16_t {
     /// mxfp6-a8: MXFP6 weights (mxfp6_{e3m2,e2m3}_g32_e8m0) at prefill widths with single-term E4M3 +
     /// UE8M0 block-32 activations on the native sm_121a mxf8f6f4 Tensor Core path.
     Mxfp6A8 = 4096,
+    /// q8-a8: Q8_G32_FP16 weights at prefill widths with per-32-element int8 activations on the
+    /// int8 Tensor Core path (ops/linear/q8/q8_a8.h; LOSSY, opt-in under --a8-activations).
+    Q8A8 = 8192,
 };
 
 [[nodiscard]] constexpr LinearRoutes operator|(LinearRoutes a, LinearRoutes b) noexcept {
@@ -108,7 +111,7 @@ enum class LinearRoutes : std::uint16_t {
 }
 
 [[nodiscard]] constexpr bool valid_linear_routes(LinearRoutes routes) noexcept {
-    return (static_cast<std::uint16_t>(routes) & ~std::uint16_t{8191}) == 0;
+    return (static_cast<std::uint16_t>(routes) & ~std::uint16_t{16383}) == 0;
 }
 
 [[nodiscard]] constexpr bool valid_linear_policy(LinearPolicy policy) noexcept {

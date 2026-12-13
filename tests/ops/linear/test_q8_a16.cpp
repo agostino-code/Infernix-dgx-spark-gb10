@@ -1,4 +1,6 @@
 #include "ops/op_family.h"
+#include "core/device.h"
+#include "core/weight.h"
 #include "ops/linear/linear_test_common.h"
 #include "ops/op_tester.h"
 #include "core/arena.h"
@@ -25,7 +27,8 @@ struct Geometry {
 
 constexpr std::array kGeometries{
     Geometry{1024, 2048, 257U},  Geometry{1024, 5120, 223U},  Geometry{2048, 4096, 251U},
-    Geometry{2048, 4608, 271U},  Geometry{2048, 16384, 283U}, Geometry{4608, 4608, 277U},
+    Geometry{2048, 4608, 271U},  Geometry{2048, 16384, 283U}, Geometry{2048, 10240, 397U},
+    Geometry{4608, 4608, 277U},
     Geometry{5120, 4608, 281U},  Geometry{5120, 6144, 239U},  Geometry{5120, 10240, 211U},
     Geometry{5120, 17408, 241U}, Geometry{5120, 25600, 293U}, Geometry{6144, 5120, 227U},
     Geometry{9216, 2048, 263U},  Geometry{9856, 2048, 401U}, Geometry{12288, 2048, 269U}, Geometry{14336, 5120, 229U},
@@ -40,6 +43,8 @@ constexpr std::array kGeometries{
     Geometry{2560, 2560, 359U},
     // DFlash2's feature_projection.
     Geometry{2560, 12800, 383U},
+    // Qwen4-35B-A3B hyper-connection down projections ([260, 8192] and [256, 8192]).
+    Geometry{260, 8192, 405U},   Geometry{256, 8192, 407U},
     // Shapes NInfer tunes for its own 2560-wide groupings (not Flash-Next recipe B packings).
     Geometry{6144, 2560, 367U},  Geometry{10240, 2560, 373U}, Geometry{12288, 2560, 379U},
     Geometry{10240, 5120, 389U}, Geometry{25600, 5120, 397U},
@@ -53,11 +58,11 @@ bool q8_a8_registered(std::int32_t n, std::int32_t k) {
     static constexpr std::pair<int, int> kProblems[]{
         {1024, 2048},   {1024, 5120},   {2048, 4096},   {2048, 4608},   {2048, 16384},
         {4608, 4608},   {5120, 4608},   {5120, 6144},   {5120, 10240},  {5120, 17408},
-        {5120, 25600},  {6144, 5120},   {9216, 2048},   {12288, 2048},  {14336, 5120},
-        {17408, 5120},  {34816, 5120},  {16384, 2560},  {12800, 2560},  {13952, 2560},
-        {1024, 2560},   {128, 2560},    {2560, 2560},   {1280, 2560},   {2560, 6144},
-        {2560, 12800},  {2560, 640},    {6144, 2560},   {10240, 2560},  {10240, 5120},
-        {12288, 2560},  {320, 10240},   {10240, 320}, {25600, 5120}};
+        {5120, 25600},  {6144, 5120},   {9216, 2048},   {9856, 2048},   {12288, 2048},
+        {14336, 5120},  {17408, 5120},  {34816, 5120},  {16384, 2560},  {12800, 2560},
+        {13952, 2560},  {1024, 2560},   {128, 2560},    {2560, 2560},   {1280, 2560},
+        {2560, 6144},   {2560, 12800},  {2560, 640},    {6144, 2560},   {10240, 2560},
+        {10240, 5120},  {12288, 2560},  {320, 10240},   {10240, 320},   {25600, 5120}};
     return std::any_of(std::begin(kProblems), std::end(kProblems),
                        [&](const auto& p) { return p.first == n && p.second == k; });
 }
@@ -114,6 +119,10 @@ int q8_a16_conformance() {
                     {t, CallForm::Policy, infernix::ops::LinearPolicy::A16ColumnInvariant});
             }
         }
+        if ((shape.n == 260 || shape.n == 256) && shape.k == 8192) {
+            // Seam across the single-X-pass r260_t32_k64 kernel (T > 512, FullN=false and FullN=true).
+            for (int t : {512, 513, 1055, 1056, 4096}) { calls.push_back({t}); }
+        }
         if (shape.n == 2048 && shape.k == 16384) {
             for (int t : {383,  384,  385,  479,  480,  481,  639,  640,  641,  703,
                           704,  705,  959,  960,  961,  1343, 1344, 1345, 1679, 1680,
@@ -158,6 +167,8 @@ int q8_a16_conformance() {
                 {1024, CallForm::Policy, infernix::ops::LinearPolicy::AllowA8},
                 {2048, CallForm::Policy, infernix::ops::LinearPolicy::AllowA8},
                 {2049, CallForm::Policy, infernix::ops::LinearPolicy::AllowA8},
+                {257, CallForm::Policy, infernix::ops::LinearPolicy::A16Only, false,
+                 infernix::ops::LinearRoutes::Q8A8},
             };
             failures += run_shape("Q8_A8", ActivationCompute::A8, make_q8_g32_fp16_weight,
                                   {shape.n, shape.k, shape.seed, Comparison::Sampled, true, kA8Calls});
@@ -275,6 +286,107 @@ int q8_a16_column_invariance_invariant() {
     return failures;
 }
 } // namespace
+
+// TEMP BISECT: replay the engine's exact feature_projection call from its dumped bytes.
+INFERNIX_OP_TEST(linear_q8_engine_replay) {
+    if (!infernix::test::linear::cuda_available()) {
+        std::cout << "SKIP: no usable CUDA device\n";
+        return 77;
+    }
+    const char* dir = std::getenv("INFERNIX_DS16_DUMP");
+    if (dir == nullptr) {
+        std::cout << "SKIP: INFERNIX_DS16_DUMP not set\n";
+        return 77;
+    }
+    const auto load = [dir](const char* name) {
+        std::FILE* f = std::fopen((std::string(dir) + name).c_str(), "rb");
+        if (f == nullptr) { throw std::runtime_error(std::string("missing ") + name); }
+        std::fseek(f, 0, SEEK_END);
+        const long size = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        std::vector<std::byte> bytes(static_cast<std::size_t>(size));
+        if (size > 0) {
+            if (std::fread(bytes.data(), 1, bytes.size(), f) != bytes.size()) {
+                std::fclose(f);
+                throw std::runtime_error(std::string("short read ") + name);
+            }
+        }
+        std::fclose(f);
+        return bytes;
+    };
+    static std::vector<std::byte> codes = load("/q8_codes.bin0.bin");
+    static std::vector<std::byte> scales = load("/q8_scales.bin0.bin");
+    static std::vector<std::byte> feat = load("/feat.bin");
+    static std::vector<std::byte> prenorm = load("/prenorm0.bin");
+    std::cout << "replay loads: codes=" << codes.size() << " scales=" << scales.size() << " feat=" << feat.size()
+              << " prenorm=" << prenorm.size() << "\n";
+    constexpr std::int32_t N = 2048, K = 10240, T = 23;
+    if (codes.size() != static_cast<std::size_t>(N) * K || scales.size() != static_cast<std::size_t>(N) * (K / 32) * 2 ||
+        feat.size() != static_cast<std::size_t>(K) * T * 2 || prenorm.size() != static_cast<std::size_t>(N) * T * 2) {
+        throw std::runtime_error("dump sizes mismatch: codes=" + std::to_string(codes.size()) + " scales=" +
+                                 std::to_string(scales.size()) + " feat=" + std::to_string(feat.size()) +
+                                 " prenorm=" + std::to_string(prenorm.size()));
+    }
+    std::byte* codes_dev = nullptr;
+    std::byte* scales_dev = nullptr;
+    std::byte* feat_dev = nullptr;
+    std::byte* out_dev = nullptr;
+    CUDA_CHECK(cudaMalloc(&codes_dev, codes.size()));
+    CUDA_CHECK(cudaMalloc(&scales_dev, scales.size()));
+    CUDA_CHECK(cudaMalloc(&feat_dev, feat.size()));
+    CUDA_CHECK(cudaMalloc(&out_dev, prenorm.size()));
+    CUDA_CHECK(cudaMemcpy(codes_dev, codes.data(), codes.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(scales_dev, scales.data(), scales.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(feat_dev, feat.data(), feat.size(), cudaMemcpyHostToDevice));
+
+    infernix::Weight w;
+    w.qtype = infernix::QType::Q8_G32_FP16;
+    w.layout = infernix::QuantLayout::RowSplit;
+    w.payload = codes_dev;
+    w.payload_bytes = codes.size() + scales.size();
+    w.qdata = codes_dev;
+    w.scales = scales_dev;
+    w.n = N;
+    w.k = K;
+    w.padded_shape[1] = K;
+    w.group = 32;
+    w.group_size = 32;
+    w.scale_dtype = infernix::DType::FP16;
+    w.shape[0] = N;
+    w.shape[1] = K;
+    w.ndim = 2;
+
+    infernix::Tensor x(feat_dev, infernix::DType::BF16, {K, T});
+    infernix::Tensor out(out_dev, infernix::DType::BF16, {N, T});
+    infernix::ops::linear(x, w, out, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    static std::vector<std::byte> got(prenorm.size());
+    CUDA_CHECK(cudaMemcpy(got.data(), out_dev, got.size(), cudaMemcpyDeviceToHost));
+    const auto* g = reinterpret_cast<const std::uint16_t*>(got.data());
+    const auto* e = reinterpret_cast<const std::uint16_t*>(prenorm.data());
+    std::size_t mismatches = 0;
+    double max_abs = 0.0;
+    for (std::size_t i = 0; i < prenorm.size() / 2; ++i) {
+        const float gf = [&] {
+            const std::uint32_t bits = static_cast<std::uint32_t>(g[i]) << 16;
+            float f;
+            std::memcpy(&f, &bits, 4);
+            return f;
+        }();
+        const float ef = [&] {
+            const std::uint32_t bits = static_cast<std::uint32_t>(e[i]) << 16;
+            float f;
+            std::memcpy(&f, &bits, 4);
+            return f;
+        }();
+        if (g[i] != e[i]) { ++mismatches; }
+        max_abs = std::max(max_abs, static_cast<double>(std::fabs(gf - ef)));
+    }
+    std::cout << (mismatches == 0 ? "REPLAY MATCHES the engine's output" : "REPLAY DIFFERS from the engine's output")
+              << ": mismatched words " << mismatches << " / " << prenorm.size() / 2 << ", max abs " << max_abs << "\n";
+    return mismatches == 0 ? 0 : 1;
+}
 
 INFERNIX_OP_TEST(linear_q8_a16) {
     if (!infernix::test::linear::cuda_available()) {

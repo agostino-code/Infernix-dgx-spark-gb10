@@ -27,6 +27,7 @@ struct DeviceArgs {
     float* confidence; // [K, B] or null: the selected rank's temperature-1 softmax
     float softcap = 0; // > 0: each edge becomes softcap * tanh(edge / softcap) (a softcap after the correction)
     bool couple_draws = false; // the drafts are verified by equality with sample()'s draws (couple_mode)
+    float draft_temp_cap = 0;  // > 0: 0-TV proposal temp cap (T_draft = min(T, cap)) on uncoupled sampled rows
 };
 
 struct alignas(16) SelectorShared {
@@ -49,6 +50,10 @@ enum Couple : int { kUncoupled = 0, kCoupledGumbel = 1, kCoupledFull = 2 };
 __device__ __forceinline__ int couple_mode(const SamplingConfig& c, bool draws) {
     if (draws && sampling_full(c)) { return kCoupledFull; }
     return c.gumbel_max ? kCoupledGumbel : kUncoupled;
+}
+
+__device__ __forceinline__ float proposal_temperature(float t_req, float cap, int couple) {
+    return (couple == kUncoupled && cap > 0.0F && t_req > cap) ? cap : t_req;
 }
 
 // A Gumbel-max row's coupled draw (candidates ZH-01): the available rank maximizing
@@ -174,9 +179,9 @@ __global__ __launch_bounds__(512, 1) void selector_walk_kernel(DeviceArgs a) {
     if (tid == 0) {
         shared.predecessor   = a.anchors[batch];
         shared.base_position = a.positions[batch];
-        shared.temperature   = a.configs[batch].temperature;
         shared.seed          = a.configs[batch].seed;
         shared.couple        = couple_mode(a.configs[batch], a.couple_draws);
+        shared.temperature   = proposal_temperature(a.configs[batch].temperature, a.draft_temp_cap, shared.couple);
     }
 #pragma unroll 1
     for (int step = 0; step < a.steps; ++step) {
@@ -215,8 +220,8 @@ __global__ __launch_bounds__(32) void selector_lattice_walk_kernel(DeviceArgs a,
     pdl::enter();
     const int lane = threadIdx.x, batch = blockIdx.x;
     const auto seed         = a.configs[batch].seed;
-    const float temperature = a.configs[batch].temperature;
     const int couple        = couple_mode(a.configs[batch], a.couple_draws);
+    const float temperature = proposal_temperature(a.configs[batch].temperature, a.draft_temp_cap, couple);
     const int position      = a.positions[batch];
     int predecessor_rank    = 0;
 #pragma unroll 1
@@ -251,6 +256,7 @@ struct TreeArgs {
     int width;
     int max_paths;
     bool transport; // SpeculativeTreeShape::transport
+    float draft_temp_cap = 0.0F;
 };
 
 __device__ void publish_tree_row(const TreeArgs& a, int row, int nodes, bool tree_row,
@@ -379,13 +385,15 @@ __global__ __launch_bounds__(32) void selector_tree_build_kernel(TreeArgs a, con
     taken[lane]               = 0U;
     score[lane]               = 0.0F;
     const auto seed           = a.configs[row].seed;
-    const float temperature   = a.configs[row].temperature;
-    const bool greedy         = !(temperature > 0.0F);
+    const float req_temp      = a.configs[row].temperature;
+    const bool greedy         = !(req_temp > 0.0F);
     const int position        = a.positions[row];
     const bool tree_row       = a.extents[row] == drafts;
     // A coupled row (gumbel_max) is verified by equality with the target's own draw, so it builds no
     // transport shape: its children are its law's Gumbel top ranks.
     const bool couple         = !greedy && a.configs[row].gumbel_max;
+    const float temperature =
+        proposal_temperature(req_temp, a.draft_temp_cap, couple ? kCoupledGumbel : kUncoupled);
     const bool transport      = a.transport && !greedy && !couple && tree_row;
     // A transport row's shape takes each node's best untaken rank, as a greedy row's does.
     const bool shape_greedy   = greedy || transport;
@@ -767,7 +775,8 @@ void candidate_selector_tree_launch(const Tensor& candidate_ids, const Tensor& u
                                     SpeculativeTreeShape shape, Tensor& drafts,
                                     Tensor& column_candidates, Tensor& proposal_q,
                                     Tensor& tree_rows, Tensor& tree_masks, Tensor& valid_columns,
-                                    const SelectorWorkspace& workspace, cudaStream_t stream) {
+                                    const SelectorWorkspace& workspace, float draft_temp_cap,
+                                    cudaStream_t stream) {
     const DeviceArgs args{static_cast<const std::int32_t*>(candidate_ids.data),
                           static_cast<const float*>(unary_scores.data),
                           static_cast<const __nv_bfloat16*>(projected_hidden.data),
@@ -798,7 +807,8 @@ void candidate_selector_tree_launch(const Tensor& candidate_ids, const Tensor& u
                              candidate_ids.ne[1],
                              shape.nodes,
                              shape.paths,
-                             shape.transport};
+                             shape.transport,
+                             draft_temp_cap};
     CUDA_CHECK(pdl::launch_consumer({dim3(candidate_ids.ne[2]), dim3(32), 0, stream},
                                     selector_tree_build_kernel<false>, tree_args,
                                     static_cast<const float*>(edges)));
@@ -810,7 +820,7 @@ void candidate_tree_launch(const Tensor& candidate_ids, const Tensor& unary_scor
                            const SamplingConfig* configs, SpeculativeTreeShape shape,
                            Tensor& drafts, Tensor& column_candidates, Tensor& proposal_q,
                            Tensor& tree_rows, Tensor& tree_masks, Tensor& valid_columns,
-                           cudaStream_t stream) {
+                           float draft_temp_cap, cudaStream_t stream) {
     const TreeArgs tree_args{static_cast<const std::int32_t*>(candidate_ids.data),
                              static_cast<const std::int32_t*>(base_positions.data),
                              static_cast<const std::int32_t*>(current_extents.data),
@@ -824,7 +834,8 @@ void candidate_tree_launch(const Tensor& candidate_ids, const Tensor& unary_scor
                              candidate_ids.ne[1],
                              shape.nodes,
                              shape.paths,
-                             shape.transport};
+                             shape.transport,
+                             draft_temp_cap};
     CUDA_CHECK(pdl::launch_consumer({dim3(candidate_ids.ne[2]), dim3(32), 0, stream},
                                     selector_tree_build_kernel<true>, tree_args,
                                     static_cast<const float*>(unary_scores.data)));
@@ -865,7 +876,7 @@ void candidate_selector_path_launch(SelectorRoute route, const Tensor& candidate
                                     const SamplingConfig* configs, Tensor& drafts,
                                     Tensor& proposal_q, Tensor* confidence,
                                     const SelectorWorkspace& workspace, float edge_softcap, bool couple_draws,
-                                    cudaStream_t stream) {
+                                    float draft_temp_cap, cudaStream_t stream) {
     const DeviceArgs args{static_cast<const std::int32_t*>(candidate_ids.data),
                           static_cast<const float*>(unary_scores.data),
                           static_cast<const __nv_bfloat16*>(projected_hidden.data),
@@ -879,7 +890,8 @@ void candidate_selector_path_launch(SelectorRoute route, const Tensor& candidate
                           candidate_ids.ne[1],
                           confidence != nullptr ? static_cast<float*>(confidence->data) : nullptr,
                           edge_softcap,
-                          couple_draws};
+                          couple_draws,
+                          draft_temp_cap};
     if (route == SelectorRoute::Direct) {
         CUDA_CHECK(pdl::launch_consumer({dim3(candidate_ids.ne[2]), dim3(512), 0, stream},
                                         selector_walk_kernel, args));

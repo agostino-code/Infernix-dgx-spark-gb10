@@ -937,7 +937,7 @@ std::size_t gdn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::int
     if (parent_qtype == QType::NVFP4) {
         if (parent_rows == 12288 && input_rows == 2048) {
             const std::size_t pair =
-                !column_invariant(policy) && max_tokens >= 65
+                !column_invariant(policy) && max_tokens >= 52
                     ? detail::nvfp4_a4_workspace_capacity_bytes(
                           max_tokens, 2048, detail::kNvfp4A4ResidualTerms, true)
                     : 0;

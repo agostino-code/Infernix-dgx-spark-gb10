@@ -37,9 +37,17 @@ inline constexpr std::int32_t kQ8A8BatchColumns = 2048;
 [[nodiscard]] std::size_t q8_a8_workspace_capacity_bytes(std::int32_t n, std::int32_t k,
                                                          std::int32_t max_tokens);
 
+struct QsaGroupParts;
+
 // out [n, T] BF16 on the route (a registered problem, T >= kQ8A8MinTokens), the encoded
 // activations in `workspace` (scoped).
 void q8_linear_a8(const Tensor& x, const Weight& weight, Tensor& out, WorkspaceArena& workspace,
                   cudaStream_t stream);
+
+// Segmented QSA group variants on the same route (bit-identical to q8_linear_a8).
+void q8_qsa_group_a8(const Tensor& x, const Weight& weight, const QsaGroupParts& parts,
+                     WorkspaceArena& workspace, cudaStream_t stream);
+void q8_qsa_group_n9856_k2048_a8(const Tensor& x, const Weight& weight, const QsaGroupParts& parts,
+                                 WorkspaceArena& workspace, cudaStream_t stream);
 
 } // namespace infernix::ops::detail

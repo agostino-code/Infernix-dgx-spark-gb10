@@ -4574,7 +4574,8 @@ __device__ __forceinline__ void store_combine_next_norm(uint4 r_packed, const vo
     *reinterpret_cast<uint4*>(next_out_col + sd) = y_packed;
 }
 
-template <bool kMasked, bool kWriteMean = false, CombineNextNorm kNorm = CombineNextNorm::kNone>
+template <bool kMasked, bool kWriteMean = false, CombineNextNorm kNorm = CombineNextNorm::kNone,
+          bool kPreCombinedBf16 = false>
 __launch_bounds__(320, kWriteMean ? 2 : (kNorm != CombineNextNorm::kNone ? 3 : 4))
     __global__ void combine_inject_vec8_kernel(
         const bf16* outputs, const float* weights, const float* shared_gate,
@@ -4629,14 +4630,21 @@ __launch_bounds__(320, kWriteMean ? 2 : (kNorm != CombineNextNorm::kNone ? 3 : 4
         }
     }
     float sum[8] = {0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
-    for (int k = 0; k < top_k; ++k) {
-        const float w = weights_r[static_cast<std::size_t>(t) * top_k + k];
-        if (w == 0.0F) { continue; }
-        const uint4 packed = *reinterpret_cast<const uint4*>(
-            outputs_r + (static_cast<std::size_t>(t) * top_k + k) * hidden + d);
-        const bf16* o = reinterpret_cast<const bf16*>(&packed);
+    if constexpr (kPreCombinedBf16) {
+        const uint4 packed = *reinterpret_cast<const uint4*>(outputs_r + static_cast<std::size_t>(t) * hidden + d);
+        const bf16* o      = reinterpret_cast<const bf16*>(&packed);
 #pragma unroll
-        for (int j = 0; j < 8; ++j) { sum[j] += w * __bfloat162float(o[j]); }
+        for (int j = 0; j < 8; ++j) { sum[j] = __bfloat162float(o[j]); }
+    } else {
+        for (int k = 0; k < top_k; ++k) {
+            const float w = weights_r[static_cast<std::size_t>(t) * top_k + k];
+            if (w == 0.0F) { continue; }
+            const uint4 packed = *reinterpret_cast<const uint4*>(
+                outputs_r + (static_cast<std::size_t>(t) * top_k + k) * hidden + d);
+            const bf16* o = reinterpret_cast<const bf16*>(&packed);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { sum[j] += w * __bfloat162float(o[j]); }
+        }
     }
     {
         const float wg     = shared_gate_r[t];
@@ -5247,6 +5255,13 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
         source.staging_slots == 0 && source.fetch.request == nullptr &&
         (source.activation == moe::ExpertActivation::kA4 || a4r_35b_direct) && !ggml &&
         source.ggml.gate_up_format != QType::FP8_E4M3FN_B128;
+    if (source.fused_combine_bf16 != nullptr) {
+        require(source.routing_weights != nullptr && use_wide && unstaged_direct && source.omma_narrow,
+                "fused_combine_bf16 requires device-resident W4A4 wide+OMMA call with routing_weights");
+        CUDA_CHECK(cudaMemsetAsync(source.fused_combine_bf16, 0,
+                                   static_cast<std::size_t>(x.ne[0]) * static_cast<std::size_t>(x.ne[1]) * sizeof(bf16),
+                                   stream));
+    }
     for (int base = 0; base < max_jobs; base += pass_jobs) {
         const int jobs = std::min(pass_jobs, max_jobs - base);
         if (!unstaged_direct) {
@@ -5319,14 +5334,15 @@ void moe_combine_inject(const Tensor& outputs, const MoeRouting& routing, const 
                         const Tensor& inject, Tensor& residual, cudaStream_t stream,
                         const Tensor* stream_mean, std::int32_t stream_mean_first_column,
                         const Tensor* next_norm_weight, Tensor* next_norm_out, float next_norm_eps) {
+    const int hidden = shared.ne[0], columns = shared.ne[1], top_k = routing.weights.ne[0];
+    const int streams = inject.ne[0];
+    const bool precombined_bf16 = contiguous(outputs, DType::BF16) && top_k > 1 && outputs.ne[1] == columns;
     require(contiguous(outputs, DType::BF16) && contiguous(shared, DType::BF16) &&
                 contiguous(residual, DType::BF16) && contiguous(inject, DType::FP32),
             "combine inject requires contiguous BF16 tensors and FP32 inject");
-    const int hidden = shared.ne[0], columns = shared.ne[1], top_k = routing.weights.ne[0];
-    const int streams = inject.ne[0];
-    require(outputs.ne[0] == hidden && outputs.ne[1] == columns * top_k && routing.weights.ne[1] == columns &&
-                inject.ne[1] == columns && streams > 0 && residual.ne[0] == streams * hidden &&
-                residual.ne[1] == columns,
+    require(outputs.ne[0] == hidden && (precombined_bf16 || outputs.ne[1] == columns * top_k) &&
+                routing.weights.ne[1] == columns && inject.ne[1] == columns && streams > 0 &&
+                residual.ne[0] == streams * hidden && residual.ne[1] == columns,
             "combine inject shapes disagree");
     const bool masked = routing.mask.valid != nullptr;
     require(!masked || (routing.mask.width > 0 && columns % routing.mask.width == 0),
@@ -5394,6 +5410,14 @@ void moe_combine_inject(const Tensor& outputs, const MoeRouting& routing, const 
                                         mean_pitch, stream_mean_first_column, nn_w, nn_out, next_norm_eps));
         };
         if (fused_next_norm) {
+            if (precombined_bf16 && !masked) {
+                if (next_norm_weight->dtype == DType::FP32) {
+                    launch_vec8(combine_inject_vec8_kernel<false, false, CombineNextNorm::kFp32, true>);
+                } else {
+                    launch_vec8(combine_inject_vec8_kernel<false, false, CombineNextNorm::kBf16, true>);
+                }
+                return;
+            }
             if (next_norm_weight->dtype == DType::FP32) {
                 if (masked) {
                     launch_vec8(combine_inject_vec8_kernel<true, false, CombineNextNorm::kFp32>);
@@ -5410,13 +5434,17 @@ void moe_combine_inject(const Tensor& outputs, const MoeRouting& routing, const 
             return;
         }
         if (mean_out != nullptr) {
-            if (masked) {
+            if (precombined_bf16 && !masked) {
+                launch_vec8(combine_inject_vec8_kernel<false, true, CombineNextNorm::kNone, true>);
+            } else if (masked) {
                 launch_vec8(combine_inject_vec8_kernel<true, true, CombineNextNorm::kNone>);
             } else {
                 launch_vec8(combine_inject_vec8_kernel<false, true, CombineNextNorm::kNone>);
             }
         } else {
-            if (masked) {
+            if (precombined_bf16 && !masked) {
+                launch_vec8(combine_inject_vec8_kernel<false, false, CombineNextNorm::kNone, true>);
+            } else if (masked) {
                 launch_vec8(combine_inject_vec8_kernel<true, false, CombineNextNorm::kNone>);
             } else {
                 launch_vec8(combine_inject_vec8_kernel<false, false, CombineNextNorm::kNone>);
@@ -5427,6 +5455,7 @@ void moe_combine_inject(const Tensor& outputs, const MoeRouting& routing, const 
         }
         return;
     }
+    require(!precombined_bf16, "pre-combined BF16 combine inject requires 16-byte aligned vec8 geometry");
     const pdl::LaunchConfig cfg{dim3((hidden + kThreads - 1) / kThreads, columns), dim3(kThreads), 0, stream};
     if (masked) {
         CUDA_CHECK(pdl::launch_with(dep, cfg, combine_inject_kernel<true>, routed_out, weights, gate, shared_out,

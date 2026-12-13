@@ -35,6 +35,6 @@ const Nvfp4LinearShape kNvfp4N2048K4096{
     nullptr,
     uses_a4,
     launch_nvfp4_a4_pair_r64,
-    65,
+    52,
     nvfp4_linear_a16_gemv_rht16<Geometry, Gemv>};
 } // namespace infernix::ops::detail

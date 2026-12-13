@@ -689,13 +689,16 @@ __device__ __forceinline__ void gate_up_omma_slice(GateUpOmmaShared<G>& sm, cons
     }
 }
 
-template <class G>
+template <class G, bool FusedCombine = false>
 __device__ __forceinline__ void down_omma_tile_compute(DownOmmaShared<G>& sm, const MoeDispatch& dispatch,
                                                        const std::uint8_t* __restrict__ record,
                                                        const moe::ExpertScales& scales, int first, int count, int tile,
                                                        const std::uint8_t* __restrict__ h_base,
                                                        bf16* __restrict__ outputs, bool preloaded_stage0,
-                                                       std::uint32_t& phase_bits) {
+                                                       std::uint32_t& phase_bits,
+                                                       const float* __restrict__ routing_weights = nullptr,
+                                                       bf16* __restrict__ fused_combine_bf16 = nullptr,
+                                                       int top_k = 1) {
     using S        = OmmaShape<G>;
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -764,15 +767,40 @@ __device__ __forceinline__ void down_omma_tile_compute(DownOmmaShared<G>& sm, co
         const float alpha = scales.alpha_down;
         const int row0    = 16 * rg + group;
         const int row1    = row0 + 8;
-        auto* out_u16     = reinterpret_cast<std::uint16_t*>(outputs);
+        if constexpr (FusedCombine) {
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int col_local = 2 * t + i;
-            if (col_local < n_cols) {
-                const int out_col = dispatch.entries[first + c_base + col_local];
-                std::uint16_t* dst = out_u16 + static_cast<std::size_t>(out_col) * G::kHidden;
-                dst[row0]          = canon::f32_to_bf16_rn(canon::mul_rn(acc[i], alpha));
-                dst[row1]          = canon::f32_to_bf16_rn(canon::mul_rn(acc[2 + i], alpha));
+            for (int i = 0; i < 2; ++i) {
+                const int col_local = 2 * t + i;
+                if (col_local < n_cols) {
+                    const int out_col = dispatch.entries[first + c_base + col_local];
+                    const float rw    = routing_weights[out_col];
+                    if (rw != 0.0F) {
+                        const float sw         = rw * alpha;
+                        bf16* dst              = fused_combine_bf16 + static_cast<std::size_t>(out_col / top_k) * G::kHidden;
+                        const std::uint16_t b0 = canon::f32_to_bf16_rn(acc[i] * sw);
+                        const std::uint16_t b1 = canon::f32_to_bf16_rn(acc[2 + i] * sw);
+                        asm volatile("red.relaxed.gpu.global.add.noftz.bf16 [%0], %1;"
+                                     :
+                                     : "l"(dst + row0), "h"(b0)
+                                     : "memory");
+                        asm volatile("red.relaxed.gpu.global.add.noftz.bf16 [%0], %1;"
+                                     :
+                                     : "l"(dst + row1), "h"(b1)
+                                     : "memory");
+                    }
+                }
+            }
+        } else {
+            auto* out_u16 = reinterpret_cast<std::uint16_t*>(outputs);
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int col_local = 2 * t + i;
+                if (col_local < n_cols) {
+                    const int out_col  = dispatch.entries[first + c_base + col_local];
+                    std::uint16_t* dst = out_u16 + static_cast<std::size_t>(out_col) * G::kHidden;
+                    dst[row0]          = canon::f32_to_bf16_rn(canon::mul_rn(acc[i], alpha));
+                    dst[row1]          = canon::f32_to_bf16_rn(canon::mul_rn(acc[2 + i], alpha));
+                }
             }
         }
         if (c_base + 8 < count) { __syncthreads(); }
@@ -913,13 +941,13 @@ __global__ void __launch_bounds__(OmmaShape<G>::kThreads, kOmmaMinBlocks)
     pdl::trigger_dependents();
 }
 
-template <class G>
+template <class G, bool FusedCombine = false>
 __global__ void __launch_bounds__(OmmaShape<G>::kThreads, kOmmaMinBlocks)
     down_omma_persistent_kernel(MoeDispatch dispatch, MoeExpertSource source,
                                 const std::uint8_t* const* __restrict__ job_records,
                                 const std::int32_t* __restrict__ narrow_jobs,
                                 const std::int32_t* __restrict__ pass_narrow, int pass_index,
-                                const std::uint8_t* h_base, bf16* __restrict__ outputs) {
+                                const std::uint8_t* h_base, bf16* __restrict__ outputs, int top_k) {
     using S = OmmaShape<G>;
     __shared__ DownOmmaShared<G> sm;
     if (threadIdx.x == 0) {
@@ -972,9 +1000,10 @@ __global__ void __launch_bounds__(OmmaShape<G>::kThreads, kOmmaMinBlocks)
     }
     pdl::wait_for_dependencies();
     const auto* __restrict__ h_r = pdl::after_wait_restrict(h_base);
+    auto* fused_bf16 = static_cast<bf16*>(source.fused_combine_bf16);
     if (task0 < total_tasks && rec0 != nullptr) {
-        down_omma_tile_compute<G>(sm, dispatch, rec0, scales0, first0, count0, tile0, h_r, outputs, preloaded0,
-                                  mbar_phase);
+        down_omma_tile_compute<G, FusedCombine>(sm, dispatch, rec0, scales0, first0, count0, tile0, h_r, outputs,
+                                                preloaded0, mbar_phase, source.routing_weights, fused_bf16, top_k);
         fence_reads_before_async_refill();
         __syncthreads();
     }
@@ -987,7 +1016,8 @@ __global__ void __launch_bounds__(OmmaShape<G>::kThreads, kOmmaMinBlocks)
         const moe::ExpertScales scales = source.scales[expert];
         const int first = dispatch.offsets[expert], count = dispatch.offsets[expert + 1] - first;
         if (count <= 0 || moe::wide_route(count, scales)) { continue; }
-        down_omma_tile_compute<G>(sm, dispatch, record, scales, first, count, tile, h_r, outputs, false, mbar_phase);
+        down_omma_tile_compute<G, FusedCombine>(sm, dispatch, record, scales, first, count, tile, h_r, outputs, false,
+                                                mbar_phase, source.routing_weights, fused_bf16, top_k);
         fence_reads_before_async_refill();
         __syncthreads();
     }
@@ -1025,9 +1055,17 @@ void launch_expert_pass_a4_omma(const bf16* x, const MoeDispatch& dispatch, cons
             }
             if (part == PassPart::GateUp) { return; }
             const auto dep = part == PassPart::Down ? pdl::Dependency::Serialized : pdl::Dependency::Programmatic;
-            CUDA_CHECK(pdl::launch_with(dep, {dim3(persistent_ctas), dim3(S::kThreads), 0, stream},
-                                        down_omma_persistent_kernel<G>, dispatch, source, job_records,
-                                        layout.narrow_jobs, layout.pass_narrow, pass_index, h_base, outputs));
+            if (source.fused_combine_bf16 != nullptr && source.routing_weights != nullptr) {
+                CUDA_CHECK(pdl::launch_with(dep, {dim3(persistent_ctas), dim3(S::kThreads), 0, stream},
+                                            down_omma_persistent_kernel<G, true>, dispatch, source, job_records,
+                                            layout.narrow_jobs, layout.pass_narrow, pass_index, h_base, outputs,
+                                            top_k));
+            } else {
+                CUDA_CHECK(pdl::launch_with(dep, {dim3(persistent_ctas), dim3(S::kThreads), 0, stream},
+                                            down_omma_persistent_kernel<G, false>, dispatch, source, job_records,
+                                            layout.narrow_jobs, layout.pass_narrow, pass_index, h_base, outputs,
+                                            top_k));
+            }
             check_launch("A4 OMMA down xplane");
             return;
         }

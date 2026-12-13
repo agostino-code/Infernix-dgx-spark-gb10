@@ -969,18 +969,21 @@ int main() {
                       "bf16-gdn-state stays an unqualified candidate on W4Dense (a4=true)");
     failures += check(infernix::parse_fast_path("bf16-gdn-state") == FastPath::Bf16GdnState, "bf16-gdn-state parses");
 
-    // block-verification: DFlash2 and MTP chains (the program accepts them through the sparse rule),
+    // block-verification: DFlash2, DSpark16 and MTP chains (the program accepts them through the sparse rule),
     // qualified on W4Dense (Nvfp4, a4=true), and a row's acceptance reads only that row.
     {
-        infernix::EngineOptions dflash2 = options;
-        dflash2.speculative.backend     = infernix::SpeculativeBackend::DFlash2;
-        infernix::EngineOptions mtp     = options;
-        mtp.speculative.backend         = infernix::SpeculativeBackend::Mtp;
-        infernix::EngineOptions none    = options;
-        none.speculative.backend        = infernix::SpeculativeBackend::None;
+        infernix::EngineOptions dflash2  = options;
+        dflash2.speculative.backend      = infernix::SpeculativeBackend::DFlash2;
+        infernix::EngineOptions dspark16 = options;
+        dspark16.speculative.backend     = infernix::SpeculativeBackend::DSpark16;
+        infernix::EngineOptions mtp      = options;
+        mtp.speculative.backend          = infernix::SpeculativeBackend::Mtp;
+        infernix::EngineOptions none     = options;
+        none.speculative.backend         = infernix::SpeculativeBackend::None;
         const FastPathConfiguration dense{DenseKernels::Q8, false, KvCacheStorage::Int8Group64};
         const FastPathConfiguration w4dense{DenseKernels::Nvfp4, true, KvCacheStorage::Int8Group64};
         failures += check(q::fast_path_applies(FastPath::BlockVerification, dense, dflash2) &&
+                              q::fast_path_applies(FastPath::BlockVerification, dense, dspark16) &&
                               q::fast_path_applies(FastPath::BlockVerification, dense, mtp) &&
                               !q::fast_path_applies(FastPath::BlockVerification, dense, none) &&
                               !q::fast_path_qualified(FastPath::BlockVerification, dense) &&
@@ -1020,16 +1023,22 @@ int main() {
         failures += check(!routes(DenseKernels::Fp8Row, false, QType::NVFP4_MUL, 0, true).any(),
                           "expert-a4-residual-decode's two A4 terms keep the W4A16 experts' narrow calls, and so "
                           "their wide calls off the 8-bit route");
+        const q::A8Routes dense8_a8 = routes(DenseKernels::Q8, true, QType::NVFP4_MUL, 0);
+        failures += check(dense8_a8.any() && dense8_a8.q8_dense_prefill && !dense8_a8.ggml_dense &&
+                              !dense8_a8.nvfp4_experts && !dense8_a8.mxfp8_dense,
+                          "Dense8 takes its Q8 dense/QSA/HC prefill W8A8 route");
+        const q::A8Routes w4dense_a8 = routes(DenseKernels::Nvfp4, true, QType::NVFP4_MUL, 0);
+        failures += check(w4dense_a8.any() && w4dense_a8.q8_dense_prefill && !w4dense_a8.nvfp4_experts,
+                          "W4Dense / FastQ-RHT16 takes its Q8 QSA/HC prefill W8A8 route");
         struct Refused {
             DenseKernels dense;
             bool a4;
             QType experts;
         };
-        for (const Refused& refused : {Refused{DenseKernels::Q8, true, QType::NVFP4_MUL},
-                                       Refused{kBf16, false, QType::FP8_E4M3FN_B128},
+        for (const Refused& refused : {Refused{kBf16, false, QType::FP8_E4M3FN_B128},
                                        Refused{kBf16, true, QType::NVFP4_MUL}}) {
             failures += check(!routes(refused.dense, refused.a4, refused.experts, 0).any(),
-                              "Dense8, the official FP8 import and recipe A have no 8-bit activation route");
+                              "the official FP8 import and recipe A have no 8-bit activation route");
         }
         // The decode flags; the MXFP8 pair replaces f16-accumulate-prefill, in prefill calls only.
         auto fp4_local_fast =

@@ -9,7 +9,7 @@ void candidate_selector_path_launch(SelectorRoute route, const Tensor& candidate
                                     const SamplingConfig* configs, Tensor& drafts,
                                     Tensor& proposal_q, Tensor* confidence,
                                     const SelectorWorkspace& workspace, float edge_softcap, bool couple_draws,
-                                    cudaStream_t stream);
+                                    float draft_temp_cap, cudaStream_t stream);
 
 // Lattice plus per-row tree build; workspace must hold the lattice route's edges.
 void candidate_selector_tree_launch(const Tensor& candidate_ids, const Tensor& unary_scores,
@@ -20,7 +20,8 @@ void candidate_selector_tree_launch(const Tensor& candidate_ids, const Tensor& u
                                     SpeculativeTreeShape shape, Tensor& drafts,
                                     Tensor& column_candidates, Tensor& proposal_q,
                                     Tensor& tree_rows, Tensor& tree_masks, Tensor& valid_columns,
-                                    const SelectorWorkspace& workspace, cudaStream_t stream);
+                                    const SelectorWorkspace& workspace, float draft_temp_cap,
+                                    cudaStream_t stream);
 
 // The per-row tree build over independent positions: unary_scores are the edges.
 void candidate_tree_launch(const Tensor& candidate_ids, const Tensor& unary_scores,
@@ -28,7 +29,7 @@ void candidate_tree_launch(const Tensor& candidate_ids, const Tensor& unary_scor
                            const SamplingConfig* configs, SpeculativeTreeShape shape,
                            Tensor& drafts, Tensor& column_candidates, Tensor& proposal_q,
                            Tensor& tree_rows, Tensor& tree_masks, Tensor& valid_columns,
-                           cudaStream_t stream);
+                           float draft_temp_cap, cudaStream_t stream);
 
 // The leaf extension of a proposed chain (candidate_chain_tree).
 void chain_tree_launch(const Tensor& candidate_ids, const Tensor& laws, const Tensor& scores,

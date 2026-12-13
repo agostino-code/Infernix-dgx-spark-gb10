@@ -206,17 +206,15 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
     case QType::Q8_G32_FP16:
         (void)detail::select_q8_launch(output_rows, input_rows, min_tokens, policy, LinearRoutes::Exact);
         (void)detail::select_q8_launch(output_rows, input_rows, max_tokens, policy, LinearRoutes::Exact);
-        // The query does not see the route flags: the f16-accumulate route's encoded activation wherever
-        // the interval reaches it, and the W8A8 prefill route's encoded batch wherever its policy and
-        // the interval reach it (the larger of the two; only one runs per call).
+        // The query does not see the route flags: the f16-accumulate route's encoded activation and
+        // the W8A8 prefill route's encoded batch wherever the interval reaches them (the larger of
+        // the two; only one runs per call).
         if (column_invariant(policy)) { return 0; }
         {
             const std::size_t f16acc =
                 detail::q8_f16acc_workspace_capacity_bytes(output_rows, input_rows, max_tokens);
-            const std::size_t a8 = allows_a8(policy)
-                                       ? detail::q8_a8_workspace_capacity_bytes(
-                                             output_rows, input_rows, max_tokens)
-                                       : 0;
+            const std::size_t a8 =
+                detail::q8_a8_workspace_capacity_bytes(output_rows, input_rows, max_tokens);
             return f16acc > a8 ? f16acc : a8;
         }
     case QType::BF16:
@@ -298,10 +296,12 @@ void linear_qsa_group(const Tensor& x, const Weight& w, Tensor* const* parts, Li
     detail::QsaGroupParts out{};
     for (std::int32_t i = 0; i < kQsaGroupSegments; ++i) { out.data[i] = static_cast<__nv_bfloat16*>(parts[i]->data); }
     if (w.qtype == QType::Q8_G32_FP16) {
+        const LinearRoutes effective_routes =
+            allows_a8(policy) ? (routes | LinearRoutes::Q8A8) : routes;
         if (w.n == 9856 && w.k == 2048) {
-            detail::q8_qsa_group_n9856_k2048(x, w, out, routes, &workspace, stream);
+            detail::q8_qsa_group_n9856_k2048(x, w, out, effective_routes, &workspace, stream);
         } else {
-            detail::q8_qsa_group(x, w, out, routes, &workspace, stream);
+            detail::q8_qsa_group(x, w, out, effective_routes, &workspace, stream);
         }
     } else {
         (void)detail::validate_mxfp8_weight(w, "linear_qsa_group");

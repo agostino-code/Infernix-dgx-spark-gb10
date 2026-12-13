@@ -294,6 +294,70 @@ DFlash2Weights bind_dflash2(Bindings& b, const DFlash2Config& d, const TextConfi
     return out;
 }
 
+// The ALDRISE Q4-DSpark-16 drafter of a companion artifact (tools/convert/aldrise_dspark16.py
+// _Dspark16Builder.draft names); the context K/V roles share the query block's K/V words.
+Dspark16Weights bind_dspark16(Bindings& b, const Dspark16Config& d, const TextConfig& c) {
+    const std::uint64_t h = c.hidden_size, q = d.attention.query_width(), k = d.attention.key_width(),
+                        i = d.intermediate, rows = 2ULL * 2 * (h / 16);
+    Dspark16Weights out;
+    out.feature_projection = b.parameter("dspark16/feature_projection", {h, d.feature_width(c.hidden_size)},
+                                         "dspark16/target_features");
+    out.hc4_projection = b.parameter("dspark16/hc4_projection", {h, d.hc4_width(c.hidden_size)},
+                                     "dspark16/hc4_features");
+    out.context_norm       = b.direct("dspark16/context_norm", {h});
+    out.final_norm         = b.direct("dspark16/final_norm", {h});
+    for (std::uint32_t l = 0; l < d.layers; ++l) {
+        const std::string p = "dspark16/layers/" + std::to_string(l) + "/", a = p + "attention/";
+        Dspark16LayerWeights layer;
+        layer.input_norm           = b.direct(p + "input_norm", {h});
+        layer.post_attention_norm  = b.direct(p + "post_attention_norm", {h});
+        layer.query                = b.parameter(a + "query", {q, h}, p + "query_projection_input");
+        layer.key                  = b.parameter(a + "key", {k, h}, p + "query_projection_input");
+        layer.value                = b.parameter(a + "value", {k, h}, p + "query_projection_input");
+        layer.context_key          = b.parameter(a + "context_key", {k, h}, "dspark16/context_input");
+        layer.context_value        = b.parameter(a + "context_value", {k, h}, "dspark16/context_input");
+        layer.query_norm           = b.direct(a + "query_norm", {d.attention.head_dim});
+        layer.key_norm             = b.direct(a + "key_norm", {d.attention.head_dim});
+        layer.output               = b.parameter(a + "output", {h, q}, p + "attention_output");
+        layer.gate                 = b.parameter(p + "mlp/gate", {i, h}, p + "mlp_input");
+        layer.up                   = b.parameter(p + "mlp/up", {i, h}, p + "mlp_input");
+        layer.down                 = b.parameter(p + "mlp/down", {h, i}, p + "mlp_product");
+        layer.attention_base       = b.direct(p + "attention_conv/base_kernel", {2, 2, h});
+        layer.attention_projection = b.parameter(p + "attention_conv/kernel_projection", {rows, h},
+                                                 p + "attention_conv_input");
+        layer.mlp_base             = b.direct(p + "mlp_conv/base_kernel", {2, 2, h});
+        layer.mlp_projection       = b.parameter(p + "mlp_conv/kernel_projection", {rows, h}, p + "mlp_conv_input");
+        out.layers.push_back(layer);
+    }
+    out.lm_head = b.parameter("dspark16/lm_head", {d.draft_vocab, h}, "dspark16/final_hidden");
+    out.selector_hidden = b.parameter("dspark16/selector/hidden_projection", {d.selector_rank, h},
+                                      "dspark16/final_hidden");
+    out.predecessor_codebook = b.direct("dspark16/selector/predecessor_codebook", {c.vocab_size, d.selector_rank});
+    out.successor_codebook   = b.direct("dspark16/selector/successor_codebook", {d.markov_vocab, d.selector_rank});
+    out.d2t   = b.direct("dspark16/d2t", {d.draft_vocab}, QType::INT32);
+    out.sub_ids = b.direct("dspark16/sub_ids", {d.draft_vocab}, QType::INT32);
+    static constexpr std::string_view kEngramNames[8] = {
+        "e3_0", "e3_1", "e4_0", "e4_1", "e5_0", "e5_1", "e6_0", "e6_1"};
+    for (std::size_t t = 0; t < 8; ++t) {
+        out.engram_tables[t] = b.direct("dspark16/engram/" + std::string(kEngramNames[t]),
+                                       {d.engram_slots, d.selector_rank});
+    }
+    out.engram_q_proj     = b.parameter("dspark16/engram/q_proj", {d.engram_gate_dim, h}, "dspark16/final_hidden");
+    out.engram_q_proj_56  = b.parameter("dspark16/engram/q_proj_56", {d.engram_gate_dim, h}, "dspark16/final_hidden");
+    out.engram_k_proj     = b.direct("dspark16/engram/k_proj", {d.engram_gate_dim, d.selector_rank});
+    out.engram_k_proj_56  = b.direct("dspark16/engram/k_proj_56", {d.engram_gate_dim, d.selector_rank});
+    // The Engram gate scalars are read on the HOST in DSpark16::propose (passed by value to the
+    // kernel), so they must be host-resident; the default Residency::Device would make that host
+    // read a device-pointer dereference (SIGSEGV during graph capture).
+    out.engram_gate_scale   = b.direct("dspark16/engram/gate_scale", {1}, QType::FP32, Residency::Host);
+    out.engram_gate_bias     = b.direct("dspark16/engram/gate_bias", {1}, QType::FP32, Residency::Host);
+    out.engram_gate_scale_56 = b.direct("dspark16/engram/gate_scale_56", {1}, QType::FP32, Residency::Host);
+    out.engram_gate_bias_56  = b.direct("dspark16/engram/gate_bias_56", {1}, QType::FP32, Residency::Host);
+    out.markov_q8   = b.direct("dspark16/markov/q8", {d.markov_vocab, d.selector_rank / 4}, QType::INT32);
+    out.markov_scales = b.direct("dspark16/markov/scales", {d.markov_vocab}, QType::FP32);
+    return out;
+}
+
 // Qwen3.5's tower binding (qwen3_5/load/vision.cpp) with the same parameter names; the merger's
 // output width is the text hidden size.
 VisionWeights bind_vision(Bindings& b, const qwen3_5::VisionConfig& config, const TextConfig& target,
@@ -498,6 +562,10 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     if (options.dflash2() && options.purpose == EnginePurpose::Generation) {
         out->draft_reader   = std::make_unique<artifact::Reader>(options.draft_model);
         out->config.dflash2 = parse_dflash2_config(out->draft_reader->directory(), out->config.text);
+    }
+    if (options.dspark16() && options.purpose == EnginePurpose::Generation) {
+        out->draft_reader   = std::make_unique<artifact::Reader>(options.draft_model);
+        out->config.dspark16 = parse_dspark16_config(out->draft_reader->directory(), out->config.text);
     }
     artifact::Binder binder(reader);
     out->resources = bind_resources(binder, out->config);
@@ -749,6 +817,17 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         Bindings draft(draft_binder, out->pending.size());
         out->draft_first     = out->pending.size();
         out->weights.dflash2 = bind_dflash2(draft, *out->config.dflash2, out->config.text);
+        for (auto& weight : draft.weights) { out->pending.push_back(std::move(weight)); }
+        out->draft_materialization = std::move(draft_binder).finish();
+    }
+    if (out->config.dspark16) {
+        // The companion's weights, after every main-artifact weight. The DSpark16 drafter scores with
+        // its own sub-vocabulary lm_head and remaps through d2t, so it declares no Use of the target
+        // head (unlike DFlash2, which scores candidates through the target head).
+        artifact::Binder draft_binder(*out->draft_reader);
+        Bindings draft(draft_binder, out->pending.size());
+        out->draft_first      = out->pending.size();
+        out->weights.dspark16 = bind_dspark16(draft, *out->config.dspark16, out->config.text);
         for (auto& weight : draft.weights) { out->pending.push_back(std::move(weight)); }
         out->draft_materialization = std::move(draft_binder).finish();
     }

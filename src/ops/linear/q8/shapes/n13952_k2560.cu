@@ -11,6 +11,7 @@
 #include "ops/linear/bf16/bf16_mma_epilogue.cuh"
 #include "ops/linear/common/output.cuh"
 #include "ops/linear/q8/q8_a16_tma_k32.cuh"
+#include "ops/linear/q8/q8_a8.h"
 #include "ops/linear/q8/q8_f16acc.h"
 #include "ops/linear/q8/q8_instances.cuh"
 #include "ops/linear/q8/q8_mma_launch.cuh"
@@ -103,6 +104,14 @@ void q8_qsa_group(const Tensor& x, const Weight& w, const QsaGroupParts& parts, 
             throw std::invalid_argument("q8 qsa group: the f16-accumulate route requires caller workspace");
         }
         q8_qsa_group_f16acc(x, w, parts, *workspace, stream);
+        return;
+    }
+    if (has_route(routes, LinearRoutes::Q8A8) && q8_a8_admits(w.n, w.k, x.ne[1]) &&
+        w.padded_shape[1] % 128 == 0) {
+        if (workspace == nullptr) {
+            throw std::invalid_argument("q8 qsa group: the a8 route requires caller workspace");
+        }
+        q8_qsa_group_a8(x, w, parts, *workspace, stream);
         return;
     }
     const LinearBf16SegmentedOutput<6144, 6144, 512, 512, 512, 128> output{
