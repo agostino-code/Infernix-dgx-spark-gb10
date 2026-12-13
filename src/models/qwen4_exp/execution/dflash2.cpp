@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -38,6 +39,23 @@ constexpr ops::ScreenedHeadPolicy kScreenedHeadPolicy{.margin = 5.0F, .rescored 
 
 void project(const Tensor& x, const LinearParameters& p, Tensor& out, WorkspaceArena& work, cudaStream_t s) {
     ops::linear(x, p.weight, out, p.policy, work, s);
+}
+
+// Optional 0-TV lossless proposal-temperature cap (T_draft = min(T_target, cap)): sharpens the
+// DFlash2 candidate-selector proposal law at higher sampling temperatures while passing the exact
+// sharpened proposal_q to sparse rejection/block verification so the target law is unchanged.
+// Off by default (0.0F) so calibrated Q8 drafters match T_target on general prose; set
+// INFERNIX_DRAFT_TEMP_CAP (e.g. 0.30-0.50) to opt in on coding workloads.
+float draft_temp_cap() {
+    static const float cap = []() {
+        const char* raw = std::getenv("INFERNIX_DRAFT_TEMP_CAP");
+        if (raw == nullptr || *raw == '\0') { return 0.0F; }
+        char* end       = nullptr;
+        const float val = std::strtof(raw, &end);
+        if (end == raw || !std::isfinite(val)) { return 0.0F; }
+        return val > 0.0F ? val : 0.0F;
+    }();
+    return cap;
 }
 
 // Token rows: BF16, or a GGUF import's IQ4_XS rows decoded exactly (as Forward embeds them).
@@ -285,7 +303,8 @@ void DFlash2::propose(const DFlash2ProposalCall& call) {
     ops::candidate_selector_path(candidates, scores.view({kCandidates, K, B}),
                                  projected.view({dim(config_.selector_rank), K, B}), call.anchors,
                                  p_.predecessor_codebook, p_.successor_codebook, call.frontiers, call.configs, drafts, q,
-                                 confidence.data != nullptr ? &confidence : nullptr, work_, s);
+                                 confidence.data != nullptr ? &confidence : nullptr, work_, s, 0.0F, false,
+                                 draft_temp_cap());
 }
 
 std::size_t DFlash2::workspace_bytes(const TextConfig& text, const DFlash2Config& config, std::int32_t max_batch,

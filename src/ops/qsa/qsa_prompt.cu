@@ -170,34 +170,38 @@ struct Stage {
     static_assert(Values % 16 == 0 && KeyScales % 16 == 0 && ValueScales % 16 == 0 && ParityWord % 16 == 0);
 };
 
-// Shared memory: phase 1 holds the active query rows, optional split-D pair score buffers, and each
-// warp's `Stages` stages; phase 2 overlays one FP32 merge row buffer and per-KV-warp (max, sum) at
-// offset 0 (q_s is dead after the KV loop); the VQ2 codebook sits behind whichever phase is larger.
-template <KvCacheStorage Storage, int Stages, bool SplitD>
+constexpr int kPairUnionCap = 1028; // max union of 2 sparse lists (2 * (512 + 1) = 1026) + count slot
+
+// Shared memory: phase 1 holds the active query rows, optional split-D pair score buffers, each
+// warp's `Stages` stages, and (when PairSparse) the two-query union block table; phase 2 overlays
+// one FP32 merge row buffer and per-KV-warp (max, sum) at offset 0 (q_s is dead after the KV loop);
+// the VQ2 codebook sits behind whichever phase is larger.
+template <KvCacheStorage Storage, int Stages, bool SplitD, bool PairSparse = false>
 __host__ __device__ constexpr int prompt_smem_bytes() {
     using S                   = Stage<Storage, SplitD>;
     constexpr int WarpsKV     = SplitD ? 2 : PromptShape<Storage>::Warps;
     constexpr int Warps       = prompt_warps<Storage, SplitD>();
     constexpr int pair_scores = SplitD ? WarpsKV * 1024 : 0;
     constexpr int stages      = Warps * (Stages * S::Bytes + S::Scratch);
+    constexpr int pair_union  = PairSparse ? kPairUnionCap * 4 : 0;
     constexpr int merge       = (kRows * kD + WarpsKV * kRows * 2) * 4;
     constexpr int book        = PromptShape<Storage>::Vq > 0 ? static_cast<int>(sizeof(kKVCacheVq2Codebook)) : 0;
-    constexpr int phase1      = kQRow * kRows + pair_scores + stages;
+    constexpr int phase1      = kQRow * kRows + pair_scores + stages + pair_union;
     return (phase1 > merge ? phase1 : merge) + book;
 }
 
-template <KvCacheStorage Storage, int Stages, bool SplitD>
+template <KvCacheStorage Storage, int Stages, bool SplitD, bool PairSparse = false>
 __host__ __device__ constexpr int prompt_smem_blocks() {
-    constexpr int per_cta = prompt_smem_bytes<Storage, Stages, SplitD>() + 1024;
+    constexpr int per_cta = prompt_smem_bytes<Storage, Stages, SplitD, PairSparse>() + 1024;
     if constexpr (4 * per_cta <= 100 * 1024) { return 4; }
     if constexpr (3 * per_cta <= 100 * 1024) { return 3; }
     if constexpr (2 * per_cta <= 100 * 1024) { return 2; }
     return 1;
 }
 
-template <KvCacheStorage Storage, int Stages, bool SplitD>
+template <KvCacheStorage Storage, int Stages, bool SplitD, bool PairSparse = false>
 __host__ __device__ constexpr int prompt_launch_min_blocks() {
-    constexpr int smem_blocks = prompt_smem_blocks<Storage, Stages, SplitD>();
+    constexpr int smem_blocks = prompt_smem_blocks<Storage, Stages, SplitD, PairSparse>();
     if constexpr (SplitD) { return smem_blocks; }
     return smem_blocks > 2 ? 2 : smem_blocks;
 }
@@ -346,10 +350,8 @@ __device__ __forceinline__ __nv_bfloat162 apply_qsa_gate_pair(__nv_bfloat162 x, 
                               apply_qsa_gate(__high2bfloat16(x), gate, idx + 1));
 }
 
-constexpr int kGroupQueries    = 8;
-constexpr int kGroupHeadsPerKv = 12;
-constexpr int kGroupRows       = kGroupQueries * kGroupHeadsPerKv; // 96 MMA rows
-constexpr int kGroupKeyTile    = 32;                               // 32 consecutive tokens inside one 64-token page
+constexpr int kGroupRows    = 96; // MMA rows per grouped-prefix CTA (8x12 or 12x8)
+constexpr int kGroupKeyTile = 32; // 32 consecutive tokens inside one 64-token page
 
 __device__ __forceinline__ bool dense_group_range_selected(int first, int last, const std::int32_t* counts,
                                                            const std::int32_t* positions) {
@@ -363,14 +365,38 @@ __device__ __forceinline__ bool dense_group_range_selected(int first, int last, 
     return true;
 }
 
+template <int GroupQueries>
 __device__ __forceinline__ bool dense_prefix_group_selected(int t, int width, int columns,
                                                             const std::int32_t* counts,
                                                             const std::int32_t* positions) {
     const int b         = t / width;
     const int row_start = b * width;
-    const int first     = row_start + ((t - row_start) & ~(kGroupQueries - 1));
-    const int last      = min(columns, min(row_start + width, first + kGroupQueries));
+    const int first     = row_start + ((t - row_start) / GroupQueries) * GroupQueries;
+    const int last      = min(columns, min(row_start + width, first + GroupQueries));
     return dense_group_range_selected(first, last, counts, positions);
+}
+
+// Whether token `t`'s aligned 2-token pair (t0, t0+1) within its batch row is served by the exact
+// 2-query packed sparse prompt kernel (both sparse, neither in a dense grouped-prefix group, and
+// within the 512-block union table capacity).
+template <int SkipGroupQueries>
+__device__ __forceinline__ bool sparse_pair_selected(int t, int width, int columns, const std::int32_t* counts,
+                                                     const std::int32_t* positions) {
+    const int b         = t / width;
+    const int row_start = b * width;
+    const int row_end   = min(columns, row_start + width);
+    const int t0        = row_start + ((t - row_start) & ~1);
+    const int t1        = t0 + 1;
+    if (t1 >= row_end) { return false; }
+    const int c0 = counts[t0], c1 = counts[t1];
+    if (c0 < 0 || c1 < 0 || c0 > 512 || c1 > 512 || positions[t0] < 0 || positions[t1] < 0) { return false; }
+    if constexpr (SkipGroupQueries > 0) {
+        if (dense_prefix_group_selected<SkipGroupQueries>(t0, width, columns, counts, positions) ||
+            dense_prefix_group_selected<SkipGroupQueries>(t1, width, columns, counts, positions)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 struct GroupedOnlineSoftmax {
@@ -408,7 +434,7 @@ __host__ __device__ constexpr int grouped_smem_bytes() {
     return Phase1Bytes > Phase2Bytes ? Phase1Bytes : Phase2Bytes;
 }
 
-template <KvCacheStorage Storage>
+template <KvCacheStorage Storage, int GroupHeadsPerKv>
 __global__ void __launch_bounds__(((Storage != KvCacheStorage::BFloat16) ? 2 : 1) * (kGroupRows / 16) * 32, 1)
     qsa_grouped_prefix_kernel(const bf16* __restrict__ q, int heads, int kv_heads,
                               const void* __restrict__ k_pages, const void* __restrict__ v_pages,
@@ -420,6 +446,8 @@ __global__ void __launch_bounds__(((Storage != KvCacheStorage::BFloat16) ? 2 : 1
                               std::int64_t gate_col_stride, bf16* __restrict__ out, QsaPageSpaces spaces) {
     using Shape                 = PromptShape<Storage>;
     static_assert(Shape::Vq == 0, "grouped prefix serves scalar KV storages");
+    constexpr int GroupQueries  = kGroupRows / GroupHeadsPerKv;
+    static_assert(GroupQueries * GroupHeadsPerKv == kGroupRows, "grouped prefix rows must divide evenly");
     constexpr bool Quantized    = Storage != KvCacheStorage::BFloat16;
     constexpr bool RotatedValue = Shape::Value == Code::Nvfp4;
     constexpr int Parts         = Quantized ? 2 : 1;
@@ -429,12 +457,12 @@ __global__ void __launch_bounds__(((Storage != KvCacheStorage::BFloat16) ? 2 : 1
     constexpr float Log2E       = 1.4426950408889634074f;
     constexpr unsigned FullMask = 0xffffffffu;
 
-    const int groups_per_row = (width + kGroupQueries - 1) / kGroupQueries;
+    const int groups_per_row = (width + GroupQueries - 1) / GroupQueries;
     const int g_idx          = static_cast<int>(blockIdx.x);
     const int kv_head        = static_cast<int>(blockIdx.y);
     const int b              = g_idx / groups_per_row;
-    const int first          = b * width + (g_idx % groups_per_row) * kGroupQueries;
-    const int last           = min(columns, min((b + 1) * width, first + kGroupQueries));
+    const int first          = b * width + (g_idx % groups_per_row) * GroupQueries;
+    const int last           = min(columns, min((b + 1) * width, first + GroupQueries));
     if (!dense_group_range_selected(first, last, counts, positions)) { return; }
 
     extern __shared__ __align__(16) unsigned char smem[];
@@ -452,12 +480,12 @@ __global__ void __launch_bounds__(((Storage != KvCacheStorage::BFloat16) ? 2 : 1
 
     if constexpr (Quantized) {
         for (int row = warp; row < kGroupRows; row += Warps) {
-            const int q_col = first + row / kGroupHeadsPerKv;
-            const int h     = row % kGroupHeadsPerKv;
+            const int q_col = first + row / GroupHeadsPerKv;
+            const int h     = row % GroupHeadsPerKv;
             float vals[8]{};
             if (q_col < last) {
                 const bf16* q_src =
-                    q + (static_cast<std::size_t>(q_col) * heads + kv_head * kGroupHeadsPerKv + h) * kD;
+                    q + (static_cast<std::size_t>(q_col) * heads + kv_head * GroupHeadsPerKv + h) * kD;
 #pragma unroll
                 for (int i = 0; i < 8; ++i) { vals[i] = __bfloat162float(q_src[lane + 32 * i]); }
                 normalized_hadamard_d256_inplace(vals, lane);
@@ -473,11 +501,11 @@ __global__ void __launch_bounds__(((Storage != KvCacheStorage::BFloat16) ? 2 : 1
             const int row       = i >> 5;
             const int d         = (i & 31) << 3;
             std::uint16_t* dst  = qs + row * kD + (d ^ ((row & 7) << 3));
-            const int q_col     = first + row / kGroupHeadsPerKv;
+            const int q_col     = first + row / GroupHeadsPerKv;
             if (q_col < last) {
                 const bf16* q_src = q +
-                                    (static_cast<std::size_t>(q_col) * heads + kv_head * kGroupHeadsPerKv +
-                                     (row % kGroupHeadsPerKv)) *
+                                    (static_cast<std::size_t>(q_col) * heads + kv_head * GroupHeadsPerKv +
+                                     (row % GroupHeadsPerKv)) *
                                         kD +
                                     d;
                 cp_async<16>(dst, q_src);
@@ -631,7 +659,7 @@ __global__ void __launch_bounds__(((Storage != KvCacheStorage::BFloat16) ? 2 : 1
     int q_pos[2];
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
-        const int q_col = first + (rowbase + gid + 8 * j) / kGroupHeadsPerKv;
+        const int q_col = first + (rowbase + gid + 8 * j) / GroupHeadsPerKv;
         q_pos[j]        = q_col < last ? positions[q_col] : -1;
     }
 
@@ -735,10 +763,10 @@ __global__ void __launch_bounds__(((Storage != KvCacheStorage::BFloat16) ? 2 : 1
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
         const int row   = rowbase + gid + j * 8;
-        const int q_col = first + row / kGroupHeadsPerKv;
+        const int q_col = first + row / GroupHeadsPerKv;
         if (q_col >= last) { continue; }
-        const int h        = row % kGroupHeadsPerKv;
-        const int head_idx = kv_head * kGroupHeadsPerKv + h;
+        const int h        = row % GroupHeadsPerKv;
+        const int head_idx = kv_head * GroupHeadsPerKv + h;
         const float inv    = state[j].sum > 0.0f ? (1.0f / state[j].sum) : 0.0f;
 #pragma unroll
         for (int n = 0; n < OutCols; ++n) {
@@ -758,13 +786,13 @@ __global__ void __launch_bounds__(((Storage != KvCacheStorage::BFloat16) ? 2 : 1
     if constexpr (RotatedValue) {
         __syncthreads();
         for (int row = warp; row < kGroupRows; row += Warps) {
-            const int q_col = first + row / kGroupHeadsPerKv;
+            const int q_col = first + row / GroupHeadsPerKv;
             if (q_col >= last) { continue; }
             float vals[8];
 #pragma unroll
             for (int i = 0; i < 8; ++i) { vals[i] = result[row * kD + lane * 8 + i]; }
             normalized_hadamard_d256_contiguous_inplace(vals, lane);
-            const int head_idx = kv_head * kGroupHeadsPerKv + (row % kGroupHeadsPerKv);
+            const int head_idx = kv_head * GroupHeadsPerKv + (row % GroupHeadsPerKv);
             __nv_bfloat162 out_pairs[4];
 #pragma unroll
             for (int p_i = 0; p_i < 4; ++p_i) {
@@ -787,23 +815,18 @@ __global__ void __launch_bounds__(((Storage != KvCacheStorage::BFloat16) ? 2 : 1
     }
 }
 
-template <KvCacheStorage Storage, int Stages, bool SplitD, bool SkipDenseGroups = false>
+template <KvCacheStorage Storage, int Stages, bool SplitD, int SkipGroupQueries = 0, bool PairSparse = false,
+          bool SkipSparsePair = false>
 __global__ void __launch_bounds__(prompt_warps<Storage, SplitD>() * 32,
-                                  prompt_launch_min_blocks<Storage, Stages, SplitD>())
+                                  prompt_launch_min_blocks<Storage, Stages, SplitD, PairSparse>())
     qsa_prompt_kernel(const bf16* __restrict__ q, int heads, int kv_heads, const void* __restrict__ k_pages,
                       const void* __restrict__ v_pages, const void* __restrict__ k_scales,
                       const void* __restrict__ v_scales, const std::int32_t* __restrict__ tables,
                       int table_stride, const std::int32_t* __restrict__ table_rows,
-                      const std::int32_t* __restrict__ positions, int width, int ratio,
+                      const std::int32_t* __restrict__ positions, int width, int columns, int ratio,
                       const std::int32_t* __restrict__ selected, const std::int32_t* __restrict__ counts,
                       int top_blocks, float scale, const bf16* __restrict__ gate, std::int64_t gate_col_stride,
                       bf16* __restrict__ out, QsaPageSpaces spaces, QsaVqWindow vq) {
-    if constexpr (SkipDenseGroups) {
-        if (dense_prefix_group_selected(static_cast<int>(blockIdx.x), width, static_cast<int>(gridDim.x), counts,
-                                        positions)) {
-            return;
-        }
-    }
     using Shape                 = PromptShape<Storage>;
     using S                     = Stage<Storage, SplitD>;
     using K                     = Row<Shape::Key>;
@@ -817,7 +840,25 @@ __global__ void __launch_bounds__(prompt_warps<Storage, SplitD>() * 32,
     constexpr unsigned FullMask = 0xffffffffu;
     extern __shared__ __align__(16) unsigned char smem[];
 
-    const int t = static_cast<int>(blockIdx.x), kv_head = static_cast<int>(blockIdx.y);
+    int t = 0;
+    if constexpr (PairSparse) {
+        const int pairs_per_row = width >> 1;
+        if (pairs_per_row <= 0) { return; }
+        const int p_idx = static_cast<int>(blockIdx.x);
+        const int b_row = p_idx / pairs_per_row;
+        t               = b_row * width + (p_idx % pairs_per_row) * 2;
+        if (!sparse_pair_selected<SkipGroupQueries>(t, width, columns, counts, positions)) { return; }
+    } else {
+        t = static_cast<int>(blockIdx.x);
+        if constexpr (SkipGroupQueries > 0) {
+            if (dense_prefix_group_selected<SkipGroupQueries>(t, width, columns, counts, positions)) { return; }
+        }
+        if constexpr (SkipSparsePair) {
+            if (sparse_pair_selected<SkipGroupQueries>(t, width, columns, counts, positions)) { return; }
+        }
+    }
+
+    const int kv_head = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
     const int kv_w = SplitD ? (warp >> 1) : warp;
     const int d_w  = SplitD ? (warp & 1) : 0;
@@ -825,20 +866,25 @@ __global__ void __launch_bounds__(prompt_warps<Storage, SplitD>() * 32,
     const int group = heads / kv_heads;
     const int p     = positions[t];
     const int count = counts[t];
-    const int total = count < 0 ? p + 1 : count * ratio + (p + 1) % ratio;
+    const int p1    = PairSparse ? positions[t + 1] : 0;
+    const int c1    = PairSparse ? counts[t + 1] : 0;
     const std::int32_t* table = tables + static_cast<std::int64_t>(table_rows[t / width]) * table_stride;
     const std::int32_t* list  = selected + static_cast<std::size_t>(t) * top_blocks;
 
     // Query rows (rotated into the keys' Hadamard domain where keys are rotated, then FP16 in the
-    // key code's k-step order; BF16 keys: the stored values). Rows past the group are zero.
-    unsigned char* q_s = smem;
+    // key code's k-step order; BF16 keys: the stored values). Rows past the active rows are zero.
+    // When PairSparse, rows 0..group-1 hold query t and rows group..2*group-1 hold query t + 1.
+    const int active_rows = PairSparse ? (2 * group) : group;
+    unsigned char* q_s    = smem;
     for (int r = warp; r < Rows; r += Warps) {
-        if (r < group) {
+        if (r < active_rows) {
+            const int q_col  = PairSparse && r >= group ? (t + 1) : t;
+            const int q_head = kv_head * group + (PairSparse && r >= group ? (r - group) : r);
             float v[8];
 #pragma unroll
             for (int k = 0; k < 8; ++k) {
                 v[k] = __bfloat162float(
-                    q[(static_cast<std::size_t>(t) * heads + kv_head * group + r) * kD + lane + 32 * k]);
+                    q[(static_cast<std::size_t>(q_col) * heads + q_head) * kD + lane + 32 * k]);
             }
             if constexpr (S::RotatedKeys) { normalized_hadamard_d256_inplace(v, lane); }
 #pragma unroll
@@ -856,10 +902,54 @@ __global__ void __launch_bounds__(prompt_warps<Storage, SplitD>() * 32,
             *reinterpret_cast<uint4*>(q_s + swizzled(r, kQRow, lane)) = uint4{0u, 0u, 0u, 0u};
         }
     }
-    __syncthreads();
+
+    float* pair_scores = reinterpret_cast<float*>(smem + kQRow * Rows);
+    unsigned char* stages_base = smem + kQRow * Rows + (SplitD ? WarpsKV * 1024 : 0);
+    std::uint32_t* pair_union =
+        reinterpret_cast<std::uint32_t*>(stages_base + Warps * (Stages * S::Bytes + S::Scratch));
+    int total = 0;
+    if constexpr (PairSparse) {
+        // Cooperatively stage both queries' sorted block lists into the unused stages SMEM region
+        // (<= 4,096 B) before thread 0 merges them into pair_union with a 2-bit query membership mask.
+        static_assert(Warps * (Stages * S::Bytes + S::Scratch) >= 2 * 512 * static_cast<int>(sizeof(std::int32_t)),
+                      "stages SMEM must hold two 512-entry block lists during pair merge");
+        auto* list_buf            = reinterpret_cast<std::int32_t*>(stages_base);
+        const std::int32_t* list1 = selected + static_cast<std::size_t>(t + 1) * top_blocks;
+        for (int i = tid; i < count; i += Threads) { list_buf[i] = list[i]; }
+        for (int i = tid; i < c1; i += Threads) { list_buf[512 + i] = list1[i]; }
+        __syncthreads();
+        if (tid == 0) {
+            const int tail0 = ((p + 1) & 3) != 0 ? ((p + 1) >> 2) : 0x7fffffff;
+            const int tail1 = ((p1 + 1) & 3) != 0 ? ((p1 + 1) >> 2) : 0x7fffffff;
+            int i0 = 0, i1 = 0, nu = 0;
+            int v0 = count > 0 ? list_buf[0] : tail0;
+            int v1 = c1 > 0 ? list_buf[512] : tail1;
+            while (v0 != 0x7fffffff || v1 != 0x7fffffff) {
+                const int v = v0 < v1 ? v0 : v1;
+                unsigned m2 = 0u;
+                if (v0 == v) {
+                    m2 |= 1u;
+                    ++i0;
+                    v0 = i0 < count ? list_buf[i0] : (i0 == count ? tail0 : 0x7fffffff);
+                }
+                if (v1 == v) {
+                    m2 |= 2u;
+                    ++i1;
+                    v1 = i1 < c1 ? list_buf[512 + i1] : (i1 == c1 ? tail1 : 0x7fffffff);
+                }
+                pair_union[nu++] = (static_cast<std::uint32_t>(v) << 2) | m2;
+            }
+            pair_union[kPairUnionCap - 1] = static_cast<std::uint32_t>(nu);
+        }
+        __syncthreads();
+        total = static_cast<int>(pair_union[kPairUnionCap - 1]) * 4;
+    } else {
+        __syncthreads();
+        total = count < 0 ? p + 1 : count * ratio + (p + 1) % ratio;
+    }
 
     // VQ2 codebook (vector-quantized storages): behind whichever shared-memory phase is larger.
-    constexpr int kCodebookAt = prompt_smem_bytes<Storage, Stages, SplitD>() -
+    constexpr int kCodebookAt = prompt_smem_bytes<Storage, Stages, SplitD, PairSparse>() -
                                 (Shape::Vq > 0 ? static_cast<int>(sizeof(kKVCacheVq2Codebook)) : 0);
     const auto* codebook = reinterpret_cast<const std::int8_t*>(smem + kCodebookAt);
     if constexpr (Shape::Vq > 0) {
@@ -871,9 +961,7 @@ __global__ void __launch_bounds__(prompt_warps<Storage, SplitD>() * 32,
     }
     const int call_first  = positions[(t / width) * width];
     const int window_row  = vq.slots != nullptr ? vq.slots[t / width] : 0;
-    float* pair_scores    = reinterpret_cast<float*>(smem + kQRow * Rows);
-    unsigned char* stages = smem + kQRow * Rows + (SplitD ? WarpsKV * 1024 : 0) +
-                            warp * (Stages * S::Bytes + S::Scratch);
+    unsigned char* stages = stages_base + warp * (Stages * S::Bytes + S::Scratch);
     const int tiles       = (total + kTile - 1) / kTile;
 
     // The byte offset of tile i's value-scale slot. Consecutive tiles of one warp use different slots:
@@ -897,7 +985,14 @@ __global__ void __launch_bounds__(prompt_warps<Storage, SplitD>() * 32,
         const int row      = lane & 15;
         const int index    = i * kTile + row;
         const bool valid   = index < total;
-        const int token    = valid ? attended_token(index, count, list, ratio, p) : 0;
+        int token          = 0;
+        if (valid) {
+            if constexpr (PairSparse) {
+                token = static_cast<int>(((pair_union[index >> 2] >> 2) << 2) | static_cast<unsigned>(index & 3));
+            } else {
+                token = attended_token(index, count, list, ratio, p);
+            }
+        }
         const int id       = table[token >> kPagedKVPageShift];
         int page;
         const auto* k_plane =
@@ -1223,18 +1318,36 @@ __global__ void __launch_bounds__(prompt_warps<Storage, SplitD>() * 32,
             }
         }
 
-        // Online softmax over the tile's 16 tokens (columns past the list are masked).
+        // Online softmax over the tile's 16 tokens (columns past the list or outside a query's mask are masked).
         float bm0 = -CUDART_INF_F, bm1 = -CUDART_INF_F;
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
             const int index = i * kTile + nt * 8 + 2 * lid;
-            if (index >= total) {
-                score[nt][0] = -CUDART_INF_F;
-                score[nt][2] = -CUDART_INF_F;
-            }
-            if (index + 1 >= total) {
-                score[nt][1] = -CUDART_INF_F;
-                score[nt][3] = -CUDART_INF_F;
+            if constexpr (PairSparse) {
+                if (index >= total) {
+                    score[nt][0] = -CUDART_INF_F;
+                    score[nt][1] = -CUDART_INF_F;
+                    score[nt][2] = -CUDART_INF_F;
+                    score[nt][3] = -CUDART_INF_F;
+                } else {
+                    const std::uint32_t u = pair_union[index >> 2];
+                    const int tok0        = static_cast<int>(((u >> 2) << 2) | static_cast<unsigned>(index & 3));
+                    const bool m0_ok      = (u & 1u) != 0u;
+                    const bool m1_ok      = (u & 2u) != 0u;
+                    if (!m0_ok || tok0 > p)     { score[nt][0] = -CUDART_INF_F; }
+                    if (!m0_ok || tok0 + 1 > p) { score[nt][1] = -CUDART_INF_F; }
+                    if (!m1_ok || tok0 > p1)     { score[nt][2] = -CUDART_INF_F; }
+                    if (!m1_ok || tok0 + 1 > p1) { score[nt][3] = -CUDART_INF_F; }
+                }
+            } else {
+                if (index >= total) {
+                    score[nt][0] = -CUDART_INF_F;
+                    score[nt][2] = -CUDART_INF_F;
+                }
+                if (index + 1 >= total) {
+                    score[nt][1] = -CUDART_INF_F;
+                    score[nt][3] = -CUDART_INF_F;
+                }
             }
             bm0 = fmaxf(bm0, fmaxf(score[nt][0], score[nt][1]));
             bm1 = fmaxf(bm1, fmaxf(score[nt][2], score[nt][3]));
@@ -1571,7 +1684,7 @@ __global__ void __launch_bounds__(prompt_warps<Storage, SplitD>() * 32,
         }
         __syncthreads();
     }
-    for (int e = tid; e < group * kD; e += Threads) {
+    for (int e = tid; e < active_rows * kD; e += Threads) {
         const int row = e / kD, d = e % kD;
         const float m = row_max(row);
         float l       = 0.0f;
@@ -1585,26 +1698,28 @@ __global__ void __launch_bounds__(prompt_warps<Storage, SplitD>() * 32,
         if constexpr (S::RotatedValues) {
             rows[row * kD + d] = value;
         } else {
-            const int head_idx     = kv_head * group + row;
-            const std::int64_t g_i = static_cast<std::int64_t>(t) * gate_col_stride + head_idx * kD + d;
-            out[(static_cast<std::size_t>(t) * heads + head_idx) * kD + d] =
+            const int q_col        = PairSparse && row >= group ? (t + 1) : t;
+            const int head_idx     = kv_head * group + (PairSparse && row >= group ? (row - group) : row);
+            const std::int64_t g_i = static_cast<std::int64_t>(q_col) * gate_col_stride + head_idx * kD + d;
+            out[(static_cast<std::size_t>(q_col) * heads + head_idx) * kD + d] =
                 apply_qsa_gate(__float2bfloat16_rn(value), gate, g_i);
         }
     }
     if constexpr (S::RotatedValues) {
         // Values are stored in the normalized Hadamard domain (its own inverse): rotate back.
         __syncthreads();
-        for (int row = warp; row < group; row += Warps) {
+        for (int row = warp; row < active_rows; row += Warps) {
             float v[8];
 #pragma unroll
             for (int k = 0; k < 8; ++k) { v[k] = rows[row * kD + lane + 32 * k]; }
             normalized_hadamard_d256_inplace(v, lane);
-            const int head_idx = kv_head * group + row;
+            const int q_col    = PairSparse && row >= group ? (t + 1) : t;
+            const int head_idx = kv_head * group + (PairSparse && row >= group ? (row - group) : row);
 #pragma unroll
             for (int k = 0; k < 8; ++k) {
                 const int d            = lane + 32 * k;
-                const std::int64_t g_i = static_cast<std::int64_t>(t) * gate_col_stride + head_idx * kD + d;
-                out[(static_cast<std::size_t>(t) * heads + head_idx) * kD + d] =
+                const std::int64_t g_i = static_cast<std::int64_t>(q_col) * gate_col_stride + head_idx * kD + d;
+                out[(static_cast<std::size_t>(q_col) * heads + head_idx) * kD + d] =
                     apply_qsa_gate(__float2bfloat16_rn(v[k]), gate, g_i);
             }
         }
@@ -1635,27 +1750,28 @@ void resolve_gate(const Tensor* gate, int heads, int columns, const bf16*& gate_
     require(false, "gate shape disagrees with attention output");
 }
 
-template <KvCacheStorage Storage>
+template <KvCacheStorage Storage, int GroupHeadsPerKv>
 void launch_grouped_prefix(const Tensor& q, const QsaKVLayer& layer, const QsaBatch& batch, const QsaGeometry& g,
                            float scale, const std::int32_t* counts, const bf16* gate_ptr,
                            std::int64_t gate_col_stride, Tensor& out, cudaStream_t stream) {
-    constexpr int bytes = grouped_smem_bytes<Storage>();
+    constexpr int GroupQueries = kGroupRows / GroupHeadsPerKv;
+    constexpr int bytes        = grouped_smem_bytes<Storage>();
     static_assert(bytes <= 99 * 1024, "grouped prefix CTA shared memory on sm_120/sm_121");
     static const cudaError_t configured = [&] {
-        const cudaError_t e1 = cudaFuncSetAttribute(
-            qsa_grouped_prefix_kernel<Storage>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+        const cudaError_t e1 = cudaFuncSetAttribute(qsa_grouped_prefix_kernel<Storage, GroupHeadsPerKv>,
+                                                    cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
         if (e1 != cudaSuccess) { return e1; }
-        return cudaFuncSetAttribute(qsa_grouped_prefix_kernel<Storage>,
+        return cudaFuncSetAttribute(qsa_grouped_prefix_kernel<Storage, GroupHeadsPerKv>,
                                     cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     }();
     require(configured == cudaSuccess, "cannot reserve grouped prefix shared memory");
     constexpr int Parts    = (Storage != KvCacheStorage::BFloat16) ? 2 : 1;
     constexpr int Threads  = (kGroupRows / 16) * Parts * 32;
     const int columns      = q.ne[2];
-    const int groups_row   = (batch.width + kGroupQueries - 1) / kGroupQueries;
+    const int groups_row   = (batch.width + GroupQueries - 1) / GroupQueries;
     const int total_groups = batch.batch * groups_row;
     const dim3 grid(static_cast<unsigned>(total_groups), static_cast<unsigned>(g.kv_heads));
-    qsa_grouped_prefix_kernel<Storage><<<grid, Threads, bytes, stream>>>(
+    qsa_grouped_prefix_kernel<Storage, GroupHeadsPerKv><<<grid, Threads, bytes, stream>>>(
         static_cast<const bf16*>(q.data), g.heads, g.kv_heads, layer.kv.k_pages.data, layer.kv.v_pages.data,
         layer.kv.k_scale_pages.data, layer.kv.v_scale_pages.data,
         static_cast<const std::int32_t*>(batch.block_tables.data), batch.block_tables.ne[0],
@@ -1668,32 +1784,36 @@ void launch_grouped_prefix(const Tensor& q, const QsaKVLayer& layer, const QsaBa
     }
 }
 
-template <KvCacheStorage Storage, bool SplitD, bool SkipDenseGroups = false>
+template <KvCacheStorage Storage, bool SplitD, int SkipGroupQueries = 0, bool PairSparse = false,
+          bool SkipSparsePair = false>
 void launch_split(const Tensor& q, const QsaKVLayer& layer, const QsaBatch& batch, const QsaGeometry& g, float scale,
                   const std::int32_t* selected, const std::int32_t* counts, const bf16* gate_ptr,
                   std::int64_t gate_col_stride, Tensor& out, cudaStream_t stream, const QsaVqWindow& vq,
                   int stages_choice) {
     const auto run = [&]<int Stages>() {
-        constexpr int bytes = prompt_smem_bytes<Storage, Stages, SplitD>();
+        constexpr int bytes = prompt_smem_bytes<Storage, Stages, SplitD, PairSparse>();
         static_assert(bytes <= 99 * 1024, "one CTA's shared memory on sm_120");
         static const cudaError_t configured = [&] {
             const cudaError_t e1 = cudaFuncSetAttribute(
-                qsa_prompt_kernel<Storage, Stages, SplitD, SkipDenseGroups>,
+                qsa_prompt_kernel<Storage, Stages, SplitD, SkipGroupQueries, PairSparse, SkipSparsePair>,
                 cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
             if (e1 != cudaSuccess) { return e1; }
-            return cudaFuncSetAttribute(qsa_prompt_kernel<Storage, Stages, SplitD, SkipDenseGroups>,
-                                        cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+            return cudaFuncSetAttribute(
+                qsa_prompt_kernel<Storage, Stages, SplitD, SkipGroupQueries, PairSparse, SkipSparsePair>,
+                cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
         }();
         require(configured == cudaSuccess, "cannot reserve the kernel's shared memory");
         const int columns = q.ne[2];
-        const dim3 grid(static_cast<unsigned>(columns), static_cast<unsigned>(g.kv_heads));
-        qsa_prompt_kernel<Storage, Stages, SplitD, SkipDenseGroups>
+        const int grid_x  = PairSparse ? (batch.batch * (batch.width >> 1)) : columns;
+        if (grid_x <= 0) { return; }
+        const dim3 grid(static_cast<unsigned>(grid_x), static_cast<unsigned>(g.kv_heads));
+        qsa_prompt_kernel<Storage, Stages, SplitD, SkipGroupQueries, PairSparse, SkipSparsePair>
             <<<grid, prompt_warps<Storage, SplitD>() * 32, bytes, stream>>>(
                 static_cast<const bf16*>(q.data), g.heads, g.kv_heads, layer.kv.k_pages.data, layer.kv.v_pages.data,
                 layer.kv.k_scale_pages.data, layer.kv.v_scale_pages.data,
                 static_cast<const std::int32_t*>(batch.block_tables.data), batch.block_tables.ne[0],
                 static_cast<const std::int32_t*>(batch.table_rows.data),
-                static_cast<const std::int32_t*>(batch.positions.data), batch.width, g.ratio, selected, counts,
+                static_cast<const std::int32_t*>(batch.positions.data), batch.width, columns, g.ratio, selected, counts,
                 g.budget / g.ratio, scale, gate_ptr, gate_col_stride, static_cast<bf16*>(out.data), layer.spaces, vq);
     };
     if (stages_choice == 1) {
@@ -1741,21 +1861,42 @@ void launch(const Tensor& q, const QsaKVLayer& layer, const QsaBatch& batch, con
         return (blocks_1 > blocks_2 && q.ne[2] * g.kv_heads > blocks_2 * sms) ? 1 : 2;
     };
     if constexpr (PromptShape<Storage>::Vq == 0) {
-        const bool use_grouped = allow_fast_paths && forced < 0 && g.heads == 24 && g.kv_heads == 2 &&
-                                 q.ne[2] >= 256 && batch.width >= kGroupQueries &&
-                                 (kPagedKVPageSize % kGroupKeyTile) == 0;
-        if (use_grouped) {
-            launch_grouped_prefix<Storage>(q, layer, batch, g, scale, counts, gate_ptr, gate_col_stride, out, stream);
-            if (use_split_d) {
-                launch_split<Storage, true, true>(q, layer, batch, g, scale, selected, counts, gate_ptr,
-                                                  gate_col_stride, out, stream, vq,
-                                                  pick_stages.template operator()<true>());
-            } else {
-                launch_split<Storage, false, true>(q, layer, batch, g, scale, selected, counts, gate_ptr,
-                                                   gate_col_stride, out, stream, vq,
-                                                   pick_stages.template operator()<false>());
+        const auto dispatch_grouped = [&]<int GroupHeadsPerKv>() {
+            constexpr int GroupQueries = kGroupRows / GroupHeadsPerKv;
+            launch_grouped_prefix<Storage, GroupHeadsPerKv>(q, layer, batch, g, scale, counts, gate_ptr,
+                                                            gate_col_stride, out, stream);
+            // For H/KV == 8 (Qwen4-35B-A3B), pack 2 adjacent sparse queries (16 rows = full m16 tile)
+            // into one SplitD CTA using Stages=1 (3 CTAs/SM on Int8Group64) over the exact union of their
+            // selected blocks. Leftover odd/boundary sparse tokens run on the single-query fallback.
+            if constexpr (GroupHeadsPerKv == 8) {
+                if (use_split_d && g.ratio == 4 && g.budget / g.ratio <= 512 && batch.width >= 2) {
+                    launch_split<Storage, true, GroupQueries, true, false>(
+                        q, layer, batch, g, scale, selected, counts, gate_ptr, gate_col_stride, out, stream, vq, 1);
+                    launch_split<Storage, true, GroupQueries, false, true>(
+                        q, layer, batch, g, scale, selected, counts, gate_ptr, gate_col_stride, out, stream, vq,
+                        pick_stages.template operator()<true>());
+                    return;
+                }
             }
-            return;
+            if (use_split_d) {
+                launch_split<Storage, true, GroupQueries>(q, layer, batch, g, scale, selected, counts, gate_ptr,
+                                                          gate_col_stride, out, stream, vq,
+                                                          pick_stages.template operator()<true>());
+            } else {
+                launch_split<Storage, false, GroupQueries>(q, layer, batch, g, scale, selected, counts, gate_ptr,
+                                                           gate_col_stride, out, stream, vq,
+                                                           pick_stages.template operator()<false>());
+            }
+        };
+        if (allow_fast_paths && forced < 0 && q.ne[2] >= 256 && (kPagedKVPageSize % kGroupKeyTile) == 0) {
+            if (g.heads == 24 && g.kv_heads == 2 && batch.width >= 8) {
+                dispatch_grouped.template operator()<12>();
+                return;
+            }
+            if (g.heads == 16 && g.kv_heads == 2 && batch.width >= 12) {
+                dispatch_grouped.template operator()<8>();
+                return;
+            }
         }
         if (use_split_d) {
             launch_split<Storage, true>(q, layer, batch, g, scale, selected, counts, gate_ptr, gate_col_stride, out,

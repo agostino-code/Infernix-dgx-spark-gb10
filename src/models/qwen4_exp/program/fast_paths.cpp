@@ -1129,10 +1129,11 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // Every Flash-Next artifact's 36 GDN layers.
     case FastPath::Fp16GdnState:
     case FastPath::Bf16GdnState: return true;
-    // Chains whose drafts carry their proposal laws: DFlash2's (--draft-model) and MTP's under
-    // sampled-mtp-drafts.
+    // Chains whose drafts carry their proposal laws: DFlash2's (--draft-model), DSpark16's, and
+    // MTP's under sampled-mtp-drafts.
     case FastPath::BlockVerification:
         return options.speculative.backend == SpeculativeBackend::DFlash2 ||
+               options.speculative.backend == SpeculativeBackend::DSpark16 ||
                options.speculative.backend == SpeculativeBackend::Mtp;
     case FastPath::UniverTrees:
         return options.purpose == EnginePurpose::Generation &&
@@ -1280,6 +1281,10 @@ A8Routes a8_activation_routes(const FastPathConfiguration& configuration, QType 
     // 1,280-row gate/up projection at calls of 128 columns is the exception (1.13× exact, still ahead of the BF16
     // tiles' 1.58×).
     out.ggml_dense_prefill = ggml_projections != 0;
+    // Prefill: Q8_G32_FP16 dense, QSA and hyper-connection projections on the W8A8 int8 Tensor Core tiles
+    // (ops::LinearRoutes::Q8A8, >= 128 columns). Serves Dense8 (DenseKernels::Q8) and W4Dense / FastQ-RHT16
+    // (DenseKernels::Nvfp4, whose QSA and hyper-connection projections are Q8_G32_FP16).
+    out.q8_dense_prefill = configuration.dense == DenseKernels::Q8 || configuration.dense == DenseKernels::Nvfp4;
     // Prefill: FP4-Local's MXFP8 dense on the block-scaled pair; not yet measured end to end.
     out.mxfp8_dense = configuration.dense == DenseKernels::Mxfp8;
     // Prefill: the experts' wide calls on the 8-bit tiles (beside their narrow route); GGUF expert banks take
@@ -1310,6 +1315,7 @@ void A8Routes::apply(execution::ForwardFastPaths& fast) const noexcept {
     // ggml_linear takes the 8-bit tiles ahead of ggml-bf16-prefill's, whose flag stays (the GGUF experts' wide calls
     // take its BF16 tiles without experts_prefill).
     if (ggml_dense_prefill) { fast.prefill_routes = fast.prefill_routes | ops::LinearRoutes::GgmlA8Wide; }
+    if (q8_dense_prefill) { fast.prefill_routes = fast.prefill_routes | ops::LinearRoutes::Q8A8; }
     // The 8-bit pair replaces f16-accumulate-prefill, which the dispatch would otherwise take first from 256 columns.
     if (mxfp8_dense) {
         constexpr auto kF16 = static_cast<std::uint16_t>(ops::LinearRoutes::F16Accumulate);
@@ -1332,6 +1338,7 @@ std::string A8Routes::describe() const {
     if (ggml_dense_prefill) {
         add(prefill, std::to_string(ggml_projections) + " GGUF dense projections (calls of 128 or more columns)");
     }
+    if (q8_dense_prefill) { add(prefill, "the Q8 dense/QSA/HC projections (W8A8 int8 Tensor Cores, >= 128 columns)"); }
     if (mxfp8_dense) { add(prefill, "the MXFP8 dense projections (two E4M3 terms per 32 values, fp8-a8-pair-block32)"); }
     if (experts_prefill) { add(prefill, "the routed experts (calls of more than 128 columns)"); }
     return "decode and verification: " + (decode.empty() ? std::string("none") : decode) +

@@ -796,6 +796,40 @@ def qwen3_8_flash_next_dflash2(model, recipe, sources):
     _optional(model, recipe)
 
 
+def aldrise_dspark16(model, recipe, sources):
+    """An ALDRISE Q4-DSpark-16 drafter as a companion artifact (``tools.convert --components
+    dspark16``), quantized like the DFlash2 companion: every projection in ``q8_g32_fp16`` (absmax
+    group scales; the context K/V roles share the query block's K/V words) except the
+    dynamic-convolution kernel projections, the selector's hidden projection and the Engram
+    projections, which stay BF16 with the norms, base kernels, codebooks, Engram tables and the
+    Markov table. The drafter only proposes tokens the main model verifies, so its precision
+    changes acceptance, never output."""
+
+    if set(model.components) != {"dspark16"} or model.config.get("architectures") != ["Qwen4ExpForCausalLM"]:
+        raise ValueError("this recipe converts a Qwen4Exp ALDRISE DSpark16 companion (--components dspark16)")
+    bf16_suffixes = (
+        "/attention_conv/kernel_projection",
+        "/mlp_conv/kernel_projection",
+        "/selector/hidden_projection",
+        "/engram/q_proj",
+        "/engram/q_proj_56",
+        "/engram/k_proj",
+        "/engram/k_proj_56",
+    )
+    for name, parameter in model.parameters.items():
+        if not parameter.projection or not name.startswith("dspark16/"):
+            continue
+        if name.endswith(bf16_suffixes):
+            continue
+        _assign(recipe, name, Q8, method=grouped_absmax)
+    # The context K/V roles share the query block's K/V words (as DFlash2 does).
+    layers = model.components["dspark16"]["config"]["num_hidden_layers"]
+    for layer in range(layers):
+        prefix = f"dspark16/layers/{layer}/attention/"
+        for role in ("key", "value"):
+            recipe.share(prefix + "context_" + role, prefix + role)
+
+
 def qwen3_8_flash_next_nvfp4_w4dense(model, recipe, sources):
     """Recipe B plus a W4 dense tier: the four dense packed-projection families that dominate
     single-stream decode weight traffic (GDN ``q/k/v/z`` and ``out_proj``, the QSA input group and
@@ -857,15 +891,7 @@ _QWEN4_GDN_QKVZ_TARGETS = (
 )
 
 
-def qwen4_35b_a3b_fastq_rht16(model, recipe, sources):
-    """Qwen4-35B-A3B FastQ-RHT16: ``qwen4_35b_a3b_nvfp4`` base (NVFP4 routed experts, bit-exact vision,
-    Q8/Q4 MTP drafter, ``expert_a4_activations: optional``) with FastQ-RHT16 dense quantization:
-    ``text/output_head``, HC mixers, and QSA projections in ``q8_g32_fp16`` (``grouped_mse``, ``A16Only``);
-    ``/gdn/output`` and ``/moe/shared/{gate,up,down}`` in ``nvfp4`` (``nvfp4_mse``, ``A16Only``);
-    ``/gdn/{query,key,value,z}`` in ``nvfp4`` on middle layers (12..27 of 40) and
-    ``block_scale_k16_m128x4_rht16_v1`` (``nvfp4_rht16_mse``, ``A16Only``) on outer layers."""
-
-    qwen4_35b_a3b_nvfp4(model, recipe, sources)
+def _apply_qwen4_35b_fastq_rht16_dense(model, recipe):
     for name, parameter in model.parameters.items():
         if not name.startswith("text/"):
             continue
@@ -914,6 +940,44 @@ def qwen4_35b_a3b_fastq_rht16(model, recipe, sources):
                     source=parameter.source,
                     activation_policy="A16Only",
                 )
+
+
+def qwen4_35b_a3b_fastq_rht16(model, recipe, sources):
+    """Qwen4-35B-A3B FastQ-RHT16: ``qwen4_35b_a3b_nvfp4`` base (NVFP4 routed experts, bit-exact vision,
+    Q8/Q4 MTP drafter, ``expert_a4_activations: optional``) with FastQ-RHT16 dense quantization:
+    ``text/output_head``, HC mixers, and QSA projections in ``q8_g32_fp16`` (``grouped_mse``, ``A16Only``);
+    ``/gdn/output`` and ``/moe/shared/{gate,up,down}`` in ``nvfp4`` (``nvfp4_mse``, ``A16Only``);
+    ``/gdn/{query,key,value,z}`` in ``nvfp4`` on middle layers (12..27 of 40) and
+    ``block_scale_k16_m128x4_rht16_v1`` (``nvfp4_rht16_mse``, ``A16Only``) on outer layers."""
+
+    qwen4_35b_a3b_nvfp4(model, recipe, sources)
+    _apply_qwen4_35b_fastq_rht16_dense(model, recipe)
+
+
+def qwen4_35b_a3b_nvfp4a16_fastq_rht16(model, recipe, sources):
+    """Qwen4-35B-A3B FastQ-RHT16 from a weight-only compressed-tensors NVFP4 checkpoint (W4A16
+    routed experts in ``nvfp4_expert_rg16_v1``, bit-exact vision, Q8/Q4 MTP drafter, FastQ-RHT16
+    dense quantization, FP8 per-tensor n-gram volume)."""
+
+    from .expert_banks import import_expert_bank, weight_only_bank
+
+    if model.config.get("architectures") != ["Qwen4ExpForCausalLM"]:
+        raise ValueError("this official recipe requires Qwen4Exp mathematics")
+    banks = [name for name in model.parameters if name.startswith("text/layers/") and name.endswith("/moe/experts")]
+    if not banks or not all(weight_only_bank(model.parameters[name].source) for name in banks):
+        raise ValueError("this recipe imports weight-only compressed-tensors NVFP4 experts (W4A16 banks)")
+    for name in banks:
+        parameter = model.parameters[name]
+        recipe.assign(
+            name,
+            format="nvfp4_mul",
+            layout="nvfp4_expert_rg16_v1",
+            method=import_expert_bank,
+            activation_policy="A16Only",
+        )
+        recipe.group(name, shape=parameter.shape)
+    _flash_next_drafter(model, recipe)
+    _apply_qwen4_35b_fastq_rht16_dense(model, recipe)
 
 
 def qwen4_35b_a3b_dense8(model, recipe, sources):
@@ -1041,6 +1105,7 @@ RECIPES = {
     "qwen4_35b_a3b_dense8": qwen4_35b_a3b_dense8,
     "qwen4_35b_a3b_mxfp6_e3m2": qwen4_35b_a3b_mxfp6_e3m2,
     "qwen4_35b_a3b_mxfp6_e2m3": qwen4_35b_a3b_mxfp6_e2m3,
+    "qwen4_35b_a3b_nvfp4a16_fastq_rht16": qwen4_35b_a3b_nvfp4a16_fastq_rht16,
     "qwen3_8_flash_next_nvfp4_bitexact": qwen3_8_flash_next_nvfp4_bitexact,
     "qwen3_8_flash_next_nvfp4_dense8": qwen3_8_flash_next_nvfp4_dense8,
     "qwen3_8_flash_next_nvfp4_orcarouter": qwen3_8_flash_next_nvfp4_orcarouter,
@@ -1048,5 +1113,6 @@ RECIPES = {
     "qwen3_8_flash_next_fp4_local": qwen3_8_flash_next_fp4_local,
     "qwen3_8_flash_next_gsq_rco_iq3s": qwen3_8_flash_next_gsq_rco_iq3s,
     "qwen3_8_flash_next_dflash2": qwen3_8_flash_next_dflash2,
+    "aldrise_dspark16": aldrise_dspark16,
     "qwen3_8_flash_next_nvfp4_w4dense": qwen3_8_flash_next_nvfp4_w4dense,
 }

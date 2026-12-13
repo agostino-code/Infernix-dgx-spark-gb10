@@ -1,6 +1,7 @@
 #include "ops/linear/nvfp4/nvfp4_shapes.h"
 #include "ops/linear/nvfp4/nvfp4_a4_tma.cuh"
 #include "ops/linear/nvfp4/nvfp4_launch.cuh"
+#include "ops/linear/nvfp4/nvfp4_a4_tma.cuh"
 #include "ops/linear/nvfp4/nvfp4_instances.cuh"
 #include "ops/linear/nvfp4/nvfp4_format.h"
 #include "ops/gdn_input_proj/q8/q8_gdn_conv_columns.cuh"
@@ -106,8 +107,8 @@ const Nvfp4LinearShape kNvfp4N12288K2048{
     launch_a16,
     nullptr,
     uses_a4,
-    launch_nvfp4_a4_pair,
-    65,
+    launch_nvfp4_a4_pair_r64,
+    52,
     nvfp4_linear_a16_gemv_rht16<Geometry, Gemv>};
 
 void launch_nvfp4_n12288_k2048_split(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
@@ -116,7 +117,7 @@ void launch_nvfp4_n12288_k2048_split(const Tensor& x, const Weight& weight, Tens
     const LinearBf16SegmentedOutput<8192, 4096> output{
         {static_cast<__nv_bfloat16*>(qkv.data), static_cast<__nv_bfloat16*>(z.data)}};
     if ((allows_a4_residual(policy) || has_route(routes, LinearRoutes::Nvfp4A4Pair)) &&
-        x.ne[1] >= 65 && workspace != nullptr) {
+        x.ne[1] >= 52 && workspace != nullptr) {
         auto scope = workspace->scope();
         const auto scratch =
             allocate_nvfp4_a4_workspace(*workspace, x.ne[1], weight.k, kNvfp4A4ResidualTerms, true);

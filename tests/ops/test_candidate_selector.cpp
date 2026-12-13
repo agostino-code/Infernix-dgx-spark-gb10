@@ -632,6 +632,77 @@ int run(bool ties = false, bool dependent = false) {
     return failures;
 }
 
+int run_draft_temp_cap() {
+    int failures = 0;
+    constexpr float kCap = 0.50F;
+    for (const int steps : {3, 7}) { // Direct (K=3) and Lattice (K=7)
+        kSteps = steps;
+        const auto candidate_ids    = make_candidate_ids();
+        const auto unary_scores     = make_unary_scores(77U);
+        const auto projected_hidden = make_projected_hidden();
+        const auto anchors          = make_anchors();
+        const auto base_positions   = make_base_positions();
+        const auto lattice = build_lattice(candidate_ids, unary_scores, projected_hidden, anchors);
+
+        std::vector<ops::SamplingConfig> configs(kMaxBatch);
+        std::vector<ops::SamplingConfig> oracle_configs(kMaxBatch);
+        const std::array<float, kMaxBatch> temps{0.0F, 0.30F, 0.60F, 1.00F, 0.0F, 0.50F, 0.85F, 1.25F};
+        for (int b = 0; b < kMaxBatch; ++b) {
+            configs[b].temperature        = temps[b];
+            configs[b].seed               = 10000ULL + static_cast<std::uint64_t>(b * 31);
+            oracle_configs[b]             = configs[b];
+            oracle_configs[b].temperature = (temps[b] > kCap) ? kCap : temps[b];
+        }
+        const auto expected = walk_oracle(candidate_ids, lattice, oracle_configs, base_positions);
+
+        const auto tokens = accessed_tokens(candidate_ids, anchors);
+        DeviceBuffer predecessor_device(static_cast<std::size_t>(kCodebookRows) * kRank * 2);
+        DeviceBuffer successor_device(static_cast<std::size_t>(kCodebookRows) * kRank * 2);
+        populate_codebook(predecessor_device, tokens, true);
+        populate_codebook(successor_device, tokens, false);
+        Tensor predecessor(predecessor_device.p, DType::BF16, {kRank, kCodebookRows});
+        Tensor successor(successor_device.p, DType::BF16, {kRank, kCodebookRows});
+
+        auto di = to_device(candidate_ids), du = to_device(unary_scores), dh = to_device(projected_hidden),
+             da = to_device(anchors), dp = to_device(base_positions), dc = to_device(configs);
+        for (const int batch_size : {3, 8}) {
+            const std::size_t draft_count = static_cast<std::size_t>(batch_size) * kSteps;
+            const std::size_t q_count     = draft_count * kCandidates;
+            GuardedDeviceBuffer dd(draft_count * 4), dq(q_count * 4);
+            const auto capacity =
+                ops::candidate_selector_path_workspace_capacity_bytes(kSteps, kSteps, batch_size, batch_size);
+            GuardedDeviceBuffer sw(std::max<std::size_t>(capacity, 1));
+            WorkspaceArena workspace(DeviceSpan{sw.data(), sw.bytes()});
+            Tensor ti(di.p, DType::I32, {kCandidates, kSteps, batch_size});
+            Tensor tu(du.p, DType::FP32, {kCandidates, kSteps, batch_size});
+            Tensor th(dh.p, DType::BF16, {kRank, kSteps, batch_size});
+            Tensor ta(da.p, DType::I32, {batch_size});
+            Tensor tp(dp.p, DType::I32, {batch_size});
+            Tensor td(dd.data(), DType::I32, {kSteps, batch_size});
+            Tensor tq(dq.data(), DType::FP32, {kCandidates, kSteps, batch_size});
+            ops::candidate_selector_path(ti, tu, th, ta, predecessor, successor, tp,
+                                         static_cast<const ops::SamplingConfig*>(dc.p), td, tq,
+                                         nullptr, workspace, nullptr, 0.0F, false, kCap);
+            cuda_synchronize();
+            const auto actual_d = from_device<int>(dd.data(), draft_count);
+            const auto actual_q = from_device<float>(dq.data(), q_count);
+            const std::string label =
+                "selector draft_temp_cap K=" + std::to_string(kSteps) + " B=" + std::to_string(batch_size);
+            failures += verify_exact((label + " drafts").c_str(), actual_d,
+                                     std::vector<int>(expected.drafts.begin(),
+                                                      expected.drafts.begin() + draft_count));
+            failures += verify_pointwise((label + " q").c_str(),
+                                         std::vector<double>(actual_q.begin(), actual_q.end()),
+                                         std::vector<double>(expected.probabilities.begin(),
+                                                             expected.probabilities.begin() + q_count),
+                                         kProbabilityCriterion);
+            failures += dd.verify_guards(label + " drafts") + dq.verify_guards(label + " q") +
+                        sw.verify_guards(label + " workspace");
+        }
+    }
+    return failures;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(candidate_selector) {
@@ -651,6 +722,7 @@ INFERNIX_OP_TEST(candidate_selector) {
             failures += run(false, true);
             kSteps = 15;
             failures += run(false, true);
+            failures += run_draft_temp_cap();
         }
         std::cout << (failures == 0 ? "OK" : "FAIL") << " candidate_selector_path\n";
         return failures == 0 ? 0 : 1;

@@ -33,7 +33,9 @@ max-context = 1048576
 max-concurrency = 1
 kv-capacity = "auto"
 kv-dtype = "int8"
-prefill-chunk = 16384
+# GB10 cold prefill: 4096 measured ~7.1-7.4k tok/s vs ~5.3k at 16384 (4K-28K prompts; the fused MoE down
+# accumulator stays inside the 24 MiB L2). Not yet measured beyond ~28K tokens.
+prefill-chunk = 4096
 default-max-tokens = 65536
 spec = "mtp"
 draft-tokens = "auto"

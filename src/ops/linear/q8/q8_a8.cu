@@ -6,6 +6,7 @@
 
 #include "core/device.h"
 #include "ops/linear/q8/q8_a8_mma.cuh"
+#include "ops/linear/qsa_group.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -23,26 +24,28 @@ struct Problem {
 };
 
 // Every registered Q8 problem whose K slices into whole 32-element groups and complete 64-element
-// MMA stages, except the vocabulary head (its FP32 logits stay on the exact route) and the 324-row
-// hyper-connection downs (their rows are not 16-row multiples). The runtime-shape problems are not
-// registered: the route answers only for the tuned table.
+// MMA stages, except the vocabulary head (its FP32 logits stay on the exact route) and the
+// low-N hyper-connection downs ([324, 10240], [260, 8192], [256, 8192]: quantizing x across
+// K=8192/10240 is bandwidth-bound and measured +21 ms slower than A16 on GB10). Includes
+// Qwen4-35B-A3B QSA group ([9856, 2048]). The runtime-shape problems are not registered: the
+// route answers only for the tuned table.
 constexpr Problem kProblems[] = {
     {1024, 2048},   {1024, 5120},   {2048, 4096},   {2048, 4608},   {2048, 16384},
     {4608, 4608},   {5120, 4608},   {5120, 6144},   {5120, 10240},  {5120, 17408},
-    {5120, 25600},  {6144, 5120},   {9216, 2048},   {12288, 2048},  {14336, 5120},
-    {17408, 5120},  {34816, 5120},  {16384, 2560},  {12800, 2560},  {13952, 2560},
-    {1024, 2560},   {128, 2560},    {2560, 2560},   {1280, 2560},   {2560, 6144},
-    {2560, 12800},  {2560, 640},    {6144, 2560},   {10240, 2560},  {10240, 5120},
-    {12288, 2560},  {320, 10240},   {10240, 320},  {25600, 5120},
+    {5120, 25600},  {6144, 5120},   {9216, 2048},   {9856, 2048},   {12288, 2048},
+    {14336, 5120},  {17408, 5120},  {34816, 5120},  {16384, 2560},  {12800, 2560},
+    {13952, 2560},  {1024, 2560},   {128, 2560},    {2560, 2560},   {1280, 2560},
+    {2560, 6144},   {2560, 12800},  {2560, 640},    {6144, 2560},   {10240, 2560},
+    {10240, 5120},  {12288, 2560},  {320, 10240},   {10240, 320},   {25600, 5120},
 };
 
 std::size_t align256(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
-template <bool Full>
+template <bool Full, class Output>
 void launch_tiles(const std::int32_t* xcodes, const float* xscales, const std::uint8_t* codes,
-                  const std::uint16_t* wscales, LinearBf16Output output, int rows, int k, int slices,
+                  const std::uint16_t* wscales, Output output, int rows, int k, int slices,
                   int kg, int count, int live, int column_begin, cudaStream_t stream) {
-    constexpr auto kernel = q8_a8_mma_kernel<Full, LinearBf16Output>;
+    constexpr auto kernel = q8_a8_mma_kernel<Full, Output>;
     constexpr int shared  = kQ8A8SharedBytes;
     // The stage ring is static shared below 48 KiB (q8_shared_storage's branch); q8_prepare_shared
     // returns the dynamic size to launch with (0 while the ring is static).
@@ -55,8 +58,9 @@ void launch_tiles(const std::int32_t* xcodes, const float* xscales, const std::u
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <class Output>
 void launch(const std::int32_t* xcodes, const float* xscales, const std::uint8_t* codes,
-            const std::uint16_t* wscales, LinearBf16Output output, int rows, int k, int slices, int kg,
+            const std::uint16_t* wscales, Output output, int rows, int k, int slices, int kg,
             int count, int live, int column_begin, cudaStream_t stream) {
     if (rows % kQ8A8BlockRows == 0 && count % kQ8A8BlockTokens == 0) {
         launch_tiles<true>(xcodes, xscales, codes, wscales, output, rows, k, slices, kg, count, live,
@@ -64,6 +68,36 @@ void launch(const std::int32_t* xcodes, const float* xscales, const std::uint8_t
     } else {
         launch_tiles<false>(xcodes, xscales, codes, wscales, output, rows, k, slices, kg, count, live,
                             column_begin, stream);
+    }
+}
+
+template <class Output>
+void run_q8_a8(const Tensor& x, const Weight& weight, Output output, WorkspaceArena& workspace,
+               cudaStream_t stream) {
+    auto scope = workspace.scope();
+    const int k = weight.k, slices = k / 32;
+    const int kg = weight.padded_shape[1] / 32;
+    const int tokens = x.ne[1];
+    const int batch  = std::min(tokens, kQ8A8BatchColumns);
+    auto* codes = static_cast<std::int32_t*>(
+        workspace
+            .alloc_bytes(static_cast<std::size_t>((batch + 15) / 16 * 16) * slices * 8 *
+                         sizeof(std::int32_t))
+            .data);
+    auto* xscales = static_cast<float*>(
+        workspace.alloc_bytes(static_cast<std::size_t>(batch) * slices * sizeof(float)).data);
+
+    for (int first = 0; first < tokens; first += batch) {
+        const int count = std::min(batch, tokens - first);
+        const int items = count * slices; // (column, slice) items, four threads each
+        q8_a8_quantize_x_kernel<<<(items * 4 + kQuantizeThreads - 1) / kQuantizeThreads,
+                                  kQuantizeThreads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data) + static_cast<std::size_t>(first) * k, k,
+            slices, codes, xscales, items);
+        CUDA_CHECK(cudaGetLastError());
+        launch(codes, xscales, static_cast<const std::uint8_t*>(weight.qdata),
+               static_cast<const std::uint16_t*>(weight.scales), output, weight.n, k, slices, kg,
+               count, tokens, first, stream);
     }
 }
 
@@ -105,32 +139,30 @@ void q8_linear_a8(const Tensor& x, const Weight& weight, Tensor& out, WorkspaceA
         throw std::invalid_argument("q8 a8: the call needs aligned activation, weight and output planes");
     }
 
-    auto scope = workspace.scope();
-    const int k = weight.k, slices = k / 32;
-    const int kg = weight.padded_shape[1] / 32;
-    const int tokens = x.ne[1];
-    const int batch  = std::min(tokens, kQ8A8BatchColumns);
-    auto* codes = static_cast<std::int32_t*>(
-        workspace
-            .alloc_bytes(static_cast<std::size_t>((batch + 15) / 16 * 16) * slices * 8 *
-                         sizeof(std::int32_t))
-            .data);
-    auto* xscales = static_cast<float*>(
-        workspace.alloc_bytes(static_cast<std::size_t>(batch) * slices * sizeof(float)).data);
     const LinearBf16Output output{static_cast<__nv_bfloat16*>(out.data), weight.n};
+    run_q8_a8(x, weight, output, workspace, stream);
+}
 
-    for (int first = 0; first < tokens; first += batch) {
-        const int count = std::min(batch, tokens - first);
-        const int items = count * slices; // (column, slice) items, four threads each
-        q8_a8_quantize_x_kernel<<<(items * 4 + kQuantizeThreads - 1) / kQuantizeThreads,
-                                  kQuantizeThreads, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(x.data) + static_cast<std::size_t>(first) * k, k,
-            slices, codes, xscales, items);
-        CUDA_CHECK(cudaGetLastError());
-        launch(codes, xscales, static_cast<const std::uint8_t*>(weight.qdata),
-               static_cast<const std::uint16_t*>(weight.scales), output, weight.n, k, slices, kg,
-               count, tokens, first, stream);
+void q8_qsa_group_a8(const Tensor& x, const Weight& weight, const QsaGroupParts& parts,
+                     WorkspaceArena& workspace, cudaStream_t stream) {
+    if (weight.qtype != QType::Q8_G32_FP16 || weight.n != 13952 || weight.k != 2560 ||
+        !q8_a8_admits(weight.n, weight.k, x.ne[1]) || weight.padded_shape[1] % 128 != 0) {
+        throw std::invalid_argument("q8 qsa group a8: invalid weight or width");
     }
+    const LinearBf16SegmentedOutput<6144, 6144, 512, 512, 512, 128> output{
+        {parts.data[0], parts.data[1], parts.data[2], parts.data[3], parts.data[4], parts.data[5]}};
+    run_q8_a8(x, weight, output, workspace, stream);
+}
+
+void q8_qsa_group_n9856_k2048_a8(const Tensor& x, const Weight& weight, const QsaGroupParts& parts,
+                                 WorkspaceArena& workspace, cudaStream_t stream) {
+    if (weight.qtype != QType::Q8_G32_FP16 || weight.n != 9856 || weight.k != 2048 ||
+        !q8_a8_admits(weight.n, weight.k, x.ne[1]) || weight.padded_shape[1] % 128 != 0) {
+        throw std::invalid_argument("q8 qsa group [9856,2048] a8: invalid weight or width");
+    }
+    const LinearBf16SegmentedOutput<4096, 4096, 512, 512, 512, 128> output{
+        {parts.data[0], parts.data[1], parts.data[2], parts.data[3], parts.data[4], parts.data[5]}};
+    run_q8_a8(x, weight, output, workspace, stream);
 }
 
 } // namespace infernix::ops::detail

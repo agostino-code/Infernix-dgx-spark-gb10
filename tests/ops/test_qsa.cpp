@@ -2620,6 +2620,128 @@ void test_tree_attention(KvCacheStorage storage, std::uint32_t seed) {
     run_tree_case(storage, 8, 2, {3001, 3003}, 2, 4, seed + 6, "tree sparse H8 side%4==3 exact " + sname, true);
 }
 
+// Qwen4-35B-A3B geometry (heads = 16, kv_heads = 2): exercises both the grouped dense prefix
+// kernel (GroupHeadsPerKv = 8) and the 2-query packed sparse prompt kernel (PairSparse = true,
+// including odd trailing columns and dense/sparse boundary transitions) directly against the FP64
+// softmax oracle.
+void test_qwen4_35b_attention(KvCacheStorage storage, const AttentionCase& c, std::uint32_t seed) {
+    constexpr int kHeads35B = 16;
+    ops::QsaGeometry geom35b = kGeometry;
+    geom35b.heads            = kHeads35B;
+    std::mt19937 rng(seed);
+    const int rows = static_cast<int>(c.starts.size()), width = c.width, columns = rows * width;
+    const auto layout     = infernix::paged_kv_storage_layout(storage, kD);
+    const bool rotated_k  = storage == KvCacheStorage::Int8Group64 || storage == KvCacheStorage::Fp8E4M3Row256 ||
+                            storage == KvCacheStorage::Nvfp4Group16 || storage == KvCacheStorage::Fp8KeyNvfp4Value;
+    const bool rotated_v  = storage == KvCacheStorage::Nvfp4Group16 || storage == KvCacheStorage::Fp8KeyNvfp4Value;
+    int max_end = 0;
+    for (const int s : c.starts) { max_end = std::max(max_end, s + width); }
+    const int pages_per_row = (max_end + kPage - 1) / kPage;
+    const int max_context   = pages_per_row * kPage;
+    const int pages         = rows * pages_per_row + 3;
+    std::vector<int> pool(pages);
+    std::iota(pool.begin(), pool.end(), 0);
+    std::shuffle(pool.begin(), pool.end(), rng);
+    std::vector<std::int32_t> tables(static_cast<std::size_t>(rows) * pages_per_row);
+    for (int r = 0; r < rows; ++r) {
+        for (int lp = 0; lp < pages_per_row; ++lp) {
+            tables[static_cast<std::size_t>(r) * pages_per_row + lp] = pool[r * pages_per_row + lp];
+        }
+    }
+    const StoredVector key_plane(layout.key, pages, rng), value_plane(layout.value, pages, rng);
+    const auto pooled = grid_bf16(rng, static_cast<std::size_t>(kSlotWidth) * kPage * pages);
+    const auto q      = random_bf16(rng, static_cast<std::size_t>(kD) * kHeads35B * columns, 1.0);
+    const auto iq     = grid_bf16(rng, static_cast<std::size_t>(kDi) * kIndexHeads * columns);
+    std::vector<std::int32_t> positions(columns), table_rows(rows), tail_slots(rows, 0);
+    for (int r = 0; r < rows; ++r) {
+        table_rows[r] = r;
+        for (int j = 0; j < width; ++j) { positions[static_cast<std::size_t>(r) * width + j] = c.starts[r] + j; }
+    }
+    DeviceBuffer dk = upload(key_plane.data), dv = upload(value_plane.data);
+    DeviceBuffer dks, dvs;
+    if (layout.key.has_scale()) { dks = upload(key_plane.scales); }
+    if (layout.value.has_scale()) { dvs = upload(value_plane.scales); }
+    DeviceBuffer dpooled = upload(pooled), dq = upload(q), diq = upload(iq), dtables = upload(tables);
+    DeviceBuffer dpos = upload(positions), drows = upload(table_rows), dslots = upload(tail_slots);
+    ops::QsaKVLayer layer;
+    layer.kv.storage      = storage;
+    layer.kv.head_dim     = kD;
+    layer.kv.num_kv_heads = kKvHeads;
+    const auto plane      = [&](const DeviceBuffer& b, DType dtype, int leading) {
+        return Tensor(b.p, dtype, {leading, kPage, kKvHeads, pages});
+    };
+    layer.kv.k_pages = plane(dk, layout.key.data_dtype, layout.key.data_leading_extent);
+    layer.kv.v_pages = plane(dv, layout.value.data_dtype, layout.value.data_leading_extent);
+    if (layout.key.has_scale()) {
+        layer.kv.k_scale_pages = plane(dks, layout.key.scale_dtype, layout.key.scale_leading_extent);
+    }
+    if (layout.value.has_scale()) {
+        layer.kv.v_scale_pages = plane(dvs, layout.value.scale_dtype, layout.value.scale_leading_extent);
+    }
+    layer.pooled_pages = Tensor(dpooled.p, DType::BF16, {kSlotWidth, kPage, 1, pages});
+    const ops::QsaBatch batch{.block_tables = Tensor(dtables.p, DType::I32, {pages_per_row, rows}),
+                              .table_rows   = Tensor(drows.p, DType::I32, {rows}),
+                              .positions    = Tensor(dpos.p, DType::I32, {columns}),
+                              .tail_slots   = Tensor(dslots.p, DType::I32, {rows}),
+                              .batch        = rows,
+                              .width        = width};
+    const std::size_t workspace_bytes =
+        ops::qsa_attention_workspace_bytes(geom35b, columns, max_context, storage);
+    DeviceBuffer workspace(workspace_bytes),
+        dout(static_cast<std::size_t>(kD) * kHeads35B * columns * 2);
+    Tensor out(dout.p, DType::BF16, {kD, kHeads35B, columns});
+    ops::qsa_attention(Tensor(dq.p, DType::BF16, {kD, kHeads35B, columns}),
+                       Tensor(diq.p, DType::BF16, {kDi, kIndexHeads, columns}), layer, batch, geom35b,
+                       1.0F / 16.0F, max_context, workspace.p, workspace_bytes, out, nullptr);
+    synchronize("qwen4_35b attention");
+    const auto got = t::from_device_bf16(dout, static_cast<std::size_t>(kD) * kHeads35B * columns);
+    std::vector<double> ref(got.size());
+    for (int r = 0; r < rows; ++r) {
+        const int keys     = c.starts[r] + width;
+        const auto page_of = [&](int token) {
+            return tables[static_cast<std::size_t>(r) * pages_per_row + token / kPage];
+        };
+        std::vector<double> key(static_cast<std::size_t>(kKvHeads) * keys * kD), value(key.size());
+        t::parallel_ranges(
+            static_cast<std::int64_t>(kKvHeads) * keys, t::threads_for_rows(kKvHeads * keys),
+            [&](std::int64_t begin, std::int64_t end) {
+                std::vector<double> k(kD), v(kD);
+                for (std::int64_t i = begin; i < end; ++i) {
+                    const int head = static_cast<int>(i / keys), token = static_cast<int>(i % keys);
+                    const int page = page_of(token);
+                    for (int d = 0; d < kD; ++d) {
+                        k[d] = key_plane.decode(page, head, token, d);
+                        v[d] = value_plane.decode(page, head, token, d);
+                    }
+                    if (rotated_k) { hadamard(k); }
+                    if (rotated_v) { hadamard(v); }
+                    std::copy(k.begin(), k.end(), key.begin() + static_cast<std::ptrdiff_t>(i) * kD);
+                    std::copy(v.begin(), v.end(), value.begin() + static_cast<std::ptrdiff_t>(i) * kD);
+                }
+            });
+        const auto attended = attended_tokens(r, width, c.starts[r], iq, pooled, page_of);
+        t::naive_dense_softmax_attention(
+            ops::AttentionHeadGeometry{.head_dim = kD, .query_heads = kHeads35B, .kv_heads = kKvHeads},
+            width, keys, 1.0 / 16.0,
+            [&](int d, int h, int j) {
+                return from_bf16(
+                    q[((static_cast<std::size_t>(r) * width + j) * kHeads35B + h) * kD + d]);
+            },
+            [&](int d, int h, int token) {
+                return key[(static_cast<std::size_t>(h) * keys + token) * kD + d];
+            },
+            [&](int d, int h, int token) {
+                return value[(static_cast<std::size_t>(h) * keys + token) * kD + d];
+            },
+            [&](int j, int token) { return attended[j][token] != 0; },
+            [&](int d, int h, int j, double v) {
+                ref[((static_cast<std::size_t>(r) * width + j) * kHeads35B + h) * kD + d] = v;
+            });
+    }
+    const std::string tag = std::string("qsa_attention H=16 ") + storage_name(storage) + " " + c.name;
+    g_failures += t::verify_reduction(tag, got, ref, kAttentionCriterion);
+}
+
 void run_storage_part(KvCacheStorage storage, std::uint32_t prepare_seed) {
     // Decode across the dense/selected boundary (2,051 visible tokens is the last dense one),
     // verification across a page boundary, prefill columns crossing the boundary inside one
@@ -2645,6 +2767,11 @@ void run_storage_part(KvCacheStorage storage, std::uint32_t prepare_seed) {
                                    {"prompt W=43 B=1 class edge (170 SMs)", 43, {7000}}};
     std::uint32_t seed = 31;
     for (const auto& c : cases) { test_attention(storage, c, seed++); }
+    const AttentionCase cases35b[] = {{"prompt W=256 B=1 dense", 256, {0}},
+                                      {"prompt W=300 B=1 boundary", 300, {1901}},
+                                      {"prompt W=257 B=1 selected odd-tail", 257, {4093}},
+                                      {"prompt W=256 B=2 selected", 256, {6001, 9013}}};
+    for (const auto& c : cases35b) { test_qwen4_35b_attention(storage, c, seed++); }
     // The real prefill chunk of a 4K and a 32K prompt in both prompt variants (temporary A/B).
     test_prompt_variants(storage, 0, 91);
     test_prompt_variants(storage, 28672, 92);

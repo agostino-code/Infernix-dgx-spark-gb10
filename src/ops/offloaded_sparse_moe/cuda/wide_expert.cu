@@ -1026,7 +1026,10 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
     call.h_plane     = reinterpret_cast<std::uint8_t*>(workspace.h_blocks);
     call.outputs     = static_cast<std::uint16_t*>(outputs.data);
     call.passes      = (max_jobs + pass_jobs - 1) / pass_jobs;
-    call.mean_job_columns = entries / max_jobs;
+    call.mean_job_columns   = entries / max_jobs;
+    call.top_k              = top_k;
+    call.routing_weights    = source.routing_weights;
+    call.fused_combine_bf16 = source.fused_combine_bf16;
     const bool cpu = source.cpu.max_jobs > 0 && x.ne[1] <= source.cpu.max_columns;
     const bool resident_tail_skip = !cpu && (source.tail_skip_rank > 0 || source.draft_prune_threshold > 0.0F) &&
                                     source.staging_slots == 0 && source.fetch.request == nullptr && x.ne[1] >= 2 &&
@@ -1271,16 +1274,25 @@ void run_pass(const Call& call, std::int32_t pass, cudaStream_t stream) {
         return;
     }
     with_a4_geometry(call.shape, [&]<class G>() {
+        const bool fused_accum = call.fused_combine_bf16 != nullptr && call.routing_weights != nullptr;
         if (wide_t64(call)) {
             launch<Matrix::GateUp, WarpTile64<Schedule>, G>(call, pass, GateUpEpilogue<G>{call.scales, call.h_plane},
                                                             stream);
-            launch<Matrix::Down, WarpTile64<Schedule>, G>(
-                call, pass, DownEpilogue<G>{call.scales, call.dispatch.entries, call.outputs}, stream);
+            if (fused_accum) {
+                launch<Matrix::Down, WarpTile64<Schedule>, G>(call, pass, DownAccumEpilogue<G>{}, stream);
+            } else {
+                launch<Matrix::Down, WarpTile64<Schedule>, G>(
+                    call, pass, DownEpilogue<G>{call.scales, call.dispatch.entries, call.outputs}, stream);
+            }
             return;
         }
         launch<Matrix::GateUp, Schedule, G>(call, pass, GateUpEpilogue<G>{call.scales, call.h_plane}, stream);
-        launch<Matrix::Down, Schedule, G>(call, pass, DownEpilogue<G>{call.scales, call.dispatch.entries, call.outputs},
-                                          stream);
+        if (fused_accum) {
+            launch<Matrix::Down, Schedule, G>(call, pass, DownAccumEpilogue<G>{}, stream);
+        } else {
+            launch<Matrix::Down, Schedule, G>(call, pass, DownEpilogue<G>{call.scales, call.dispatch.entries, call.outputs},
+                                              stream);
+        }
     });
 }
 

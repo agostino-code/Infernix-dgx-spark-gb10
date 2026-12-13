@@ -95,6 +95,16 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
     if (drafters) {
         runtime::resolve_auto_speculative_backend(engine_options, architecture, offloaded_experts, *drafters);
     }
+    // On integrated GPUs (NVIDIA GB10, 24 MiB L2), Qwen4Exp's fused MoE down accumulator
+    // ([2048, chunk] BF16) fits inside L2 at chunk = 4,096 (~7.5k tok/s) but spills at 16,384 (~5.3k).
+    // Default to 4,096 when the caller left prefill_chunk unset; explicit values are always kept.
+    if (architecture == models::Architecture::Qwen4Exp && engine_options.prefill_chunk == 0) {
+        try {
+            if (open_vram_budget_source(engine_options.device)->query().integrated) {
+                engine_options.prefill_chunk = 4096U;
+            }
+        } catch (const std::exception&) {}
+    }
     return runtime::normalize_engine_options(std::move(engine_options), architecture, offloaded_experts);
 }
 

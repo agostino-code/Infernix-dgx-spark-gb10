@@ -418,6 +418,7 @@ enum class SpeculativeBackend : std::uint8_t {
     DFlash2,
     DSpark,
     DSpine,
+    DSpark16,
 };
 
 // Automatic tree verification considers, besides the chain, trees of these many columns
