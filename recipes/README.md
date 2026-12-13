@@ -90,14 +90,28 @@ of the pool. `--plan` prints a recipe's requirement before any weights load.
 
 | File | Window per lane | Lanes | KV dtype | Experts | Prefill chunk | KV capacity |
 |---|---|---|---|---|---|---|
-| `qwen4-35b-a3b-262k-1lane.toml` | 262,144 | 1 | int8 | A4 | 16,384 | `auto` |
-| `qwen4-35b-a3b-1m-1lane.toml` | 1,048,576 (native) | 1 | int8 | A4 | 16,384 | `auto` |
-| `qwen4-35b-a3b-1m-2lane.toml` | 1,048,576 (native) | 2 | int8 | A4 | 16,384 | `auto` |
-| `qwen4-35b-a3b-1m-4lane.toml` | 1,048,576 (native) | 4 | int8 | A4 | 16,384 | `auto` |
-| `qwen4-35b-a3b-524k-2lane.toml` | 524,288 | 2 | int8 | A4 | 16,384 | `auto` |
-| `qwen4-35b-a3b-262k-4lane-524k-pool.toml` | 262,144 | 4 | int8 | A4 | 16,384 | 524,288 |
-| `qwen4-35b-a3b-262k-8lane-524k-pool.toml` | 262,144 | 8 | int8 | A4 | 16,384 | 524,288 |
+| `qwen4-35b-a3b-262k-1lane.toml` | 262,144 | 1 | int8 | A4 | 4,096 | `auto` |
+| `qwen4-35b-a3b-1m-1lane.toml` | 1,048,576 (native) | 1 | int8 | A4 | 4,096 | `auto` |
+| `qwen4-35b-a3b-1m-2lane.toml` | 1,048,576 (native) | 2 | int8 | A4 | 4,096 | `auto` |
+| `qwen4-35b-a3b-1m-4lane.toml` | 1,048,576 (native) | 4 | int8 | A4 | 4,096 | `auto` |
+| `qwen4-35b-a3b-524k-2lane.toml` | 524,288 | 2 | int8 | A4 | 4,096 | `auto` |
+| `qwen4-35b-a3b-262k-4lane-524k-pool.toml` | 262,144 | 4 | int8 | A4 | 4,096 | 524,288 |
+| `qwen4-35b-a3b-262k-8lane-524k-pool.toml` | 262,144 | 8 | int8 | A4 | 4,096 | 524,288 |
 | `qwen4-35b-a3b-exact.toml` | 262,144 | 1 | bf16 | A16 | 16,384 | `auto` |
+
+### Experimental Qwen4-35B-A3B & Swift recipes (`recipes/experiments/`, `presets/experiments/`)
+
+| File | Target artifact | Drafter | Window | KV dtype | Prefill chunk | Notes |
+|---|---|---|---|---|---|---|
+| `experiments/qwen4-35b-a3b-dflash2-262k-1lane.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DFlash2` (`--lm-head-draft`) | 1,048,576 | int8 | 4,096 | Fastest short-context `DFlash2` baseline (`lm-head-draft = true`) |
+| `experiments/qwen4-35b-a3b-dflash2-incoai-1m.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DFlash2-IncoAI` | 1,048,576 | int8 | 4,096 | Long-context `DFlash2` (`160 t/s` @8K code; add `--lm-head-draft` for up to `255.9 t/s` reasoning, `325.7 t/s` @c8) |
+| `experiments/qwen4-35b-a3b-dspark16-32k-tree.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DSpark16-32K` (tree) | 1,048,576 | int8 | 4,096 | ALDRISE `DSpark16` 32K sub-vocab + WideEngram-56 + tree verification |
+| `experiments/qwen4-35b-a3b-dspark16-32k-chain.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DSpark16-32K` (chain) | 1,048,576 | int8 | 4,096 | Chain + Sun 2024 exact `0-TV` `BlockVerification` |
+| `experiments/qwen4-35b-a3b-dspark16-32k-chain-prefill4k.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DSpark16-32K` (chain) | 1,048,576 | int8 | 4,096 | Prefill chunk A/B arm (4K; optimal on GB10) |
+| `experiments/qwen4-35b-a3b-dspark16-32k-chain-prefill8k.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DSpark16-32K` (chain) | 1,048,576 | int8 | 8,192 | Prefill chunk A/B arm (8K; ~150–170 t/s slower than 4K on GB10) |
+| `experiments/qwen4-35b-a3b-dspark16-32k-pure.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DSpark16-32K` (`ngram=0`) | 1,048,576 | int8 | 4,096 | Pure neural ablation without n-gram proposals |
+| `experiments/qwen4-35b-a3b-dspark16-96k-tree.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DSpark16-96K` (tree) | 1,048,576 | int8 | 4,096 | 96K extended sub-vocab (higher acceptance, lower decode t/s due to head BW) |
+| `experiments/swift-qwen4-35b-a3b-dspark16-32k-1m.toml` | `Swift-Qwen4-35B-A3B` NVFP4A16 (W4A16) | `DSpark16-32K` (chain) | 1,048,576 | int8 | 4,096 | Reasoning-efficient Swift finetune (`ExpertA4Residual`/`Decode`; override with `--spec dflash2` for multi-lane) |
 
 The non-exact Qwen4 recipes set `default-max-tokens = 65536`, high reasoning effort, A4 experts,
 and DRY with multiplier 0.8 and a 64-token window. They configure MTP and n-gram proposals, but
