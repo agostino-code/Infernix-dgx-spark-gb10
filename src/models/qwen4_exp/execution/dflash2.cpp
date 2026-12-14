@@ -17,6 +17,7 @@
 #include "infernix/ops/rmsnorm_pack_tail.h"
 #include "infernix/ops/rmsnorm_rope.h"
 #include "infernix/ops/screened_head.h"
+#include "infernix/ops/tiered_lm_head.h"
 #include "infernix/ops/sliding_window_attention.h"
 #include "infernix/ops/speculative_round.h"
 #include "infernix/ops/top_logprobs.h"
@@ -165,6 +166,14 @@ void DFlash2::head_candidates(const Tensor& hidden, Tensor& ids, Tensor& scores)
         }
         Tensor flat = ids.view({kCandidates * columns});
         ops::proposal_remap_token_ids(flat, static_cast<const std::int32_t*>(head.token_ids.data), rows, s);
+        return;
+    }
+    if (head_ != ProposalHead::Optimized && parameters_.output_head_tiered && parameters_.output_head_tiered->valid() &&
+        columns <= ops::kScreenedHeadMaxColumns) {
+        const Weight empty_q8{};
+        const Weight& q8_w   = parameters_.output_head_q8 ? parameters_.output_head_q8->weight : empty_q8;
+        const Tensor& bf16_w = parameters_.output_head_q8 ? Tensor{} : parameters_.output_head;
+        ops::tiered_lm_head_topk(hidden, bf16_w, q8_w, *parameters_.output_head_tiered, ids, scores, work_, s);
         return;
     }
     if (config_.fused_head) {
@@ -358,6 +367,9 @@ std::size_t DFlash2::workspace_bytes(const TextConfig& text, const DFlash2Config
     } else {
         head = static_cast<std::size_t>(config.head_rows) * masks * 4 + kSlack +
                (config.ggml_head ? ops::ggml_linear_workspace_bytes(dim(H), dim(masks)) : 0);
+    }
+    if (masks <= static_cast<std::size_t>(ops::kScreenedHeadMaxColumns)) {
+        head = std::max(head, ops::tiered_lm_head_workspace_bytes(dim(masks)) + 64U * masks * 8U + masks * 4U + 4096U);
     }
     std::size_t selector = ops::candidate_selector_path_workspace_capacity_bytes(1, max_width - 1, 1, max_batch);
     for (const QType format : {kQ8, QType::BF16}) {

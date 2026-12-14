@@ -16,9 +16,9 @@ Excluded directory: `cuda-kernel-toolkit/` (integrated profiling/math toolkit, u
 ## Subsystem Breakdown
 
 - **Decode Quick-Wins (`A`/`M`)**:
-  - A `src/runtime/speculative/gamma_downshift.h` — clean-room C++20 hysteresis verify-width downshift (`for_block16()`, `for_block8()`).
-  - A `include/infernix/ops/tiered_lm_head.h`, `src/ops/screened_head/tiered_lm_head.cu` — Apache-2.0 tiered 3-bit hot (32K) + 1-bit cold Hadamard-32 + exact BF16/Q8 Top-64 LM head (`cap >= 32`).
-  - M `src/ops/screened_head/sources.cmake`, `src/core/temporary_switches.cpp`, `src/models/qwen4_exp/execution/{parameters.h,parameters.cpp,forward.cpp}`, `src/models/qwen4_exp/program/program_impl.h`.
+  - A `src/runtime/speculative/gamma_downshift.h` — clean-room C++20 hysteresis verify-width downshift (`for_block8()`).
+  - A `include/infernix/ops/tiered_lm_head.h`, `src/ops/screened_head/tiered_lm_head.cu` — Apache-2.0 tiered 3-bit hot (32K) + 1-bit cold Hadamard-32 + exact BF16/Q8 Top-64 LM head (`tiered_lm_head_compact` for target verification and `tiered_lm_head_topk` with deterministic warp Top-16 sort for `DFlash2 --lm-head-draft`).
+  - M `src/ops/screened_head/sources.cmake`, `src/core/temporary_switches.cpp`, `src/models/qwen4_exp/execution/{dflash2.cpp,parameters.h,parameters.cpp,forward.cpp}`, `src/models/qwen4_exp/program/program_impl.h`.
   - M `tests/runtime/test_draft_length.cpp`, `tests/ops/test_screened_head.cpp`.
 - **Prefill Optimizations (`A`/`M`)**:
   - A `src/ops/hyper_connection/hyper_connection_down_norm.{h,cu}` — `hc_down_norm_gates_q8_kernel` (`BN=64`, `cp_async`, 2 CTA/SM, tail-folded `gridX=2`, fused `gates` epilogue, 0 spills).
@@ -52,7 +52,9 @@ Excluded directory: `cuda-kernel-toolkit/` (integrated profiling/math toolkit, u
 | `DSpark16-32K` — C++20 Code | `83.1 tok/s` | `105.2 tok/s` | — | `105.2 tok/s` | `+26.6%` |
 | `DFlash2-IncoAI` — Prose | `98.3 tok/s` | `111.5 tok/s` | — | **`122.9 tok/s`** | **`+25.0%`** |
 | `DFlash2-IncoAI + --lm-head-draft` — Code | `114.4 tok/s` | — | **`125.4 tok/s`** | **`125.4 tok/s`** | **`+9.6%`** |
-| `DFlash2-IncoAI + --lm-head-draft` — Math `<think>` | `260.8 tok/s` | — | **`288.3 tok/s`** | **`288.6 tok/s`** | **`+10.7%`** |
+| `DFlash2-IncoAI + --lm-head-draft` — Code (`tiered_lm_head_topk`) | `121.8 tok/s` | — | **`128.7 tok/s`** (`+5.7%`, identical `AL=2.32`) | **`167.7 tok/s`** (`EXPERT_TAIL_SKIP=1`, lossy) | `+5.7%` / `+37.7%` |
+| `DFlash2-IncoAI + --lm-head-draft` — Prose (`tiered_lm_head_topk`) | `147.5 tok/s` | — | **`148.4 tok/s`** (`+0.6%`, identical `AL=2.82`) | **`186.7 tok/s`** (`EXPERT_TAIL_SKIP=1`, lossy) | `+0.6%` / `+26.6%` |
+| `DFlash2-IncoAI + --lm-head-draft` — Math `<think>` | `260.8 tok/s` | — | **`292.6–294.6 tok/s`** (`AL=6.71`) | **`292.6 tok/s`** | **`+12.2%`** |
 
 ### 3. Multi-Lane Scaling (`llama-benchy`, `DFlash2-IncoAI + --lm-head-draft`, `nvfp4` KV, `128K/lane`)
 
@@ -66,6 +68,8 @@ Excluded directory: `cuda-kernel-toolkit/` (integrated profiling/math toolkit, u
 
 ### 4. Evaluated & Reverted Experiments (Honest Disclosure)
 
+- **`DFlash2-IncoAI` in `NVFP4` (`mlp/gate+up` 4-bit)**: measured `+3.9%` on Code (`126.5` vs `121.8 tok/s`) but regressed Prose by **`-10.8%`** (`131.5` vs `147.5 tok/s`, `AL 2.36` vs `2.82`); `nsys --cuda-graph-trace=node` confirmed `DFlash2` MLP is only `2.6%` of decode time (`30.3 ms` of `1,158 ms`) → reverted.
+- **Fixed `draft-tokens = 7 + GammaDownshift` vs `draft-tokens = auto`**: Infernix's calibrated `auto` policy beat `7 + GammaDownshift` across all three workloads (`126.5` vs `117.1` Code, `131.5` vs `117.9` Prose, `295.2` vs `265.8` Math) → recipes keep `draft-tokens = "auto"`.
 - **ALDRISE `DSpark16` (moved to dedicated branch `feat/aldrise-dspark16`)**: `DFlash2-IncoAI` (`525 MB`) outperformed `DSpark16-32K` (`2.6 GB`) across every GB10 benchmark (prose `122.9` vs `77.8 tok/s` `+58%`, code `125.4` vs `105.2 tok/s` `+19%`, math `288.6 tok/s`, multi-lane `c=8` `325.7 tok/s`), so the `DSpark16` implementation was isolated onto `feat/aldrise-dspark16` to keep PR #27 focused and lean.
 - **`qsa_grouped_sparse_kernel` (8 sparse queries/CTA, 8-way warp merge)**: passed all 4 QSA oracles (`bf16`, `int8`, `fp8`, `nvfp4`) and 0 spills, but regressed 8K prefill by **`-9.3%`** (`7.19k` vs `7.93k`) due to larger union block counts across 8 queries and lower occupancy (1 vs 3 CTA/SM) → reverted.
 - **First iteration of `hc_down_norm_gates_q8_kernel` (`BN=128`, 1 CTA/SM, synchronous `LDG.128`)**: added `+47.6 ms` on `mHC down` (`673 us` vs `451 us`) → replaced by `BN=64`, `cp_async`, 2 CTA/SM v2 (`7.97k` @8K, `8.02k` @16K).

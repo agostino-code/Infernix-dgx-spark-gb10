@@ -110,9 +110,9 @@ All non-exact base presets (`presets/qwen4-35b-a3b-*.sh`) and experimental prese
 |---|---:|---:|---:|
 | Cold Prefill 8K (`8,859` tok, needle `739184` PASS) | `5.91k tok/s` | `7.67k` (2-term) / **`7.97k tok/s`** (1-term) | **`+29.8%` / `+34.9%`** |
 | Cold Prefill 16K (`16,823` tok) | — | `7.84k` (2-term) / **`8.02k tok/s`** (1-term) | **`+32.7%` / `+35.7%`** |
-| Decode `DFlash2-IncoAI` — Prose (`T=0.0`, 256 tok) | `98.3 tok/s` | **`122.9 tok/s`** | **`+25.0%`** |
-| Decode `DFlash2-IncoAI + --lm-head-draft` — Code (`T=0.0`) | `114.4 tok/s` | **`125.4 tok/s`** | **`+9.6%`** |
-| Decode `DFlash2-IncoAI + --lm-head-draft` — Math `<think>` (`T=0.0`) | `260.8 tok/s` | **`288.6 tok/s`** | **`+10.7%`** |
+| Decode `DFlash2-IncoAI + --lm-head-draft` — Code (`T=0.0`) | `114.4 tok/s` | **`128.7 tok/s`** (`167.7` w/ `EXPERT_TAIL_SKIP=1`) | **`+12.5%`** (`+46.6%` lossy) |
+| Decode `DFlash2-IncoAI + --lm-head-draft` — Prose (`T=0.0`) | `98.3 tok/s` | **`148.4 tok/s`** (`186.7` w/ `EXPERT_TAIL_SKIP=1`) | **`+51.0%`** (`+89.9%` lossy) |
+| Decode `DFlash2-IncoAI + --lm-head-draft` — Math `<think>` (`T=0.0`) | `260.8 tok/s` | **`292.6 tok/s`** | **`+12.2%`** |
 | Decode `DSpark16-32K` — Prose / C++20 Code (`T=0.0`) | `69.5` / `83.1 tok/s` | **`77.8`** / **`105.2 tok/s`** | **`+11.9%` / `+26.6%`** |
 | Multi-lane `llama-benchy` (`DFlash2-IncoAI`, `nvfp4` KV, `c=1 → c=8`) | `134.3 tok/s` (`c=1`) | **`317.6–325.7 tok/s`** (`c=8`, peak `347.0`) | `+18.1%..+20.1%` vs `rows=4` |
 

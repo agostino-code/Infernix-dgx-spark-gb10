@@ -64,4 +64,11 @@ void tiered_lm_head_compact(const Tensor& x, const Tensor& bf16_head, const Weig
                             const TieredLmHeadWeights& tiered, const ScreenedHeadPolicy& policy, Tensor& ids,
                             Tensor& logits, Tensor& counts, WorkspaceArena& work, cudaStream_t stream);
 
+// Same Pass-1 + Pass-2 exact rescore over Top-64 candidates, followed by a deterministic Top-16
+// descending sort on the exact rescored logits (matching ops::linear_topk's [16, T] contract for
+// DFlash2 --lm-head-draft proposals). Zero-TV: only affects draft proposals, never target verification.
+void tiered_lm_head_topk(const Tensor& x, const Tensor& bf16_head, const Weight& q8_head,
+                         const TieredLmHeadWeights& tiered, Tensor& candidate_ids,
+                         Tensor& candidate_scores, WorkspaceArena& work, cudaStream_t stream);
+
 } // namespace infernix::ops
