@@ -6489,7 +6489,7 @@ private:
         const std::int32_t model_limit =
             std::min(dim(c_.context_ceiling()), static_cast<std::int32_t>(options_.max_context));
         if (options_.univer_trees && batch == 1 && !c_.lossless && !any_constrained &&
-            (sampled_preview || (mtp_ && !dflash_round_))) {
+            (sampled_preview || dflash_round_ || (mtp_ && !dflash_round_))) {
             constexpr std::int32_t C = ops::kSparseSpeculativeCandidates;
             for (std::int32_t b = 0; b < batch; ++b) {
                 const Lane& lane = lanes_[lanes[b]];
@@ -6553,8 +6553,27 @@ private:
                         continue;
                     }
                 }
-                if (!sampled_preview || !row_sampled) { continue; }
                 const std::int32_t avail_root_fork = std::min(avail_sides, kMaxRootForkSides);
+                if (!row_sampled) {
+                    if (dflash_round_ && sampled_dflash_drafts_ && !from_ngram_[b]) {
+                        const std::size_t off = static_cast<std::size_t>(b) * dflash_k_ * C;
+                        const std::int32_t* greedy_cands = dflash_host(dflash_io_.candidates + off);
+                        const auto dec = choose_greedy_root_fork_sides(
+                            drafts_[b][0], std::span<const std::int32_t>(greedy_cands, C),
+                            dflash_confidence_[b][0], positions[b], r_, avail_root_fork);
+                        if (dec.count > 0) {
+                            row_is_tree_[b]     = true;
+                            tree_side_count_[b] = dec.count;
+                            for (std::int32_t k = 0; k < dec.count; ++k) {
+                                tree_side_tokens_[b][static_cast<std::size_t>(k)] =
+                                    dec.side_tokens[static_cast<std::size_t>(k)];
+                            }
+                            width = std::max(width, n + 1 + dec.count);
+                        }
+                    }
+                    continue;
+                }
+                if (!sampled_preview) { continue; }
                 if (from_ngram_[b]) {
                     if ((r_ <= 1 || (positions[b] % r_) != (r_ - 2)) &&
                         ngram_alt_token_[b] >= 0 && ngram_alt_token_[b] != drafts_[b][0]) {
@@ -6812,8 +6831,9 @@ private:
         // A sampled row's DFlash2 drafts were drawn from the selector's laws: such a round verifies
         // by sparse rejection sampling with them (greedy rows' laws are one-hot, n-gram rows' copies
         // one-hot too). A round of greedy rows drafted deterministically and takes the greedy Op.
-        bool dflash_sampled = false;
-        if (std::exchange(dflash_round_, false)) {
+        const bool was_dflash = std::exchange(dflash_round_, false);
+        bool dflash_sampled   = false;
+        if (was_dflash) {
             for (std::int32_t b = 0; b < batch; ++b) {
                 dflash_sampled = dflash_sampled || (sampled_dflash_drafts_ && lanes_[lanes[b]].sampling.temperature > 0.0F);
             }
@@ -6823,7 +6843,7 @@ private:
         if (tree_round) {
             constexpr std::int32_t C = ops::kSparseSpeculativeCandidates;
             Tensor candidates, q;
-            if (dflash_sampled) {
+            if (was_dflash) {
                 const auto [at_candidates, at_q] = dflash2_verify_planes(batch, K, true);
                 candidates                       = Tensor(dflash_device(at_candidates), DType::I32, {C, K, batch});
                 q                                = Tensor(dflash_device(at_q), DType::FP32, {C, K, batch});
