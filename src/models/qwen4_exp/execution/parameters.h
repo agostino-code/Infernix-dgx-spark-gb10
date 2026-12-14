@@ -119,44 +119,6 @@ struct DFlash2Parameters {
     Tensor predecessor_codebook, successor_codebook;  // BF16 [rank, vocab]
 };
 
-// The ALDRISE Q4-DSpark-16 drafter of a companion artifact (--draft-model). Like DFlash2 but with
-// the tap5_hc4 conditioning (a second projection over the hyper-connection 4-stream mean), a
-// 32,768-token sub-vocabulary head with a d2t remap, an INT8 DP4A Markov table and an 8-table
-// WideEngram-56 hashed memory.
-struct DSpark16LayerParameters {
-    Tensor input_norm, post_attention_norm; // BF16 [H]
-    Weight query_key_value;                 // Q8 [q | k | v, H] for ops::attn_input_proj
-    LinearParameters context_key, context_value; // [kv, H] (the K/V words, shared)
-    Tensor query_norm, key_norm;                 // BF16 [head_dim]
-    LinearParameters output;                     // [H, q]
-    LinearParameters gate_up, down;              // [2I, H], [H, I]
-    Tensor attention_base, mlp_base;             // BF16 [H, taps, sides]
-    LinearParameters attention_projection, mlp_projection; // BF16 [2 * taps * H / group, H]
-};
-
-struct DSpark16Parameters {
-    ops::PreparedRope rope;              // full-head 1-D, the drafter's theta
-    LinearParameters feature_projection; // [H, taps * H]
-    LinearParameters hc4_projection;     // [H, 4 * H]
-    Tensor context_norm, final_norm;     // BF16 [H]
-    std::vector<DSpark16LayerParameters> layers;
-    LinearParameters lm_head;             // [draft_vocab, H]
-    LinearParameters selector_hidden;     // [rank, H]
-    Tensor predecessor_codebook;          // BF16 [vocab, rank]
-    Tensor successor_codebook;           // BF16 [draft_vocab, rank]
-    Tensor d2t, sub_ids;                 // I32 [draft_vocab]
-    // WideEngram-56: eight [slots, rank] tables (orders 3,4,5,6 x two hashes), the q/k projections
-    // and the four gate scalars.
-    std::array<Tensor, 8> engram_tables;
-    LinearParameters engram_q_proj, engram_q_proj_56; // [gate_dim, H]
-    LinearParameters engram_k_proj, engram_k_proj_56; // [gate_dim, rank]
-    Tensor engram_gate_scale, engram_gate_bias;
-    Tensor engram_gate_scale_56, engram_gate_bias_56;
-    // The INT8 DP4A Markov table (stored as INT32) and its FP32 per-row scales.
-    Tensor markov_q8;    // [draft_vocab, rank]
-    Tensor markov_scales; // [draft_vocab]
-};
-
 // The draft head: the text head, or the proposal head's rows and their token ids.
 struct DraftHeadParameters {
     std::optional<LinearParameters> rows; // the proposal head (q4/q8 [rows, H]); empty = text head
@@ -207,7 +169,6 @@ public:
     std::vector<BlockParameters> layers;
     std::optional<MtpParameters> mtp;
     std::optional<DFlash2Parameters> dflash2;
-    std::optional<DSpark16Parameters> dspark16;
     DraftHeadParameters draft_head;
     std::optional<qwen3_5::execution::VisionParameters> vision; // --vision (shared tower types)
 

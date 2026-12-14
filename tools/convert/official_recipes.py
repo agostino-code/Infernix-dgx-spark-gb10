@@ -796,40 +796,6 @@ def qwen3_8_flash_next_dflash2(model, recipe, sources):
     _optional(model, recipe)
 
 
-def aldrise_dspark16(model, recipe, sources):
-    """An ALDRISE Q4-DSpark-16 drafter as a companion artifact (``tools.convert --components
-    dspark16``), quantized like the DFlash2 companion: every projection in ``q8_g32_fp16`` (absmax
-    group scales; the context K/V roles share the query block's K/V words) except the
-    dynamic-convolution kernel projections, the selector's hidden projection and the Engram
-    projections, which stay BF16 with the norms, base kernels, codebooks, Engram tables and the
-    Markov table. The drafter only proposes tokens the main model verifies, so its precision
-    changes acceptance, never output."""
-
-    if set(model.components) != {"dspark16"} or model.config.get("architectures") != ["Qwen4ExpForCausalLM"]:
-        raise ValueError("this recipe converts a Qwen4Exp ALDRISE DSpark16 companion (--components dspark16)")
-    bf16_suffixes = (
-        "/attention_conv/kernel_projection",
-        "/mlp_conv/kernel_projection",
-        "/selector/hidden_projection",
-        "/engram/q_proj",
-        "/engram/q_proj_56",
-        "/engram/k_proj",
-        "/engram/k_proj_56",
-    )
-    for name, parameter in model.parameters.items():
-        if not parameter.projection or not name.startswith("dspark16/"):
-            continue
-        if name.endswith(bf16_suffixes):
-            continue
-        _assign(recipe, name, Q8, method=grouped_absmax)
-    # The context K/V roles share the query block's K/V words (as DFlash2 does).
-    layers = model.components["dspark16"]["config"]["num_hidden_layers"]
-    for layer in range(layers):
-        prefix = f"dspark16/layers/{layer}/attention/"
-        for role in ("key", "value"):
-            recipe.share(prefix + "context_" + role, prefix + role)
-
-
 def qwen3_8_flash_next_nvfp4_w4dense(model, recipe, sources):
     """Recipe B plus a W4 dense tier: the four dense packed-projection families that dominate
     single-stream decode weight traffic (GDN ``q/k/v/z`` and ``out_proj``, the QSA input group and
@@ -1113,6 +1079,5 @@ RECIPES = {
     "qwen3_8_flash_next_fp4_local": qwen3_8_flash_next_fp4_local,
     "qwen3_8_flash_next_gsq_rco_iq3s": qwen3_8_flash_next_gsq_rco_iq3s,
     "qwen3_8_flash_next_dflash2": qwen3_8_flash_next_dflash2,
-    "aldrise_dspark16": aldrise_dspark16,
     "qwen3_8_flash_next_nvfp4_w4dense": qwen3_8_flash_next_nvfp4_w4dense,
 }

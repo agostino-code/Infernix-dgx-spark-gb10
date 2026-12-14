@@ -66,6 +66,7 @@ Excluded directory: `cuda-kernel-toolkit/` (integrated profiling/math toolkit, u
 
 ### 4. Evaluated & Reverted Experiments (Honest Disclosure)
 
+- **ALDRISE `DSpark16` (moved to dedicated branch `feat/aldrise-dspark16`)**: `DFlash2-IncoAI` (`525 MB`) outperformed `DSpark16-32K` (`2.6 GB`) across every GB10 benchmark (prose `122.9` vs `77.8 tok/s` `+58%`, code `125.4` vs `105.2 tok/s` `+19%`, math `288.6 tok/s`, multi-lane `c=8` `325.7 tok/s`), so the `DSpark16` implementation was isolated onto `feat/aldrise-dspark16` to keep PR #27 focused and lean.
 - **`qsa_grouped_sparse_kernel` (8 sparse queries/CTA, 8-way warp merge)**: passed all 4 QSA oracles (`bf16`, `int8`, `fp8`, `nvfp4`) and 0 spills, but regressed 8K prefill by **`-9.3%`** (`7.19k` vs `7.93k`) due to larger union block counts across 8 queries and lower occupancy (1 vs 3 CTA/SM) → reverted.
 - **First iteration of `hc_down_norm_gates_q8_kernel` (`BN=128`, 1 CTA/SM, synchronous `LDG.128`)**: added `+47.6 ms` on `mHC down` (`673 us` vs `451 us`) → replaced by `BN=64`, `cp_async`, 2 CTA/SM v2 (`7.97k` @8K, `8.02k` @16K).
 - **`n260_k8192` `r132_t64_k64_a2` for `T > 2048`**: measured `-0.9%` slower at `T=4096` (`6.81k` vs `6.87k`) → reverted.

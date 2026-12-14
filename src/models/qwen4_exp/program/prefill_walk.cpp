@@ -172,7 +172,7 @@ void ProgramImpl::walk_begin(Lane& lane, std::uint32_t index, std::size_t end) {
         walk_abandon_taps();
         throw;
     }
-    walk_dflash_frontier_ = dspark16_ ? lane.dspark16_frontier : lane.dflash_frontier;
+    walk_dflash_frontier_ = lane.dflash_frontier;
     walk_.host_slot = host_lanes_[0] = static_cast<std::int32_t>(index);
     walk_.active = true;
 
@@ -389,20 +389,6 @@ void ProgramImpl::walk_mixer(std::size_t c, std::uint32_t l) {
             }
         }
     }
-    if (dspark16_) {
-        const auto& taps = plan_.dspark16_config->target_capture_layer_ids;
-        if (std::find(taps.begin(), taps.end(), l) != taps.end()) {
-            const std::int32_t T    = walk_.offsets.back() + walk_.widths.back();
-            const std::int32_t from = T - std::min(T, static_cast<std::int32_t>(plan_.dspark16_config->window));
-            const std::int32_t lo   = walk_.offsets[c];
-            const std::int32_t hi   = lo + w;
-            const std::int32_t a    = std::max(lo, from);
-            if (a < hi) {
-                fb.draft_features =
-                    dspark16_feature_columns(plan_.dspark16_round_columns + (a - from), hi - a);
-            }
-        }
-    }
     Tensor residual            = walk_residual(c, c + 1);
     forward_->begin_call(fb, nullptr);
     if (l == 0) { forward_->embed(fb, residual); }
@@ -427,7 +413,6 @@ void ProgramImpl::walk_moe(std::size_t g, std::uint32_t l) {
     forward_->begin_call(fb, nullptr);
     forward_->layer_moe(l, fb, xm, inject, residual, walk_.widths[end - 1]);
     if (dflash2_ && !plan_.dflash2_config->causal) { dflash2_walk_features(first, end, l, residual); }
-    if (dspark16_ && l + 1 == L) { dspark16_walk_hc4(first, end, residual); }
     if (l + 1 < L) { return; }
     const bool prompt_end = walk_.end_call == lanes_[walk_.lane].calls.size();
     for (std::size_t c = first; c < end; ++c) {
@@ -589,7 +574,6 @@ PrefillProgress ProgramImpl::walk_step(Lane& lane, std::uint32_t index, Clock::t
     if (track_routes()) { residency_->enqueue_route_download(device_.stream, width); }
     expert_stream_->end();
     if (dflash2_) { dflash2_walk_context(lane, index); }
-    if (dspark16_) { dspark16_walk_context(lane, index); }
     walk_.active   = false;
     host_lanes_[0] = static_cast<std::int32_t>(index);
     if (last && !prefilling_besides(index)) {

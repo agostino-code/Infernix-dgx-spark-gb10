@@ -362,57 +362,6 @@ public:
         return out;
     }
 
-    // The ALDRISE Q4-DSpark-16 drafter: the tap5_hc4 conditioning projections, the query block's
-    // fused Q/K/V, the sub-vocabulary head, the Engram/Markov tables and the d2t/sub_ids remaps.
-    DSpark16Parameters dspark16(const Dspark16Weights& w, const Dspark16Config& d) const {
-        DSpark16Parameters out;
-        out.rope               = ops::prepare_rope(static_cast<int>(d.attention.head_dim), d.rope_theta);
-        out.feature_projection = linear({w.feature_projection});
-        out.hc4_projection     = linear({w.hc4_projection});
-        out.context_norm       = tensor(w.context_norm);
-        out.final_norm         = tensor(w.final_norm);
-        for (std::size_t i = 0; i < w.layers.size(); ++i) {
-            out.layers.push_back(with_context("layers/" + std::to_string(i), [&] {
-                const auto& l = w.layers[i];
-                DSpark16LayerParameters layer;
-                layer.input_norm           = tensor(l.input_norm);
-                layer.post_attention_norm  = tensor(l.post_attention_norm);
-                layer.query_key_value      = ops::prepare_attn_input_proj_weights(input(l.query), input(l.key),
-                                                                                  input(l.value)).weight;
-                layer.context_key          = linear({l.context_key});
-                layer.context_value        = linear({l.context_value});
-                layer.query_norm           = tensor(l.query_norm);
-                layer.key_norm             = tensor(l.key_norm);
-                layer.output               = linear({l.output});
-                layer.gate_up              = linear({l.gate, l.up});
-                layer.down                 = linear({l.down});
-                layer.attention_base       = tensor(l.attention_base);
-                layer.attention_projection = linear({l.attention_projection});
-                layer.mlp_base             = tensor(l.mlp_base);
-                layer.mlp_projection       = linear({l.mlp_projection});
-                return layer;
-            }));
-        }
-        out.lm_head              = linear({w.lm_head});
-        out.selector_hidden      = linear({w.selector_hidden});
-        out.predecessor_codebook = tensor(w.predecessor_codebook);
-        out.successor_codebook   = tensor(w.successor_codebook);
-        out.d2t                  = tensor(w.d2t);
-        out.sub_ids              = tensor(w.sub_ids);
-        for (std::size_t t = 0; t < 8; ++t) { out.engram_tables[t] = tensor(w.engram_tables[t]); }
-        out.engram_q_proj        = linear({w.engram_q_proj});
-        out.engram_q_proj_56     = linear({w.engram_q_proj_56});
-        out.engram_k_proj        = linear({w.engram_k_proj});
-        out.engram_k_proj_56     = linear({w.engram_k_proj_56});
-        out.engram_gate_scale    = tensor(w.engram_gate_scale);
-        out.engram_gate_bias     = tensor(w.engram_gate_bias);
-        out.engram_gate_scale_56 = tensor(w.engram_gate_scale_56);
-        out.engram_gate_bias_56  = tensor(w.engram_gate_bias_56);
-        out.markov_q8            = tensor(w.markov_q8);
-        out.markov_scales        = tensor(w.markov_scales);
-        return out;
-    }
-
 private:
     // One BF16 vector over three consecutive bias parameters (the converter stores them adjacent).
     Tensor joined_bias(const std::array<WeightId, 3>& ids) const {
@@ -597,9 +546,6 @@ Parameters::Parameters(const Model& source) : model(source) {
     }
     if (w.dflash2) {
         dflash2 = with_context("dflash2", [&] { return prepare.dflash2(*w.dflash2, *model.config().dflash2); });
-    }
-    if (w.dspark16) {
-        dspark16 = with_context("dspark16", [&] { return prepare.dspark16(*w.dspark16, *model.config().dspark16); });
     }
     if (w.proposal) {
         draft_head.rows      = prepare.linear({w.proposal->head});

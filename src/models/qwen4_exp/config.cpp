@@ -269,17 +269,15 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             options.purpose != EnginePurpose::CausalScoring) {
             throw ArtifactError("unknown loading purpose");
         }
-        if (options.speculative != SpeculativeBackend::None && !options.mtp() && !options.dflash2() &&
-            !options.dspark16()) {
-            throw ArtifactError("Qwen4Exp speculative decoding uses its MTP drafter (--spec mtp), a DFlash2 "
-                                "drafter (--spec dflash2 --draft-model FILE) or an ALDRISE DSpark16 drafter "
-                                "(--spec dspark16 --draft-model FILE)");
+        if (options.speculative != SpeculativeBackend::None && !options.mtp() && !options.dflash2()) {
+            throw ArtifactError("Qwen4Exp speculative decoding uses its MTP drafter (--spec mtp) or a DFlash2 "
+                                "drafter (--spec dflash2 --draft-model FILE)");
         }
-        if ((options.dflash2() || options.dspark16()) && options.draft_model.empty()) {
-            throw ArtifactError("--spec dflash2/dspark16 needs the drafter's companion artifact (--draft-model FILE)");
+        if (options.dflash2() && options.draft_model.empty()) {
+            throw ArtifactError("--spec dflash2 needs the DFlash2 companion artifact (--draft-model FILE)");
         }
-        if (!options.dflash2() && !options.dspark16() && !options.draft_model.empty()) {
-            throw ArtifactError("--draft-model is the drafter: it needs --spec dflash2 or dspark16");
+        if (!options.dflash2() && !options.draft_model.empty()) {
+            throw ArtifactError("--draft-model is the DFlash2 drafter: it needs --spec dflash2");
         }
         if (!std::isfinite(options.rope_yarn_factor) || options.rope_yarn_factor < 1.0F ||
             options.rope_yarn_factor > 4.0F) {
@@ -423,95 +421,6 @@ DFlash2Config parse_dflash2_config(const artifact::Directory& companion, const T
         return out;
     } catch (const std::exception& error) {
         throw ArtifactError(std::string("DFlash2 companion config: ") + error.what());
-    }
-}
-
-Dspark16Config parse_dspark16_config(const artifact::Directory& companion, const TextConfig& target) {
-    try {
-        if (!companion.companion || companion.components.size() != 1 || !companion.components.contains("dspark16")) {
-            throw ArtifactError("the draft model must be an ALDRISE DSpark16 companion artifact (one dspark16 component, no text)");
-        }
-        const Json& value = companion.component("dspark16").config;
-        require_members(value,
-                        {"architectures", "model_type", "hidden_size", "vocab_size", "intermediate_size",
-                         "num_attention_heads", "num_key_value_heads", "head_dim", "num_hidden_layers",
-                         "max_position_embeddings", "rms_norm_eps", "rope_parameters", "block_size",
-                         "sliding_window", "cond_mode", "target_capture_layer_ids", "mask_token_id",
-                         "draft_vocab_size", "selector_rank", "engram_slots", "engram_slots_56",
-                         "engram_gate_dim", "engram_order", "target_config"},
-                        {"is_causal", "two_pass", "markov_vocab_size"}, "DSpark16 config");
-        const auto& names = value.at("architectures");
-        if (!names.is_array() || names.size() != 1 || names[0] != "AldriseQ4DSpark16Model" ||
-            value.at("model_type") != "aldrise_q4_dspark16") {
-            throw ArtifactError("the draft model is not an AldriseQ4DSpark16Model");
-        }
-        if (value.at("cond_mode") != "tap5_hc4") {
-            throw ArtifactError("the DSpark16 drafter must use tap5_hc4 conditioning");
-        }
-        // The target it was converted for: this architecture and geometry.
-        const Json& t = value.at("target_config");
-        require_members(t, {"architectures", "hidden_size", "vocab_size", "num_hidden_layers"}, {}, "DSpark16 target");
-        if (!t.at("architectures").is_array() || t.at("architectures").size() != 1 ||
-            t.at("architectures")[0] != "Qwen4ExpForCausalLM" || dimension(t, "hidden_size") != target.hidden_size ||
-            dimension(t, "vocab_size") != target.vocab_size ||
-            dimension(t, "num_hidden_layers") != target.num_hidden_layers) {
-            throw ArtifactError("the DSpark16 drafter was converted for another target (" + t.dump() + ")");
-        }
-        Dspark16Config out;
-        out.layers                = dimension(value, "num_hidden_layers");
-        out.attention.heads       = dimension(value, "num_attention_heads");
-        out.attention.kv_heads    = dimension(value, "num_key_value_heads");
-        out.attention.head_dim    = dimension(value, "head_dim");
-        out.intermediate          = dimension(value, "intermediate_size");
-        out.window                = dimension(value, "sliding_window");
-        out.rms_norm_eps          = positive_float(value, "rms_norm_eps");
-        require_members(value.at("rope_parameters"), {"rope_theta"}, {}, "DSpark16 RoPE");
-        out.rope_theta = positive_float(value.at("rope_parameters"), "rope_theta");
-        if (out.attention.heads % out.attention.kv_heads || out.attention.head_dim % 2) {
-            throw ArtifactError("invalid DSpark16 attention geometry");
-        }
-        out.block_size = dimension(value, "block_size");
-        if (out.block_size < 2 || out.block_size > 16) {
-            throw ArtifactError("the DSpark16 block size must be in [2, 16]");
-        }
-        const auto& taps = value.at("target_capture_layer_ids");
-        if (!taps.is_array() || taps.empty()) { throw ArtifactError("target_capture_layer_ids must be nonempty"); }
-        for (const auto& tap : taps) {
-            const auto layer = integer(tap, "target capture layer", false);
-            if (layer >= target.num_hidden_layers ||
-                (!out.target_capture_layer_ids.empty() && layer <= out.target_capture_layer_ids.back())) {
-                throw ArtifactError("target_capture_layer_ids must be ascending target layers");
-            }
-            out.target_capture_layer_ids.push_back(layer);
-        }
-        out.mask_token_id   = integer(value.at("mask_token_id"), "mask token", false);
-        out.draft_vocab     = dimension(value, "draft_vocab_size");
-        out.markov_vocab    = value.contains("markov_vocab_size")
-                                  ? dimension(value, "markov_vocab_size")
-                                  : out.draft_vocab;
-        if (out.markov_vocab > out.draft_vocab) {
-            throw ArtifactError("the DSpark16 markov_vocab_size exceeds draft_vocab_size");
-        }
-        out.selector_rank   = dimension(value, "selector_rank");
-        out.engram_slots    = dimension(value, "engram_slots");
-        out.engram_slots_56 = dimension(value, "engram_slots_56");
-        out.engram_gate_dim = dimension(value, "engram_gate_dim");
-        out.engram_order    = dimension(value, "engram_order");
-        if (value.contains("is_causal")) {
-            if (!value.at("is_causal").is_boolean()) { throw ArtifactError("is_causal must be boolean"); }
-            out.causal = value.at("is_causal").get<bool>();
-        }
-        if (value.contains("two_pass")) {
-            if (!value.at("two_pass").is_number_integer()) { throw ArtifactError("two_pass must be an integer"); }
-            out.two_pass = value.at("two_pass").get<std::int32_t>();
-        }
-        if (out.mask_token_id >= target.vocab_size) { throw ArtifactError("the mask token exceeds the embedding rows"); }
-        if (out.draft_vocab > target.vocab_size) {
-            throw ArtifactError("the DSpark16 draft vocabulary exceeds the target's");
-        }
-        return out;
-    } catch (const std::exception& error) {
-        throw ArtifactError(std::string("DSpark16 companion config: ") + error.what());
     }
 }
 
