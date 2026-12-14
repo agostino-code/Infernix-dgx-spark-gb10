@@ -117,7 +117,7 @@ struct Schedule {
 // its fragment loads without changing any output bit.
 template <int Terms, class G = FlashNextExperts>
 struct ScheduleResidual : Schedule {
-    static_assert(Terms >= 2 && Terms <= kMaxResidualTerms);
+    static_assert(Terms >= 1 && Terms <= kMaxResidualTerms);
     static constexpr int kTerms  = Terms;
     static constexpr int kStages = 2;
     static constexpr std::uint32_t kStageBytes =
@@ -665,7 +665,7 @@ struct DownEpilogue {
 // for prefill (warp-shuffles 8 tokens x 4 pairs into half-warp 16-pair = 64B cache-line reductions).
 // Reads all pointers from `call` (already in constant memory) to avoid extra parameter registers
 // and keep grouped_kernel at zero stack spills.
-template <class G = FlashNextExperts>
+template <class G = FlashNextExperts, bool HasRowScale = false>
 struct DownAccumEpilogue {
     static constexpr bool kEvictWeights = true;
 
@@ -692,7 +692,9 @@ struct DownAccumEpilogue {
                 const bool live    = col_self < ctx.columns;
                 const int entry_s  = live ? call.dispatch.entries[ctx.first + col_self] : -1;
                 const float rw_s   = live ? call.routing_weights[entry_s] : 0.0F;
-                const float sw_s   = rw_s * alpha;
+                const float sw_s = HasRowScale
+                                       ? (live ? rw_s * alpha * call.h_row_scale[ctx.first + col_self] : 0.0F)
+                                       : (rw_s * alpha);
                 const int tok_s    = (live && rw_s != 0.0F) ? (entry_s / top_k) : -1;
                 unsigned p[4];
 #pragma unroll

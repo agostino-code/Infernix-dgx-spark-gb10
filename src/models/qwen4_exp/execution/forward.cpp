@@ -182,13 +182,24 @@ void screened_text_head_logits(const Parameters& parameters, const Tensor& x, co
 void screened_text_head_compact(const Parameters& parameters, const Tensor& x,
                                 const ops::ScreenedHeadPolicy& policy, const ForwardBatch::ScreenedCompactOut& out,
                                 WorkspaceArena& work, cudaStream_t s) {
-    if (!parameters.output_head_screen || (parameters.output_head_q8 && parameters.output_head_q8->is_ggml())) {
+    if ((!parameters.output_head_screen && !parameters.output_head_tiered) ||
+        (parameters.output_head_q8 && parameters.output_head_q8->is_ggml())) {
         throw std::logic_error("Qwen4Exp forward: a screened head round needs the head's screen and a BF16 or Q8 head");
     }
     const std::int32_t valid = dim(parameters.model.resources().public_token_count);
     Tensor ids               = out.ids;
     Tensor logits            = out.logits;
     Tensor counts            = out.counts;
+    if (parameters.output_head_tiered && parameters.output_head_tiered->valid()) {
+        if (parameters.output_head_q8) {
+            ops::tiered_lm_head_compact(x, Tensor{}, parameters.output_head_q8->weight, *parameters.output_head_tiered,
+                                        policy, ids, logits, counts, work, s);
+        } else {
+            ops::tiered_lm_head_compact(x, parameters.output_head, Weight{}, *parameters.output_head_tiered, policy,
+                                        ids, logits, counts, work, s);
+        }
+        return;
+    }
     if (parameters.output_head_q8) {
         ops::screened_head_compact(x, Tensor{}, parameters.output_head_q8->weight, *parameters.output_head_screen,
                                    valid, policy, ids, logits, counts, work, s);
@@ -421,22 +432,39 @@ void Forward::run_range(const ForwardBatch& batch, Tensor& logits, std::uint32_t
                !ops::hyper_connection_mix_is_fused(next_block.attn_hc.down.weight, next_block.attn_hc.up.weight, H,
                                                    S, rank, T);
     };
+    auto can_pre_inv_rms_layer = [&](std::uint32_t next_layer) {
+        const auto& next_block = parameters_.layers[next_layer];
+        return !next_block.ple && !next_block.attn_hc.inject &&
+               !ops::hyper_connection_mix_is_fused(next_block.attn_hc.down.weight, next_block.attn_hc.up.weight, H,
+                                                   S, rank, T) &&
+               ops::hyper_connection_mix_inv_rms_supported(next_block.attn_hc.down.weight,
+                                                           next_block.attn_hc.up.weight, next_block.attn_hc.norm, H,
+                                                           S, rank, T);
+    };
+    bool pre_norm_is_inv_rms = false;
     if (!config_.lossless && config_.num_hidden_layers > 1 && tap == nullptr &&
         (batch.draft_features.data == nullptr || draft_taps_from_attn_mix_)) {
         for (std::uint32_t l = 1; l < config_.num_hidden_layers; ++l) {
+            if (can_pre_inv_rms_layer(l)) {
+                pre_norm_buf        = work_.alloc(DType::FP32, {S, T});
+                pre_norm_is_inv_rms = true;
+                break;
+            }
             if (can_pre_norm_layer(l)) {
                 pre_norm_buf = work_.alloc(DType::BF16, {W, T});
                 break;
             }
         }
     }
-    if (!do_embed && pre_norm_buf.data != nullptr && first_layer > 0 && can_pre_norm_layer(first_layer)) {
+    if (!do_embed && pre_norm_buf.data != nullptr && first_layer > 0 &&
+        (pre_norm_is_inv_rms ? can_pre_inv_rms_layer(first_layer) : can_pre_norm_layer(first_layer))) {
         pre_norm = &pre_norm_buf;
     }
     for (std::uint32_t l = first_layer; l < end_layer; ++l) {
         const Tensor* next_norm_weight = nullptr;
         Tensor* next_norm_out          = nullptr;
-        if (pre_norm_buf.data != nullptr && l + 1 < config_.num_hidden_layers && can_pre_norm_layer(l + 1)) {
+        if (pre_norm_buf.data != nullptr && l + 1 < config_.num_hidden_layers &&
+            (pre_norm_is_inv_rms ? can_pre_inv_rms_layer(l + 1) : can_pre_norm_layer(l + 1))) {
             next_norm_weight = &parameters_.layers[l + 1].attn_hc.norm;
             next_norm_out    = &pre_norm_buf;
         }
@@ -833,8 +861,13 @@ Tensor Forward::mix(const HyperConnectionParameters& p, const Tensor& residual, 
         return x;
     }
     if (pre_norm != nullptr && !ops::hyper_connection_mix_is_fused(p.down.weight, p.up.weight, H, S, rank, T)) {
-        ops::hyper_connection_mix_normalized(*pre_norm, p.down.weight, p.up.weight, p.down.policy, S, rank, x,
-                                             inject_out, work_, s, dense_routes());
+        if (pre_norm->dtype == DType::FP32) {
+            ops::hyper_connection_mix_with_inv_rms(residual, p.norm, *pre_norm, p.down.weight, p.up.weight, S, rank, x,
+                                                   inject_out, work_, s);
+        } else {
+            ops::hyper_connection_mix_normalized(*pre_norm, p.down.weight, p.up.weight, p.down.policy, S, rank, x,
+                                                 inject_out, work_, s, dense_routes());
+        }
         return x;
     }
     ops::hyper_connection_mix(residual, p.norm, p.down.weight, p.up.weight, p.down.policy, S, rank, config_.rms_norm_eps,
@@ -1664,9 +1697,17 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
         }
         shared_s = experts_.shared_stream;
     }
+    const bool a4r_fused_ok =
+        source.activation == ops::offloaded_moe::ExpertActivation::kA16 &&
+        source.wide_a16 == ops::offloaded_moe::WideA16::kA4Residual &&
+        source.narrow_a16 == ops::offloaded_moe::NarrowA16::kA4Residual &&
+        source.shape == ops::offloaded_moe::kQwen4_35BShape;
+    const bool a4_fused_ok =
+        fast_.expert_a4_omma_narrow && source.activation == ops::offloaded_moe::ExpertActivation::kA4 &&
+        source.omma_narrow;
     const bool fused_combine =
-        fast_.expert_a4_omma_narrow && T >= 256 && inject != nullptr && routing.mask.valid == nullptr &&
-        source.activation == ops::offloaded_moe::ExpertActivation::kA4 && source.omma_narrow &&
+        T >= 256 && inject != nullptr && routing.mask.valid == nullptr &&
+        (a4_fused_ok || a4r_fused_ok) &&
         (source.shape == ops::offloaded_moe::kQwen4_35BShape || source.shape == ops::offloaded_moe::kFlashNextShape) &&
         source.staging_slots == 0 && source.fetch.request == nullptr && source.cpu.max_jobs == 0 &&
         source.ggml.gate_up_format == QType::NVFP4_MUL && K >= 2 && (H % 8 == 0);

@@ -96,6 +96,20 @@ void hyper_connection_mix_normalized(const Tensor& normalized, const Weight& dow
                                      Tensor& x, Tensor* inject, WorkspaceArena& workspace,
                                      cudaStream_t stream,
                                      LinearRoutes routes = LinearRoutes::Exact);
+
+/// Whether the prefill inv_rms-only route (no materialized [S*H, T] normalized buffer) serves this call.
+[[nodiscard]] bool hyper_connection_mix_inv_rms_supported(const Weight& down, const Weight& up,
+                                                          const Tensor& norm_weight,
+                                                          std::int32_t hidden, std::int32_t streams,
+                                                          std::int32_t rank, std::int32_t columns);
+
+/// Second half of hyper_connection_mix starting from residual (BF16 [S*H, T]) and precomputed
+/// per-stream inverse RMS `inv_rms` (FP32 [S, T]), normalizing on the fly in down+gates and up+collapse.
+void hyper_connection_mix_with_inv_rms(const Tensor& residual, const Tensor& norm_weight,
+                                       const Tensor& inv_rms, const Weight& down, const Weight& up,
+                                       std::int32_t streams, std::int32_t rank, Tensor& x,
+                                       Tensor* inject, WorkspaceArena& workspace,
+                                       cudaStream_t stream);
 /// The workspace hyper_connection_mix_split needs for every T in [1, max_tokens], and hyper_connection_mix over
 /// down alone (a call without injects).
 [[nodiscard]] std::size_t hyper_connection_mix_split_workspace_capacity_bytes(

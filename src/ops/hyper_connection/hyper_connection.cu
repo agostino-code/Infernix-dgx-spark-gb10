@@ -1,5 +1,6 @@
 #include "infernix/ops/hyper_connection.h"
 
+#include "ops/hyper_connection/hyper_connection_down_norm.h"
 #include "ops/hyper_connection/hyper_connection_mix_fused.h"
 #include "ops/hyper_connection/hyper_connection_up_collapse.h"
 
@@ -248,6 +249,72 @@ __global__ void __launch_bounds__(Threads) inject_norm_vec8_kernel(const bf16* _
         ys[j] = __float2bfloat16_rn(__bfloat162float(xs[j]) * inv * (1.0F + wf[j]));
     }
     *reinterpret_cast<uint4*>(y) = y_packed;
+}
+
+template <int Threads = kVec8Threads2048>
+__global__ void __launch_bounds__(Threads) inv_rms_vec8_kernel(const bf16* __restrict__ residual, int hidden,
+                                                               int streams, int width, float eps,
+                                                               float* __restrict__ inv_rms) {
+    pdl::enter();
+    __shared__ float scratch[Threads / 32];
+    const int s   = blockIdx.x;
+    const int t   = gridDim.y > 1024 ? (static_cast<int>(gridDim.y) - 1 - static_cast<int>(blockIdx.y))
+                                     : static_cast<int>(blockIdx.y);
+    const int d   = threadIdx.x * 8;
+    const bf16* x = residual + static_cast<std::size_t>(t) * width + static_cast<std::size_t>(s) * hidden + d;
+    const uint4 x_packed = *reinterpret_cast<const uint4*>(x);
+    const bf16* xs       = reinterpret_cast<const bf16*>(&x_packed);
+    float sum = 0.0F;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float v = __bfloat162float(xs[j]);
+        sum += v * v;
+    }
+    const float inv = rsqrtf(block_sum(sum, scratch) / static_cast<float>(hidden) + eps);
+    if (threadIdx.x == 0) {
+        inv_rms[static_cast<std::size_t>(t) * streams + s] = inv;
+    }
+}
+
+template <int Threads = kVec8Threads2048>
+__global__ void __launch_bounds__(Threads) inject_inv_rms_vec8_kernel(const bf16* __restrict__ y_in,
+                                                                      const float* __restrict__ inject,
+                                                                      bf16* __restrict__ residual, int hidden,
+                                                                      int streams, int width, float eps,
+                                                                      float* __restrict__ inv_rms) {
+    pdl::enter();
+    __shared__ float scratch[Threads / 32];
+    const int s     = blockIdx.x;
+    const int t     = gridDim.y > 1024 ? (static_cast<int>(gridDim.y) - 1 - static_cast<int>(blockIdx.y))
+                                       : static_cast<int>(blockIdx.y);
+    const int d     = threadIdx.x * 8;
+    const float sc  = inject[static_cast<std::size_t>(t) * streams + s];
+    const bf16* yin = y_in + static_cast<std::size_t>(t) * hidden + d;
+    bf16* x         = residual + static_cast<std::size_t>(t) * width + static_cast<std::size_t>(s) * hidden + d;
+
+    const uint4 x_in_packed   = *reinterpret_cast<const uint4*>(x);
+    const uint4 yin_in_packed = *reinterpret_cast<const uint4*>(yin);
+    const bf16* x_in          = reinterpret_cast<const bf16*>(&x_in_packed);
+    const bf16* yin_in        = reinterpret_cast<const bf16*>(&yin_in_packed);
+
+    uint4 x_out_packed;
+    bf16* xs = reinterpret_cast<bf16*>(&x_out_packed);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        xs[j] = __float2bfloat16_rn(__bfloat162float(x_in[j]) + sc * __bfloat162float(yin_in[j]));
+    }
+    *reinterpret_cast<uint4*>(x) = x_out_packed;
+
+    float sum = 0.0F;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float v = __bfloat162float(xs[j]);
+        sum += v * v;
+    }
+    const float inv = rsqrtf(block_sum(sum, scratch) / static_cast<float>(hidden) + eps);
+    if (threadIdx.x == 0) {
+        inv_rms[static_cast<std::size_t>(t) * streams + s] = inv;
+    }
 }
 
 __global__ void gates_kernel(const bf16* __restrict__ z, int rows, int rank, int streams, int columns,
@@ -764,6 +831,38 @@ bool hyper_connection_mix_is_fused(const Weight& down, const Weight& up, std::in
     return columns > 0 && detail::hc_mix_fused_supported(down, up, hidden, streams, rank, columns);
 }
 
+bool hyper_connection_mix_inv_rms_supported(const Weight& down, const Weight& up,
+                                            const Tensor& norm_weight, std::int32_t hidden,
+                                            std::int32_t streams, std::int32_t rank,
+                                            std::int32_t columns) {
+    if (hidden != kVec8Threads2048 * 8 && hidden != kVec8Threads * 8) { return false; }
+    return detail::hc_down_norm_gates_supported(down, norm_weight, hidden, streams, rank, columns) &&
+           detail::hc_up_collapse_norm_supported(up, norm_weight, hidden, streams, columns);
+}
+
+void hyper_connection_mix_with_inv_rms(const Tensor& residual, const Tensor& norm_weight,
+                                       const Tensor& inv_rms, const Weight& down, const Weight& up,
+                                       std::int32_t streams, std::int32_t rank, Tensor& x,
+                                       Tensor* inject, WorkspaceArena& workspace,
+                                       cudaStream_t stream) {
+    require(contiguous_2d(residual, DType::BF16) && contiguous_2d(x, DType::BF16) &&
+                contiguous_2d(inv_rms, DType::FP32) &&
+                (contiguous_2d(norm_weight, DType::BF16) || contiguous_2d(norm_weight, DType::FP32)) &&
+                streams > 0 && rank > 0,
+            "mix_with_inv_rms requires contiguous tensors");
+    const std::int32_t T = residual.ne[1], hidden = x.ne[0];
+    require(T > 0 && x.ne[1] == T && residual.ne[0] == streams * hidden &&
+                inv_rms.ne[0] == streams && inv_rms.ne[1] == T &&
+                norm_weight.ne[0] == residual.ne[0] && down.k == residual.ne[0] &&
+                up.n == residual.ne[0] && up.k == rank &&
+                down.n == rank + (inject != nullptr ? streams : 0),
+            "mix_with_inv_rms shapes disagree");
+    auto scope = workspace.scope();
+    Tensor m   = workspace.alloc(DType::BF16, {rank, T});
+    detail::hc_down_norm_gates(residual, norm_weight, inv_rms, down, streams, rank, m, inject, stream);
+    detail::hc_up_collapse_norm(m, up, residual, norm_weight, inv_rms, streams, x, stream);
+}
+
 void hyper_connection_mix_normalized(const Tensor& normalized, const Weight& down, const Weight& up,
                                      LinearPolicy policy, std::int32_t streams, std::int32_t rank, Tensor& x,
                                      Tensor* inject, WorkspaceArena& workspace, cudaStream_t stream,
@@ -827,6 +926,24 @@ void hyper_connection_mix(const Tensor& residual, const Tensor& norm_weight, con
         detail::hc_mix_fused(residual, norm_weight, down, up, streams, rank, eps, x, inject, partials.data, stream);
         return;
     }
+    if (aligned_16(residual.data) &&
+        hyper_connection_mix_inv_rms_supported(down, up, norm_weight, hidden, streams, rank, T)) {
+        Tensor inv_rms = workspace.alloc(DType::FP32, {streams, T});
+        const int threads = (hidden == kVec8Threads * 8) ? kVec8Threads : kVec8Threads2048;
+        const pdl::LaunchConfig cfg{dim3(streams, T), dim3(threads), 0, stream};
+        const cudaError_t st =
+            (threads == kVec8Threads)
+                ? pdl::launch_with(pdl::Dependency::Serialized, cfg, inv_rms_vec8_kernel<kVec8Threads>,
+                                   static_cast<const bf16*>(residual.data), hidden, streams, residual.ne[0], eps,
+                                   static_cast<float*>(inv_rms.data))
+                : pdl::launch_with(pdl::Dependency::Serialized, cfg, inv_rms_vec8_kernel<kVec8Threads2048>,
+                                   static_cast<const bf16*>(residual.data), hidden, streams, residual.ne[0], eps,
+                                   static_cast<float*>(inv_rms.data));
+        if (st != cudaSuccess) { check_launch("inv_rms"); }
+        hyper_connection_mix_with_inv_rms(residual, norm_weight, inv_rms, down, up, streams, rank, x, inject,
+                                          workspace, stream);
+        return;
+    }
     Tensor normalized = workspace.alloc(DType::BF16, {residual.ne[0], T});
     hyper_connection_norm(residual, norm_weight, streams, eps, normalized, stream);
     detail::hc_mix_from_normalized(normalized, down, up, policy, streams, rank, T, hidden, x, inject, workspace,
@@ -859,6 +976,26 @@ void hyper_connection_inject_mix(const Tensor& y, const Tensor& pending_inject, 
         const DeviceSpan partials = workspace.alloc_bytes(detail::hc_mix_fused_workspace_bytes(down.n, streams, T));
         detail::hc_inject_mix_fused(y, pending_inject, residual, norm_weight, down, up, streams, rank, eps, x, inject,
                                     partials.data, stream);
+        return;
+    }
+    if (aligned_16(y.data) && aligned_16(residual.data) &&
+        hyper_connection_mix_inv_rms_supported(down, up, norm_weight, hidden, streams, rank, T)) {
+        Tensor inv_rms = workspace.alloc(DType::FP32, {streams, T});
+        const int threads = (hidden == kVec8Threads * 8) ? kVec8Threads : kVec8Threads2048;
+        const pdl::LaunchConfig cfg{dim3(streams, T), dim3(threads), 0, stream};
+        const cudaError_t st =
+            (threads == kVec8Threads)
+                ? pdl::launch_with(pdl::Dependency::Serialized, cfg, inject_inv_rms_vec8_kernel<kVec8Threads>,
+                                   static_cast<const bf16*>(y.data), static_cast<const float*>(pending_inject.data),
+                                   static_cast<bf16*>(residual.data), hidden, streams, residual.ne[0], eps,
+                                   static_cast<float*>(inv_rms.data))
+                : pdl::launch_with(pdl::Dependency::Serialized, cfg, inject_inv_rms_vec8_kernel<kVec8Threads2048>,
+                                   static_cast<const bf16*>(y.data), static_cast<const float*>(pending_inject.data),
+                                   static_cast<bf16*>(residual.data), hidden, streams, residual.ne[0], eps,
+                                   static_cast<float*>(inv_rms.data));
+        if (st != cudaSuccess) { check_launch("inject_inv_rms"); }
+        hyper_connection_mix_with_inv_rms(residual, norm_weight, inv_rms, down, up, streams, rank, x, inject,
+                                          workspace, stream);
         return;
     }
     Tensor normalized = workspace.alloc(DType::BF16, {residual.ne[0], T});
