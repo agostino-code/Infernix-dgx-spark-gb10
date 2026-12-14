@@ -70,9 +70,11 @@ own 20.5 GB n-gram volume) with the native 1,048,576-token context:
 | `qwen4-35b-a3b-262k-8lane-524k-pool.sh` | `qwen4-35b-a3b-262k-8lane-524k-pool.toml` | eight lanes at 262,144 tokens sharing one 524K-token KV pool |
 | `qwen4-35b-a3b-exact.sh` | `qwen4-35b-a3b-exact.toml` | deterministic reference route: BF16 KV, no fast paths, no speculation |
 
-Download it once with `./tools/download_models.sh --qwen4`. All non-exact Qwen4 recipes enable `--vision`,
-`expert-a4-activations`, and `a8-activations`, keep the ~19 GiB n-gram table in RAM, use the chat template
-bundled in the artifact, and default `reasoning-effort` to `high`. They share
+Download the target artifact with `./tools/download_models.sh --qwen4` and the default `DFlash2-IncoAI`
+drafter with `hf download agostino-code/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix --local-dir models/Qwen4-35B-A3B-Dflash2-IncoAI-Infernix`.
+All non-exact Qwen4 recipes enable `--vision`, `DFlash2-IncoAI` (`--lm-head-draft`), `expert-a4-activations`,
+and `a8-activations`, keep the ~19 GiB n-gram table in RAM, use the chat template bundled in the artifact,
+and default `reasoning-effort` to `high`. They share
 [`_qwen4_35b_common.sh`](_qwen4_35b_common.sh), which resolves the artifact under
 `models/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix/` and enables the GB10 decode + prefill optimizations by
 default (all env-overridable; pinned off for `qwen4-35b-a3b-exact.sh`):
