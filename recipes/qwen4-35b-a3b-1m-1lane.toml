@@ -38,7 +38,8 @@ kv-dtype = "int8"
 # accumulator stays inside the 24 MiB L2). Not yet measured beyond ~28K tokens.
 prefill-chunk = 4096
 default-max-tokens = 65536
-spec = "mtp"
+spec = "dflash2"
+draft-model = "models/Qwen4-35B-A3B-Dflash2-IncoAI-Infernix/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix.infernix"
 draft-tokens = "auto"
 ngram-draft-tokens = 31
 ngram-min-match = 8

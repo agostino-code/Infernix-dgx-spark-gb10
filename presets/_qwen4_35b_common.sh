@@ -64,6 +64,14 @@ if [[ ! -f "${RECIPE}" ]]; then
     echo "presets: missing recipe ${RECIPE}" >&2
     exit 1
 fi
+if [[ "${_recipe}" != "qwen4-35b-a3b-exact" ]]; then
+    _draft_default="${MODELS_DIR}/Qwen4-35B-A3B-Dflash2-IncoAI-Infernix/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix.infernix"
+    if grep -q 'DFlash2-IncoAI-Infernix.infernix' "${RECIPE}" && [[ ! -f "${_draft_default}" ]]; then
+        echo "presets: missing DFlash2-IncoAI drafter ${_draft_default}" >&2
+        echo "presets: hf download agostino-code/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix --local-dir \"${MODELS_DIR}/Qwen4-35B-A3B-Dflash2-IncoAI-Infernix\"" >&2
+        exit 1
+    fi
+fi
 
 # The recipes name repository-relative files (when a recipe sets a chat template): resolve them from the
 # repository root. Qwen4's recipes use the template bundled in the artifact, so they set none.

@@ -88,16 +88,16 @@ The two-lane 1M recipe is the largest plan of the set (84.3 GiB of the 121.7 GiB
 build): it starts on an otherwise idle GB10 and refuses while a co-tenant such as ComfyUI holds ~35 GiB
 of the pool. `--plan` prints a recipe's requirement before any weights load.
 
-| File | Window per lane | Lanes | KV dtype | Experts / Activations | Prefill chunk | KV capacity |
-|---|---|---|---|---|---|---|
-| `qwen4-35b-a3b-262k-1lane.toml` | 262,144 | 1 | int8 | A4 + A8 prefill | 4,096 | `auto` |
-| `qwen4-35b-a3b-1m-1lane.toml` | 1,048,576 (native) | 1 | int8 | A4 + A8 prefill | 4,096 | `auto` |
-| `qwen4-35b-a3b-1m-2lane.toml` | 1,048,576 (native) | 2 | int8 | A4 + A8 prefill | 4,096 | `auto` |
-| `qwen4-35b-a3b-1m-4lane.toml` | 1,048,576 (native) | 4 | int8 | A4 + A8 prefill | 4,096 | `auto` |
-| `qwen4-35b-a3b-524k-2lane.toml` | 524,288 | 2 | int8 | A4 + A8 prefill | 4,096 | `auto` |
-| `qwen4-35b-a3b-262k-4lane-524k-pool.toml` | 262,144 | 4 | int8 | A4 + A8 prefill | 4,096 | 524,288 |
-| `qwen4-35b-a3b-262k-8lane-524k-pool.toml` | 262,144 | 8 | int8 | A4 + A8 prefill | 4,096 | 524,288 |
-| `qwen4-35b-a3b-exact.toml` | 262,144 | 1 | bf16 | A16 (exact) | 16,384 | `auto` |
+| File | Window per lane | Lanes | Drafter | KV dtype | Experts / Activations | Prefill chunk | KV capacity |
+|---|---|---|---|---|---|---|---|
+| `qwen4-35b-a3b-262k-1lane.toml` | 262,144 | 1 | `DFlash2-IncoAI` | int8 | A4 + A8 prefill | 4,096 | `auto` |
+| `qwen4-35b-a3b-1m-1lane.toml` | 1,048,576 (native) | 1 | `DFlash2-IncoAI` | int8 | A4 + A8 prefill | 4,096 | `auto` |
+| `qwen4-35b-a3b-1m-2lane.toml` | 1,048,576 (native) | 2 | `DFlash2-IncoAI` | int8 | A4 + A8 prefill | 4,096 | `auto` |
+| `qwen4-35b-a3b-1m-4lane.toml` | 1,048,576 (native) | 4 | `DFlash2-IncoAI` | int8 | A4 + A8 prefill | 4,096 | `auto` |
+| `qwen4-35b-a3b-524k-2lane.toml` | 524,288 | 2 | `DFlash2-IncoAI` | int8 | A4 + A8 prefill | 4,096 | `auto` |
+| `qwen4-35b-a3b-262k-4lane-524k-pool.toml` | 262,144 | 4 | `DFlash2-IncoAI` | int8 | A4 + A8 prefill | 4,096 | 524,288 |
+| `qwen4-35b-a3b-262k-8lane-524k-pool.toml` | 262,144 | 8 | `DFlash2-IncoAI` | int8 | A4 + A8 prefill | 4,096 | 524,288 |
+| `qwen4-35b-a3b-exact.toml` | 262,144 | 1 | none (exact) | bf16 | A16 (exact) | 16,384 | `auto` |
 
 ### Measured GB10 Performance Comparison & Reproducibility (`Qwen4-35B-A3B`)
 
