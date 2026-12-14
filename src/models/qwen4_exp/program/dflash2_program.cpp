@@ -157,12 +157,17 @@ std::pair<std::size_t, std::size_t> ProgramImpl::dflash2_verify_planes(std::int3
             if (tree_round && row_is_tree_[b] && n < K) {
                 const std::int32_t sides = std::min(tree_side_count_[b], K - n);
                 for (std::int32_t s_i = 0; s_i < sides; ++s_i) {
+                    const std::int32_t parent =
+                        std::clamp<std::int32_t>(tree_side_parents_[b][static_cast<std::size_t>(s_i)], 0,
+                                                 std::max<std::int32_t>(0, neural_n - 1));
                     CUDA_CHECK(cudaMemcpyAsync(
                         dflash_device(dflash_io_.verify_candidates + row + static_cast<std::size_t>(n + s_i) * C),
-                        dflash_device(dflash_io_.candidates + from), 4ULL * C, cudaMemcpyDeviceToDevice, s));
+                        dflash_device(dflash_io_.candidates + from + static_cast<std::size_t>(parent) * C), 4ULL * C,
+                        cudaMemcpyDeviceToDevice, s));
                     CUDA_CHECK(cudaMemcpyAsync(
                         dflash_device(dflash_io_.verify_q + row + static_cast<std::size_t>(n + s_i) * C),
-                        dflash_device(dflash_io_.q + from), 4ULL * C, cudaMemcpyDeviceToDevice, s));
+                        dflash_device(dflash_io_.q + from + static_cast<std::size_t>(parent) * C), 4ULL * C,
+                        cudaMemcpyDeviceToDevice, s));
                 }
             }
         }
