@@ -1072,4 +1072,83 @@ void tiered_lm_head_compact(const Tensor& x, const Tensor& bf16_head, const Weig
     }
 }
 
+namespace {
+
+// One warp per column: reads 64 exact-rescored candidates (2 per lane) and extracts the exact
+// descending Top-16 (ties broken by lower token id) into candidate_ids [16, T] and
+// candidate_scores [16, T]. Zero shared memory, zero local stack spills.
+__global__ __launch_bounds__(32) void sort_top16_from_compact_kernel(
+    const int32_t* __restrict__ in_ids, const float* __restrict__ in_logits,
+    const int32_t* __restrict__ counts, int T, int cap, int32_t* __restrict__ out_ids,
+    float* __restrict__ out_scores) {
+    const int col  = static_cast<int>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x);
+    if (col >= T) { return; }
+    const int n            = counts[col];
+    const int64_t in_base  = static_cast<int64_t>(col) * cap;
+    const int64_t out_base = static_cast<int64_t>(col) * 16;
+
+    const int i0 = lane;
+    const int i1 = lane + 32;
+    int id0      = (i0 < n) ? in_ids[in_base + i0] : 0x7fffffff;
+    float sc0    = (i0 < n) ? in_logits[in_base + i0] : -3.402823466e38f;
+    int id1      = (i1 < n) ? in_ids[in_base + i1] : 0x7fffffff;
+    float sc1    = (i1 < n) ? in_logits[in_base + i1] : -3.402823466e38f;
+
+#pragma unroll 1
+    for (int rank = 0; rank < 16; ++rank) {
+        const bool pick1 = (sc1 > sc0) || (sc1 == sc0 && id1 < id0);
+        float best_sc    = pick1 ? sc1 : sc0;
+        int best_id      = pick1 ? id1 : id0;
+        int best_slot    = pick1 ? i1 : i0;
+
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float o_sc = __shfl_xor_sync(0xffffffffu, best_sc, off);
+            const int o_id   = __shfl_xor_sync(0xffffffffu, best_id, off);
+            const int o_slot = __shfl_xor_sync(0xffffffffu, best_slot, off);
+            if (o_sc > best_sc || (o_sc == best_sc && o_id < best_id)) {
+                best_sc   = o_sc;
+                best_id   = o_id;
+                best_slot = o_slot;
+            }
+        }
+        if (lane == 0) {
+            out_ids[out_base + rank]    = best_id;
+            out_scores[out_base + rank] = best_sc;
+        }
+        if (best_slot == i0) {
+            sc0 = -3.402823466e38f;
+            id0 = 0x7fffffff;
+        } else if (best_slot == i1) {
+            sc1 = -3.402823466e38f;
+            id1 = 0x7fffffff;
+        }
+    }
+}
+
+} // namespace
+
+void tiered_lm_head_topk(const Tensor& x, const Tensor& bf16_head, const Weight& q8_head,
+                         const TieredLmHeadWeights& tiered, Tensor& candidate_ids,
+                         Tensor& candidate_scores, WorkspaceArena& work, cudaStream_t stream) {
+    const std::int32_t T = static_cast<std::int32_t>(x.ne[1]);
+    require(candidate_ids.dtype == DType::I32 && candidate_scores.dtype == DType::FP32 &&
+                candidate_ids.ne[0] == 16 && candidate_ids.ne[1] == T &&
+                candidate_scores.ne[0] == 16 && candidate_scores.ne[1] == T,
+            "tiered_lm_head_topk: candidate_ids/scores must be [16, T]");
+    constexpr std::int32_t kCap = 64;
+    auto scope                  = work.scope();
+    Tensor tmp_ids              = work.alloc(DType::I32, {kCap, T});
+    Tensor tmp_logits           = work.alloc(DType::FP32, {kCap, T});
+    Tensor tmp_counts           = work.alloc(DType::I32, {T});
+    ScreenedHeadPolicy policy{};
+    tiered_lm_head_compact(x, bf16_head, q8_head, tiered, policy, tmp_ids, tmp_logits, tmp_counts, work, stream);
+    sort_top16_from_compact_kernel<<<T, 32, 0, stream>>>(
+        static_cast<const int32_t*>(tmp_ids.data), static_cast<const float*>(tmp_logits.data),
+        static_cast<const int32_t*>(tmp_counts.data), T, kCap,
+        static_cast<int32_t*>(candidate_ids.data), static_cast<float*>(candidate_scores.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace infernix::ops
