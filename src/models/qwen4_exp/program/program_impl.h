@@ -6589,6 +6589,26 @@ private:
                     continue;
                 }
                 if (cands == nullptr || qs == nullptr) { continue; }
+                if (dflash_sampled_preview) {
+                    const std::int32_t avail_lite = std::min(avail_sides, kMaxLiteTreeSides);
+                    const auto dec = choose_sampled_lite_tree(
+                        drafts_[b], std::span<const std::int32_t>(cands, static_cast<std::size_t>(n) * C),
+                        std::span<const float>(qs, static_cast<std::size_t>(n) * C), C, lane.mtp_accept,
+                        positions[b], r_, lane.sampling.seed, dim(c_.moe.experts), dim(c_.moe.top_k),
+                        dense_equiv_experts(lane.state_tokens), avail_lite);
+                    if (dec.count > 0) {
+                        row_is_tree_[b]     = true;
+                        tree_side_count_[b] = dec.count;
+                        for (std::int32_t k = 0; k < dec.count; ++k) {
+                            tree_side_tokens_[b][static_cast<std::size_t>(k)] =
+                                dec.side_tokens[static_cast<std::size_t>(k)];
+                            tree_side_parents_[b][static_cast<std::size_t>(k)] =
+                                dec.side_parents[static_cast<std::size_t>(k)];
+                        }
+                        width = std::max(width, n + 1 + dec.count);
+                    }
+                    continue;
+                }
                 const auto dec = choose_root_fork_sides(
                     drafts_[b][0], std::span<const std::int32_t>(cands, C), std::span<const float>(qs, C),
                     positions[b], r_, lane.sampling.seed, avail_root_fork);
@@ -6669,8 +6689,7 @@ private:
                 auto* tree_rows_host = reinterpret_cast<ops::SpeculativeTreeRow*>(spec_host(spec_layout_.tree_rows));
                 if (row_is_dual_chain_[b]) {
                     build_dual_chain_tree_row(tree_rows_host[b], n, row_is_tree_[b] ? tree_side_count_[b] : 0);
-                } else if (dflash_round_ && !from_ngram_[b] && row_is_tree_[b] &&
-                           lane.sampling.temperature <= 0.0F) {
+                } else if (dflash_round_ && !from_ngram_[b] && row_is_tree_[b]) {
                     const std::int32_t sides = tree_side_count_[b];
                     build_lite_tree_row(tree_rows_host[b], n,
                                         std::span<const std::int32_t>(tree_side_parents_[b].data(),
