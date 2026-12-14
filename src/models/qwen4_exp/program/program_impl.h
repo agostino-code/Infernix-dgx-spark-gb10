@@ -6553,26 +6553,30 @@ private:
                         continue;
                     }
                 }
-                const std::int32_t avail_root_fork = std::min(avail_sides, kMaxRootForkSides);
                 if (!row_sampled) {
                     if (dflash_round_ && sampled_dflash_drafts_ && !from_ngram_[b]) {
                         const std::size_t off = static_cast<std::size_t>(b) * dflash_k_ * C;
                         const std::int32_t* greedy_cands = dflash_host(dflash_io_.candidates + off);
-                        const auto dec = choose_greedy_root_fork_sides(
-                            drafts_[b][0], std::span<const std::int32_t>(greedy_cands, C),
-                            dflash_confidence_[b][0], positions[b], r_, avail_root_fork);
+                        const std::int32_t avail_lite = std::min(avail_sides, kMaxLiteTreeSides);
+                        const auto dec = choose_greedy_lite_tree(
+                            drafts_[b], std::span<const std::int32_t>(greedy_cands, static_cast<std::size_t>(n) * C), C,
+                            std::span<const float>(dflash_confidence_[b].data(), static_cast<std::size_t>(n)),
+                            positions[b], r_, avail_lite);
                         if (dec.count > 0) {
                             row_is_tree_[b]     = true;
                             tree_side_count_[b] = dec.count;
                             for (std::int32_t k = 0; k < dec.count; ++k) {
                                 tree_side_tokens_[b][static_cast<std::size_t>(k)] =
                                     dec.side_tokens[static_cast<std::size_t>(k)];
+                                tree_side_parents_[b][static_cast<std::size_t>(k)] =
+                                    dec.side_parents[static_cast<std::size_t>(k)];
                             }
                             width = std::max(width, n + 1 + dec.count);
                         }
                     }
                     continue;
                 }
+                const std::int32_t avail_root_fork = std::min(avail_sides, kMaxRootForkSides);
                 if (!sampled_preview) { continue; }
                 if (from_ngram_[b]) {
                     if ((r_ <= 1 || (positions[b] % r_) != (r_ - 2)) &&
@@ -6665,6 +6669,12 @@ private:
                 auto* tree_rows_host = reinterpret_cast<ops::SpeculativeTreeRow*>(spec_host(spec_layout_.tree_rows));
                 if (row_is_dual_chain_[b]) {
                     build_dual_chain_tree_row(tree_rows_host[b], n, row_is_tree_[b] ? tree_side_count_[b] : 0);
+                } else if (dflash_round_ && !from_ngram_[b] && row_is_tree_[b] &&
+                           lane.sampling.temperature <= 0.0F) {
+                    const std::int32_t sides = tree_side_count_[b];
+                    build_lite_tree_row(tree_rows_host[b], n,
+                                        std::span<const std::int32_t>(tree_side_parents_[b].data(),
+                                                                      static_cast<std::size_t>(sides)));
                 } else {
                     build_root_fork_tree_row(tree_rows_host[b], n, row_is_tree_[b] ? tree_side_count_[b] : 0);
                 }
@@ -7064,7 +7074,8 @@ private:
                     stats.tree_side_accepted_tokens += static_cast<std::uint64_t>(A - accepted_branch + 1);
                 }
             }
-            const std::uint64_t chain_A = accepted_branch > 0 ? 0ULL : static_cast<std::uint64_t>(A);
+            const std::uint64_t chain_A =
+                accepted_branch > 0 ? static_cast<std::uint64_t>(accepted_branch - 1) : static_cast<std::uint64_t>(A);
             if (!from_ngram_[b]) {
                 const std::uint64_t nn =
                     stitched_ngram_[b] ? static_cast<std::uint64_t>(neural_draft_count_[b]) : n;
@@ -9690,6 +9701,7 @@ private:
     std::array<bool, kMaximumConcurrency> row_is_dual_chain_{};
     std::array<std::int32_t, kMaximumConcurrency> tree_side_count_{};
     std::array<std::array<std::int32_t, kMaxDualChainSideLen>, kMaximumConcurrency> tree_side_tokens_{};
+    std::array<std::array<std::int32_t, kMaxDualChainSideLen>, kMaximumConcurrency> tree_side_parents_{};
     std::array<std::int32_t, kMaximumConcurrency> ngram_alt_token_{};
     std::array<float, kMaximumConcurrency> ngram_alt_q0_{};
     std::array<bool, kMaximumConcurrency> ngram_proposal_structural_{};
