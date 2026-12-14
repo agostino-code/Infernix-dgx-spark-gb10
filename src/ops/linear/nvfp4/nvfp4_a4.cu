@@ -131,10 +131,9 @@ void launch_residual_exact(const Tensor& x, const Weight& weight, Nvfp4A4Workspa
     }
 }
 
-template <class ActivationGeometry>
+template <class ActivationGeometry, int kTerms>
 void launch_residual(const Tensor& x, const Weight& weight, Nvfp4A4Workspace workspace,
                      Nvfp4ScaleLayout layout, cudaStream_t stream) {
-    constexpr int kTerms = kNvfp4A4ResidualTerms;
     if (layout == Nvfp4ScaleLayout::Tiled128 || layout == Nvfp4ScaleLayout::Tiled256) {
         // The 128-token tile feeds the prefill band's residual GEMM and the 256-token tile its wide
         // band; both address the plane in whole scale tiles, which a K must supply in whole.
@@ -161,7 +160,7 @@ void launch_nvfp4_a4_residual_quantize(const Tensor& x, const Weight& weight,
                                        cudaStream_t stream) {
     if ((layout != Nvfp4ScaleLayout::RowMajor && layout != Nvfp4ScaleLayout::Tiled128 &&
          layout != Nvfp4ScaleLayout::Tiled256) ||
-        workspace.terms != kNvfp4A4ResidualTerms) {
+        (workspace.terms != 1 && workspace.terms != kNvfp4A4ResidualTerms)) {
         throw std::invalid_argument("nvfp4 A4 residual: row-major or token-tiled planes");
     }
     const std::size_t tokens = static_cast<std::size_t>(x.ne[1]);
@@ -173,30 +172,37 @@ void launch_nvfp4_a4_residual_quantize(const Tensor& x, const Weight& weight,
         workspace.scale_plane < scale_tokens * (static_cast<std::size_t>(weight.k) / 16)) {
         throw std::invalid_argument("nvfp4 A4 residual: planes smaller than the call");
     }
-    switch (weight.k) {
-    case Nvfp4Activation512Geometry::kInputRows:
-        launch_residual<Nvfp4Activation512Geometry>(x, weight, workspace, layout, stream);
-        return;
-    case Nvfp4Activation2048Geometry::kInputRows:
-        launch_residual<Nvfp4Activation2048Geometry>(x, weight, workspace, layout, stream);
-        return;
-    case Nvfp4Activation2560Geometry::kInputRows:
-        launch_residual<Nvfp4Activation2560Geometry>(x, weight, workspace, layout, stream);
-        return;
-    case Nvfp4Activation4096Geometry::kInputRows:
-        launch_residual<Nvfp4Activation4096Geometry>(x, weight, workspace, layout, stream);
-        return;
-    case Nvfp4Activation5120Geometry::kInputRows:
-        launch_residual<Nvfp4Activation5120Geometry>(x, weight, workspace, layout, stream);
-        return;
-    case Nvfp4Activation6144Geometry::kInputRows:
-        launch_residual<Nvfp4Activation6144Geometry>(x, weight, workspace, layout, stream);
-        return;
-    case Nvfp4Activation17408Geometry::kInputRows:
-        launch_residual<Nvfp4Activation17408Geometry>(x, weight, workspace, layout, stream);
-        return;
-    default:
-        throw std::invalid_argument("nvfp4 A4 residual quantize: unsupported K");
+    const auto dispatch_k = [&]<int kTerms>() {
+        switch (weight.k) {
+        case Nvfp4Activation512Geometry::kInputRows:
+            launch_residual<Nvfp4Activation512Geometry, kTerms>(x, weight, workspace, layout, stream);
+            return;
+        case Nvfp4Activation2048Geometry::kInputRows:
+            launch_residual<Nvfp4Activation2048Geometry, kTerms>(x, weight, workspace, layout, stream);
+            return;
+        case Nvfp4Activation2560Geometry::kInputRows:
+            launch_residual<Nvfp4Activation2560Geometry, kTerms>(x, weight, workspace, layout, stream);
+            return;
+        case Nvfp4Activation4096Geometry::kInputRows:
+            launch_residual<Nvfp4Activation4096Geometry, kTerms>(x, weight, workspace, layout, stream);
+            return;
+        case Nvfp4Activation5120Geometry::kInputRows:
+            launch_residual<Nvfp4Activation5120Geometry, kTerms>(x, weight, workspace, layout, stream);
+            return;
+        case Nvfp4Activation6144Geometry::kInputRows:
+            launch_residual<Nvfp4Activation6144Geometry, kTerms>(x, weight, workspace, layout, stream);
+            return;
+        case Nvfp4Activation17408Geometry::kInputRows:
+            launch_residual<Nvfp4Activation17408Geometry, kTerms>(x, weight, workspace, layout, stream);
+            return;
+        default:
+            throw std::invalid_argument("nvfp4 A4 residual quantize: unsupported K");
+        }
+    };
+    if (workspace.terms == 1) {
+        dispatch_k.template operator()<1>();
+    } else {
+        dispatch_k.template operator()<kNvfp4A4ResidualTerms>();
     }
 }
 
@@ -208,7 +214,7 @@ void launch_nvfp4_a4_quantize(const Tensor& x, const Weight& weight, Nvfp4A4Work
     if (workspace.codes == nullptr || workspace.scales == nullptr) {
         throw std::invalid_argument("nvfp4 A4 requires caller workspace");
     }
-    if (workspace.terms > 1) {
+    if (workspace.terms > 1 || workspace.row_scales != nullptr) {
         launch_nvfp4_a4_residual_quantize(x, weight, workspace, layout, stream);
         return;
     }

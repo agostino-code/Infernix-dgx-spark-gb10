@@ -2,8 +2,10 @@
 #include "ops/linear/nvfp4/nvfp4_shapes.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
 #include "ops/linear/nvfp4/nvfp4_a4_plan.h"
+#include "ops/linear/nvfp4/nvfp4_a4_tma_launch.h"
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace infernix::ops::detail {
@@ -60,6 +62,20 @@ void nvfp4_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPo
         if (workspace == nullptr)
             throw std::invalid_argument("nvfp4 A4 pair linear requires caller workspace");
         auto scope = workspace->scope();
+        static const bool single_term_prefill = [] {
+            const char* env = std::getenv("INFERNIX_PREFILL_NVFP4_A4_TERMS");
+            return env != nullptr && env[0] == '1' && env[1] == '\0';
+        }();
+        const bool k_tma_ok = weight.k == 2048 || weight.k == 2560 || weight.k == 4096 ||
+                              weight.k == 5120 || weight.k == 6144 || weight.k == 17408;
+        if (single_term_prefill && x.ne[1] >= 256 && k_tma_ok) {
+            const auto scratch = allocate_nvfp4_a4_workspace(*workspace, x.ne[1], weight.k, 1, true);
+            launch_nvfp4_a4_quantize(x, weight, scratch, Nvfp4ScaleLayout::Tiled256, stream);
+            launch_nvfp4_a4_tma_linear(
+                nvfp4_a4_operands(weight, scratch, x.ne[1], Nvfp4ScaleLayout::Tiled256),
+                static_cast<__nv_bfloat16*>(out.data), stream);
+            return;
+        }
         const auto scratch =
             allocate_nvfp4_a4_workspace(*workspace, x.ne[1], weight.k, kNvfp4A4ResidualTerms, true);
         shape.pair(x, weight, out, scratch, stream);

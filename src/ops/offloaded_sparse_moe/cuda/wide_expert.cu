@@ -516,7 +516,13 @@ std::int32_t max_tiles(std::int32_t max_jobs, std::int32_t entries) {
 }
 
 ResidualTerms residual_terms(WideA16 route) {
-    if (route == WideA16::kA4Residual) { return {2, 2}; }
+    if (route == WideA16::kA4Residual) {
+        static const int terms = [] {
+            const char* env = std::getenv("INFERNIX_PREFILL_MOE_A4_TERMS");
+            return (env != nullptr && env[0] == '1' && env[1] == '\0') ? 1 : 2;
+        }();
+        return {terms, terms};
+    }
     if (route == WideA16::kA4Residual3) { return {3, 3}; }
     return {};
 }
@@ -1076,7 +1082,13 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
                     workspace.h_rows, top_k, dispatch, workspace.tiles, workspace.pass_tiles, call.passes,
                     workspace.x_terms_plane);
             };
-            terms.x == 3 ? quantize_x.template operator()<3>() : quantize_x.template operator()<2>();
+            if (terms.x == 1) {
+                quantize_x.template operator()<1>();
+            } else if (terms.x == 3) {
+                quantize_x.template operator()<3>();
+            } else {
+                quantize_x.template operator()<2>();
+            }
             check_launch("quantize A4 residual x");
 #ifdef _WIN32
             const Descriptors descriptors =
@@ -1237,15 +1249,39 @@ void run_pass(const Call& call, std::int32_t pass, cudaStream_t stream) {
                 quantize_h_terms_kernel<G, Terms><<<persistent_ctas(), kEncodeWarps * 32, 0, stream>>>(
                     call.dispatch, call.tiles, call.pass_tiles, pass, call.h_rows, call.h_terms_plane, call.h_row_scale);
                 check_launch("quantize A4 residual h");
-                const DownEpilogueResidual<G> epilogue{call.scales, call.dispatch.entries, call.h_row_scale, call.outputs};
-                if (wide_t64(call)) {
-                    launch<Matrix::Down, WarpTile64<ScheduleResidual<Terms, G>>, G>(call, pass, epilogue, stream);
+                const bool fused_accum = call.fused_combine_bf16 != nullptr && call.routing_weights != nullptr;
+                if (fused_accum) {
+                    if (wide_t64(call)) {
+                        launch<Matrix::Down, WarpTile64<ScheduleResidual<Terms, G>>, G>(
+                            call, pass, DownAccumEpilogue<G, true>{}, stream);
+                    } else {
+                        launch<Matrix::Down, ScheduleResidual<Terms, G>, G>(
+                            call, pass, DownAccumEpilogue<G, true>{}, stream);
+                    }
                 } else {
-                    launch<Matrix::Down, ScheduleResidual<Terms, G>, G>(call, pass, epilogue, stream);
+                    const DownEpilogueResidual<G> epilogue{call.scales, call.dispatch.entries, call.h_row_scale,
+                                                           call.outputs};
+                    if (wide_t64(call)) {
+                        launch<Matrix::Down, WarpTile64<ScheduleResidual<Terms, G>>, G>(call, pass, epilogue, stream);
+                    } else {
+                        launch<Matrix::Down, ScheduleResidual<Terms, G>, G>(call, pass, epilogue, stream);
+                    }
                 }
             };
-            call.terms.x == 3 ? gate_up.template operator()<3>() : gate_up.template operator()<2>();
-            call.terms.h == 3 ? down.template operator()<3>() : down.template operator()<2>();
+            if (call.terms.x == 1) {
+                gate_up.template operator()<1>();
+            } else if (call.terms.x == 3) {
+                gate_up.template operator()<3>();
+            } else {
+                gate_up.template operator()<2>();
+            }
+            if (call.terms.h == 1) {
+                down.template operator()<1>();
+            } else if (call.terms.h == 3) {
+                down.template operator()<3>();
+            } else {
+                down.template operator()<2>();
+            }
         });
         return;
     }

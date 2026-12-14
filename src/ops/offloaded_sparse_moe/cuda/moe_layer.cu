@@ -4527,7 +4527,7 @@ __launch_bounds__(320) __global__ void combine_vec8_kernel(const bf16* __restric
     *reinterpret_cast<uint4*>(y + static_cast<std::size_t>(t) * hidden + d) = out_packed;
 }
 
-enum class CombineNextNorm : std::uint8_t { kNone = 0, kBf16 = 1, kFp32 = 2 };
+enum class CombineNextNorm : std::uint8_t { kNone = 0, kBf16 = 1, kFp32 = 2, kInvRms = 3 };
 
 template <CombineNextNorm kNorm>
 __device__ __forceinline__ void store_combine_next_norm(uint4 r_packed, const void* __restrict__ next_weight,
@@ -4551,6 +4551,12 @@ __device__ __forceinline__ void store_combine_next_norm(uint4 r_packed, const vo
     const int warps = static_cast<int>(blockDim.x) >> 5;
     for (int w = 0; w < warps; ++w) { total += scratch[slot][w]; }
     const float inv = rsqrtf(total / static_cast<float>(hidden) + eps);
+    if constexpr (kNorm == CombineNextNorm::kInvRms) {
+        if (threadIdx.x == 0) {
+            reinterpret_cast<float*>(next_out_col)[s] = inv;
+        }
+        return;
+    }
     float wf[8];
     if constexpr (kNorm == CombineNextNorm::kFp32) {
         const float* w  = static_cast<const float*>(next_weight) + sd;
@@ -4595,8 +4601,12 @@ __launch_bounds__(320, kWriteMean ? 2 : (kNorm != CombineNextNorm::kNone ? 3 : 4
     const int t = blockIdx.y;
     if (d >= hidden || t >= columns) { return; }
     const std::size_t width = static_cast<std::size_t>(streams) * hidden;
-    bf16* next_out_col      = kNorm != CombineNextNorm::kNone ? (next_norm_out + static_cast<std::size_t>(t) * width)
-                                                              : nullptr;
+    bf16* next_out_col      = kNorm == CombineNextNorm::kInvRms
+                                  ? reinterpret_cast<bf16*>(reinterpret_cast<float*>(next_norm_out) +
+                                                            static_cast<std::size_t>(t) * streams)
+                                  : (kNorm != CombineNextNorm::kNone
+                                         ? (next_norm_out + static_cast<std::size_t>(t) * width)
+                                         : nullptr);
     if constexpr (kMasked) {
         if (!column_live(mask, t)) {
             if constexpr (kWriteMean) {
@@ -5256,8 +5266,9 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
         (source.activation == moe::ExpertActivation::kA4 || a4r_35b_direct) && !ggml &&
         source.ggml.gate_up_format != QType::FP8_E4M3FN_B128;
     if (source.fused_combine_bf16 != nullptr) {
-        require(source.routing_weights != nullptr && use_wide && unstaged_direct && source.omma_narrow,
-                "fused_combine_bf16 requires device-resident W4A4 wide+OMMA call with routing_weights");
+        require(source.routing_weights != nullptr && use_wide && unstaged_direct &&
+                    (source.omma_narrow || a4r_35b_direct),
+                "fused_combine_bf16 requires device-resident W4A4/A4R wide+OMMA call with routing_weights");
         CUDA_CHECK(cudaMemsetAsync(source.fused_combine_bf16, 0,
                                    static_cast<std::size_t>(x.ne[0]) * static_cast<std::size_t>(x.ne[1]) * sizeof(bf16),
                                    stream));
@@ -5362,15 +5373,23 @@ void moe_combine_inject(const Tensor& outputs, const MoeRouting& routing, const 
         mean_out   = static_cast<bf16*>(stream_mean->data);
     }
     const bool want_next_norm = next_norm_weight != nullptr || next_norm_out != nullptr;
+    const bool want_inv_rms   = want_next_norm && next_norm_out != nullptr && next_norm_out->dtype == DType::FP32;
     if (want_next_norm) {
-        require(next_norm_weight != nullptr && next_norm_out != nullptr,
-                "combine inject next norm requires both weight and output");
-        require(contiguous(*next_norm_out, DType::BF16) &&
-                    (contiguous(*next_norm_weight, DType::BF16) || contiguous(*next_norm_weight, DType::FP32)),
-                "combine inject next norm requires BF16 output and BF16 or FP32 weight");
-        require(next_norm_weight->ne[0] == streams * hidden && next_norm_weight->ne[1] == 1 &&
-                    next_norm_out->ne[0] == streams * hidden && next_norm_out->ne[1] == columns,
-                "combine inject next norm shapes disagree");
+        require(next_norm_out != nullptr, "combine inject next norm requires output");
+        if (want_inv_rms) {
+            require(contiguous(*next_norm_out, DType::FP32) &&
+                        next_norm_out->ne[0] == streams && next_norm_out->ne[1] == columns,
+                    "combine inject inv_rms requires FP32 [S, T] output");
+        } else {
+            require(next_norm_weight != nullptr,
+                    "combine inject next norm requires both weight and output");
+            require(contiguous(*next_norm_out, DType::BF16) &&
+                        (contiguous(*next_norm_weight, DType::BF16) || contiguous(*next_norm_weight, DType::FP32)),
+                    "combine inject next norm requires BF16 output and BF16 or FP32 weight");
+            require(next_norm_weight->ne[0] == streams * hidden && next_norm_weight->ne[1] == 1 &&
+                        next_norm_out->ne[0] == streams * hidden && next_norm_out->ne[1] == columns,
+                    "combine inject next norm shapes disagree");
+        }
         require(next_norm_eps > 0.0F, "combine inject next norm epsilon must be positive");
     }
     const auto* routed_out = static_cast<const bf16*>(outputs.data);
@@ -5387,7 +5406,8 @@ void moe_combine_inject(const Tensor& outputs, const MoeRouting& routing, const 
         const int vec_elems      = hidden / 8;
         const int norm_threads   = (vec_elems <= 320 && vec_elems % 32 == 0) ? vec_elems : kThreads;
         const bool fused_next_norm = want_next_norm && mean_out == nullptr && vec_elems == norm_threads &&
-                                     aligned_16(next_norm_weight->data) && aligned_16(next_norm_out->data);
+                                     (want_inv_rms || aligned_16(next_norm_weight->data)) &&
+                                     aligned_16(next_norm_out->data);
         // When next_norm is not fused, spread CTAs across up to 24 SMs (<= sm_count()/2 on GB10 so
         // pdl::enter() triggers the next HyperConnection mixer immediately while combine runs) while
         // keeping 128-bit uint4 vector loads/stores.
@@ -5402,7 +5422,7 @@ void moe_combine_inject(const Tensor& outputs, const MoeRouting& routing, const 
             }
         }
         const pdl::LaunchConfig cfg{dim3((vec_elems + threads - 1) / threads, columns), dim3(threads), 0, stream};
-        const void* nn_w   = fused_next_norm ? next_norm_weight->data : nullptr;
+        const void* nn_w   = (fused_next_norm && !want_inv_rms) ? next_norm_weight->data : nullptr;
         bf16*       nn_out = fused_next_norm ? static_cast<bf16*>(next_norm_out->data) : nullptr;
         auto launch_vec8 = [&](auto kernel) {
             CUDA_CHECK(pdl::launch_with(dep, cfg, kernel, routed_out, weights, gate, shared_out, inject_in,
@@ -5410,6 +5430,16 @@ void moe_combine_inject(const Tensor& outputs, const MoeRouting& routing, const 
                                         mean_pitch, stream_mean_first_column, nn_w, nn_out, next_norm_eps));
         };
         if (fused_next_norm) {
+            if (want_inv_rms) {
+                if (precombined_bf16 && !masked) {
+                    launch_vec8(combine_inject_vec8_kernel<false, false, CombineNextNorm::kInvRms, true>);
+                } else if (masked) {
+                    launch_vec8(combine_inject_vec8_kernel<true, false, CombineNextNorm::kInvRms>);
+                } else {
+                    launch_vec8(combine_inject_vec8_kernel<false, false, CombineNextNorm::kInvRms>);
+                }
+                return;
+            }
             if (precombined_bf16 && !masked) {
                 if (next_norm_weight->dtype == DType::FP32) {
                     launch_vec8(combine_inject_vec8_kernel<false, false, CombineNextNorm::kFp32, true>);

@@ -145,6 +145,104 @@ struct HcCollapseEpilogue {
     }
 };
 
+template <class NormWeight>
+struct HcCollapseNormEpilogue {
+    const bf16* residual;      // [S*H, T]
+    const NormWeight* weight;  // [S*H]
+    const float* inv_rms;      // [S, T]
+    bf16* x;                   // [H, T]
+    int hidden;
+
+    template <class Cfg>
+    static constexpr int kSharedBytes = Cfg::kBlockTokens * (Cfg::kBlockRows + 8) * 2;
+
+    template <class Cfg, bool Full, class Tile, class Acc>
+    __device__ __forceinline__ void finish_tile(const Tile&, unsigned char* scratch, const Acc& acc, int m0, int n0,
+                                                int, int n) const {
+        constexpr int BM = Cfg::kBlockRows, BN = Cfg::kBlockTokens, Pitch = BM + 8;
+        constexpr int Features = BM / kStreams;
+        static_assert(Features % 8 == 0);
+        constexpr int Octets = Features / 8;
+        auto* u = reinterpret_cast<bf16*>(scratch);
+        const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
+        const int wm = warp / Cfg::kWarpGridTokens, wn = warp % Cfg::kWarpGridTokens;
+        const int gid = lane >> 2, lid = lane & 3;
+        __syncthreads();
+#pragma unroll
+        for (int mi = 0; mi < Cfg::kMmaRows; ++mi) {
+            const int r0 = wm * Cfg::kWarpRows + mi * 16 + gid;
+#pragma unroll
+            for (int ni = 0; ni < Cfg::kMmaTokens; ++ni) {
+                const int c0 = wn * Cfg::kWarpTokens + ni * 8 + 2 * lid;
+                u[c0 * Pitch + r0]           = __float2bfloat16_rn(acc[mi][ni][0]);
+                u[(c0 + 1) * Pitch + r0]     = __float2bfloat16_rn(acc[mi][ni][1]);
+                u[c0 * Pitch + r0 + 8]       = __float2bfloat16_rn(acc[mi][ni][2]);
+                u[(c0 + 1) * Pitch + r0 + 8] = __float2bfloat16_rn(acc[mi][ni][3]);
+            }
+        }
+        __syncthreads();
+        const bool full_tokens  = Full || (n0 + BN <= n);
+        const std::size_t width = static_cast<std::size_t>(kStreams) * hidden;
+        for (int item = tid; item < Octets * BN; item += Cfg::kThreads) {
+            const int j = (item % Octets) * 8, c = item / Octets;
+            const int t = n0 + c, d = m0 + j;
+            if (!full_tokens && t >= n) { continue; }
+            const std::size_t base_t = static_cast<std::size_t>(t) * width + d;
+            float sum[8] = {0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) {
+                const std::size_t sd = static_cast<std::size_t>(s) * hidden + d;
+                const uint4 rv       = *reinterpret_cast<const uint4*>(&residual[base_t + static_cast<std::size_t>(s) * hidden]);
+                const uint4 uv       = *reinterpret_cast<const uint4*>(&u[c * Pitch + s * Features + j]);
+                const float inv_s    = inv_rms[static_cast<std::size_t>(t) * kStreams + s];
+                float wf[8];
+                if constexpr (sizeof(NormWeight) == 4) {
+                    const float4 w0 = *reinterpret_cast<const float4*>(&weight[sd]);
+                    const float4 w1 = *reinterpret_cast<const float4*>(&weight[sd + 4]);
+                    wf[0] = 1.0F + w0.x; wf[1] = 1.0F + w0.y; wf[2] = 1.0F + w0.z; wf[3] = 1.0F + w0.w;
+                    wf[4] = 1.0F + w1.x; wf[5] = 1.0F + w1.y; wf[6] = 1.0F + w1.z; wf[7] = 1.0F + w1.w;
+                } else {
+                    const uint4 wv   = *reinterpret_cast<const uint4*>(&weight[sd]);
+                    const bf16* ws   = reinterpret_cast<const bf16*>(&wv);
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) { wf[k] = 1.0F + __bfloat162float(ws[k]); }
+                }
+                const auto* up = reinterpret_cast<const __nv_bfloat162*>(&uv);
+                const auto* rp = reinterpret_cast<const __nv_bfloat162*>(&rv);
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const bf16 n0 = __float2bfloat16_rn((__bfloat162float(rp[p].x) * inv_s) * wf[2 * p]);
+                    const bf16 n1 = __float2bfloat16_rn((__bfloat162float(rp[p].y) * inv_s) * wf[2 * p + 1]);
+                    sum[2 * p]     += hc_sigmoid(__bfloat162float(up[p].x)) * __bfloat162float(n0);
+                    sum[2 * p + 1] += hc_sigmoid(__bfloat162float(up[p].y)) * __bfloat162float(n1);
+                }
+            }
+            constexpr float kInvS = 1.0F / static_cast<float>(kStreams);
+            uint4 out_vec;
+            auto* op = reinterpret_cast<__nv_bfloat162*>(&out_vec);
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                op[p] = __floats2bfloat162_rn(sum[2 * p] * kInvS, sum[2 * p + 1] * kInvS);
+            }
+            *reinterpret_cast<uint4*>(&x[static_cast<std::size_t>(t) * hidden + d]) = out_vec;
+        }
+    }
+};
+
+template <class Schedule, class NormWeight>
+void launch_norm(const Tensor& m, const Weight& up, const Tensor& residual, const Tensor& norm_weight,
+                 const Tensor& inv_rms, Tensor& x, cudaStream_t stream) {
+    constexpr int Features = Schedule::kBlockRows / kStreams;
+    const int hidden       = x.ne[0];
+    launch_q8_a16_mma<Schedule, HcStreamRows<Features>>(
+        q8_linear_operands(m, up), HcNoOutput{},
+        HcCollapseNormEpilogue<NormWeight>{static_cast<const bf16*>(residual.data),
+                                           static_cast<const NormWeight*>(norm_weight.data),
+                                           static_cast<const float*>(inv_rms.data),
+                                           static_cast<bf16*>(x.data), hidden},
+        stream, HcStreamRows<Features>{hidden});
+}
+
 template <class Schedule>
 void launch(const Tensor& m, const Weight& up, const Tensor& normalized, Tensor& x, cudaStream_t stream) {
     constexpr int Features = Schedule::kBlockRows / kStreams;
@@ -236,6 +334,41 @@ void hc_up_collapse(const Tensor& m, const Weight& up, const Tensor& normalized,
         return launch<q8_instances::MmaR128x64T128K64A1>(m, up, normalized, x, stream);
     }
     return launch<q8_instances::MmaR64T128>(m, up, normalized, x, stream);
+}
+
+bool hc_up_collapse_norm_supported(const Weight& up, const Tensor& norm_weight,
+                                   std::int32_t hidden, std::int32_t streams,
+                                   std::int32_t columns) noexcept {
+    if (up.qtype != QType::Q8_G32_FP16 || hidden % 32 != 0 || columns < 256) {
+        return false;
+    }
+    if (norm_weight.data == nullptr ||
+        (norm_weight.dtype != DType::BF16 && norm_weight.dtype != DType::FP32) ||
+        (reinterpret_cast<std::uintptr_t>(norm_weight.data) & 15U) != 0U) {
+        return false;
+    }
+    return hc_up_collapse_supported(up, hidden, streams, columns);
+}
+
+void hc_up_collapse_norm(const Tensor& m, const Weight& up, const Tensor& residual,
+                         const Tensor& norm_weight, const Tensor& inv_rms, std::int32_t streams,
+                         Tensor& x, cudaStream_t stream) {
+    const std::int32_t T = m.ne[1];
+    if (!hc_up_collapse_norm_supported(up, norm_weight, x.ne[0], streams, T) || m.ne[0] != up.k ||
+        residual.ne[1] != T || residual.ne[0] != up.n || x.ne[1] != T || inv_rms.ne[0] != streams ||
+        inv_rms.ne[1] != T) {
+        throw std::invalid_argument("hyper_connection: fused up + collapse_norm shapes disagree");
+    }
+    if (norm_weight.dtype == DType::FP32) {
+        if (T <= 512) {
+            return launch_norm<q8_instances::MmaR64x32T128K64A2, float>(m, up, residual, norm_weight, inv_rms, x, stream);
+        }
+        return launch_norm<q8_instances::MmaR128x64T128K64A1, float>(m, up, residual, norm_weight, inv_rms, x, stream);
+    }
+    if (T <= 512) {
+        return launch_norm<q8_instances::MmaR64x32T128K64A2, bf16>(m, up, residual, norm_weight, inv_rms, x, stream);
+    }
+    return launch_norm<q8_instances::MmaR128x64T128K64A1, bf16>(m, up, residual, norm_weight, inv_rms, x, stream);
 }
 
 } // namespace infernix::ops::detail

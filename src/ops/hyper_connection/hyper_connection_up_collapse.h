@@ -27,6 +27,16 @@ namespace infernix::ops::detail {
 void hc_up_collapse(const Tensor& m, const Weight& up, const Tensor& normalized, std::int32_t streams, Tensor& x,
                     cudaStream_t stream);
 
+// Same as hc_up_collapse, but computes normalized = bf16(residual * inv_rms * (1 + norm_weight))
+// on the fly in the epilogue (never reading a materialized [S*H, T] normalized buffer).
+[[nodiscard]] bool hc_up_collapse_norm_supported(const Weight& up, const Tensor& norm_weight,
+                                                 std::int32_t hidden, std::int32_t streams,
+                                                 std::int32_t columns) noexcept;
+
+void hc_up_collapse_norm(const Tensor& m, const Weight& up, const Tensor& residual,
+                         const Tensor& norm_weight, const Tensor& inv_rms, std::int32_t streams,
+                         Tensor& x, cudaStream_t stream);
+
 // The composed route's collapse: x from u = W_up m (BF16 [S*H, T]) and normalized, the same expression
 // as hc_up_collapse's epilogue.
 void hc_collapse(const Tensor& u, const Tensor& normalized, std::int32_t streams, Tensor& x, cudaStream_t stream);

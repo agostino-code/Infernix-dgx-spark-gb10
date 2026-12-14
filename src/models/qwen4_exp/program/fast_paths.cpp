@@ -639,6 +639,13 @@ constexpr std::array kQualified{
     Qualification{FastPath::Nvfp4A4Pair, {DenseKernels::Nvfp4, true, KvCacheStorage::Fp8KeyNvfp4Value}},
     Qualification{FastPath::Nvfp4A4Pair, {DenseKernels::Nvfp4, true, KvCacheStorage::Vq2}},
     Qualification{FastPath::Nvfp4A4Pair, {DenseKernels::Nvfp4, true, KvCacheStorage::Q4KeyVq2Value}},
+    Qualification{FastPath::Nvfp4A4Pair, {DenseKernels::Nvfp4, false, KvCacheStorage::BFloat16}},
+    Qualification{FastPath::Nvfp4A4Pair, {DenseKernels::Nvfp4, false, KvCacheStorage::Int8Group64}},
+    Qualification{FastPath::Nvfp4A4Pair, {DenseKernels::Nvfp4, false, KvCacheStorage::Fp8E4M3Row256}},
+    Qualification{FastPath::Nvfp4A4Pair, {DenseKernels::Nvfp4, false, KvCacheStorage::Nvfp4Group16}},
+    Qualification{FastPath::Nvfp4A4Pair, {DenseKernels::Nvfp4, false, KvCacheStorage::Fp8KeyNvfp4Value}},
+    Qualification{FastPath::Nvfp4A4Pair, {DenseKernels::Nvfp4, false, KvCacheStorage::Vq2}},
+    Qualification{FastPath::Nvfp4A4Pair, {DenseKernels::Nvfp4, false, KvCacheStorage::Q4KeyVq2Value}},
     // fp16-gdn-state stays an opt-in candidate (--fast-path fp16-gdn-state), matching all other
     // qwen4_exp configurations: 36-layer FP16 recurrent-state rounding across 210K+ context
     // degrades 262K NIAH (premature_eos_mid_enumeration at 284/2048 on FastQ-RHT16 seed=1234)
