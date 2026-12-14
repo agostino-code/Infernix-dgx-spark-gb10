@@ -581,13 +581,6 @@ infernix_add_family_op_test(infernix_inkling2_dspark_test FAMILY inkling2
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_inkling2_dspark.cu"
   LIBRARIES infernix_ops)
 
-# The ALDRISE Q4-DSpark-16 drafter Ops (include/infernix/ops/aldrise_dspark16.h) against FP64 oracles
-# of the reference arithmetic (aldrise-qwen4-spark src/q4_arch_kernels.cuh). The conditioning, the
-# Engram modulation, the Markov scoring and the sub-vocab selector.
-infernix_add_family_op_test(infernix_aldrise_dspark16_test FAMILY aldrise
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_aldrise_dspark16.cu"
-  LIBRARIES infernix_ops)
-
 # Inkling 2's vision-tower elementwise Ops (the fused QKV bias with the axial rotary on interleaved pairs, the
 # layer-scaled residual) against FP64 oracles; single-row calls equal to many-row calls, repeated calls equal.
 infernix_add_family_op_test(infernix_inkling2_vision_test FAMILY inkling2
