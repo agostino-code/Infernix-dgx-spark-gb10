@@ -831,8 +831,7 @@ INFERNIX_OP_TEST(hyper_connection) {
                 const auto r     = residual(T, 1000U + static_cast<std::uint32_t>(T));
                 const Result got = run(p, r, T, inject, ws, stream, false, fp32_norm);
                 compare(got, oracle(r, norm, p.down_values, p.down_rows, p.up_values, T),
-                        T <= (codec == Codec::Q8 ? infernix::ops::detail::kHcMixFusedMaxColumnsQ8
-                                                 : (codec == Codec::Q4 ? 4 : infernix::ops::detail::kHcMixFusedMaxColumnsBf16)),
+                        T <= (codec == Codec::Bf16 ? infernix::ops::detail::kHcMixFusedMaxColumnsBf16 : 4),
                         inject, tag + " T=" + std::to_string(T));
                 check(ws.peak_used() <= capacity, tag + ": the workspace capacity covers T=" + std::to_string(T));
             }
@@ -865,12 +864,12 @@ INFERNIX_OP_TEST(hyper_connection) {
                              (!inject || std::equal(nine.inject.begin(), nine.inject.end(), all.inject.begin()));
                 check(same9, tag + ": a 9-column call equals the first nine of the 16-column call");
             }
-            if (codec == Codec::Q4) {
+            if (codec == Codec::Q4 || codec == Codec::Q8) {
                 const std::vector<std::uint16_t> r5(r16.begin(), r16.begin() + 5 * kW);
                 const Result five = run(p, r5, 5, inject, ws, stream, false, fp32_norm);
                 const bool same5 = std::equal(five.x.begin(), five.x.end(), all.x.begin()) &&
                                    (!inject || std::equal(five.inject.begin(), five.inject.end(), all.inject.begin()));
-                check(same5, tag + ": a 5-column Q4 MMA call equals the first five of the 16-column call");
+                check(same5, tag + ": a 5-column MMA call equals the first five of the 16-column call");
                 const Result captured5 = run(p, r5, 5, inject, ws, stream, true, fp32_norm);
                 check(captured5.x == five.x && captured5.inject == five.inject,
                       tag + ": a graph-captured 5-column call equals the eager call");

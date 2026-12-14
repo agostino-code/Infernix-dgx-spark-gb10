@@ -585,6 +585,35 @@ struct RootForkSidesDecision {
     return out;
 }
 
+// Selects 0..kMaxRootForkSides distinct alternative step-0 tokens in descending candidate order
+// for a greedy DFlash2 row based on step-0 temperature-1 softmax confidence `p0`
+// (`p0 >= 0.85 -> 0`, `[0.65, 0.85) -> 1`, `[0.40, 0.65) -> 2`, `< 0.40 -> 3`), preserving
+// the QSA block-boundary guard `(position % ratio) == (ratio - 2)`.
+[[nodiscard]] inline RootForkSidesDecision choose_greedy_root_fork_sides(
+    std::int32_t main_token, std::span<const std::int32_t> candidates, float p0,
+    std::int32_t position, std::int32_t ratio,
+    std::int32_t max_sides = kMaxRootForkSides) noexcept {
+    if (ratio > 1 && (position % ratio) == (ratio - 2)) { return {}; }
+    if (candidates.size() < 2 || max_sides <= 0 || !std::isfinite(p0) || p0 >= 0.85F) { return {}; }
+    const std::int32_t tier = p0 >= 0.65F ? 1 : (p0 >= 0.40F ? 2 : 3);
+    const std::int32_t want = std::min({tier, max_sides, kMaxRootForkSides});
+    RootForkSidesDecision out{};
+    for (const std::int32_t tok : candidates) {
+        if (tok < 0 || tok == main_token) { continue; }
+        bool dup = false;
+        for (std::int32_t j = 0; j < out.count; ++j) {
+            if (out.side_tokens[static_cast<std::size_t>(j)] == tok) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) { continue; }
+        out.side_tokens[static_cast<std::size_t>(out.count++)] = tok;
+        if (out.count >= want) { break; }
+    }
+    return out;
+}
+
 // Prunes `proposed_sides` (`0..kMaxRootForkSides` from choose_root_fork_sides) to the count `s`
 // maximizing expected committed tokens per unit round time `(base_tokens + gain(s)) / cost(s)`
 // under the lane's empirical step-0 rejection rate `1 - main_first_accept` and MoE coupon-collector
