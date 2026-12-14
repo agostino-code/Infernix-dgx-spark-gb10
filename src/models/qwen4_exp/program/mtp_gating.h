@@ -727,6 +727,62 @@ struct LiteTreeDecision {
     return best_s;
 }
 
+// LiteTree-style multi-level sampled tree builder for DFlash2 (transport = 0, without-replacement):
+// level 0 uses choose_root_fork_sides + profitable_root_fork_sides; levels j = 1..2 with
+// reach >= 0.55 and top-1 prob < 0.70 attach 1 without-replacement alternative to parent j.
+[[nodiscard]] inline LiteTreeDecision choose_sampled_lite_tree(
+    std::span<const std::int32_t> drafts, std::span<const std::int32_t> candidates,
+    std::span<const float> q, std::int32_t cand_stride, std::span<const double> chain_accept,
+    std::int32_t position, std::int32_t ratio, std::uint64_t seed, std::int32_t experts,
+    std::int32_t top_k, double dense_equiv, std::int32_t max_sides = kMaxLiteTreeSides) noexcept {
+    LiteTreeDecision out{};
+    const auto n             = static_cast<std::int32_t>(drafts.size());
+    const std::int32_t limit = std::min({max_sides, kMaxLiteTreeSides});
+    if (n < 1 || limit <= 0 || cand_stride < 2 ||
+        static_cast<std::int32_t>(candidates.size()) < n * cand_stride ||
+        static_cast<std::int32_t>(q.size()) < n * cand_stride) {
+        return out;
+    }
+    const auto dec0 = choose_root_fork_sides(
+        drafts[0], candidates.subspan(0, cand_stride), q.subspan(0, cand_stride), position, ratio,
+        seed, std::min(limit, kMaxRootForkSides));
+    const std::int32_t keep0 = profitable_root_fork_sides(
+        drafts[0], candidates.subspan(0, cand_stride), q.subspan(0, cand_stride),
+        std::span<const std::int32_t>(dec0.side_tokens.data(), dec0.count), dec0.count,
+        chain_accept, n, experts, top_k, dense_equiv);
+    for (std::int32_t k = 0; k < keep0; ++k) {
+        out.side_tokens[static_cast<std::size_t>(out.count)]  = dec0.side_tokens[static_cast<std::size_t>(k)];
+        out.side_parents[static_cast<std::size_t>(out.count)] = 0;
+        ++out.count;
+    }
+    const auto max_prob = [&](std::int32_t j) noexcept {
+        float mp = 0.0F;
+        const std::size_t base = static_cast<std::size_t>(j) * cand_stride;
+        for (std::int32_t ci = 0; ci < cand_stride; ++ci) {
+            const float p = q[base + ci];
+            if (std::isfinite(p) && p > mp) { mp = p; }
+        }
+        return mp;
+    };
+    double reach = std::clamp(static_cast<double>(max_prob(0)), 0.0, 1.0);
+    for (std::int32_t j = 1; j < n && j <= 2 && out.count < limit; ++j) {
+        const float mp = max_prob(j);
+        if (reach >= 0.55 && mp > 0.0F && mp < 0.70F) {
+            const std::size_t base = static_cast<std::size_t>(j) * cand_stride;
+            const auto decj = choose_root_fork_sides(
+                drafts[static_cast<std::size_t>(j)], candidates.subspan(base, cand_stride),
+                q.subspan(base, cand_stride), position + j, ratio, seed, 1);
+            if (decj.count > 0) {
+                out.side_tokens[static_cast<std::size_t>(out.count)]  = decj.side_tokens[0];
+                out.side_parents[static_cast<std::size_t>(out.count)] = j;
+                ++out.count;
+            }
+        }
+        reach *= std::clamp(static_cast<double>(mp), 0.0, 1.0);
+    }
+    return out;
+}
+
 // Optimal max draft length K in [0, most] for a B=1 device-gated MTP chain: step 1 runs
 // unconditionally (`step_cost`), while step k >= 2 executes behind the prefix continuation gate
 // (`sqrt(prev_reach) * step_cost`, using sqrt(prev_reach) to guard against drafter overconfidence
