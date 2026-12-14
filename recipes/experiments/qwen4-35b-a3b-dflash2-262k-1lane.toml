@@ -1,6 +1,5 @@
 # Experiment: Qwen4-35B-A3B NVFP4 FastQ-RHT16 + DFlash2 companion baseline (262K, 1 lane).
-# Same target, KV dtype, sampling, and n-gram settings as the DSpark16 experiments so DFlash2 vs
-# DSpark16 (32K / 96K) can be benchmarked apples-to-apples.
+# Same target, KV dtype, sampling, and n-gram settings with a 262,144-token context window.
 reasoning-effort = "high"
 tolerant-tool-calls = true
 temperature = 1.0
@@ -15,7 +14,7 @@ dry-allowed-length = 3
 dry-penalty-last-n = 64
 content-guard = "stop"
 vision = true
-max-context = 1048576
+max-context = 262144
 max-concurrency = 1
 kv-capacity = "auto"
 kv-dtype = "int8"

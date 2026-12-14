@@ -58,8 +58,10 @@ struct TieredLmHeadWeights {
 [[nodiscard]] std::size_t tiered_lm_head_workspace_bytes(std::int32_t max_columns);
 
 // Pass-1 (Had-32 pre-rot + 3-bit/1-bit TC Top-32 per CTA + Top-128 merge) followed by Pass-2 exact
-// rescoring of the 128 candidates per column using `bf16_head` or `q8_head`.
-// Outputs match ScreenedCompactOut: ids I32 [cap, T] (cap >= 128), logits FP32 [cap, T], counts I32 [T].
+// rescoring of up to min(cap, min(policy.rescored, 128)) candidates per column within `policy.margin`
+// of the column's best Pass-1 score (keeping at least min(2, valid_rows) rows) using `bf16_head` or
+// `q8_head`. Updates `policy.counters` and audits against `policy.audit_exact_logits` when set.
+// Outputs match ScreenedCompactOut: ids I32 [cap, T] (cap >= 32), logits FP32 [cap, T], counts I32 [T].
 void tiered_lm_head_compact(const Tensor& x, const Tensor& bf16_head, const Weight& q8_head,
                             const TieredLmHeadWeights& tiered, const ScreenedHeadPolicy& policy, Tensor& ids,
                             Tensor& logits, Tensor& counts, WorkspaceArena& work, cudaStream_t stream);
