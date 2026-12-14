@@ -11,6 +11,7 @@
 #include "infernix/ops/ggml_linear.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
 #include "infernix/ops/rope.h"
+#include "infernix/ops/tiered_lm_head.h"
 #include "infernix/ops/weight_input.h"
 
 #include <memory>
@@ -187,6 +188,8 @@ public:
     std::optional<LinearParameters> output_head_q8;
     // output_head's 2-bit screen (q2_g64_fp16 [V, H]) when bound (the screened-lm-head fast path).
     std::optional<Weight> output_head_screen;
+    // Optional load-time GPU-quantized 3-bit hot + 1-bit cold Hadamard-32 screen (INFERNIX_TIERED_LM_HEAD=1).
+    std::optional<ops::TieredLmHeadWeights> output_head_tiered;
     struct OutputHeadLoraParameters {
         DeviceBuffer factors;
         const std::uint16_t* a = nullptr; // fast route: BF16 [rank, k]

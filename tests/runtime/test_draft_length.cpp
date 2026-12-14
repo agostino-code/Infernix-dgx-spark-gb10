@@ -4,6 +4,7 @@
 // best of every pair of row lengths under the padded round's cost.
 
 #include "runtime/speculative/draft_length.h"
+#include "runtime/speculative/gamma_downshift.h"
 
 #include <algorithm>
 #include <array>
@@ -222,6 +223,45 @@ int main() {
             std::array<double, 8> noisy{0.0, 0.0, 25.0, 0.0, 24.0, 0.0, 0.0, 0.0};
             require(estimate_width_costs(noisy, out, 0.1, 0.12), "noisy bucket reports measured");
             require(std::abs(out[5] - 24.0) < 1e-12, "negative measured slope clamps at 0");
+        }
+
+        // GammaDownshift: warmup protection, hysteresis downshift (Full -> Mid -> Deep),
+        // instant snap-back on full-block hit and EMA recovery, for both block-16 and block-8.
+        {
+            using infernix::runtime::speculative::GammaDownshift;
+            using infernix::runtime::speculative::GammaDownshiftConfig;
+            using infernix::runtime::speculative::GammaTier;
+            GammaDownshift gd;
+            gd.reset(GammaDownshiftConfig::for_block16());
+            require(gd.effective_width(15) == 15, "starts at full width");
+
+            // Warmup rounds (3 low rounds < 4 warmup): stays Full.
+            for (int i = 0; i < 3; ++i) { gd.observe(15, 1); }
+            require(gd.tier == GammaTier::Full && gd.effective_width(15) == 15, "stays Full during warmup");
+
+            // Sustained low acceptance (1/15): downshifts after low_streak_rounds (4).
+            for (int i = 0; i < 4; ++i) { gd.observe(15, 1); }
+            require(gd.tier == GammaTier::Deep && gd.effective_width(15) == 5, "downshifts to Deep on low EMA");
+
+            // Full-block hit (5/5) snaps straight back to Full.
+            gd.observe(5, 5);
+            require(gd.tier == GammaTier::Full && gd.effective_width(15) == 15, "full-block hit snaps back to Full");
+
+            // Mid-tier downshift (EMA ~ 1.95 between deep_below=1.75 and downshift_below=2.15).
+            gd.reset(GammaDownshiftConfig::for_block16());
+            for (int i = 0; i < 8; ++i) { gd.observe(15, 2); }
+            require(gd.tier == GammaTier::Mid && gd.effective_width(15) == 7, "downshifts to Mid on ~2.0 EMA");
+
+            // EMA recovery >= snap_back_at (2.60) restores Full without requiring a full-block hit.
+            for (int i = 0; i < 4; ++i) { gd.observe(7, 4); }
+            require(gd.tier == GammaTier::Full && gd.effective_width(15) == 15, "EMA recovery restores Full");
+
+            // Block-8 preset (DFlash2): Mid=5, Deep=3.
+            gd.reset(GammaDownshiftConfig::for_block8());
+            for (int i = 0; i < 8; ++i) { gd.observe(7, 0); }
+            require(gd.tier == GammaTier::Deep && gd.effective_width(7) == 3, "block-8 downshifts to Deep=3");
+            gd.observe(3, 3);
+            require(gd.tier == GammaTier::Full && gd.effective_width(7) == 7, "block-8 snaps back to 7");
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());

@@ -27,6 +27,7 @@
 #include "models/qwen4_exp/execution/dflash2.h"
 #include "models/qwen4_exp/execution/forward.h"
 #include "runtime/speculative/draft_length.h"
+#include "runtime/speculative/gamma_downshift.h"
 #include "models/qwen4_exp/execution/parameters.h"
 #include "models/qwen4_exp/frontend/ngram_hash.h"
 #include "models/qwen4_exp/expert_offload.h"
@@ -616,6 +617,7 @@ struct ResumeStateImpl {
     std::uint64_t mtp_policy_rounds = 0;
     MtpCumulative mtp_cumulative;
     runtime::speculative::DraftCalibration dflash_calibration; // DFlash2: acceptance by selector-probability decile
+    runtime::speculative::GammaDownshift gamma_downshift;      // hysteresis verify-width downshift (opt-in)
     std::array<double, 8> ngram_accept{}; // the n-gram copies' acceptance per confidence bucket (0..7)
     std::vector<ConstrainedDraw> constraint_trace;
     ExpertResidency::Stats cache_at_admission;
@@ -700,6 +702,8 @@ public:
         // DFlash2 (--draft-tokens auto): a draft's acceptance (given the earlier ones') by its
         // selector probability's decile.
         runtime::speculative::DraftCalibration dflash_calibration;
+        // Hysteresis verify-width downshift for fixed-width single-sequence DFlash2 / DSpark16.
+        runtime::speculative::GammaDownshift gamma_downshift;
         // Conditional acceptance of an n-gram copy position by multi-feature confidence bucket
         // (0..6 standalone SAM length/occurrences/recency, 7 neural-stitched SAM).
         std::array<double, 8> ngram_accept{};
@@ -2290,6 +2294,8 @@ public:
         lane.dflash_calibration = (sampled_dflash_drafts_ && lane.sampling.temperature > 0.0F)
                                       ? dflash_sampled_process_calibration_
                                       : dflash_process_calibration_;
+        lane.gamma_downshift.reset(dspark16_ ? runtime::speculative::GammaDownshiftConfig::for_block16()
+                                             : runtime::speculative::GammaDownshiftConfig::for_block8());
         lane.mtp_cumulative.reset((sampled_drafts_ && lane.sampling.temperature > 0.0F) ? kMtpSampledCumulativeBase
                                                                                        : kMtpCumulativeBase);
         if (lane.sampling.temperature > 0.0F) {
@@ -2378,6 +2384,7 @@ public:
         r.mtp_policy_rounds       = lane.mtp_policy_rounds;
         r.mtp_cumulative          = lane.mtp_cumulative;
         r.dflash_calibration      = lane.dflash_calibration;
+        r.gamma_downshift         = lane.gamma_downshift;
         r.ngram_accept            = lane.ngram_accept;
         r.constraint_trace        = lane.constraint_trace;
         r.cache_at_admission      = lane.cache_at_admission;
@@ -2397,6 +2404,7 @@ public:
         lane.mtp_policy_rounds       = r.mtp_policy_rounds;
         lane.mtp_cumulative          = r.mtp_cumulative;
         lane.dflash_calibration      = r.dflash_calibration;
+        lane.gamma_downshift         = r.gamma_downshift;
         lane.ngram_accept            = r.ngram_accept;
         lane.constraint_trace        = r.constraint_trace;
         lane.cache_at_admission      = r.cache_at_admission;
@@ -3370,7 +3378,11 @@ public:
                 // below --spec-min-p, and with --draft-tokens auto only the calibrated length of them
                 // (draft_length.h). The proposal staged only column 0's n-gram rows.
                 if (batch == 1 && !from_ngram_[0] && extents[0] > 0) {
-                    if (options_.auto_draft_length) { extents[0] = dflash2_auto_length(lanes_[lanes[0]], extents[0]); }
+                    if (options_.auto_draft_length) {
+                        extents[0] = dflash2_auto_length(lanes_[lanes[0]], extents[0]);
+                    } else if (kAdaptiveGamma) {
+                        extents[0] = lanes_[lanes[0]].gamma_downshift.effective_width(extents[0]);
+                    }
                 } else if (batch >= 2 && options_.auto_draft_length) {
                     // A multi-row DFlash2 round verifies one width across its drafter rows, chosen from
                     // all rows' drafts (dflash2_pair_width); its drafter rows keep at most that many.
@@ -3465,8 +3477,12 @@ public:
                         extents[b] = std::min({extents[b], fixed_cap, dspark16_confident_[b]});
                     }
                 }
-                if (batch == 1 && !from_ngram_[0] && extents[0] > 0 && options_.auto_draft_length) {
-                    extents[0] = dspark16_auto_length(lanes_[lanes[0]], extents[0]);
+                if (batch == 1 && !from_ngram_[0] && extents[0] > 0) {
+                    if (options_.auto_draft_length) {
+                        extents[0] = dspark16_auto_length(lanes_[lanes[0]], extents[0]);
+                    } else if (kAdaptiveGamma) {
+                        extents[0] = lanes_[lanes[0]].gamma_downshift.effective_width(extents[0]);
+                    }
                 }
                 for (std::int32_t b = 0; b < batch; ++b) {
                     if (from_ngram_[b]) { continue; }
@@ -7313,6 +7329,9 @@ private:
                     const auto verified = static_cast<std::uint32_t>(nn);
                     const auto taken    = static_cast<std::uint32_t>(neural_A);
                     lane.dflash_calibration.observe(confidences, verified, taken, kAcceptanceWeight);
+                    if (kAdaptiveGamma && !options_.auto_draft_length && lanes.size() == 1) {
+                        lane.gamma_downshift.observe(verified, taken);
+                    }
                     const bool row_dflash_sampled =
                         (dspark16_ || sampled_dflash_drafts_) && lane.sampling.temperature > 0.0F;
                     (row_dflash_sampled ? dflash_sampled_process_calibration_ : dflash_process_calibration_)
@@ -9621,6 +9640,7 @@ private:
     // 0.25 / 0.40 / 0.50 against 0.31 after a 16K prompt 0.981 / 0.984 / 0.991 / 0.974 / 0.954x, at short context
     // 0.973 / 0.989 / 1.002 / 0.990 / 0.963x, on the struct fixture 0.982 / 0.988 / 0.993 / 1.016 / 1.019x.
     static inline const double kDFlashDraftCost = policy_double("INFERNIX_DFLASH_DRAFT_COST", 0.15);
+    static inline const bool kAdaptiveGamma     = temporary_switches::integer("INFERNIX_ADAPTIVE_GAMMA", 0, 0, 1) != 0;
     static constexpr double kDFlashProposalCost = 0.1;
     // The online draft cost (width_cost): sample decay (about 50 rounds), the rounds and the share of
     // K's variance (of the mean square) it needs, its ceiling, and the cycle that counts as a gap.
