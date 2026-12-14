@@ -88,23 +88,42 @@ The two-lane 1M recipe is the largest plan of the set (84.3 GiB of the 121.7 GiB
 build): it starts on an otherwise idle GB10 and refuses while a co-tenant such as ComfyUI holds ~35 GiB
 of the pool. `--plan` prints a recipe's requirement before any weights load.
 
-| File | Window per lane | Lanes | KV dtype | Experts | Prefill chunk | KV capacity |
+| File | Window per lane | Lanes | KV dtype | Experts / Activations | Prefill chunk | KV capacity |
 |---|---|---|---|---|---|---|
-| `qwen4-35b-a3b-262k-1lane.toml` | 262,144 | 1 | int8 | A4 | 4,096 | `auto` |
-| `qwen4-35b-a3b-1m-1lane.toml` | 1,048,576 (native) | 1 | int8 | A4 | 4,096 | `auto` |
-| `qwen4-35b-a3b-1m-2lane.toml` | 1,048,576 (native) | 2 | int8 | A4 | 4,096 | `auto` |
-| `qwen4-35b-a3b-1m-4lane.toml` | 1,048,576 (native) | 4 | int8 | A4 | 4,096 | `auto` |
-| `qwen4-35b-a3b-524k-2lane.toml` | 524,288 | 2 | int8 | A4 | 4,096 | `auto` |
-| `qwen4-35b-a3b-262k-4lane-524k-pool.toml` | 262,144 | 4 | int8 | A4 | 4,096 | 524,288 |
-| `qwen4-35b-a3b-262k-8lane-524k-pool.toml` | 262,144 | 8 | int8 | A4 | 4,096 | 524,288 |
-| `qwen4-35b-a3b-exact.toml` | 262,144 | 1 | bf16 | A16 | 16,384 | `auto` |
+| `qwen4-35b-a3b-262k-1lane.toml` | 262,144 | 1 | int8 | A4 + A8 prefill | 4,096 | `auto` |
+| `qwen4-35b-a3b-1m-1lane.toml` | 1,048,576 (native) | 1 | int8 | A4 + A8 prefill | 4,096 | `auto` |
+| `qwen4-35b-a3b-1m-2lane.toml` | 1,048,576 (native) | 2 | int8 | A4 + A8 prefill | 4,096 | `auto` |
+| `qwen4-35b-a3b-1m-4lane.toml` | 1,048,576 (native) | 4 | int8 | A4 + A8 prefill | 4,096 | `auto` |
+| `qwen4-35b-a3b-524k-2lane.toml` | 524,288 | 2 | int8 | A4 + A8 prefill | 4,096 | `auto` |
+| `qwen4-35b-a3b-262k-4lane-524k-pool.toml` | 262,144 | 4 | int8 | A4 + A8 prefill | 4,096 | 524,288 |
+| `qwen4-35b-a3b-262k-8lane-524k-pool.toml` | 262,144 | 8 | int8 | A4 + A8 prefill | 4,096 | 524,288 |
+| `qwen4-35b-a3b-exact.toml` | 262,144 | 1 | bf16 | A16 (exact) | 16,384 | `auto` |
+
+### Measured GB10 Performance Comparison & Reproducibility (`Qwen4-35B-A3B`)
+
+All non-exact base presets (`presets/qwen4-35b-a3b-*.sh`) and experimental presets (`presets/experiments/*.sh`) share [`presets/_qwen4_35b_common.sh`](../presets/_qwen4_35b_common.sh), which enables the GB10 decode + prefill optimizations by default (all env-overridable; `qwen4-35b-a3b-exact.sh` keeps all approximate fast paths off):
+- `INFERNIX_ADAPTIVE_GAMMA=1` (`0-TV` hysteresis verify-width downshift)
+- `INFERNIX_TIERED_LM_HEAD=1` + `--fast-path screened-lm-head` (79 MiB 3-bit hot + 1-bit cold Hadamard-32 + exact Top-64 refine)
+- `INFERNIX_PREFILL_MOE_A4_TERMS=1` & `INFERNIX_PREFILL_NVFP4_A4_TERMS=1` (1-term dynamic NVFP4 A4 prefill; set `=2` for 2-term default)
+
+| Workload / Config (GB10 `sm_121a`, `int8` KV, `chunk=4096`) | Baseline | Optimized | Delta |
+|---|---:|---:|---:|
+| Cold Prefill 8K (`8,859` tok, needle `739184` PASS) | `5.91k tok/s` | `7.67k` (2-term) / **`7.97k tok/s`** (1-term) | **`+29.8%` / `+34.9%`** |
+| Cold Prefill 16K (`16,823` tok) | — | `7.84k` (2-term) / **`8.02k tok/s`** (1-term) | **`+32.7%` / `+35.7%`** |
+| Decode `DFlash2-IncoAI` — Prose (`T=0.0`, 256 tok) | `98.3 tok/s` | **`122.9 tok/s`** | **`+25.0%`** |
+| Decode `DFlash2-IncoAI + --lm-head-draft` — Code (`T=0.0`) | `114.4 tok/s` | **`125.4 tok/s`** | **`+9.6%`** |
+| Decode `DFlash2-IncoAI + --lm-head-draft` — Math `<think>` (`T=0.0`) | `260.8 tok/s` | **`288.6 tok/s`** | **`+10.7%`** |
+| Decode `DSpark16-32K` — Prose / C++20 Code (`T=0.0`) | `69.5` / `83.1 tok/s` | **`77.8`** / **`105.2 tok/s`** | **`+11.9%` / `+26.6%`** |
+| Multi-lane `llama-benchy` (`DFlash2-IncoAI`, `nvfp4` KV, `c=1 → c=8`) | `134.3 tok/s` (`c=1`) | **`317.6–325.7 tok/s`** (`c=8`, peak `347.0`) | `+18.1%..+20.1%` vs `rows=4` |
+
+See [`docs/gb10/20261214-changelog.md`](../docs/gb10/20261214-changelog.md) for the full kernel attribution, reverted experiments, and copy-paste CLI commands to reproduce every benchmark and oracle test.
 
 ### Experimental Qwen4-35B-A3B & Swift recipes (`recipes/experiments/`, `presets/experiments/`)
 
 | File | Target artifact | Drafter | Window | KV dtype | Prefill chunk | Notes |
 |---|---|---|---|---|---|---|
-| `experiments/qwen4-35b-a3b-dflash2-262k-1lane.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DFlash2` (`--lm-head-draft`) | 1,048,576 | int8 | 4,096 | Fastest short-context `DFlash2` baseline (`lm-head-draft = true`) |
-| `experiments/qwen4-35b-a3b-dflash2-incoai-1m.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DFlash2-IncoAI` | 1,048,576 | int8 | 4,096 | Long-context `DFlash2` (`160 t/s` @8K code; add `--lm-head-draft` for up to `255.9 t/s` reasoning, `325.7 t/s` @c8) |
+| `experiments/qwen4-35b-a3b-dflash2-262k-1lane.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DFlash2` (`--lm-head-draft`) | 1,048,576 | int8 | 4,096 | Fastest short-context `DFlash2` baseline (`lm-head-draft = true`, `a8-activations = true`) |
+| `experiments/qwen4-35b-a3b-dflash2-incoai-1m.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DFlash2-IncoAI` (`--lm-head-draft`) | 1,048,576 | int8 | 4,096 | Best all-around long-context config: `125.4 t/s` code, `288.6 t/s` math `<think>`, `325.7 t/s` @c8, `8.02k t/s` prefill |
 | `experiments/qwen4-35b-a3b-dspark16-32k-tree.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DSpark16-32K` (tree) | 1,048,576 | int8 | 4,096 | ALDRISE `DSpark16` 32K sub-vocab + WideEngram-56 + tree verification |
 | `experiments/qwen4-35b-a3b-dspark16-32k-chain.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DSpark16-32K` (chain) | 1,048,576 | int8 | 4,096 | Chain + Sun 2024 exact `0-TV` `BlockVerification` |
 | `experiments/qwen4-35b-a3b-dspark16-32k-chain-prefill4k.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DSpark16-32K` (chain) | 1,048,576 | int8 | 4,096 | Prefill chunk A/B arm (4K; optimal on GB10) |

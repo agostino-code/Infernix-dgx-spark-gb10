@@ -19,6 +19,7 @@ max-context = 1048576
 max-concurrency = 1
 kv-capacity = "auto"
 kv-dtype = "int8"
+a8-activations = true
 prefill-chunk = 4096
 default-max-tokens = 65536
 spec = "dspark16"
