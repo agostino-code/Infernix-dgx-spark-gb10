@@ -21,6 +21,7 @@
 #include "ops/op_family.h"
 #include "infernix/ops/projection_fp32.h"
 #include "infernix/ops/screened_head.h"
+#include "infernix/ops/tiered_lm_head.h"
 #include "ops/linear/linear_test_common.h"
 
 #include <cuda_runtime.h>
@@ -1286,6 +1287,126 @@ INFERNIX_OP_TEST(screened_head) {
                       "top counters satisfy conservation identity");
                 check(stats.candidate_misses == host_top1 && stats.top1_mismatches == host_top1,
                       "top audit matches exact Q4 BF16 top-1 mismatches");
+            }
+            // Tiered 3-bit hot + 1-bit cold Hadamard-32 + exact Top-128 rescore (both BF16 and Q8_G32_FP16 heads, H=2048).
+            {
+                constexpr std::int32_t kCap = 256;
+                std::vector<float> sw_f32(static_cast<std::size_t>(kRows2048) * kH2048);
+                std::vector<std::uint16_t> sw_bf16(sw_f32.size());
+                std::uint32_t st = 12345U;
+                for (std::size_t i = 0; i < sw_f32.size(); ++i) {
+                    st            = st * 1664525U + 1013904223U;
+                    const float f = (static_cast<float>(st >> 8) * (1.0F / 16777216.0F) - 0.5F) * 0.1F;
+                    sw_f32[i]     = f;
+                    sw_bf16[i]    = bf16_bits(f);
+                }
+                const int spikes[4] = {42, 3000, 999, 3999}; // 2 hot (<1024), 2 cold (>=1024)
+                for (int col = 0; col < 4; ++col) {
+                    for (int k = 0; k < kH2048; ++k) {
+                        const std::uint16_t b = hx[static_cast<std::size_t>(col) * kH2048 + k];
+                        sw_bf16[static_cast<std::size_t>(spikes[col]) * kH2048 + k] = b;
+                        // Unpack BF16 to float for Q8 packing.
+                        std::uint32_t bits = static_cast<std::uint32_t>(b) << 16;
+                        float fv = 0.0F;
+                        std::memcpy(&fv, &bits, sizeof(float));
+                        sw_f32[static_cast<std::size_t>(spikes[col]) * kH2048 + k] = fv;
+                    }
+                }
+                DeviceArray<std::int32_t> t_ids_buf(kCap * 4);
+                DeviceArray<float> t_log_buf(kCap * 4);
+                DeviceArray<std::int32_t> t_cnt_buf(4);
+                Tensor t_ids(t_ids_buf.p, DType::I32, {kCap, 4});
+                Tensor t_log(t_log_buf.p, DType::FP32, {kCap, 4});
+                Tensor t_cnt(t_cnt_buf.p, DType::I32, {4});
+                WorkspaceArena t_work(infernix::ops::tiered_lm_head_workspace_bytes(4));
+
+                // 1. BF16 exact head:
+                DeviceArray<std::uint16_t> d_sw_bf16(sw_bf16);
+                Tensor s_bf16_head(d_sw_bf16.p, DType::BF16, {kH2048, kRows2048});
+                const auto exact_sp_bf16 = exact_logits(x, nullptr, &s_bf16_head, kRows2048);
+                const auto t_bf16 =
+                    infernix::ops::build_tiered_lm_head(s_bf16_head, Weight{}, kValid2048, nullptr, 1024);
+                check(t_bf16.valid() && t_bf16.hot_rows == 1024 && t_bf16.cold_rows > 0, "tiered BF16 head built");
+                infernix::ops::tiered_lm_head_compact(x, s_bf16_head, Weight{}, t_bf16,
+                                                      infernix::ops::ScreenedHeadPolicy{}, t_ids, t_log, t_cnt, t_work,
+                                                      nullptr);
+                cuda(cudaDeviceSynchronize(), "tiered BF16 compact");
+                {
+                    const auto hi = t_ids_buf.host();
+                    const auto hl = t_log_buf.host();
+                    const auto hc = t_cnt_buf.host();
+                    for (int col = 0; col < 4; ++col) {
+                        check(hc[col] == infernix::ops::kTieredLmHeadTopK, "tiered BF16 outputs 128 candidates");
+                        float max_err = 0.0F, bv = -1e30F;
+                        int bid = -1;
+                        for (int j = 0; j < hc[col]; ++j) {
+                            const int id  = hi[static_cast<std::size_t>(col) * kCap + j];
+                            const float v = hl[static_cast<std::size_t>(col) * kCap + j];
+                            max_err       = std::max(max_err, std::abs(v - exact_sp_bf16[static_cast<std::size_t>(col) * kRows2048 + id]));
+                            if (v > bv) { bv = v; bid = id; }
+                        }
+                        check(max_err <= 2e-2F, "tiered BF16 rescored logits match exact BF16 oracle");
+                        check(bid == spikes[col], "tiered BF16 recovers exact hot/cold argmax");
+                    }
+                }
+
+                // 2. Q8_G32_FP16 exact head:
+                std::vector<std::int8_t> sq8_codes(static_cast<std::size_t>(kRows2048) * kH2048);
+                std::vector<std::uint16_t> sq8_scales(static_cast<std::size_t>(kRows2048) * (kH2048 / 32));
+                for (int r = 0; r < kRows2048; ++r) {
+                    for (int g = 0; g < kH2048 / 32; ++g) {
+                        float am = 0.0F;
+                        for (int j = 0; j < 32; ++j) {
+                            am = std::max(am, std::abs(sw_f32[static_cast<std::size_t>(r) * kH2048 + g * 32 + j]));
+                        }
+                        const float sc = am > 0.0F ? (am / 127.0F) : 1.0F;
+                        const _Float16 hsc = static_cast<_Float16>(sc);
+                        std::uint16_t hbits = 0;
+                        std::memcpy(&hbits, &hsc, 2);
+                        sq8_scales[static_cast<std::size_t>(r) * (kH2048 / 32) + g] = hbits;
+                        const float eff_sc = static_cast<float>(hsc);
+                        for (int j = 0; j < 32; ++j) {
+                            const float v = sw_f32[static_cast<std::size_t>(r) * kH2048 + g * 32 + j];
+                            const int q   = eff_sc > 0.0F ? std::clamp(static_cast<int>(std::lround(v / eff_sc)), -127, 127) : 0;
+                            sq8_codes[static_cast<std::size_t>(r) * kH2048 + g * 32 + j] = static_cast<std::int8_t>(q);
+                        }
+                    }
+                }
+                DeviceArray<std::int8_t> d_sq8_c(sq8_codes);
+                DeviceArray<std::uint16_t> d_sq8_s(sq8_scales);
+                Weight sw_q8{};
+                sw_q8.qtype           = QType::Q8_G32_FP16;
+                sw_q8.layout          = QuantLayout::RowSplit;
+                sw_q8.n               = kRows2048;
+                sw_q8.k               = kH2048;
+                sw_q8.padded_shape[0] = kRows2048;
+                sw_q8.padded_shape[1] = kH2048;
+                sw_q8.qdata           = d_sq8_c.p;
+                sw_q8.scales          = d_sq8_s.p;
+                const auto exact_sp_q8 = exact_logits(x, &sw_q8, nullptr, kRows2048);
+                const auto t_q8 = infernix::ops::build_tiered_lm_head(Tensor{}, sw_q8, kValid2048, nullptr, 1024);
+                check(t_q8.valid(), "tiered Q8 head built");
+                infernix::ops::tiered_lm_head_compact(x, Tensor{}, sw_q8, t_q8, infernix::ops::ScreenedHeadPolicy{},
+                                                      t_ids, t_log, t_cnt, t_work, nullptr);
+                cuda(cudaDeviceSynchronize(), "tiered Q8 compact");
+                {
+                    const auto hi = t_ids_buf.host();
+                    const auto hl = t_log_buf.host();
+                    const auto hc = t_cnt_buf.host();
+                    for (int col = 0; col < 4; ++col) {
+                        check(hc[col] == infernix::ops::kTieredLmHeadTopK, "tiered Q8 outputs 128 candidates");
+                        float max_err = 0.0F, bv = -1e30F;
+                        int bid = -1;
+                        for (int j = 0; j < hc[col]; ++j) {
+                            const int id  = hi[static_cast<std::size_t>(col) * kCap + j];
+                            const float v = hl[static_cast<std::size_t>(col) * kCap + j];
+                            max_err       = std::max(max_err, std::abs(v - exact_sp_q8[static_cast<std::size_t>(col) * kRows2048 + id]));
+                            if (v > bv) { bv = v; bid = id; }
+                        }
+                        check(max_err <= 1e-3F, "tiered Q8 rescored logits match exact Q8 oracle");
+                        check(bid == spikes[col], "tiered Q8 recovers exact hot/cold argmax");
+                    }
+                }
             }
         }
     } catch (const std::exception& e) {
