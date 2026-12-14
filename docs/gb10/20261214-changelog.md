@@ -118,5 +118,48 @@ llama-benchy --base-url http://127.0.0.1:8080/v1 --model Qwen4ExpForCausalLM \
 
 ## Rebase Conflict Resolution Policy
 
-- Preserve GB10 `inv_rms`-only fused `mHC` (`hyper_connection_down_norm.{h,cu}`, `hc_up_collapse_norm`, `CombineNextNorm::kInvRms`), 1-term NVFP4 A4 prefill opt-in switches, `GammaDownshift`, and `tiered_lm_head` over upstream unfused defaults.
+- Preserve GB10 `inv_rms`-only fused `mHC` (`hyper_connection_down_norm.{h,cu}`, `hc_up_collapse_norm`, `CombineNextNorm::kInvRms`), fused `Q8_G32_FP16` `mHC` MMA (`T=5..16`), 1-term NVFP4 A4 prefill opt-in switches, `GammaDownshift`, `tiered_lm_head`, and multi-level `LiteTree` (`choose_greedy_lite_tree` / `choose_sampled_lite_tree` / `build_lite_tree_row`) over upstream unfused defaults.
 - Keep `qwen4-35b-a3b-exact` strictly free of approximate fast paths (`a8-activations`, `screened-lm-head`, `1-term A4`, `draft-expert-prune`).
+
+---
+
+## Follow-up PR #28 (`pr/gb10-mhc-q8-mma-litetree`, based on `origin/main` `7257f5e5f`)
+
+### Subsystem Breakdown
+- M `src/ops/hyper_connection/hyper_connection_mix_fused.{h,cu}`, `tests/ops/test_hyper_connection.cpp` — raised `kHcMixFusedMaxColumnsQ8` from `4` to `16` and added `hc_down_partials_q8_mma_kernel` (HMMA.16816 + cluster DSMEM, `REG:72..80`, `STACK:0`, `LOCAL:0`) and `hc_up_collapse_q8_mma_kernel` (`REG:61..67`, `STACK:0`, `LOCAL:0`) for `TCap = 8, 16` with per-32-group FP16 scales.
+- M `src/models/qwen4_exp/program/{mtp_gating.h,dflash2_program.cpp,program_impl.h}`, `tests/models/qwen4_exp/test_speculative.cpp` — added `choose_greedy_lite_tree`, `choose_sampled_lite_tree`, and `build_lite_tree_row` (levels `j <= 2`, `reach >= 0.55`, `p_j < 0.70` for `j >= 1`, QSA guard preserved), fixed `dflash2_verify_planes` multi-side parent plane copy and `chain_A = accepted_branch - 1` accounting, plus unit tests and a 100k-trial Monte Carlo 0-TV check (`TVD < 0.008`).
+
+### Isolated A/B: `mHC` Q8 MMA (`T = 5..16`) (`INFERNIX_TMP_NO_UNIVER_TREES=1`, `fp8` KV, `T=0.0`, 256 tok)
+
+| Workload / Mode | `Q8_MMA=OFF` (`max_cols=4`) | `Q8_MMA=ON` (`max_cols=16`) | `ms/round` (`OFF → ON`) | Delta (`tok/s`) |
+|---|---:|---:|---:|---:|
+| `dt=auto` Code | `95.0 tok/s` (`128` rds) | **`123.5 tok/s`** (`110` rds) | `21.05 → 18.84 ms` (`-10.5%`) | **`+30.0%`** |
+| `dt=auto` Prose | `114.2 tok/s` (`104` rds) | **`128.5 tok/s`** (`110` rds) | `21.55 → 18.11 ms` (`-16.0%`) | **`+12.5%`** |
+| `dt=auto` Math `<think>` | `263.7 tok/s` (`40` rds) | **`301.8 tok/s`** (`42` rds) | `24.27 → 20.20 ms` (`-16.8%`) | **`+14.4%`** |
+| `dt=7` (`W=8`) Code | `102.9 tok/s` (`104` rds) | **`117.4 tok/s`** (`108` rds) | `23.92 → 20.19 ms` (`-15.6%`) | **`+14.1%`** |
+| `dt=7` (`W=8`) Prose | `94.8 tok/s` (`116` rds) | **`120.5 tok/s`** (`98` rds) | `23.28 → 21.68 ms` (`-6.9%`) | **`+27.1%`** |
+| `dt=7` (`W=8`) Math `<think>` | `243.6 tok/s` (`41` rds) | **`305.6 tok/s`** (`40` rds) | `25.63 → 20.94 ms` (`-18.3%`) | **`+25.5%`** |
+
+### Multi-Level `LiteTree` A/B (`fp8` KV, 256 tok, `Q8_MMA=ON`)
+
+| Mode / Workload | `TREE=OFF` | `LiteTree=ON` | Delta | `AL` (`OFF → ON`) | Exactness |
+|---|---:|---:|---:|---:|---|
+| Greedy (`T=0.0`) Code | `127.9 tok/s` | **`131.3 tok/s`** | **`+2.7%`** | `2.27 → 2.40` | Bit-identical (`0-TV`) |
+| Greedy (`T=0.0`) Prose | `132.4 tok/s` | **`140.1 tok/s`** | **`+5.8%`** | `2.32 → 2.66` | Bit-identical (`0-TV`) |
+| Greedy (`T=0.0`) Math `<think>` | `308.4 tok/s` | **`310.8 tok/s`** | **`+0.8%`** | `6.07 → 6.07` | Bit-identical (`0-TV`) |
+| Sampled (`T=0.6`, `seed=42`) Code | `116.6 tok/s` | **`127.6 tok/s`** | **`+9.4%`** | `2.07 → 2.34` | `0-TV` (100k MC `TVD < 0.008`) |
+| Sampled (`T=0.6`, `seed=42`) Prose | `116.2 tok/s` | **`137.7 tok/s`** | **`+18.5%`** | `2.09 → 2.63` | `0-TV` (100k MC `TVD < 0.008`) |
+
+### `llama-benchy` (`infernix-serve`, `presets/qwen4-35b-a3b-262k-8lane-524k-pool.sh`, `pp=2048`, `tg=128`)
+*(Disclosure: `tiktoken` was unavailable in the `llama-benchy` venv so it fell back to `gpt2` for prompt sizing, making `pp2048` token counts approximate; `tg128` uses server-reported stream usage counts. Coherence test PASSED.)*
+
+| Concurrency | `pp2048` (tok/s) | `tg128` total (tok/s) | `tg128` per-req (tok/s) | Peak (tok/s) | TTFT (ms) |
+|---:|---:|---:|---:|---:|---:|
+| `c=1` | `6,883.70 ± 101.71` | **`142.16 ± 0.37`** | `142.16` | `143.28` | `265.82` |
+| `c=2` | `6,982.01 ± 95.31` | **`193.10 ± 14.27`** | `105.08` | `211.50` | `529.56` |
+| `c=4` | `7,015.16 ± 33.26` | **`293.64 ± 3.55`** | `81.33` | `328.00` | `1,045.50` |
+| `c=8` | `7,054.66 ± 8.57` | **`364.15 ± 2.49`** | `49.81` | **`404.00`** | `2,109.25` |
+
+### Evaluated & Reverted Experiments (PR #28)
+- **`Swift-Qwen4-35B-A3B` `W4Dense` (`nvfp4_mse` on GDN/QSA/PLE)**: passed 8K needle `739184` (`8.17k tok/s` prefill), but lowered `DFlash2-IncoAI` `AL` (`2.70 → 2.63` Code, `2.57 → 2.44` Prose, `6.22 → 5.93` Math), yielding `0.0%` Code / `-2.6%` Prose / `-0.5%` Math vs `Q8Dense` (`FastQ-RHT16`) → artifact removed.
+- **Adaptive Router Tail-Skip (`INFERNIX_EXPERT_TAIL_SKIP_WEIGHT=0.04/0.06`)**: regressed at `0.04` (`121.8` Code / `129.9` Prose vs `131.5` / `140.1` off) because `routing_weights` + `resident_tail_skip` overhead outweighed the few skipped experts → reverted.

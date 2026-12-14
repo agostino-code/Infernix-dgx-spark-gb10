@@ -999,6 +999,147 @@ void check_gated_chain_and_root_fork_profitability() {
             "profitable_root_fork_sides uses token-local q_main to admit bimodal splits at main_depth == 3");
 }
 
+void check_lite_tree_and_zero_tv() {
+    using infernix::models::qwen4_exp::build_lite_tree_row;
+    using infernix::models::qwen4_exp::choose_greedy_lite_tree;
+    using infernix::models::qwen4_exp::choose_sampled_lite_tree;
+    using infernix::ops::SpeculativeTreeRow;
+
+    // 1. Greedy multi-level LiteTree: high p0 (no root fork) + low p1 (fork at parent 1).
+    constexpr std::int32_t kC = 16;
+    std::array<std::int32_t, 3> drafts{100, 200, 300};
+    std::array<std::int32_t, 3 * kC> cands{};
+    for (std::int32_t j = 0; j < 3; ++j) {
+        for (std::int32_t c = 0; c < kC; ++c) { cands[static_cast<std::size_t>(j * kC + c)] = (j + 1) * 100 + c; }
+    }
+    std::array<float, 3> conf_deep{0.92F, 0.55F, 0.90F};
+    const auto d1 = choose_greedy_lite_tree(drafts, cands, kC, conf_deep, /*position=*/100, /*ratio=*/4, 4);
+    require(d1.count == 1 && d1.side_parents[0] == 1 && d1.side_tokens[0] == 201,
+            "choose_greedy_lite_tree forks at parent 1 when p0 >= 0.85 and p1 < 0.70 with reach >= 0.55");
+
+    // QSA guard at level j=1 when (position + 1) % 4 == 2 (position = 101 -> 102 % 4 == 2).
+    const auto d1_guard = choose_greedy_lite_tree(drafts, cands, kC, conf_deep, /*position=*/101, /*ratio=*/4, 4);
+    require(d1_guard.count == 0, "choose_greedy_lite_tree respects QSA block-boundary guard at level j=1");
+
+    // Low p0 (< 0.40) opens 3 root sides and stops deeper forks because reach = 0.35 < 0.55.
+    std::array<float, 3> conf_root{0.35F, 0.50F, 0.50F};
+    const auto d2 = choose_greedy_lite_tree(drafts, cands, kC, conf_root, /*position=*/100, /*ratio=*/4, 5);
+    require(d2.count == 3 && d2.side_parents[0] == 0 && d2.side_parents[1] == 0 && d2.side_parents[2] == 0,
+            "choose_greedy_lite_tree opens 3 root sides and skips deeper forks when reach < 0.55");
+
+    // 2. build_lite_tree_row metadata for multi-level parents {0, 1, 2}.
+    SpeculativeTreeRow row{};
+    const std::array<std::int32_t, 3> parents{0, 1, 2};
+    build_lite_tree_row(row, /*main_depth=*/3, parents);
+    require(row.tree == 1 && row.nodes == 7 && row.paths == 4 && row.transport == 0,
+            "build_lite_tree_row sets nodes=7, paths=4, transport=0");
+    require(row.parent[4] == 0 && row.depth[4] == 1 && row.first_child[0] == 1 && row.next_sibling[1] == 4,
+            "build_lite_tree_row links parent-0 side");
+    require(row.parent[5] == 1 && row.depth[5] == 2 && row.first_child[1] == 2 && row.next_sibling[2] == 5 &&
+                row.path_length[2] == 3 && row.owned_from[2] == 2 && row.path_columns[2][0] == 0 &&
+                row.path_columns[2][1] == 1 && row.path_columns[2][2] == 5,
+            "build_lite_tree_row links parent-1 side and path 2");
+    require(row.parent[6] == 2 && row.depth[6] == 3 && row.first_child[2] == 3 && row.next_sibling[3] == 6 &&
+                row.path_length[3] == 4 && row.owned_from[3] == 3 && row.path_columns[3][3] == 6,
+            "build_lite_tree_row links parent-2 side and path 3");
+
+    // 3. Monte Carlo 0-TV verification of choose_sampled_lite_tree at level j=1 under
+    // speculative_tree_warp_accept's exact without-replacement rejection rule.
+    constexpr std::int32_t kV = 4;
+    const std::array<double, kV> target_p{0.15, 0.35, 0.30, 0.20};
+    std::array<float, 2 * kC> q_all{};
+    // Level 0: high confidence (0.95) so reach=0.95 >= 0.55 and level 0 does not fork.
+    q_all[0] = 0.95F;
+    q_all[1] = 0.05F;
+    // Level 1: moderate uncertainty (max_p = 0.45 < 0.70) over 4 tokens {200, 201, 202, 203}.
+    const std::array<float, kV> q1{0.45F, 0.25F, 0.20F, 0.10F};
+    for (std::int32_t i = 0; i < kV; ++i) { q_all[static_cast<std::size_t>(kC + i)] = q1[static_cast<std::size_t>(i)]; }
+    const std::array<double, 8> acc{0.95, 0.70, 0.60, 0.50, 0.40, 0.30, 0.20, 0.10};
+
+    std::array<std::uint64_t, kV> counts{};
+    constexpr std::uint64_t kTrials = 100000;
+    auto splitmix = [](std::uint64_t& state) -> double {
+        state += 0x9E3779B97F4A7C15ULL;
+        std::uint64_t z = state;
+        z               = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z               = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        z ^= (z >> 31);
+        return static_cast<double>(z >> 11) * (1.0 / static_cast<double>(std::uint64_t{1} << 53));
+    };
+    std::uint64_t rng = 0x123456789ABCDEF0ULL;
+    for (std::uint64_t t = 0; t < kTrials; ++t) {
+        // Draw main draft at level 1 from q1.
+        const double u_draw = splitmix(rng);
+        std::int32_t main1  = 0;
+        double cum          = 0.0;
+        for (std::int32_t i = 0; i < kV; ++i) {
+            cum += q1[static_cast<std::size_t>(i)];
+            if (u_draw < cum || i == kV - 1) {
+                main1 = i;
+                break;
+            }
+        }
+        std::array<std::int32_t, 2> d_pair{100, 200 + main1};
+        const auto dec = choose_sampled_lite_tree(
+            d_pair, std::span<const std::int32_t>(cands.data(), 2 * kC), q_all, kC, acc,
+            /*position=*/100, /*ratio=*/4, /*seed=*/t + 1, /*experts=*/256, /*top_k=*/8, /*dense_equiv=*/12.0, 4);
+        require(dec.count == 1 && dec.side_parents[0] == 1, "sampled LiteTree attaches 1 sibling at level 1");
+        const std::int32_t side1 = dec.side_tokens[0] - 200;
+        require(side1 >= 0 && side1 < kV && side1 != main1, "sampled LiteTree sibling is distinct valid token");
+
+        // Exact speculative_tree_warp_accept without-replacement rule at node 1.
+        std::array<double, kV> w = target_p;
+        double mass              = 1.0;
+        double taken_mass        = 0.0;
+        std::uint32_t taken      = 0U;
+        std::int32_t emitted     = -1;
+        const std::array<std::int32_t, 2> sibs{main1, side1};
+        for (std::int32_t j = 0; j < 2; ++j) {
+            const std::int32_t x = sibs[static_cast<std::size_t>(j)];
+            const double qx      = q1[static_cast<std::size_t>(x)];
+            const double wx      = w[static_cast<std::size_t>(x)];
+            const double keep    = 1.0 - taken_mass;
+            const double Qx      = j == 0 ? qx : (keep > 0.0 ? qx / keep : 0.0);
+            const double rx      = j == 0 ? wx : (mass > 0.0 ? wx / mass : 0.0);
+            const double u_acc   = splitmix(rng);
+            if (Qx > 0.0 && (rx >= Qx || u_acc * Qx < rx)) {
+                emitted = x;
+                break;
+            }
+            if (Qx > 0.0) {
+                const double prev_mass = mass;
+                double new_mass        = 0.0;
+                for (std::int32_t i = 0; i < kV; ++i) {
+                    const double qj = ((taken >> i) & 1U) != 0U ? 0.0 : (j == 0 ? q1[i] : q1[i] / keep);
+                    w[i]            = std::max(w[i] - prev_mass * qj, 0.0);
+                    new_mass += w[i];
+                }
+                mass = new_mass;
+            }
+            taken |= (1U << x);
+            taken_mass += qx;
+        }
+        if (emitted < 0) {
+            const double u_corr = splitmix(rng) * mass;
+            double acc_w        = 0.0;
+            for (std::int32_t i = 0; i < kV; ++i) {
+                acc_w += w[static_cast<std::size_t>(i)];
+                if (u_corr < acc_w || i == kV - 1) {
+                    emitted = i;
+                    break;
+                }
+            }
+        }
+        ++counts[static_cast<std::size_t>(emitted)];
+    }
+    double tvd = 0.0;
+    for (std::int32_t i = 0; i < kV; ++i) {
+        const double emp = static_cast<double>(counts[static_cast<std::size_t>(i)]) / static_cast<double>(kTrials);
+        tvd += 0.5 * std::abs(emp - target_p[static_cast<std::size_t>(i)]);
+    }
+    require(tvd < 0.008, "choose_sampled_lite_tree preserves exact target distribution (0-TV, TVD < 0.008)");
+}
+
 } // namespace
 
 int main() {
@@ -1019,6 +1160,7 @@ int main() {
         check_cross_request_suffix_proposal();
         check_dual_chain_trees_and_r1_cost_gate();
         check_gated_chain_and_root_fork_profitability();
+        check_lite_tree_and_zero_tv();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
         return 1;
