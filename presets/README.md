@@ -64,19 +64,24 @@ own 20.5 GB n-gram volume) with the native 1,048,576-token context:
 | `qwen4-35b-a3b-262k-1lane.sh` | `qwen4-35b-a3b-262k-1lane.toml` | one session at 262,144 tokens, the artifact launcher's default window |
 | `qwen4-35b-a3b-1m-1lane.sh` | `qwen4-35b-a3b-1m-1lane.toml` | one session at the full native 1,048,576-token window |
 | `qwen4-35b-a3b-1m-2lane.sh` | `qwen4-35b-a3b-1m-2lane.toml` | two sessions at the full native 1,048,576-token window |
+| `qwen4-35b-a3b-1m-4lane.sh` | `qwen4-35b-a3b-1m-4lane.toml` | four sessions at the full native 1,048,576-token window |
 | `qwen4-35b-a3b-524k-2lane.sh` | `qwen4-35b-a3b-524k-2lane.toml` | two sessions at 524,288 tokens each |
 | `qwen4-35b-a3b-262k-4lane-524k-pool.sh` | `qwen4-35b-a3b-262k-4lane-524k-pool.toml` | four lanes at 262,144 tokens sharing one 524K-token KV pool |
 | `qwen4-35b-a3b-262k-8lane-524k-pool.sh` | `qwen4-35b-a3b-262k-8lane-524k-pool.toml` | eight lanes at 262,144 tokens sharing one 524K-token KV pool |
 | `qwen4-35b-a3b-exact.sh` | `qwen4-35b-a3b-exact.toml` | deterministic reference route: BF16 KV, no fast paths, no speculation |
 
-Download it once with `./tools/download_models.sh --qwen4`. The recipes enable `--vision` and
-`expert-a4-activations` (the FastQ-RHT16 default; A4 changes the output bits), keep the ~19 GiB n-gram
-table in RAM, use the chat template bundled in the artifact, and default `reasoning-effort` to `high`
-(the artifact launcher's default; pass `--reasoning-effort medium` for shorter thinking). They share
-[`_qwen4_35b_common.sh`](_qwen4_35b_common.sh), which resolves the artifact and its n-gram volume under
-`models/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix/` and exports `INFERNIX_DRAFT_EXPERT_PRUNE=0.10`
-(`0` for the exact route). Set `MODELS_DIR`, `MODEL_DIR`, `MODEL`, `NGRAM`, `BINARY`, `HOST`, `PORT`
-to override.
+Download it once with `./tools/download_models.sh --qwen4`. All non-exact Qwen4 recipes enable `--vision`,
+`expert-a4-activations`, and `a8-activations`, keep the ~19 GiB n-gram table in RAM, use the chat template
+bundled in the artifact, and default `reasoning-effort` to `high`. They share
+[`_qwen4_35b_common.sh`](_qwen4_35b_common.sh), which resolves the artifact under
+`models/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix/` and enables the GB10 decode + prefill optimizations by
+default (all env-overridable; pinned off for `qwen4-35b-a3b-exact.sh`):
+`INFERNIX_DRAFT_EXPERT_PRUNE=0.10`, `INFERNIX_ADAPTIVE_GAMMA=1`, `INFERNIX_TIERED_LM_HEAD=1`
+(`--fast-path screened-lm-head`, `INFERNIX_TMP_SCREENED_VERIFY=0`), `INFERNIX_PREFILL_MOE_A4_TERMS=1`,
+and `INFERNIX_PREFILL_NVFP4_A4_TERMS=1`. See [`../recipes/README.md`](../recipes/README.md) and
+[`../docs/gb10/20261214-changelog.md`](../docs/gb10/20261214-changelog.md) for measured performance
+comparisons and reproducible benchmark commands. Set `MODELS_DIR`, `MODEL_DIR`, `MODEL`, `NGRAM`, `BINARY`,
+`HOST`, `PORT` to override.
 
 ## Inkling 2 Mini
 

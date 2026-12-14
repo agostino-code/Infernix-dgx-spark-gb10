@@ -13,6 +13,7 @@ top-k = 20
 min-p = 0.0
 presence-penalty = 0.0
 expert-a4-activations = true
+a8-activations = true
 dry-multiplier = 0.8
 dry-allowed-length = 3
 dry-penalty-last-n = 64
