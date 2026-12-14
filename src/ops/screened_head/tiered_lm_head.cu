@@ -15,8 +15,11 @@
 #include <math_constants.h>
 
 #include <algorithm>
+#include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -174,6 +177,12 @@ __device__ __forceinline__ uint64_t pack_max_val_id(float val, uint32_t id) {
     uint32_t ord  = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
     // Lower id wins ties: store ~id in low 32 bits? Keep exact id in low 32 bits for direct unpack.
     return (static_cast<uint64_t>(ord) << 32) | id;
+}
+
+__device__ __forceinline__ float unpack_max_val(uint64_t pkt) {
+    const uint32_t ord  = static_cast<uint32_t>(pkt >> 32);
+    const uint32_t bits = (ord & 0x80000000u) ? (ord ^ 0x80000000u) : ~ord;
+    return __uint_as_float(bits);
 }
 
 __device__ __forceinline__ uint64_t warp_bitonic_desc32(uint64_t val, int lane) {
@@ -791,7 +800,8 @@ tiered_tc_top32_m24(const __half2* __restrict__ X_had_h2, const float* __restric
 }
 
 __global__ void merge_top128_compact_kernel(const uint64_t* __restrict__ cta_top32, int32_t* __restrict__ out_ids,
-                                            int32_t* __restrict__ out_counts, int M, int cap, int out_k) {
+                                            int32_t* __restrict__ out_counts, int M, int cap, int max_kept,
+                                            int min_ranks, float margin, ScreenedHeadCounters* counters) {
     constexpr int kBlocksPerWarp = kCtaGrid / 8; // 30
     const int m                  = static_cast<int>(blockIdx.x);
     if (m >= M) return;
@@ -801,11 +811,24 @@ __global__ void merge_top128_compact_kernel(const uint64_t* __restrict__ cta_top
     const int64_t base = static_cast<int64_t>(m) * kCtaGrid * 32;
 
     __shared__ uint64_t s_w[8][4][32];
-    uint64_t r0 = cta_top32[base + (wid * kBlocksPerWarp + 0) * 32 + lane];
-    uint64_t r1 = 0ULL, r2 = 0ULL, r3 = 0ULL;
+    __shared__ int s_valid[8];
+    __shared__ int s_within[8];
+    __shared__ float s_threshold;
+    __shared__ int s_kept;
+
+    uint64_t r0  = cta_top32[base + (wid * kBlocksPerWarp + 0) * 32 + lane];
+    uint64_t r1  = 0ULL, r2 = 0ULL, r3 = 0ULL;
+    int my_valid = (r0 != 0ULL) ? 1 : 0;
 #pragma unroll 1
     for (int blk = 1; blk < kBlocksPerWarp; ++blk) {
-        warp_merge_top128_desc(r0, r1, r2, r3, cta_top32[base + (wid * kBlocksPerWarp + blk) * 32 + lane], lane);
+        const uint64_t inc = cta_top32[base + (wid * kBlocksPerWarp + blk) * 32 + lane];
+        if (inc != 0ULL) { ++my_valid; }
+        warp_merge_top128_desc(r0, r1, r2, r3, inc, lane);
+    }
+    if (counters != nullptr) {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) { my_valid += __shfl_xor_sync(0xffffffffu, my_valid, off); }
+        if (lane == 0) { s_valid[wid] = my_valid; }
     }
     s_w[wid][0][lane] = r0;
     s_w[wid][1][lane] = r1;
@@ -833,13 +856,197 @@ __global__ void merge_top128_compact_kernel(const uint64_t* __restrict__ cta_top
     if (wid == 0) {
 #pragma unroll
         for (int k = 0; k < 4; ++k) { warp_merge_top128_desc(r0, r1, r2, r3, s_w[1][k][lane], lane); }
-        int32_t* col_ids = out_ids + static_cast<int64_t>(m) * cap;
-        if (lane < out_k) col_ids[lane] = static_cast<int32_t>(r0 & 0xFFFFFFFFull);
-        if (32 + lane < out_k) col_ids[32 + lane] = static_cast<int32_t>(r1 & 0xFFFFFFFFull);
-        if (64 + lane < out_k) col_ids[64 + lane] = static_cast<int32_t>(r2 & 0xFFFFFFFFull);
-        if (96 + lane < out_k) col_ids[96 + lane] = static_cast<int32_t>(r3 & 0xFFFFFFFFull);
-        if (lane == 0) { out_counts[m] = out_k; }
+        const uint64_t top_pkt = __shfl_sync(0xffffffffu, r0, 0);
+        const float top_score  = (top_pkt != 0ULL) ? unpack_max_val(top_pkt) : -CUDART_INF_F;
+        const float threshold  = top_score - margin;
+        const bool v0 = (r0 != 0ULL), v1 = (r1 != 0ULL), v2 = (r2 != 0ULL), v3 = (r3 != 0ULL);
+        int w128 = (v0 && unpack_max_val(r0) >= threshold ? 1 : 0) +
+                   (v1 && unpack_max_val(r1) >= threshold ? 1 : 0) +
+                   (v2 && unpack_max_val(r2) >= threshold ? 1 : 0) +
+                   (v3 && unpack_max_val(r3) >= threshold ? 1 : 0);
+        int n128 = (v0 ? 1 : 0) + (v1 ? 1 : 0) + (v2 ? 1 : 0) + (v3 ? 1 : 0);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            w128 += __shfl_xor_sync(0xffffffffu, w128, off);
+            n128 += __shfl_xor_sync(0xffffffffu, n128, off);
+        }
+        const int kept         = min(min(max(w128, min_ranks), max_kept), n128);
+        const int32_t first_id = (top_pkt != 0ULL) ? static_cast<int32_t>(top_pkt & 0xFFFFFFFFull) : 0;
+        int32_t* col_ids       = out_ids + static_cast<int64_t>(m) * cap;
+        if (lane < cap) { col_ids[lane] = (lane < kept) ? static_cast<int32_t>(r0 & 0xFFFFFFFFull) : first_id; }
+        if (32 + lane < cap) {
+            col_ids[32 + lane] = (32 + lane < kept) ? static_cast<int32_t>(r1 & 0xFFFFFFFFull) : first_id;
+        }
+        if (64 + lane < cap) {
+            col_ids[64 + lane] = (64 + lane < kept) ? static_cast<int32_t>(r2 & 0xFFFFFFFFull) : first_id;
+        }
+        if (96 + lane < cap) {
+            col_ids[96 + lane] = (96 + lane < kept) ? static_cast<int32_t>(r3 & 0xFFFFFFFFull) : first_id;
+        }
+        for (int i = 128 + lane; i < cap; i += 32) { col_ids[i] = first_id; }
+        if (lane == 0) {
+            out_counts[m] = kept;
+            if (counters != nullptr) {
+                s_threshold = threshold;
+                s_kept      = kept;
+            }
+        }
     }
+    if (counters != nullptr) {
+        __syncthreads();
+        const float thresh = s_threshold;
+        int my_within      = 0;
+        for (int i = tid; i < kCtaGrid * 32; i += 256) {
+            const uint64_t pkt = cta_top32[base + i];
+            if (pkt != 0ULL && unpack_max_val(pkt) >= thresh) { ++my_within; }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) { my_within += __shfl_xor_sync(0xffffffffu, my_within, off); }
+        if (lane == 0) { s_within[wid] = my_within; }
+        __syncthreads();
+        if (tid == 0) {
+            int total_valid  = 0;
+            int total_within = 0;
+            for (int w = 0; w < 8; ++w) {
+                total_valid += s_valid[w];
+                total_within += s_within[w];
+            }
+            const int kept_val  = s_kept;
+            const int by_cap    = max(total_within - kept_val, 0);
+            const int by_margin = max(total_valid - max(total_within, kept_val), 0);
+            atomicAdd(&counters->columns, 1ULL);
+            atomicAdd(&counters->list_candidates, static_cast<unsigned long long>(total_valid));
+            atomicAdd(&counters->rescored, static_cast<unsigned long long>(kept_val));
+            if (by_margin > 0) { atomicAdd(&counters->margin_dropped, static_cast<unsigned long long>(by_margin)); }
+            if (by_cap > 0) { atomicAdd(&counters->cap_dropped, static_cast<unsigned long long>(by_cap)); }
+        }
+    }
+}
+
+constexpr int kAuditThreads = 512;
+constexpr int kAuditWarps   = kAuditThreads / 32;
+
+__device__ __forceinline__ bool audit_ranks_above(float v, int r, float w, int s) {
+    return v > w || (v == w && r < s);
+}
+
+__global__ void __launch_bounds__(kAuditThreads)
+tiered_compact_audit_kernel(const float* __restrict__ exact_logits, const float* __restrict__ screened_logits,
+                            const int32_t* __restrict__ ids, const int32_t* __restrict__ counts, int vocab_rows,
+                            int valid_rows, int stride, ScreenedHeadCounters* counters) {
+    __shared__ float s_val[kAuditWarps];
+    __shared__ int s_row[kAuditWarps];
+    __shared__ int s_found;
+
+    const int tid    = static_cast<int>(threadIdx.x);
+    const int lane   = tid & 31;
+    const int warp   = tid >> 5;
+    const int column = static_cast<int>(blockIdx.x);
+
+    const float* col_exact = exact_logits + static_cast<std::size_t>(column) * vocab_rows;
+    float best_v           = -CUDART_INF_F;
+    int best_r             = INT_MAX;
+    for (int r = tid; r < valid_rows; r += kAuditThreads) {
+        const float v = __ldcg(col_exact + r);
+        if (audit_ranks_above(v, r, best_v, best_r)) {
+            best_v = v;
+            best_r = r;
+        }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best_v, offset);
+        const int orow = __shfl_xor_sync(0xffffffffu, best_r, offset);
+        if (audit_ranks_above(ov, orow, best_v, best_r)) {
+            best_v = ov;
+            best_r = orow;
+        }
+    }
+    if (lane == 0) {
+        s_val[warp] = best_v;
+        s_row[warp] = best_r;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        best_v = lane < kAuditWarps ? s_val[lane] : -CUDART_INF_F;
+        best_r = lane < kAuditWarps ? s_row[lane] : INT_MAX;
+#pragma unroll
+        for (int offset = kAuditWarps / 2; offset > 0; offset >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best_v, offset);
+            const int orow = __shfl_xor_sync(0xffffffffu, best_r, offset);
+            if (audit_ranks_above(ov, orow, best_v, best_r)) {
+                best_v = ov;
+                best_r = orow;
+            }
+        }
+        if (lane == 0) { s_row[0] = best_r; }
+    }
+    __syncthreads();
+    const int exact_best_row = s_row[0];
+
+    if (tid == 0) { s_found = 0; }
+    __syncthreads();
+    const int count         = counts[column];
+    const int32_t* entries  = ids + static_cast<std::size_t>(column) * stride;
+    const float* scores     = screened_logits + static_cast<std::size_t>(column) * stride;
+    best_v                  = -CUDART_INF_F;
+    best_r                  = INT_MAX;
+    for (int i = tid; i < count; i += kAuditThreads) {
+        const int row = entries[i];
+        if (row == exact_best_row) { s_found = 1; }
+        const float v = scores[i];
+        if (audit_ranks_above(v, row, best_v, best_r)) {
+            best_v = v;
+            best_r = row;
+        }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best_v, offset);
+        const int orow = __shfl_xor_sync(0xffffffffu, best_r, offset);
+        if (audit_ranks_above(ov, orow, best_v, best_r)) {
+            best_v = ov;
+            best_r = orow;
+        }
+    }
+    if (lane == 0) {
+        s_val[warp] = best_v;
+        s_row[warp] = best_r;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        best_v = lane < kAuditWarps ? s_val[lane] : -CUDART_INF_F;
+        best_r = lane < kAuditWarps ? s_row[lane] : INT_MAX;
+#pragma unroll
+        for (int offset = kAuditWarps / 2; offset > 0; offset >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best_v, offset);
+            const int orow = __shfl_xor_sync(0xffffffffu, best_r, offset);
+            if (audit_ranks_above(ov, orow, best_v, best_r)) {
+                best_v = ov;
+                best_r = orow;
+            }
+        }
+        if (lane == 0) { s_row[0] = best_r; }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        atomicAdd(&counters->audited_columns, 1ULL);
+        if (s_found == 0) { atomicAdd(&counters->candidate_misses, 1ULL); }
+        if (s_row[0] != exact_best_row) { atomicAdd(&counters->top1_mismatches, 1ULL); }
+    }
+}
+
+void validate_tiered_policy(const ScreenedHeadPolicy& policy) {
+    require(std::isfinite(policy.margin) && policy.margin >= 0.0F, "margin must be finite and non-negative");
+    require(policy.rescored >= 32 && policy.rescored <= 256 && policy.rescored % 32 == 0,
+            "rescored rows must be a multiple of 32 in [32, 256]");
+    require(policy.counters == nullptr ||
+                reinterpret_cast<std::uintptr_t>(policy.counters) % alignof(unsigned long long) == 0,
+            "counters must be 8-byte aligned");
+    require(policy.audit_exact_logits == nullptr ||
+                (policy.counters != nullptr &&
+                 reinterpret_cast<std::uintptr_t>(policy.audit_exact_logits) % alignof(float) == 0),
+            "audit_exact_logits requires non-null counters and 4-byte alignment");
 }
 
 // Exact Q8_G32_FP16 rescore of the top-out_k candidates per column (matches screened_head.cu::q8_row<2048>).
@@ -997,8 +1204,9 @@ std::size_t tiered_lm_head_workspace_bytes(std::int32_t max_columns) {
 }
 
 void tiered_lm_head_compact(const Tensor& x, const Tensor& bf16_head, const Weight& q8_head,
-                            const TieredLmHeadWeights& tiered, const ScreenedHeadPolicy& /*policy*/, Tensor& ids,
+                            const TieredLmHeadWeights& tiered, const ScreenedHeadPolicy& policy, Tensor& ids,
                             Tensor& logits, Tensor& counts, WorkspaceArena& work, cudaStream_t stream) {
+    validate_tiered_policy(policy);
     require(tiered.valid(), "tiered weights not initialized");
     require(x.data != nullptr && x.dtype == DType::BF16 && x.is_contiguous() && x.ne[0] == kHidden && x.ne[1] >= 1 &&
                 x.ne[1] <= kScreenedHeadMaxColumns,
@@ -1007,9 +1215,10 @@ void tiered_lm_head_compact(const Tensor& x, const Tensor& bf16_head, const Weig
     const bool is_bf16 = bf16_head.data != nullptr;
     require(is_q8 != is_bf16, "exactly one of bf16_head or q8_head must be provided");
 
-    const std::int32_t T     = static_cast<std::int32_t>(x.ne[1]);
-    const std::int32_t cap   = static_cast<std::int32_t>(ids.ne[0]);
-    const std::int32_t out_k = std::min(cap, kTieredLmHeadTopK);
+    const std::int32_t T         = static_cast<std::int32_t>(x.ne[1]);
+    const std::int32_t cap       = static_cast<std::int32_t>(ids.ne[0]);
+    const std::int32_t out_k     = std::min({cap, policy.rescored, kTieredLmHeadTopK});
+    const std::int32_t min_ranks = std::min<std::int32_t>(2, tiered.valid_rows);
     require(cap >= 32 && ids.ne[1] == T && logits.ne[0] == cap && logits.ne[1] == T && counts.ne[0] == T,
             "ids/logits must be [cap >= 32, T] and counts [T]");
 
@@ -1052,8 +1261,9 @@ void tiered_lm_head_compact(const Tensor& x, const Tensor& bf16_head, const Weig
         }
         CUDA_CHECK(cudaGetLastError());
 
-        merge_top128_compact_kernel<<<M, 256, 0, stream>>>(cta_top32, ids_base + static_cast<int64_t>(col0) * cap,
-                                                           counts_base + col0, M, cap, out_k);
+        merge_top128_compact_kernel<<<M, 256, 0, stream>>>(
+            cta_top32, ids_base + static_cast<int64_t>(col0) * cap, counts_base + col0, M, cap, out_k, min_ranks,
+            policy.margin, policy.counters);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -1069,6 +1279,12 @@ void tiered_lm_head_compact(const Tensor& x, const Tensor& bf16_head, const Weig
     } else {
         detail::screened_head::bf16_rescore_compact(x, bf16_head.data, kHidden, T, ids_base, counts_base, cap,
                                                     static_cast<float*>(logits.data), stream);
+    }
+    if (policy.counters != nullptr && policy.audit_exact_logits != nullptr) {
+        tiered_compact_audit_kernel<<<T, kAuditThreads, 0, stream>>>(
+            policy.audit_exact_logits, static_cast<const float*>(logits.data), ids_base, counts_base,
+            tiered.vocab_rows, tiered.valid_rows, cap, policy.counters);
+        CUDA_CHECK(cudaGetLastError());
     }
 }
 
@@ -1142,7 +1358,7 @@ void tiered_lm_head_topk(const Tensor& x, const Tensor& bf16_head, const Weight&
     Tensor tmp_ids              = work.alloc(DType::I32, {kCap, T});
     Tensor tmp_logits           = work.alloc(DType::FP32, {kCap, T});
     Tensor tmp_counts           = work.alloc(DType::I32, {T});
-    ScreenedHeadPolicy policy{};
+    ScreenedHeadPolicy policy{.margin = std::numeric_limits<float>::max(), .rescored = kCap};
     tiered_lm_head_compact(x, bf16_head, q8_head, tiered, policy, tmp_ids, tmp_logits, tmp_counts, work, stream);
     sort_top16_from_compact_kernel<<<T, 32, 0, stream>>>(
         static_cast<const int32_t*>(tmp_ids.data), static_cast<const float*>(tmp_logits.data),

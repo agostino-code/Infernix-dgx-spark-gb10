@@ -1532,7 +1532,8 @@ public:
         // Screened-head diagnostics and optional exact-head audit buffer (allocated before
         // size_expert_frames so the VRAM budget accounts for the audit buffer on offloaded runs).
         screened_head_audit_ = temporary_switches::flag("INFERNIX_TMP_SCREENED_HEAD_AUDIT");
-        if (parameters_.draft_head.screen.has_value() || parameters_.output_head_screen.has_value()) {
+        if (parameters_.draft_head.screen.has_value() || parameters_.output_head_screen.has_value() ||
+            parameters_.output_head_tiered.has_value()) {
             screened_counters_ = DeviceBuffer(2 * sizeof(ops::ScreenedHeadCounters));
             screened_counters_.fill(0);
             CUDA_CHECK(cudaEventCreateWithFlags(&screened_stats_ready_, cudaEventDisableTiming));
@@ -1543,7 +1544,7 @@ public:
                 if (parameters_.draft_head.screen.has_value() && parameters_.draft_head.rows.has_value()) {
                     max_rows = std::max(max_rows, parameters_.draft_head.rows->weight.n);
                 }
-                if (parameters_.output_head_screen.has_value()) {
+                if (parameters_.output_head_screen.has_value() || parameters_.output_head_tiered.has_value()) {
                     max_rows = std::max(max_rows, dim(c_.vocab_size));
                 }
                 if (max_rows > 0) {

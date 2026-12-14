@@ -3,9 +3,6 @@
 
 #include <cstdlib>
 #include "ops/linear/nvfp4/nvfp4_launch.cuh"
-#include "ops/linear/nvfp4/nvfp4_a4_tma.cuh"
-
-#include <cstdlib>
 #include "ops/linear/nvfp4/nvfp4_instances.cuh"
 #include "ops/linear/nvfp4/nvfp4_format.h"
 #include "ops/gdn_input_proj/q8/q8_gdn_conv_columns.cuh"

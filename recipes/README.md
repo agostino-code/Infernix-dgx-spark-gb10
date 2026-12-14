@@ -122,7 +122,7 @@ See [`docs/gb10/20261214-changelog.md`](../docs/gb10/20261214-changelog.md) for 
 
 | File | Target artifact | Drafter | Window | KV dtype | Prefill chunk | Notes |
 |---|---|---|---|---|---|---|
-| `experiments/qwen4-35b-a3b-dflash2-262k-1lane.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DFlash2` (`--lm-head-draft`) | 1,048,576 | int8 | 4,096 | Fastest short-context `DFlash2` baseline (`lm-head-draft = true`, `a8-activations = true`) |
+| `experiments/qwen4-35b-a3b-dflash2-262k-1lane.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DFlash2` (`--lm-head-draft`) | 262,144 | int8 | 4,096 | Fastest short-context `DFlash2` baseline (`lm-head-draft = true`, `a8-activations = true`) |
 | `experiments/qwen4-35b-a3b-dflash2-incoai-1m.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DFlash2-IncoAI` (`--lm-head-draft`) | 1,048,576 | int8 | 4,096 | Best all-around long-context config: `125.4 t/s` code, `288.6 t/s` math `<think>`, `325.7 t/s` @c8, `8.02k t/s` prefill |
 | `experiments/swift-qwen4-35b-a3b-dflash2-incoai-1m.toml` | `Swift-Qwen4-35B-A3B` NVFP4A16 (W4A16) | `DFlash2-IncoAI` (`--lm-head-draft`) | 1,048,576 | int8 | 4,096 | Reasoning-efficient Swift finetune (`AdrienBrault/Swift-Qwen4-35B-A3B-NVFP4A16-4o6`) paired with `DFlash2-IncoAI` |
 
@@ -136,8 +136,9 @@ hf download agostino-code/Swift-Qwen4-35B-A3B-NVFP4A16-FastQ-RHT16-Infernix \
 ```
 
 The non-exact Qwen4 recipes set `default-max-tokens = 65536`, high reasoning effort, A4 experts,
-and DRY with multiplier 0.8 and a 64-token window. They configure MTP and n-gram proposals, but
-active DRY uses plain decoding for the shared batch to recompute the penalty after each token.
+and DRY with multiplier 0.8 and a 64-token window. They configure `draft-tokens = "auto"` with
+`lm-head-draft = true` and n-gram proposals, while active DRY uses plain decoding for the shared
+batch to recompute the penalty after each token.
 Set `dry-multiplier = 0` to allow speculation without DRY. The n-gram table (~19 GiB) stays in RAM
 (`ngram-residency = "ram"`), and the chat template is the one bundled in the artifact, so no
 `chat-template` key is needed. `qwen4-35b-a3b-exact.toml` is the deterministic reference route: BF16

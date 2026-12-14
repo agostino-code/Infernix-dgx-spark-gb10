@@ -487,13 +487,7 @@ void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& resi
     if (config_.lossless) {
         if (tap != nullptr) { throw std::invalid_argument("Qwen4Exp forward: the lossless route takes no taps"); }
         check_lossless_call(batch);
-        // A tapped non-causal DFlash2 layer's stream mean rides the fused combine's kernel (the try
-    // sets it when it applies): the call's last draft_features columns go straight into that tap's
-    // rows of the features, instead of a standalone hyper_connection_stream_mean re-reading the residual.
-    Tensor draft_mean;
-    const Tensor* draft_mean_ptr  = nullptr;
-    std::int32_t draft_mean_first = 0;
-    try {
+        try {
             lossless_layer(layer, batch, residual);
         } catch (const std::exception& error) {
             throw std::runtime_error("qwen4_exp/layers/" + std::to_string(layer) + ": " + error.what());
@@ -647,12 +641,6 @@ void Forward::layer_mixer(std::uint32_t layer, const ForwardBatch& batch, Tensor
     if (config_.lossless) { throw std::logic_error("Qwen4Exp forward: the lossless route runs no layer walks"); }
     const auto& block = parameters_.layers[layer];
     wait_layer(batch, layer);
-    // A tapped non-causal DFlash2 layer's stream mean rides the fused combine's kernel (the try
-    // sets it when it applies): the call's last draft_features columns go straight into that tap's
-    // rows of the features, instead of a standalone hyper_connection_stream_mean re-reading the residual.
-    Tensor draft_mean;
-    const Tensor* draft_mean_ptr  = nullptr;
-    std::int32_t draft_mean_first = 0;
     try {
         auto scope = work_.scope();
         Tensor ple_norm;
@@ -685,12 +673,6 @@ void Forward::layer_mixer(std::uint32_t layer, const ForwardBatch& batch, Tensor
 void Forward::layer_moe(std::uint32_t layer, const ForwardBatch& batch, const Tensor& xm, const Tensor& inject,
                         Tensor& residual, std::int32_t route_columns) {
     const cudaStream_t s = device_.stream;
-    // A tapped non-causal DFlash2 layer's stream mean rides the fused combine's kernel (the try
-    // sets it when it applies): the call's last draft_features columns go straight into that tap's
-    // rows of the features, instead of a standalone hyper_connection_stream_mean re-reading the residual.
-    Tensor draft_mean;
-    const Tensor* draft_mean_ptr  = nullptr;
-    std::int32_t draft_mean_first = 0;
     try {
         auto scope = work_.scope();
         Tensor ym  = moe(parameters_.layers[layer].moe, xm, layer, nullptr, &batch, route_columns);
@@ -1784,12 +1766,6 @@ void Forward::mtp_block(const MtpCall& call, const Tensor& rows) {
     const auto& p        = *parameters_.mtp;
     const std::int32_t H = dim(config_.hidden_size), W = dim(config_.residual_width()), S = dim(config_.hc.streams);
     const std::int32_t T = call.batch * call.width;
-    // A tapped non-causal DFlash2 layer's stream mean rides the fused combine's kernel (the try
-    // sets it when it applies): the call's last draft_features columns go straight into that tap's
-    // rows of the features, instead of a standalone hyper_connection_stream_mean re-reading the residual.
-    Tensor draft_mean;
-    const Tensor* draft_mean_ptr  = nullptr;
-    std::int32_t draft_mean_first = 0;
     try {
         auto scope = work_.scope();
         // Input fusion: R = fc_hidden(per stream of RMSNorm_{S*H}(rows)) + fc_embedding(RMSNorm_H(embed(id))).
