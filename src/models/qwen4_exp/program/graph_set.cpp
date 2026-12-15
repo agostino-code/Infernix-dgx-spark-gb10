@@ -66,6 +66,8 @@ std::string ProgramImpl::graph_label(const DecodeGraph& graph) const {
         {"MTP catch-up", mtp_catch_graphs_, max_width_},
         {"DFlash2 proposal", dflash_propose_graphs_, 1},
         {"DFlash2 context", dflash_context_graphs_, max_width_},
+        {"DSpark16 proposal", dspark16_propose_graphs_, 1},
+        {"DSpark16 context", dspark16_context_graphs_, max_width_},
     };
     for (const Family& family : families) {
         const std::ptrdiff_t at = runtime::expert_offload::route_trace_index(family.slots, &graph);
@@ -139,6 +141,9 @@ void ProgramImpl::capture_graph_set() {
             } else if (dflash2_) {
                 take(dflash_context_graphs_[static_cast<std::size_t>(batch - 1) * max_width_],
                      [&] { drafter_->materialize(dflash2_context_call(batch, 1)); });
+            } else if (dspark16_) {
+                take(dspark16_context_graphs_[static_cast<std::size_t>(batch - 1) * max_width_],
+                     [&] { dspark16_drafter_->materialize(dspark16_context_call(batch, 1)); });
             }
         }
         // Verification rounds and their commits (commit_verified): the forward, the commit graph, the MTP
@@ -169,6 +174,14 @@ void ProgramImpl::capture_graph_set() {
                         take_verify(batch, W, true, true);
                     }
                 }
+                // DSpark16 tree verification capture: the block drafter's rounds verify as trees
+                // whenever the width allows (the candidates are the drafter's own).
+                if (dspark16_ && batch == 1 && W >= 3 && W <= ops::kSpeculativeTreeMaxNodes) {
+                    take_verify(batch, W, false, true);
+                    if (screened_head_ && batch * W <= ops::kScreenedHeadMaxColumns) {
+                        take_verify(batch, W, true, true);
+                    }
+                }
                 take(commit_graph(batch, W), [&] { commit_body(batch, W); });
                 if (mtp_ && dflash2_) {
                     take(dflash_context_graphs_[static_cast<std::size_t>(batch - 1) * max_width_ + (W - 1)],
@@ -193,6 +206,10 @@ void ProgramImpl::capture_graph_set() {
             } else if (dflash2_) {
                 const execution::DFlash2ProposalCall call = dflash2_proposal_call(batch);
                 take(dflash_propose_graphs_[static_cast<std::size_t>(batch - 1)], [&] { drafter_->propose(call); });
+            } else if (dspark16_) {
+                const execution::DSpark16ProposalCall call = dspark16_proposal_call(batch);
+                take(dspark16_propose_graphs_[static_cast<std::size_t>(batch - 1)],
+                     [&] { dspark16_drafter_->propose(call); });
             }
         }
         device_.synchronize(); // the uploads

@@ -124,16 +124,13 @@ See [`docs/gb10/20261214-changelog.md`](../docs/gb10/20261214-changelog.md) for 
 |---|---|---|---|---|---|---|
 | `experiments/qwen4-35b-a3b-dflash2-262k-1lane.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DFlash2` (`--lm-head-draft`) | 262,144 | int8 | 4,096 | Fastest short-context `DFlash2` baseline (`lm-head-draft = true`, `a8-activations = true`) |
 | `experiments/qwen4-35b-a3b-dflash2-incoai-1m.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DFlash2-IncoAI` (`--lm-head-draft`) | 1,048,576 | int8 | 4,096 | Best all-around long-context config: `125.4 t/s` code, `288.6 t/s` math `<think>`, `325.7 t/s` @c8, `8.02k t/s` prefill |
-| `experiments/swift-qwen4-35b-a3b-dflash2-incoai-1m.toml` | `Swift-Qwen4-35B-A3B` NVFP4A16 (W4A16) | `DFlash2-IncoAI` (`--lm-head-draft`) | 1,048,576 | int8 | 4,096 | Reasoning-efficient Swift finetune (`AdrienBrault/Swift-Qwen4-35B-A3B-NVFP4A16-4o6`) paired with `DFlash2-IncoAI` |
-
-Download the companion artifacts directly from Hugging Face:
-
-```bash
-hf download agostino-code/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix \
-  --local-dir models/Qwen4-35B-A3B-Dflash2-IncoAI-Infernix
-hf download agostino-code/Swift-Qwen4-35B-A3B-NVFP4A16-FastQ-RHT16-Infernix \
-  --local-dir models/Swift-Qwen4-35B-A3B-NVFP4A16-FastQ-RHT16-Infernix
-```
+| `experiments/qwen4-35b-a3b-dspark16-32k-tree.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DSpark16-32K` (tree) | 1,048,576 | int8 | 4,096 | ALDRISE `DSpark16` 32K sub-vocab + WideEngram-56 + tree verification |
+| `experiments/qwen4-35b-a3b-dspark16-32k-chain.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DSpark16-32K` (chain) | 1,048,576 | int8 | 4,096 | Chain + Sun 2024 exact `0-TV` `BlockVerification` |
+| `experiments/qwen4-35b-a3b-dspark16-32k-chain-prefill4k.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DSpark16-32K` (chain) | 1,048,576 | int8 | 4,096 | Prefill chunk A/B arm (4K; optimal on GB10) |
+| `experiments/qwen4-35b-a3b-dspark16-32k-chain-prefill8k.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DSpark16-32K` (chain) | 1,048,576 | int8 | 8,192 | Prefill chunk A/B arm (8K; ~150–170 t/s slower than 4K on GB10) |
+| `experiments/qwen4-35b-a3b-dspark16-32k-pure.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DSpark16-32K` (`ngram=0`) | 1,048,576 | int8 | 4,096 | Pure neural ablation without n-gram proposals |
+| `experiments/qwen4-35b-a3b-dspark16-96k-tree.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DSpark16-96K` (tree) | 1,048,576 | int8 | 4,096 | 96K extended sub-vocab (higher acceptance, lower decode t/s due to head BW) |
+| `experiments/swift-qwen4-35b-a3b-dspark16-32k-1m.toml` | `Swift-Qwen4-35B-A3B` NVFP4A16 (W4A16) | `DSpark16-32K` (chain) | 1,048,576 | int8 | 4,096 | Reasoning-efficient Swift finetune (`ExpertA4Residual`/`Decode`; override with `--spec dflash2` for multi-lane) |
 
 The non-exact Qwen4 recipes set `default-max-tokens = 65536`, high reasoning effort, A4 experts,
 and DRY with multiplier 0.8 and a 64-token window. They configure `draft-tokens = "auto"` with

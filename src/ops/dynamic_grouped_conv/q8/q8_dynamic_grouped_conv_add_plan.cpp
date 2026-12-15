@@ -50,7 +50,10 @@ Plan resolve_plan(int hidden, int input_rows, int width, int batch) {
 }
 } // namespace
 
-bool nvfp4_parent_registered(int hidden, int input_rows) noexcept { return hidden == 2304 && input_rows == 6912; }
+bool nvfp4_parent_registered(int hidden, int input_rows) noexcept {
+    return (hidden == 2304 && input_rows == 6912) ||
+           (hidden == 2048 && (input_rows == 6144 || input_rows == 2048));
+}
 
 std::size_t q8_linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
     int hidden, int input_rows, int min_width, int max_width, int min_batch, int max_batch, QType qtype) {

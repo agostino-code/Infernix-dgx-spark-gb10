@@ -67,6 +67,13 @@ extern const Nvfp4LinearShape kNvfp4N9856K2048;
 extern const Nvfp4LinearShape kNvfp4N1024K2048;
 extern const Nvfp4LinearShape kNvfp4N2048K512;
 extern const Nvfp4LinearShape kNvfp4N10240K2048;
+// ALDRISE DSpark16 drafter NVFP4 shapes (A16Only).
+extern const Nvfp4LinearShape kNvfp4N2048K2048;
+extern const Nvfp4LinearShape kNvfp4N2048K6144;
+extern const Nvfp4LinearShape kNvfp4N2048K8192;
+extern const Nvfp4LinearShape kNvfp4N2048K10240;
+extern const Nvfp4LinearShape kNvfp4N32768K2048;
+extern const Nvfp4LinearShape kNvfp4N98304K2048;
 // Qwen4-35B-A3B [12288,2048] GDN projection: split rows [0,8192) -> qkv [8192,T], [8192,12288) -> z [4096,T].
 void launch_nvfp4_n12288_k2048_split(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
                                      cudaStream_t stream,

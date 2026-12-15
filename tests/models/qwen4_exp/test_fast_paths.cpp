@@ -969,11 +969,13 @@ int main() {
                       "bf16-gdn-state stays an unqualified candidate on W4Dense (a4=true)");
     failures += check(infernix::parse_fast_path("bf16-gdn-state") == FastPath::Bf16GdnState, "bf16-gdn-state parses");
 
-    // block-verification: DFlash2 and MTP chains (the program accepts them through the sparse rule),
+    // block-verification: DFlash2, DSpark16 and MTP chains (the program accepts them through the sparse rule),
     // qualified on W4Dense (Nvfp4, a4=true), and a row's acceptance reads only that row.
     {
         infernix::EngineOptions dflash2  = options;
         dflash2.speculative.backend      = infernix::SpeculativeBackend::DFlash2;
+        infernix::EngineOptions dspark16 = options;
+        dspark16.speculative.backend     = infernix::SpeculativeBackend::DSpark16;
         infernix::EngineOptions mtp      = options;
         mtp.speculative.backend          = infernix::SpeculativeBackend::Mtp;
         infernix::EngineOptions none     = options;
@@ -981,6 +983,7 @@ int main() {
         const FastPathConfiguration dense{DenseKernels::Q8, false, KvCacheStorage::Int8Group64};
         const FastPathConfiguration w4dense{DenseKernels::Nvfp4, true, KvCacheStorage::Int8Group64};
         failures += check(q::fast_path_applies(FastPath::BlockVerification, dense, dflash2) &&
+                              q::fast_path_applies(FastPath::BlockVerification, dense, dspark16) &&
                               q::fast_path_applies(FastPath::BlockVerification, dense, mtp) &&
                               !q::fast_path_applies(FastPath::BlockVerification, dense, none) &&
                               !q::fast_path_qualified(FastPath::BlockVerification, dense) &&

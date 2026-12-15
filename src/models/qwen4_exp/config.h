@@ -218,10 +218,52 @@ struct DFlash2Config {
     }
 };
 
+// The ALDRISE Q4-DSpark-16 drafter of a companion artifact (--spec dspark16 --draft-model): a
+// block-diffusion drafter with tap5_hc4 conditioning (a tap5 projection plus a hyper-connection
+// 4-stream-mean projection), a 32,768-token sub-vocabulary head with a d2t remap, an INT8 DP4A
+// Markov table and an 8-table WideEngram-56 hashed memory. Its hidden width, vocabulary, token
+// embedding and verification head are the target's. Every layer is a sliding-window layer.
+struct Dspark16Config {
+    std::uint32_t layers       = 0;
+    AttentionConfig attention;
+    std::uint32_t intermediate = 0;
+    std::uint32_t window       = 0; // the sliding window and context ring capacity
+    // The block decode is causal (the reference's is_causal): a mask column attends to the anchor
+    // and the earlier block columns only, never to the later masks.
+    bool causal                = true;
+    // Pass-2 unmasked prefix width (the reference's --dspark-2pass, clamped 0..3): the first
+    // `two_pass` drafts are unmasked into the block and the trunk re-runs, conditioning the
+    // remaining slots' hiddens on the real draft tokens instead of mask embeddings.
+    std::int32_t two_pass      = 3;
+    float rms_norm_eps         = 0;
+    float rope_theta           = 0; // full-head 1-D RoPE at absolute positions
+    std::vector<std::uint32_t> target_capture_layer_ids; // the completed target layers whose stream means are the features
+    std::uint32_t mask_token_id  = 0;
+    std::uint32_t block_size     = 0; // the anchor + masks the drafter proposes (16)
+    std::uint32_t draft_vocab    = 0; // the sub-vocabulary the drafter's head scores (32,768 or 98,304)
+    std::uint32_t markov_vocab   = 0; // rows with trained INT8 Markov entries (32,768 <= draft_vocab)
+    std::uint32_t selector_rank  = 0; // the candidate selector's low-rank width (256)
+    std::uint32_t engram_slots   = 0; // the WideEngram-56 tables' slot count (524,288)
+    std::uint32_t engram_slots_56 = 0;
+    std::uint32_t engram_gate_dim = 0; // the Engram q/k projection width (64)
+    std::uint32_t engram_order    = 0; // the highest hashed n-gram order (6)
+
+    // The feature width: the target hidden width per tapped layer.
+    [[nodiscard]] std::uint32_t feature_width(std::uint32_t hidden) const noexcept {
+        return hidden * static_cast<std::uint32_t>(target_capture_layer_ids.size());
+    }
+    // The HC4 conditioning width: the target's four hyper-connection streams.
+    [[nodiscard]] std::uint32_t hc4_width(std::uint32_t hidden) const noexcept {
+        return 4 * hidden;
+    }
+};
+
 struct Config {
     TextConfig text;
     bool mtp = false;                // the MTP drafter is bound (--spec mtp)
     std::optional<DFlash2Config> dflash2; // the DFlash2 drafter is bound (--spec dflash2 --draft-model)
+    std::optional<Dspark16Config> dspark16;     // primary ALDRISE DSpark16/24 drafter (--spec dspark16 --draft-model)
+    std::optional<Dspark16Config> dspark16_alt; // optional resident specialist (INFERNIX_DSPARK16_ALT_DRAFT)
     std::uint32_t proposal_rows = 0; // rows of the bound proposal head (--lm-head-draft), else 0
     // LoadOptions::mtp_expert_pool: the MTP drafter's routed experts are pinned in host memory and its draft steps
     // route among those held by this many device slots (runtime/expert_offload/drafter_pool.h);
@@ -239,5 +281,10 @@ struct Config {
 // records the target identity it was converted for, tools/convert/qwen4_exp.py), checked against
 // the target's text config.
 [[nodiscard]] DFlash2Config parse_dflash2_config(const artifact::Directory& companion, const TextConfig& target);
+
+// The ALDRISE Q4-DSpark-16 drafter of a companion artifact (a directory without text whose
+// dspark16 component records the target identity it was converted for,
+// tools/convert/aldrise_dspark16.py), checked against the target's text config.
+[[nodiscard]] Dspark16Config parse_dspark16_config(const artifact::Directory& companion, const TextConfig& target);
 
 } // namespace infernix::models::qwen4_exp

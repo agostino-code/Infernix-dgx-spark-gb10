@@ -298,6 +298,14 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
             }
         }
     }
+    // DSpark16 captures `xa` (the attention hyper-connection mix output) directly at
+    // `target_capture_layer_ids` (layers 20,24,28,32,36 in Q4Plan::DRAFT_CAPTURE_LAYER_IDS), plus
+    // the final-mixer hyper-connection stream norms (batch.draft_hc4) at the end of the trunk.
+    if (const auto& dspark16 = parameters_.model.config().dspark16) {
+        draft_taps_                    = dspark16->target_capture_layer_ids;
+        draft_taps_from_attn_mix_      = true;
+        draft_taps_direct_layer_index_ = true;
+    }
     scan_ = ActivationScan::from_environment(config_.num_hidden_layers);
 }
 
@@ -463,6 +471,22 @@ void Forward::run_range(const ForwardBatch& batch, Tensor& logits, std::uint32_t
         layer(l, batch, residual, tap, pre_norm, next_norm_weight, next_norm_out);
         pre_norm = next_norm_out;
     }
+    // The DSpark16 fc_hc4 conditioning: the hyper-connection stream norms of the completed
+    // residual using the final mixer's norm (the reference's hn_buf with final_hc.hc_norm_w at
+    // drafter-context-store time), into the call's hc4 region. A full-range call only: a walk's
+    // spans capture through their own path.
+    if (first_layer == 0 && end_layer == config_.num_hidden_layers && batch.draft_hc4.data != nullptr) {
+        const std::int32_t n = batch.draft_hc4.ne[1];
+        if (n > T || batch.draft_hc4.ne[0] != W) {
+            throw std::invalid_argument("Qwen4Exp forward: DSpark16 hc4 features do not match the call");
+        }
+        Tensor hn = work_.alloc(DType::BF16, {W, n});
+        ops::hyper_connection_norm(residual.slice(1, T - n, n), parameters_.final_mixer.norm, S,
+                                   config_.rms_norm_eps, hn, device_.stream);
+        CUDA_CHECK(cudaMemcpy2DAsync(batch.draft_hc4.data, batch.draft_hc4.nb[1], hn.data, hn.nb[1],
+                                     2ULL * static_cast<std::size_t>(W), static_cast<std::size_t>(n),
+                                     cudaMemcpyDeviceToDevice, device_.stream));
+    }
     if (do_finish) { finish(batch, residual, &logits); }
 }
 
@@ -578,8 +602,9 @@ void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& resi
 }
 
 void Forward::capture_draft_attn_mix(std::uint32_t layer, const Tensor& xa, const Tensor& features) {
-    if (!draft_taps_from_attn_mix_ || features.data == nullptr || layer == 0) { return; }
-    const std::uint32_t tap_key = layer - 1U;
+    if (!draft_taps_from_attn_mix_ || features.data == nullptr) { return; }
+    if (!draft_taps_direct_layer_index_ && layer == 0) { return; }
+    const std::uint32_t tap_key = draft_taps_direct_layer_index_ ? layer : layer - 1U;
     const auto& taps            = draft_taps_;
     const auto it               = std::find(taps.begin(), taps.end(), tap_key);
     if (it == taps.end()) { return; }

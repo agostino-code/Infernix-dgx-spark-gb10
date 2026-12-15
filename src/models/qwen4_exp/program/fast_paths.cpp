@@ -1136,10 +1136,11 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // Every Flash-Next artifact's 36 GDN layers.
     case FastPath::Fp16GdnState:
     case FastPath::Bf16GdnState: return true;
-    // Chains whose drafts carry their proposal laws: DFlash2's (--draft-model) and
+    // Chains whose drafts carry their proposal laws: DFlash2's (--draft-model), DSpark16's, and
     // MTP's under sampled-mtp-drafts.
     case FastPath::BlockVerification:
         return options.speculative.backend == SpeculativeBackend::DFlash2 ||
+               options.speculative.backend == SpeculativeBackend::DSpark16 ||
                options.speculative.backend == SpeculativeBackend::Mtp;
     case FastPath::UniverTrees:
         return options.purpose == EnginePurpose::Generation &&

@@ -212,7 +212,7 @@ def main(argv=None):
         qwen4 = qwen4_exp.is_qwen4_exp(base.config)
         companion = "text" not in components
         if companion and (
-            components != ("dflash2",)
+            components not in (("dflash2",), ("dspark16",))
             or not qwen4
             or args.gguf
             or args.mmproj
@@ -223,9 +223,9 @@ def main(argv=None):
             or overrides
         ):
             raise ValueError(
-                "without text, --components dflash2 writes a Qwen4Exp DFlash2 drafter companion: "
-                "--model is the target checkpoint and --source dflash2=PATH the drafter directory; "
-                "no GGUF, proposal, n-gram or resource options apply"
+                "without text, --components dflash2 or dspark16 writes a Qwen4Exp drafter companion: "
+                "--model is the target checkpoint and --source dflash2=PATH (or dspark16=PATH the "
+                "drafter directory); no GGUF, proposal, n-gram or resource options apply"
             )
         gguf_store = None
         if args.gguf:
@@ -241,7 +241,12 @@ def main(argv=None):
             mmproj = stack.enter_context(GGUFSource(args.mmproj))
         ngram_out = None
         if companion:
-            model = qwen4_exp.build_dflash2_companion(base, sources["dflash2"])
+            if components == ("dspark16",):
+                from .aldrise_dspark16 import build_dspark16_companion
+
+                model = build_dspark16_companion(base, sources["dspark16"])
+            else:
+                model = qwen4_exp.build_dflash2_companion(base, sources["dflash2"])
         elif qwen4:
             # The checkpoint's own table format; a BF16 volume (tools/flash_next/ngram_bf16.py) binds the
             # table as its unquantized rows.
