@@ -1,7 +1,7 @@
-// The ALDRISE Q4-DSpark-16 drafter's execution (src/models/qwen4_exp/execution/dspark16.h). The
+// The ALDRISE Q4-DSpark-16 drafter's execution (src/models/qwen4_exp/execution/dspark.h). The
 // forward pass runs the drafter's 5 sliding-window layers with dynamic convolutions, then the
 // sub-vocabulary head with the WideEngram-56 and INT8 DP4A Markov modulation.
-#include "models/qwen4_exp/execution/dspark16.h"
+#include "models/qwen4_exp/execution/dspark.h"
 
 #include "core/nvtx.h"
 #include "infernix/ops/attn_input_proj.h"
@@ -17,7 +17,7 @@
 #include "infernix/ops/rmsnorm_rope.h"
 #include "infernix/ops/silu_mul.h"
 #include "infernix/ops/sliding_window_attention.h"
-#include "infernix/ops/aldrise_dspark16.h"
+#include "infernix/ops/aldrise_dspark.h"
 
 #include <algorithm>
 #include <cmath>
@@ -57,30 +57,30 @@ float draft_temp_cap() {
 
 } // namespace
 
-DSpark16::DSpark16(const Parameters& parameters, const DSpark16Parameters& dspark_params, const Dspark16Config& config,
+DSpark::DSpark(const Parameters& parameters, const DSparkParameters& dspark_params, const DsparkConfig& config,
                    DeviceContext& device, WorkspaceArena& work, std::vector<CyclicKVCacheLayerView> ring,
                    std::uint32_t max_context)
     : parameters_(parameters), p_(dspark_params), config_(config),
       text_(parameters.model.config().text), device_(device), work_(work),
       ring_(std::move(ring)), max_context_(max_context) {
     if (ring_.size() != config_.layers || p_.layers.size() != config_.layers) {
-        throw std::invalid_argument("ALDRISE DSpark16: one context ring layer per drafter layer");
+        throw std::invalid_argument("ALDRISE DSpark: one context ring layer per drafter layer");
     }
 }
 
-void DSpark16::materialize(const DSpark16ContextCall& call) {
+void DSpark::materialize(const DSparkContextCall& call) {
     const cudaStream_t s = device_.stream;
     const std::int32_t H = dim(text_.hidden_size), W = call.features.ne[1], B = call.features.ne[2];
     const std::int32_t tap_rows = dim(config_.feature_width(text_.hidden_size));
     const std::int32_t hc4_rows = dim(config_.hc4_width(text_.hidden_size));
     if (call.features.dtype != DType::BF16 || call.features.ne[0] != tap_rows || !call.features.is_contiguous() ||
         W <= 0 || B <= 0 || call.max_count > static_cast<std::uint32_t>(W) || call.min_count > call.max_count) {
-        throw std::invalid_argument("ALDRISE DSpark16: context call geometry invalid");
+        throw std::invalid_argument("ALDRISE DSpark: context call geometry invalid");
     }
     if (call.hc4.data != nullptr &&
         (call.hc4.dtype != DType::BF16 || call.hc4.ne[0] != hc4_rows || call.hc4.ne[1] != W || call.hc4.ne[2] != B ||
          !call.hc4.is_contiguous())) {
-        throw std::invalid_argument("ALDRISE DSpark16: context hc4 geometry invalid");
+        throw std::invalid_argument("ALDRISE DSpark: context hc4 geometry invalid");
     }
     const nvtx::ScopedRange range(nvtx::Name::DFlashContextAppend, nvtx::Category::DFlash, static_cast<std::uint64_t>(W * B));
     auto scope = work_.scope();
@@ -110,15 +110,16 @@ void DSpark16::materialize(const DSpark16ContextCall& call) {
 
 }
 
-void DSpark16::propose(const DSpark16ProposalCall& call) {
+void DSpark::propose(const DSparkProposalCall& call) {
     const cudaStream_t s = device_.stream;
     const std::int32_t H = dim(text_.hidden_size), W = call.width, B = call.batch, K = W - 1;
     const std::int32_t D = dim(config_.attention.head_dim), Hq = dim(config_.attention.heads),
                        Hk = dim(config_.attention.kv_heads), I = dim(config_.intermediate);
     const std::int32_t G = H / 16; // conv_group is 16
     const std::int32_t columns = W * B;
-    if (W < 2 || W > 16 || B < 1 || B > static_cast<std::int32_t>(kMaximumConcurrency) || call.configs == nullptr) {
-        throw std::invalid_argument("ALDRISE DSpark16: proposal geometry invalid");
+    if (W < 2 || W > ops::aldrise::kDSparkMaxDepth || B < 1 ||
+        B > static_cast<std::int32_t>(kMaximumConcurrency) || call.configs == nullptr) {
+        throw std::invalid_argument("ALDRISE DSpark: proposal geometry invalid");
     }
     // Validate input tensors have correct shapes and non-null data
     if (call.anchors.data == nullptr || call.frontiers.data == nullptr ||
@@ -127,10 +128,10 @@ void DSpark16::propose(const DSpark16ProposalCall& call) {
         call.positions.data == nullptr || call.drafts.data == nullptr ||
         call.candidates.data == nullptr || call.proposal_q.data == nullptr ||
         call.confidence.data == nullptr) {
-        throw std::invalid_argument("ALDRISE DSpark16: null tensor data in propose call");
+        throw std::invalid_argument("ALDRISE DSpark: null tensor data in propose call");
     }
     if (call.history.ne[0] != 5 || call.history.ne[1] != B) {
-        throw std::invalid_argument("ALDRISE DSpark16: history tensor shape mismatch");
+        throw std::invalid_argument("ALDRISE DSpark: history tensor shape mismatch");
     }
     const nvtx::ScopedRange range(nvtx::Name::DFlashProposal, nvtx::Category::DFlash, static_cast<std::uint64_t>(columns));
     auto scope = work_.scope();
@@ -154,14 +155,14 @@ void DSpark16::propose(const DSpark16ProposalCall& call) {
     Tensor pos_pass              = positions;
     if (shrink_trunk) {
         valid_pass = work_.alloc(DType::I32, {B});
-        ops::aldrise::dspark16_clamp_valid(static_cast<const std::int32_t*>(call.valid_columns.data),
+        ops::aldrise::dspark_clamp_valid(static_cast<const std::int32_t*>(call.valid_columns.data),
                                            static_cast<std::int32_t*>(valid_pass.data), B, W_pass, s);
         ids_pass = work_.alloc(DType::I32, {W_pass, B});
         pos_pass = work_.alloc(DType::I32, {W_pass, B});
         ops::prepare_masked_block(call.anchors, call.frontiers, valid_pass, dim(config_.mask_token_id),
                                   ids_pass, pos_pass, s);
     } else if (patch_ids) {
-        ops::aldrise::dspark16_prep_pass2(static_cast<std::int32_t*>(ids_pass.data),
+        ops::aldrise::dspark_prep_pass2(static_cast<std::int32_t*>(ids_pass.data),
                                           static_cast<const std::int32_t*>(call.drafts.data), W, B, K,
                                           slot_begin, s);
     }
@@ -297,7 +298,7 @@ void DSpark16::propose(const DSpark16ProposalCall& call) {
     const Tensor& history = call.history;
     Tensor ei8 = work_.alloc(DType::I8, {rank, n_cols});
     Tensor esc = work_.alloc(DType::FP32, {n_cols});
-    ops::aldrise::DSpark16EngramArgs engram_args;
+    ops::aldrise::DSparkEngramArgs engram_args;
     engram_args.hp = static_cast<const float*>(hp.data);
     engram_args.q34 = static_cast<const float*>(q34.data);
     engram_args.q56 = static_cast<const float*>(q56.data);
@@ -310,7 +311,7 @@ void DSpark16::propose(const DSpark16ProposalCall& call) {
         engram_args.engram_tables[t] = static_cast<const std::uint16_t*>(p_.engram_tables[t].data);
     }
     // The kernel takes the q projections pre-computed as q34/q56 (FP32, above) and reads the k
-    // projections here; DSpark16EngramArgs has no q_proj/q_proj_56 fields.
+    // projections here; DSparkEngramArgs has no q_proj/q_proj_56 fields.
     engram_args.k_proj = static_cast<const std::uint16_t*>(p_.engram_k_proj.weight.payload);
     engram_args.k_proj_56 = static_cast<const std::uint16_t*>(p_.engram_k_proj_56.weight.payload);
     // Set the gate scalars from the stored values.
@@ -326,10 +327,10 @@ void DSpark16::propose(const DSpark16ProposalCall& call) {
     engram_args.ei8 = static_cast<std::int8_t*>(ei8.data);
     engram_args.esc = static_cast<float*>(esc.data);
     // The Markov scoring and top-k.
-    Tensor cand_ids = work_.alloc(DType::I32, {ops::aldrise::kDSpark16Candidates, n_cols});
-    Tensor cand_lprobs = work_.alloc(DType::FP32, {ops::aldrise::kDSpark16Candidates, n_cols});
-    const auto markov_scratch = work_.alloc_bytes(ops::aldrise::dspark16_markov_scratch_bytes(B, draft_vocab));
-    ops::aldrise::DSpark16MarkovArgs markov_args;
+    Tensor cand_ids = work_.alloc(DType::I32, {ops::aldrise::kDSparkCandidates, n_cols});
+    Tensor cand_lprobs = work_.alloc(DType::FP32, {ops::aldrise::kDSparkCandidates, n_cols});
+    const auto markov_scratch = work_.alloc_bytes(ops::aldrise::dspark_markov_scratch_bytes(B, draft_vocab));
+    ops::aldrise::DSparkMarkovArgs markov_args;
     markov_args.base = static_cast<const std::uint16_t*>(base_logits.data);
     markov_args.markov_q8 = static_cast<const std::int32_t*>(p_.markov_q8.data); // 4x INT8 packed LE per INT32
     markov_args.markov_sc = static_cast<const float*>(p_.markov_scales.data);
@@ -340,7 +341,7 @@ void DSpark16::propose(const DSpark16ProposalCall& call) {
     // [markov_vocab, draft_vocab) take the extended-BPE prior (base + ext_bias). On GB10 (24 MiB
     // L2), capping markov_vocab to 32768 keeps markov_q8 (8.4 MiB) L2-resident across all slots.
     static const std::int32_t env_markov_vocab = []() {
-        const char* raw = std::getenv("INFERNIX_DSPARK16_MARKOV_VOCAB");
+        const char* raw = std::getenv("INFERNIX_DSPARK_MARKOV_VOCAB");
         return (raw != nullptr && *raw != '\0') ? std::atoi(raw) : 32768;
     }();
     const std::int32_t cfg_markov_vocab = dim(config_.markov_vocab);
@@ -359,7 +360,7 @@ void DSpark16::propose(const DSpark16ProposalCall& call) {
     // The selector remaps the sub-vocabulary candidates to target ids (sub_ids), picks each
     // row's draft (greedy when temperature <= 0, sampled from the top-k softmax law when > 0),
     // writes the candidate-fastest [16, K, B] planes, top-1 confidence and rolls call.history.
-    ops::aldrise::DSpark16SelectArgs select_args;
+    ops::aldrise::DSparkSelectArgs select_args;
     select_args.cand_lprobs = static_cast<const float*>(cand_lprobs.data);
     select_args.cand_ids    = static_cast<const std::int32_t*>(cand_ids.data);
     select_args.sub_ids     = static_cast<const std::int32_t*>(p_.sub_ids.data);
@@ -377,12 +378,12 @@ void DSpark16::propose(const DSpark16ProposalCall& call) {
         engram_args.columns       = B;
         engram_args.column_stride = k_pass;
         engram_args.column_offset = s_idx;
-        ops::aldrise::dspark16_engram(engram_args, s);
+        ops::aldrise::dspark_engram(engram_args, s);
         markov_args.columns       = B;
         markov_args.column_stride = k_pass;
         markov_args.column_offset = s_idx;
         markov_args.pitch         = n_cols;
-        ops::aldrise::dspark16_markov_score_topk(markov_args, s);
+        ops::aldrise::dspark_markov_score_topk(markov_args, s);
         select_args.columns           = B;
         select_args.column_stride     = k_pass;
         select_args.column_offset     = s_idx;
@@ -390,13 +391,13 @@ void DSpark16::propose(const DSpark16ProposalCall& call) {
         select_args.out_column_offset = slot;
         select_args.pitch             = n_cols;
         select_args.slot              = slot;
-        ops::aldrise::dspark16_select(select_args, s);
+        ops::aldrise::dspark_select(select_args, s);
     }
     };
     // Single-pass (two_pass=0) is faster on GB10 across Code, Prose, and Math; override with
-    // INFERNIX_DSPARK16_TWO_PASS=3 if evaluating two-pass unmasking.
+    // INFERNIX_DSPARK_TWO_PASS=3 if evaluating two-pass unmasking.
     static const int env_two_pass = []() {
-        const char* raw = std::getenv("INFERNIX_DSPARK16_TWO_PASS");
+        const char* raw = std::getenv("INFERNIX_DSPARK_TWO_PASS");
         if (raw == nullptr || *raw == '\0') { return 0; }
         return std::atoi(raw);
     }();
@@ -410,7 +411,7 @@ void DSpark16::propose(const DSpark16ProposalCall& call) {
     }
 }
 
-std::size_t DSpark16::workspace_bytes(const TextConfig& text, const Dspark16Config& config,
+std::size_t DSpark::workspace_bytes(const TextConfig& text, const DsparkConfig& config,
                                      std::int32_t max_batch, std::int32_t max_width,
                                      std::int32_t context_columns, std::uint32_t max_context) {
     constexpr auto kQ8           = QType::Q8_G32_FP16;
@@ -471,8 +472,8 @@ std::size_t DSpark16::workspace_bytes(const TextConfig& text, const Dspark16Conf
         (H * masks * 2 + kSlack) * 2 + (config.draft_vocab * masks * 2 + kSlack) +
         (config.selector_rank * masks * 4 + kSlack) + (2 * config.engram_gate_dim * masks * 4 + 2 * kSlack) +
         (config.selector_rank * masks + kSlack) + (masks * 4 + kSlack) +
-        (ops::aldrise::kDSpark16Candidates * masks * 8 + 2 * kSlack) +
-        (ops::aldrise::dspark16_markov_scratch_bytes(max_batch, dim(config.draft_vocab)) + kSlack) + head_proj;
+        (ops::aldrise::kDSparkCandidates * masks * 8 + 2 * kSlack) +
+        (ops::aldrise::dspark_markov_scratch_bytes(max_batch, dim(config.draft_vocab)) + kSlack) + head_proj;
     const std::size_t propose = (H * cells * 2 + kSlack) + std::max({attention, mlp, head_tensors});
     return std::max(context, propose) + (1ULL << 20);
 }

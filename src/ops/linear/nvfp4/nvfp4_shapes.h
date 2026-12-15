@@ -67,7 +67,7 @@ extern const Nvfp4LinearShape kNvfp4N9856K2048;
 extern const Nvfp4LinearShape kNvfp4N1024K2048;
 extern const Nvfp4LinearShape kNvfp4N2048K512;
 extern const Nvfp4LinearShape kNvfp4N10240K2048;
-// ALDRISE DSpark16 drafter NVFP4 shapes (A16Only).
+// ALDRISE DSpark drafter NVFP4 shapes (A16Only).
 extern const Nvfp4LinearShape kNvfp4N2048K2048;
 extern const Nvfp4LinearShape kNvfp4N2048K6144;
 extern const Nvfp4LinearShape kNvfp4N2048K8192;

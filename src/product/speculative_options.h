@@ -19,8 +19,7 @@ namespace infernix::product {
     if (value == "dflash2") { return SpeculativeBackend::DFlash2; }
     if (value == "dspark") { return SpeculativeBackend::DSpark; }
     if (value == "dspine") { return SpeculativeBackend::DSpine; }
-    if (value == "dspark16") { return SpeculativeBackend::DSpark16; }
-    throw std::invalid_argument("invalid speculative backend (auto, off, mtp, dflash, dflash2, dspark, dspine or dspark16): " +
+    throw std::invalid_argument("invalid speculative backend (auto, off, mtp, dflash, dflash2, dspark or dspine): " +
                                 std::string(value));
 }
 
@@ -50,8 +49,6 @@ inline void apply_speculative_backend(SpeculativeOptions& options, std::string_v
         return "dspark";
     case SpeculativeBackend::DSpine:
         return "dspine";
-    case SpeculativeBackend::DSpark16:
-        return "dspark16";
     }
     return "unknown";
 }
@@ -180,11 +177,11 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         throw std::invalid_argument("ngram drafts must be 1..63 with a minimum match of 4..64");
     }
     if (options.ngram_draft_tokens_auto && !speculation_requested(options)) {
-        throw std::invalid_argument("--ngram-draft-tokens auto requires --spec mtp, dflash, dflash2, dspark16 or auto");
+        throw std::invalid_argument("--ngram-draft-tokens auto requires --spec mtp, dflash, dflash2, dspark or auto");
     }
     if (draft_tree_enabled(options)) {
         if (!speculation_requested(options)) {
-            throw std::invalid_argument("--draft-tree-nodes requires --spec mtp, dflash, dflash2, dspark16 or auto");
+            throw std::invalid_argument("--draft-tree-nodes requires --spec mtp, dflash, dflash2, dspark or auto");
         }
         if (options.draft_tree_auto &&
             std::any_of(options.draft_tree_nodes.begin(), options.draft_tree_nodes.end(),
@@ -215,8 +212,8 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
     }
     // With --spec auto it makes Qwen3.8-Flash-Next draft with DFlash2.
     if (!options.draft_model.empty() && options.backend != SpeculativeBackend::DFlash2 &&
-        options.backend != SpeculativeBackend::DSpark16 && !options.backend_auto) {
-        throw std::invalid_argument("--draft-model is a drafter companion: it requires --spec dflash2, dspark16 or auto");
+        options.backend != SpeculativeBackend::DSpark && !options.backend_auto) {
+        throw std::invalid_argument("--draft-model is a drafter companion: it requires --spec dflash2, dspark or auto");
     }
     if (options.draft_tree_paths < 2 || options.draft_tree_paths > 8) {
         throw std::invalid_argument("--draft-tree-paths must be in [2,8]");
@@ -251,12 +248,6 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         return;
     case SpeculativeBackend::DSpark:
     case SpeculativeBackend::DSpine:
-        return;
-    case SpeculativeBackend::DSpark16:
-        // The ALDRISE Q4-DSpark-16 drafter is a companion artifact: --draft-model names it.
-        if (options.draft_model.empty()) {
-            throw std::invalid_argument("--spec dspark16 needs the drafter's companion (--draft-model FILE)");
-        }
         return;
     }
     throw std::invalid_argument("invalid speculative backend");

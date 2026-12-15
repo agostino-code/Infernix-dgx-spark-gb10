@@ -85,7 +85,7 @@ void rmsnorm_rope(const Tensor& positions, const Tensor& q_norm_weight, const Te
     const std::int32_t width   = q.ne[2];
     const std::int32_t q_heads = q.ne[1];
     const std::int32_t k_heads = k.ne[1];
-    if (width < 2 || width > 16) throw std::invalid_argument("rmsnorm_rope: pair W must be 2..16");
+    if (width < 2 || width > 24) throw std::invalid_argument("rmsnorm_rope: pair W must be 2..24");
     if (batch < 1 || batch > kMaximumBatch) {
         throw std::invalid_argument("rmsnorm_rope: pair B must be 1..8");
     }
@@ -127,8 +127,8 @@ void rmsnorm_rope(const Tensor& positions, const Tensor& q_norm_weight, const Te
     const int width   = q.ne[2];
     const int q_heads = q.ne[1];
     const int k_heads = k.ne[1];
-    if (width < 2 || width > 16 || batch < 1 || batch > kMaximumBatch) {
-        throw std::invalid_argument("rmsnorm_rope: pair W must be 2..16 and B must be 1..8");
+    if (width < 2 || width > 24 || batch < 1 || batch > kMaximumBatch) {
+        throw std::invalid_argument("rmsnorm_rope: pair W must be 2..24 and B must be 1..8");
     }
     if (!((q_heads == kQueryHeads && k_heads == kKeyHeads) || (q_heads == 16 && k_heads == 2))) {
         throw std::invalid_argument("rmsnorm_rope: pair (Q,K) must be (32,8) or (16,2)");

@@ -1,4 +1,4 @@
-// The ALDRISE Q4-DSpark-16 drafter's Ops (include/infernix/ops/aldrise_dspark16.h). The kernels
+// The ALDRISE Q4-DSpark-16 drafter's Ops (include/infernix/ops/aldrise_dspark.h). The kernels
 // reproduce the reference arithmetic of the ALDRISE engine (aldrise-qwen4-spark
 // src/q4_arch_kernels.cuh, the q4_dspark_* kernels) at their rounding points:
 //
@@ -9,8 +9,8 @@
 //     sub-vocabulary, and a candidate's log-probability subtracts the full-vocabulary log-sum-exp
 //     (not one over the top-k).
 //
-// The test (tests/ops/test_aldrise_dspark16.cu) qualifies each against an independent FP64 oracle.
-#include "infernix/ops/aldrise_dspark16.h"
+// The test (tests/ops/test_aldrise_dspark.cu) qualifies each against an independent FP64 oracle.
+#include "infernix/ops/aldrise_dspark.h"
 #include "ops/kernel/sampling_device.cuh"
 
 #include <cuda_bf16.h>
@@ -76,7 +76,7 @@ __device__ __forceinline__ float eng_warp_sum(float x) {
 // One CTA per column. Phase 1 projects tap5 with fc and hc4 with fc_hc4 (FP32 accumulation, each
 // rounded to BF16 once and added), phase 2 RMSNorms the sum over the hidden width, phase 3 applies
 // the context norm weight.
-__global__ void __launch_bounds__(256) condition_kernel(const DSpark16ConditionArgs a) {
+__global__ void __launch_bounds__(256) condition_kernel(const DSparkConditionArgs a) {
     const std::int32_t column = blockIdx.x;
     if (column >= a.columns) { return; }
     const std::int32_t H         = a.hidden;
@@ -125,7 +125,7 @@ __global__ void __launch_bounds__(256) condition_kernel(const DSpark16ConditionA
 
 // Grid: one CTA per column, 256 threads = the rank. Shared: s_e34[rank], s_e56[rank], s_k34[gate],
 // s_k56[gate], s_sw[10].
-__global__ void __launch_bounds__(256) engram_kernel(const DSpark16EngramArgs a) {
+__global__ void __launch_bounds__(256) engram_kernel(const DSparkEngramArgs a) {
     const std::int32_t column = blockIdx.x;
     if (column >= a.columns) { return; }
     // The batch row's global column in the [rank][columns] projection planes.
@@ -268,7 +268,7 @@ __device__ __forceinline__ std::uint64_t pack_max_val_id(float v, std::uint32_t 
 // Each CTA scores one 256-row sub-vocabulary block in parallel across all SMs, computes the
 // block's exact max, sum(exp(score - max)), and sorted top-8 in registers.
 __global__ void __launch_bounds__(256, 3)
-markov_score_stage1_kernel(const DSpark16MarkovArgs a, std::int32_t n_blocks,
+markov_score_stage1_kernel(const DSparkMarkovArgs a, std::int32_t n_blocks,
                            std::int32_t* __restrict__ blk_ids, float* __restrict__ blk_vals,
                            float* __restrict__ blk_max, float* __restrict__ blk_sum) {
     const std::int32_t blk    = blockIdx.x;
@@ -279,7 +279,7 @@ markov_score_stage1_kernel(const DSpark16MarkovArgs a, std::int32_t n_blocks,
     const std::int32_t wid  = tid >> 5;
     const std::int32_t lane = tid & 31;
 
-    constexpr std::int32_t kBlock = 256, kTopBlock = kDSpark16Candidates;
+    constexpr std::int32_t kBlock = 256, kTopBlock = kDSparkCandidates;
     const std::int32_t v_blk0 = blk * kBlock;
     const std::int32_t v_blk1 = min(a.draft_vocab, v_blk0 + kBlock);
     const std::int32_t n_loc  = max(0, v_blk1 - v_blk0);
@@ -385,14 +385,14 @@ markov_score_stage1_kernel(const DSpark16MarkovArgs a, std::int32_t n_blocks,
 
 // Stage 2 of 2: Grid (columns), Block ((n_blocks + 31) & ~31, up to 512).
 // Parallel full-vocabulary log-sum-exp + O(1)-per-thread sorted-head global top-16 merge.
-__global__ void markov_reduce_stage2_kernel(const DSpark16MarkovArgs a, std::int32_t n_blocks,
+__global__ void markov_reduce_stage2_kernel(const DSparkMarkovArgs a, std::int32_t n_blocks,
                                             const std::int32_t* __restrict__ blk_ids,
                                             const float* __restrict__ blk_vals,
                                             const float* __restrict__ blk_max,
                                             const float* __restrict__ blk_sum) {
     const std::int32_t column = blockIdx.x;
     if (column >= a.columns) { return; }
-    constexpr std::int32_t kTopBlock = kDSpark16Candidates;
+    constexpr std::int32_t kTopBlock = kDSparkCandidates;
     const std::int32_t at      = a.column_offset + column * (a.column_stride > 0 ? a.column_stride : 1);
     const std::int32_t pitch   = a.pitch > 0 ? a.pitch : a.columns;
     const std::int32_t tid     = threadIdx.x;
@@ -433,9 +433,9 @@ __global__ void markov_reduce_stage2_kernel(const DSpark16MarkovArgs a, std::int
     const float log_z = sw[0];
 
     __shared__ std::uint64_t sw_pk[16];
-    __shared__ std::int32_t s_top_idx[kDSpark16Candidates];
-    __shared__ float s_top_lp[kDSpark16Candidates];
-    if (tid < kDSpark16Candidates) {
+    __shared__ std::int32_t s_top_idx[kDSparkCandidates];
+    __shared__ float s_top_lp[kDSparkCandidates];
+    if (tid < kDSparkCandidates) {
         s_top_idx[tid] = -1;
         s_top_lp[tid]  = -1e30F;
     }
@@ -444,7 +444,7 @@ __global__ void markov_reduce_stage2_kernel(const DSpark16MarkovArgs a, std::int
     std::int32_t ptr            = 0;
     float head_v                = (tid < n_blocks) ? blk_vals[col_ent0 + tid * kTopBlock] : -1e30F;
 
-    for (std::int32_t k = 0; k < kDSpark16Candidates; ++k) {
+    for (std::int32_t k = 0; k < kDSparkCandidates; ++k) {
         std::uint64_t pk = pack_max_val_id(head_v, static_cast<std::uint32_t>(tid));
 #pragma unroll
         for (std::int32_t o = 16; o > 0; o >>= 1) {
@@ -466,7 +466,7 @@ __global__ void markov_reduce_stage2_kernel(const DSpark16MarkovArgs a, std::int
         }
         __syncthreads();
     }
-    if (tid < kDSpark16Candidates) {
+    if (tid < kDSparkCandidates) {
         const std::int32_t idx = s_top_idx[tid];
         const std::int32_t v   = idx >= 0 ? blk_ids[col_ent0 + idx] : -1;
         const std::int64_t dst = static_cast<std::int64_t>(tid) * pitch + at;
@@ -481,7 +481,7 @@ __global__ void markov_reduce_stage2_kernel(const DSpark16MarkovArgs a, std::int
 // the draft (greedy argmax when configs is null or temperature <= 0, else sampled from the top-k
 // softmax proposal law), writes the candidate-fastest [C, pitch] candidates and proposal_q planes
 // and top-1 confidence, and rolls the Engram history with the chosen token.
-__global__ void __launch_bounds__(32) select_kernel(const DSpark16SelectArgs a) {
+__global__ void __launch_bounds__(32) select_kernel(const DSparkSelectArgs a) {
     const std::int32_t column = blockIdx.x;
     if (column >= a.columns) { return; }
     // The batch row's input global column in cand_ids/cand_lprobs and output global column in
@@ -494,14 +494,14 @@ __global__ void __launch_bounds__(32) select_kernel(const DSpark16SelectArgs a) 
     const std::int32_t lane  = threadIdx.x;
     const std::int32_t pitch = a.pitch > 0 ? a.pitch : a.columns;
 
-    __shared__ float s_lp[kDSpark16Candidates];
-    __shared__ float s_q[kDSpark16Candidates];
-    __shared__ std::int32_t s_id[kDSpark16Candidates];
+    __shared__ float s_lp[kDSparkCandidates];
+    __shared__ float s_q[kDSparkCandidates];
+    __shared__ std::int32_t s_id[kDSparkCandidates];
     __shared__ std::int32_t s_chosen;
 
-    if (lane < kDSpark16Candidates) {
+    if (lane < kDSparkCandidates) {
         const std::int64_t in_at  = static_cast<std::int64_t>(lane) * pitch + in_global;
-        const std::int64_t out_at = static_cast<std::int64_t>(out_global) * kDSpark16Candidates + lane;
+        const std::int64_t out_at = static_cast<std::int64_t>(out_global) * kDSparkCandidates + lane;
         s_lp[lane]                = a.cand_lprobs[in_at];
         const std::int32_t sub    = a.cand_ids[in_at];
         const std::int32_t full   = (a.sub_ids != nullptr && sub >= 0) ? a.sub_ids[sub] : sub;
@@ -512,31 +512,31 @@ __global__ void __launch_bounds__(32) select_kernel(const DSpark16SelectArgs a) 
     if (lane == 0) {
         float best = s_lp[0];
         std::int32_t which = 0;
-        for (std::int32_t k = 1; k < kDSpark16Candidates; ++k) {
+        for (std::int32_t k = 1; k < kDSparkCandidates; ++k) {
             if (better(s_lp[k], -k, best, -which)) { best = s_lp[k]; which = k; }
         }
         const bool has_cfg   = a.configs != nullptr;
         const bool is_greedy = has_cfg && !(a.configs[column].temperature > 0.0F);
         std::int32_t chosen  = which;
         if (is_greedy) {
-            for (std::int32_t k = 0; k < kDSpark16Candidates; ++k) { s_q[k] = (k == which) ? 1.0F : 0.0F; }
+            for (std::int32_t k = 0; k < kDSparkCandidates; ++k) { s_q[k] = (k == which) ? 1.0F : 0.0F; }
         } else {
             float sum = 0.0F;
-            for (std::int32_t k = 0; k < kDSpark16Candidates; ++k) {
+            for (std::int32_t k = 0; k < kDSparkCandidates; ++k) {
                 const float w = __expf(s_lp[k] - best);
                 s_q[k]        = w;
                 sum += w;
             }
-            const float inv = sum > 0.0F ? 1.0F / sum : 1.0F / static_cast<float>(kDSpark16Candidates);
-            for (std::int32_t k = 0; k < kDSpark16Candidates; ++k) { s_q[k] *= inv; }
+            const float inv = sum > 0.0F ? 1.0F / sum : 1.0F / static_cast<float>(kDSparkCandidates);
+            for (std::int32_t k = 0; k < kDSparkCandidates; ++k) { s_q[k] *= inv; }
             if (has_cfg) {
                 const std::int32_t pos =
                     (a.frontiers != nullptr ? a.frontiers[column] : 0) + a.slot;
                 const float u = sampling_uniform(a.configs[column].seed, pos, kSamplePurposeDFlash2Proposal,
                                                  static_cast<unsigned int>(a.slot));
                 float cumulative = 0.0F;
-                chosen           = kDSpark16Candidates - 1;
-                for (std::int32_t k = 0; k < kDSpark16Candidates; ++k) {
+                chosen           = kDSparkCandidates - 1;
+                for (std::int32_t k = 0; k < kDSparkCandidates; ++k) {
                     cumulative += s_q[k];
                     if (u < cumulative) {
                         chosen = k;
@@ -552,8 +552,8 @@ __global__ void __launch_bounds__(32) select_kernel(const DSpark16SelectArgs a) 
         }
     }
     __syncwarp();
-    if (lane < kDSpark16Candidates && a.proposal_q != nullptr) {
-        a.proposal_q[static_cast<std::int64_t>(out_global) * kDSpark16Candidates + lane] = s_q[lane];
+    if (lane < kDSparkCandidates && a.proposal_q != nullptr) {
+        a.proposal_q[static_cast<std::int64_t>(out_global) * kDSparkCandidates + lane] = s_q[lane];
     }
     if (lane == 0 && a.history != nullptr) {
         // History is one row per batch row (columns == B in the per-slot loop).
@@ -569,37 +569,37 @@ __global__ void __launch_bounds__(32) select_kernel(const DSpark16SelectArgs a) 
 
 } // namespace
 
-void dspark16_condition(const DSpark16ConditionArgs& args, cudaStream_t stream) {
+void dspark_condition(const DSparkConditionArgs& args, cudaStream_t stream) {
     if (args.tap5 == nullptr || args.hc4 == nullptr || args.fc == nullptr || args.fc_hc4 == nullptr ||
         args.norm == nullptr || args.out == nullptr || args.columns <= 0 || args.taps <= 0 || args.hidden <= 0) {
-        throw std::invalid_argument("aldrise dspark16_condition: missing inputs");
+        throw std::invalid_argument("aldrise dspark_condition: missing inputs");
     }
     const std::size_t shared = static_cast<std::size_t>(args.hidden) * sizeof(float);
     condition_kernel<<<args.columns, 256, shared, stream>>>(args);
-    (void) check(cudaGetLastError(), "aldrise dspark16_condition launch");
+    (void) check(cudaGetLastError(), "aldrise dspark_condition launch");
 }
 
-void dspark16_engram(const DSpark16EngramArgs& args, cudaStream_t stream) {
+void dspark_engram(const DSparkEngramArgs& args, cudaStream_t stream) {
     if (args.hp == nullptr || args.q34 == nullptr || args.q56 == nullptr || args.sel_pred_cb == nullptr ||
         args.history == nullptr || args.k_proj == nullptr || args.k_proj_56 == nullptr ||
-        args.ei8 == nullptr || args.esc == nullptr || args.columns <= 0 || args.rank != kDSpark16Rank ||
+        args.ei8 == nullptr || args.esc == nullptr || args.columns <= 0 || args.rank != kDSparkRank ||
         args.gate_dim <= 0 || args.slots_34 <= 0 || args.slots_56 <= 0) {
-        throw std::invalid_argument("aldrise dspark16_engram: missing or invalid inputs");
+        throw std::invalid_argument("aldrise dspark_engram: missing or invalid inputs");
     }
     for (std::int32_t t = 0; t < 8; ++t) {
         if (args.engram_tables[t] == nullptr) {
-            throw std::invalid_argument("aldrise dspark16_engram: missing engram table");
+            throw std::invalid_argument("aldrise dspark_engram: missing engram table");
         }
     }
     const std::size_t shared =
         (2 * static_cast<std::size_t>(args.rank) + 2 * static_cast<std::size_t>(args.gate_dim) + 10) * sizeof(float);
     engram_kernel<<<args.columns, 256, shared, stream>>>(args);
-    (void) check(cudaGetLastError(), "aldrise dspark16_engram launch");
+    (void) check(cudaGetLastError(), "aldrise dspark_engram launch");
 }
 
-std::size_t dspark16_markov_scratch_bytes(std::int32_t columns, std::int32_t draft_vocab) {
+std::size_t dspark_markov_scratch_bytes(std::int32_t columns, std::int32_t draft_vocab) {
     if (columns <= 0 || draft_vocab <= 0) { return 0; }
-    constexpr std::size_t kTopBlock = static_cast<std::size_t>(kDSpark16Candidates);
+    constexpr std::size_t kTopBlock = static_cast<std::size_t>(kDSparkCandidates);
     const std::size_t n_blocks      = static_cast<std::size_t>((draft_vocab + 255) / 256);
     const std::size_t total         = static_cast<std::size_t>(columns) * n_blocks;
     auto align256 = [](std::size_t n) { return (n + 255U) & ~std::size_t{255}; };
@@ -608,17 +608,17 @@ std::size_t dspark16_markov_scratch_bytes(std::int32_t columns, std::int32_t dra
            align256(total * sizeof(float)) + align256(total * sizeof(float));
 }
 
-void dspark16_markov_score_topk(const DSpark16MarkovArgs& args, cudaStream_t stream) {
+void dspark_markov_score_topk(const DSparkMarkovArgs& args, cudaStream_t stream) {
     if (args.base == nullptr || args.markov_q8 == nullptr || args.markov_sc == nullptr ||
         args.ei8 == nullptr || args.esc == nullptr || args.cand_ids == nullptr ||
         args.cand_lprobs == nullptr || args.scratch == nullptr || args.columns <= 0 || args.draft_vocab <= 0 ||
-        args.markov_vocab < 0 || args.markov_vocab > args.draft_vocab || args.rank != kDSpark16Rank ||
+        args.markov_vocab < 0 || args.markov_vocab > args.draft_vocab || args.rank != kDSparkRank ||
         !(args.draft_temp_cap >= 0.0F) || !std::isfinite(args.draft_temp_cap)) {
-        throw std::invalid_argument("aldrise dspark16_markov_score_topk: missing or invalid inputs");
+        throw std::invalid_argument("aldrise dspark_markov_score_topk: missing or invalid inputs");
     }
-    constexpr std::size_t kTopBlock = static_cast<std::size_t>(kDSpark16Candidates);
+    constexpr std::size_t kTopBlock = static_cast<std::size_t>(kDSparkCandidates);
     const std::int32_t n_blocks = (args.draft_vocab + 255) / 256;
-    if (n_blocks > 512) { throw std::invalid_argument("aldrise dspark16_markov_score_topk: draft_vocab too large"); }
+    if (n_blocks > 512) { throw std::invalid_argument("aldrise dspark_markov_score_topk: draft_vocab too large"); }
     auto align256 = [](std::size_t n) { return (n + 255U) & ~std::size_t{255}; };
     const std::size_t total = static_cast<std::size_t>(args.columns) * static_cast<std::size_t>(n_blocks);
     auto* base              = static_cast<std::byte*>(args.scratch);
@@ -632,20 +632,20 @@ void dspark16_markov_score_topk(const DSpark16MarkovArgs& args, cudaStream_t str
 
     const dim3 grid1(static_cast<unsigned int>(n_blocks), static_cast<unsigned int>(args.columns));
     markov_score_stage1_kernel<<<grid1, 256, 0, stream>>>(args, n_blocks, blk_ids, blk_vals, blk_max, blk_sum);
-    (void) check(cudaGetLastError(), "aldrise dspark16_markov_score_topk stage1 launch");
+    (void) check(cudaGetLastError(), "aldrise dspark_markov_score_topk stage1 launch");
 
     const std::int32_t red_threads = ((n_blocks + 31) / 32) * 32;
     markov_reduce_stage2_kernel<<<args.columns, red_threads, 0, stream>>>(
         args, n_blocks, blk_ids, blk_vals, blk_max, blk_sum);
-    (void) check(cudaGetLastError(), "aldrise dspark16_markov_score_topk stage2 launch");
+    (void) check(cudaGetLastError(), "aldrise dspark_markov_score_topk stage2 launch");
 }
 
-void dspark16_select(const DSpark16SelectArgs& args, cudaStream_t stream) {
+void dspark_select(const DSparkSelectArgs& args, cudaStream_t stream) {
     if (args.cand_lprobs == nullptr || args.cand_ids == nullptr || args.columns <= 0) {
-        throw std::invalid_argument("aldrise dspark16_select: missing inputs");
+        throw std::invalid_argument("aldrise dspark_select: missing inputs");
     }
     select_kernel<<<args.columns, 32, 0, stream>>>(args);
-    (void) check(cudaGetLastError(), "aldrise dspark16_select launch");
+    (void) check(cudaGetLastError(), "aldrise dspark_select launch");
 }
 
 // Pass-2 block ids (the reference's q4_dspark_prep_pass2_k): unmask the first `unmasked` draft
@@ -660,15 +660,15 @@ __global__ void prep_pass2_kernel(std::int32_t* ids, const std::int32_t* drafts,
         drafts[static_cast<std::int64_t>(row) * drafts_pitch + col];
 }
 
-void dspark16_prep_pass2(std::int32_t* ids, const std::int32_t* drafts, std::int32_t width,
+void dspark_prep_pass2(std::int32_t* ids, const std::int32_t* drafts, std::int32_t width,
                          std::int32_t batch, std::int32_t drafts_pitch, std::int32_t unmasked,
                          cudaStream_t stream) {
     if (ids == nullptr || drafts == nullptr || width < 2 || batch <= 0 || drafts_pitch <= 0 ||
         unmasked <= 0 || unmasked >= width) {
-        throw std::invalid_argument("aldrise dspark16_prep_pass2: missing or invalid inputs");
+        throw std::invalid_argument("aldrise dspark_prep_pass2: missing or invalid inputs");
     }
     prep_pass2_kernel<<<1, batch * unmasked, 0, stream>>>(ids, drafts, width, drafts_pitch, unmasked);
-    (void) check(cudaGetLastError(), "aldrise dspark16_prep_pass2 launch");
+    (void) check(cudaGetLastError(), "aldrise dspark_prep_pass2 launch");
 }
 
 __global__ void clamp_valid_kernel(const std::int32_t* valid_in, std::int32_t* valid_out,
@@ -680,13 +680,13 @@ __global__ void clamp_valid_kernel(const std::int32_t* valid_in, std::int32_t* v
     }
 }
 
-void dspark16_clamp_valid(const std::int32_t* valid_in, std::int32_t* valid_out, std::int32_t batch,
+void dspark_clamp_valid(const std::int32_t* valid_in, std::int32_t* valid_out, std::int32_t batch,
                           std::int32_t max_valid, cudaStream_t stream) {
     if (valid_in == nullptr || valid_out == nullptr || batch <= 0 || max_valid < 0) {
-        throw std::invalid_argument("aldrise dspark16_clamp_valid: missing or invalid inputs");
+        throw std::invalid_argument("aldrise dspark_clamp_valid: missing or invalid inputs");
     }
     clamp_valid_kernel<<<1, batch, 0, stream>>>(valid_in, valid_out, batch, max_valid);
-    (void) check(cudaGetLastError(), "aldrise dspark16_clamp_valid launch");
+    (void) check(cudaGetLastError(), "aldrise dspark_clamp_valid launch");
 }
 
 } // namespace infernix::ops::aldrise

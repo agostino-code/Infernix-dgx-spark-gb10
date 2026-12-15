@@ -29,6 +29,8 @@ struct AttentionConfig {
     std::uint32_t kv_heads = 0;
     std::uint32_t head_dim = 0;
 
+    bool operator==(const AttentionConfig&) const = default;
+
     [[nodiscard]] std::uint32_t query_width() const noexcept { return heads * head_dim; }
     [[nodiscard]] std::uint32_t key_width() const noexcept { return kv_heads * head_dim; }
 };
@@ -218,12 +220,12 @@ struct DFlash2Config {
     }
 };
 
-// The ALDRISE Q4-DSpark-16 drafter of a companion artifact (--spec dspark16 --draft-model): a
+// The ALDRISE Q4-DSpark-16 drafter of a companion artifact (--spec dspark --draft-model): a
 // block-diffusion drafter with tap5_hc4 conditioning (a tap5 projection plus a hyper-connection
 // 4-stream-mean projection), a 32,768-token sub-vocabulary head with a d2t remap, an INT8 DP4A
 // Markov table and an 8-table WideEngram-56 hashed memory. Its hidden width, vocabulary, token
 // embedding and verification head are the target's. Every layer is a sliding-window layer.
-struct Dspark16Config {
+struct DsparkConfig {
     std::uint32_t layers       = 0;
     AttentionConfig attention;
     std::uint32_t intermediate = 0;
@@ -248,6 +250,8 @@ struct Dspark16Config {
     std::uint32_t engram_gate_dim = 0; // the Engram q/k projection width (64)
     std::uint32_t engram_order    = 0; // the highest hashed n-gram order (6)
 
+    bool operator==(const DsparkConfig&) const = default;
+
     // The feature width: the target hidden width per tapped layer.
     [[nodiscard]] std::uint32_t feature_width(std::uint32_t hidden) const noexcept {
         return hidden * static_cast<std::uint32_t>(target_capture_layer_ids.size());
@@ -262,8 +266,10 @@ struct Config {
     TextConfig text;
     bool mtp = false;                // the MTP drafter is bound (--spec mtp)
     std::optional<DFlash2Config> dflash2; // the DFlash2 drafter is bound (--spec dflash2 --draft-model)
-    std::optional<Dspark16Config> dspark16;     // primary ALDRISE DSpark16/24 drafter (--spec dspark16 --draft-model)
-    std::optional<Dspark16Config> dspark16_alt; // optional resident specialist (INFERNIX_DSPARK16_ALT_DRAFT)
+    std::optional<DsparkConfig> dspark;     // primary ALDRISE DSpark/24 drafter (--spec dspark --draft-model)
+    // The optional V8.0 resident specialists of the drafter pool, slots 1..3: think (prose), go and
+    // webpy. INFERNIX_DSPARK_POOL names them "think=PATH,go=PATH,webpy=PATH"; slot 0 is the primary.
+    std::array<std::optional<DsparkConfig>, 3> dspark_specialists;
     std::uint32_t proposal_rows = 0; // rows of the bound proposal head (--lm-head-draft), else 0
     // LoadOptions::mtp_expert_pool: the MTP drafter's routed experts are pinned in host memory and its draft steps
     // route among those held by this many device slots (runtime/expert_offload/drafter_pool.h);
@@ -283,8 +289,8 @@ struct Config {
 [[nodiscard]] DFlash2Config parse_dflash2_config(const artifact::Directory& companion, const TextConfig& target);
 
 // The ALDRISE Q4-DSpark-16 drafter of a companion artifact (a directory without text whose
-// dspark16 component records the target identity it was converted for,
-// tools/convert/aldrise_dspark16.py), checked against the target's text config.
-[[nodiscard]] Dspark16Config parse_dspark16_config(const artifact::Directory& companion, const TextConfig& target);
+// dspark component records the target identity it was converted for,
+// tools/convert/aldrise_dspark.py), checked against the target's text config.
+[[nodiscard]] DsparkConfig parse_dspark_config(const artifact::Directory& companion, const TextConfig& target);
 
 } // namespace infernix::models::qwen4_exp

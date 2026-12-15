@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstring>
 #include <algorithm>
+#include <array>
 #include <map>
 #include <stdexcept>
 #include <utility>
@@ -294,28 +295,28 @@ DFlash2Weights bind_dflash2(Bindings& b, const DFlash2Config& d, const TextConfi
     return out;
 }
 
-// The ALDRISE Q4-DSpark-16 drafter of a companion artifact (tools/convert/aldrise_dspark16.py
-// _Dspark16Builder.draft names); the context K/V roles share the query block's K/V words.
-Dspark16Weights bind_dspark16(Bindings& b, const Dspark16Config& d, const TextConfig& c) {
+// The ALDRISE Q4-DSpark-16 drafter of a companion artifact (tools/convert/aldrise_dspark.py
+// _DsparkBuilder.draft names); the context K/V roles share the query block's K/V words.
+DsparkWeights bind_dspark(Bindings& b, const DsparkConfig& d, const TextConfig& c) {
     const std::uint64_t h = c.hidden_size, q = d.attention.query_width(), k = d.attention.key_width(),
                         i = d.intermediate, rows = 2ULL * 2 * (h / 16);
-    Dspark16Weights out;
-    out.feature_projection = b.parameter("dspark16/feature_projection", {h, d.feature_width(c.hidden_size)},
-                                         "dspark16/target_features");
-    out.hc4_projection = b.parameter("dspark16/hc4_projection", {h, d.hc4_width(c.hidden_size)},
-                                     "dspark16/hc4_features");
-    out.context_norm       = b.direct("dspark16/context_norm", {h});
-    out.final_norm         = b.direct("dspark16/final_norm", {h});
+    DsparkWeights out;
+    out.feature_projection = b.parameter("dspark/feature_projection", {h, d.feature_width(c.hidden_size)},
+                                         "dspark/target_features");
+    out.hc4_projection = b.parameter("dspark/hc4_projection", {h, d.hc4_width(c.hidden_size)},
+                                     "dspark/hc4_features");
+    out.context_norm       = b.direct("dspark/context_norm", {h});
+    out.final_norm         = b.direct("dspark/final_norm", {h});
     for (std::uint32_t l = 0; l < d.layers; ++l) {
-        const std::string p = "dspark16/layers/" + std::to_string(l) + "/", a = p + "attention/";
-        Dspark16LayerWeights layer;
+        const std::string p = "dspark/layers/" + std::to_string(l) + "/", a = p + "attention/";
+        DsparkLayerWeights layer;
         layer.input_norm           = b.direct(p + "input_norm", {h});
         layer.post_attention_norm  = b.direct(p + "post_attention_norm", {h});
         layer.query                = b.parameter(a + "query", {q, h}, p + "query_projection_input");
         layer.key                  = b.parameter(a + "key", {k, h}, p + "query_projection_input");
         layer.value                = b.parameter(a + "value", {k, h}, p + "query_projection_input");
-        layer.context_key          = b.parameter(a + "context_key", {k, h}, "dspark16/context_input");
-        layer.context_value        = b.parameter(a + "context_value", {k, h}, "dspark16/context_input");
+        layer.context_key          = b.parameter(a + "context_key", {k, h}, "dspark/context_input");
+        layer.context_value        = b.parameter(a + "context_value", {k, h}, "dspark/context_input");
         layer.query_norm           = b.direct(a + "query_norm", {d.attention.head_dim});
         layer.key_norm             = b.direct(a + "key_norm", {d.attention.head_dim});
         layer.output               = b.parameter(a + "output", {h, q}, p + "attention_output");
@@ -329,32 +330,32 @@ Dspark16Weights bind_dspark16(Bindings& b, const Dspark16Config& d, const TextCo
         layer.mlp_projection       = b.parameter(p + "mlp_conv/kernel_projection", {rows, h}, p + "mlp_conv_input");
         out.layers.push_back(layer);
     }
-    out.lm_head = b.parameter("dspark16/lm_head", {d.draft_vocab, h}, "dspark16/final_hidden");
-    out.selector_hidden = b.parameter("dspark16/selector/hidden_projection", {d.selector_rank, h},
-                                      "dspark16/final_hidden");
-    out.predecessor_codebook = b.direct("dspark16/selector/predecessor_codebook", {c.vocab_size, d.selector_rank});
-    out.successor_codebook   = b.direct("dspark16/selector/successor_codebook", {d.markov_vocab, d.selector_rank});
-    out.d2t   = b.direct("dspark16/d2t", {d.draft_vocab}, QType::INT32);
-    out.sub_ids = b.direct("dspark16/sub_ids", {d.draft_vocab}, QType::INT32);
+    out.lm_head = b.parameter("dspark/lm_head", {d.draft_vocab, h}, "dspark/final_hidden");
+    out.selector_hidden = b.parameter("dspark/selector/hidden_projection", {d.selector_rank, h},
+                                      "dspark/final_hidden");
+    out.predecessor_codebook = b.direct("dspark/selector/predecessor_codebook", {c.vocab_size, d.selector_rank});
+    out.successor_codebook   = b.direct("dspark/selector/successor_codebook", {d.markov_vocab, d.selector_rank});
+    out.d2t   = b.direct("dspark/d2t", {d.draft_vocab}, QType::INT32);
+    out.sub_ids = b.direct("dspark/sub_ids", {d.draft_vocab}, QType::INT32);
     static constexpr std::string_view kEngramNames[8] = {
         "e3_0", "e3_1", "e4_0", "e4_1", "e5_0", "e5_1", "e6_0", "e6_1"};
     for (std::size_t t = 0; t < 8; ++t) {
-        out.engram_tables[t] = b.direct("dspark16/engram/" + std::string(kEngramNames[t]),
+        out.engram_tables[t] = b.direct("dspark/engram/" + std::string(kEngramNames[t]),
                                        {d.engram_slots, d.selector_rank});
     }
-    out.engram_q_proj     = b.parameter("dspark16/engram/q_proj", {d.engram_gate_dim, h}, "dspark16/final_hidden");
-    out.engram_q_proj_56  = b.parameter("dspark16/engram/q_proj_56", {d.engram_gate_dim, h}, "dspark16/final_hidden");
-    out.engram_k_proj     = b.direct("dspark16/engram/k_proj", {d.engram_gate_dim, d.selector_rank});
-    out.engram_k_proj_56  = b.direct("dspark16/engram/k_proj_56", {d.engram_gate_dim, d.selector_rank});
-    // The Engram gate scalars are read on the HOST in DSpark16::propose (passed by value to the
+    out.engram_q_proj     = b.parameter("dspark/engram/q_proj", {d.engram_gate_dim, h}, "dspark/final_hidden");
+    out.engram_q_proj_56  = b.parameter("dspark/engram/q_proj_56", {d.engram_gate_dim, h}, "dspark/final_hidden");
+    out.engram_k_proj     = b.direct("dspark/engram/k_proj", {d.engram_gate_dim, d.selector_rank});
+    out.engram_k_proj_56  = b.direct("dspark/engram/k_proj_56", {d.engram_gate_dim, d.selector_rank});
+    // The Engram gate scalars are read on the HOST in DSpark::propose (passed by value to the
     // kernel), so they must be host-resident; the default Residency::Device would make that host
     // read a device-pointer dereference (SIGSEGV during graph capture).
-    out.engram_gate_scale   = b.direct("dspark16/engram/gate_scale", {1}, QType::FP32, Residency::Host);
-    out.engram_gate_bias     = b.direct("dspark16/engram/gate_bias", {1}, QType::FP32, Residency::Host);
-    out.engram_gate_scale_56 = b.direct("dspark16/engram/gate_scale_56", {1}, QType::FP32, Residency::Host);
-    out.engram_gate_bias_56  = b.direct("dspark16/engram/gate_bias_56", {1}, QType::FP32, Residency::Host);
-    out.markov_q8   = b.direct("dspark16/markov/q8", {d.markov_vocab, d.selector_rank / 4}, QType::INT32);
-    out.markov_scales = b.direct("dspark16/markov/scales", {d.markov_vocab}, QType::FP32);
+    out.engram_gate_scale   = b.direct("dspark/engram/gate_scale", {1}, QType::FP32, Residency::Host);
+    out.engram_gate_bias     = b.direct("dspark/engram/gate_bias", {1}, QType::FP32, Residency::Host);
+    out.engram_gate_scale_56 = b.direct("dspark/engram/gate_scale_56", {1}, QType::FP32, Residency::Host);
+    out.engram_gate_bias_56  = b.direct("dspark/engram/gate_bias_56", {1}, QType::FP32, Residency::Host);
+    out.markov_q8   = b.direct("dspark/markov/q8", {d.markov_vocab, d.selector_rank / 4}, QType::INT32);
+    out.markov_scales = b.direct("dspark/markov/scales", {d.markov_vocab}, QType::FP32);
     return out;
 }
 
@@ -488,10 +489,11 @@ struct LoadPlan::Impl {
     std::unique_ptr<artifact::Reader> draft_reader;
     std::optional<artifact::MaterializationPlan> draft_materialization;
     std::size_t draft_first = 0;
-    // Optional second resident ALDRISE DSpark16/24 specialist (INFERNIX_DSPARK16_ALT_DRAFT).
-    std::unique_ptr<artifact::Reader> draft_alt_reader;
-    std::optional<artifact::MaterializationPlan> draft_alt_materialization;
-    std::size_t draft_alt_first = 0;
+    // Optional resident ALDRISE DSpark/24 specialists (INFERNIX_DSPARK_POOL), slots 1..3:
+    // think (prose), go and webpy.
+    std::array<std::unique_ptr<artifact::Reader>, 3> draft_specialist_reader;
+    std::array<std::optional<artifact::MaterializationPlan>, 3> draft_specialist_materialization;
+    std::array<std::size_t, 3> draft_specialist_first{};
 };
 
 LoadPlan::LoadPlan(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -522,9 +524,12 @@ bool LoadPlan::has_output_head_screen() const { return impl_->weights.output_hea
 const LoraBinding* LoadPlan::lora() const { return impl_->lora ? &*impl_->lora : nullptr; }
 
 std::uint64_t LoadPlan::device_bytes() const {
-    return impl_->materialization.device_capacity_bytes +
-           (impl_->draft_materialization ? impl_->draft_materialization->device_capacity_bytes : 0) +
-           (impl_->draft_alt_materialization ? impl_->draft_alt_materialization->device_capacity_bytes : 0);
+    std::uint64_t bytes = impl_->materialization.device_capacity_bytes +
+                          (impl_->draft_materialization ? impl_->draft_materialization->device_capacity_bytes : 0);
+    for (const auto& materialization : impl_->draft_specialist_materialization) {
+        if (materialization) { bytes += materialization->device_capacity_bytes; }
+    }
+    return bytes;
 }
 
 std::uint32_t LoadPlan::public_token_count() const {
@@ -568,16 +573,41 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         out->draft_reader   = std::make_unique<artifact::Reader>(options.draft_model);
         out->config.dflash2 = parse_dflash2_config(out->draft_reader->directory(), out->config.text);
     }
-    if (options.dspark16() && options.purpose == EnginePurpose::Generation) {
+    if (options.dspark() && options.purpose == EnginePurpose::Generation) {
         out->draft_reader    = std::make_unique<artifact::Reader>(options.draft_model);
-        out->config.dspark16 = parse_dspark16_config(out->draft_reader->directory(), out->config.text);
-        if (const char* alt = std::getenv("INFERNIX_DSPARK16_ALT_DRAFT"); alt != nullptr && *alt != '\0') {
-            out->draft_alt_reader    = std::make_unique<artifact::Reader>(std::filesystem::path(alt));
-            out->config.dspark16_alt = parse_dspark16_config(out->draft_alt_reader->directory(), out->config.text);
-            if (out->config.dspark16_alt->layers != out->config.dspark16->layers ||
-                out->config.dspark16_alt->window != out->config.dspark16->window ||
-                out->config.dspark16_alt->target_capture_layer_ids != out->config.dspark16->target_capture_layer_ids) {
-                throw ArtifactError("INFERNIX_DSPARK16_ALT_DRAFT must match primary DSpark16 layers/window/taps");
+        out->config.dspark = parse_dspark_config(out->draft_reader->directory(), out->config.text);
+        // The V8.0 resident specialist pool: "think=PATH,go=PATH,webpy=PATH" (slot 0 is the primary
+        // --draft-model, deep). Every specialist must be one model: the same block, geometry, taps,
+        // vocabularies and Engram tables. They share the context ring because their context
+        // projections (feature_projection, hc4_projection, context_norm, context_key/value) are the
+        // same stored objects, which the loader checks below by binding them like the primary.
+        if (const char* pool = std::getenv("INFERNIX_DSPARK_POOL"); pool != nullptr && *pool != '\0') {
+            const std::string spec(pool);
+            for (std::size_t pos = 0; pos < spec.size();) {
+                const std::size_t comma = spec.find(',', pos);
+                const std::string item  = spec.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                const std::size_t equal = item.find('=');
+                if (equal == std::string::npos || equal == 0 || equal + 1 == item.size()) {
+                    throw ArtifactError("INFERNIX_DSPARK_POOL: each entry must be label=path");
+                }
+                const std::string label = item.substr(0, equal);
+                const int index         = label == "think" ? 0 : label == "go" ? 1 : label == "webpy" ? 2 : -1;
+                if (index < 0) {
+                    throw ArtifactError("INFERNIX_DSPARK_POOL: unknown specialist '" + label +
+                                        "' (expected think, go, webpy)");
+                }
+                if (out->draft_specialist_reader[static_cast<std::size_t>(index)]) {
+                    throw ArtifactError("INFERNIX_DSPARK_POOL: specialist '" + label + "' given twice");
+                }
+                auto specialist = std::make_unique<artifact::Reader>(std::filesystem::path(item.substr(equal + 1)));
+                const DsparkConfig parsed = parse_dspark_config(specialist->directory(), out->config.text);
+                if (!(parsed == *out->config.dspark)) {
+                    throw ArtifactError("INFERNIX_DSPARK_POOL: specialist '" + label +
+                                        "' does not match the primary DSpark/24 geometry");
+                }
+                out->draft_specialist_reader[static_cast<std::size_t>(index)] = std::move(specialist);
+                out->config.dspark_specialists[static_cast<std::size_t>(index)] = parsed;
+                pos = comma == std::string::npos ? spec.size() : comma + 1;
             }
         }
     }
@@ -834,24 +864,26 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         for (auto& weight : draft.weights) { out->pending.push_back(std::move(weight)); }
         out->draft_materialization = std::move(draft_binder).finish();
     }
-    if (out->config.dspark16) {
-        // The companion's weights, after every main-artifact weight. The DSpark16 drafter scores with
+    if (out->config.dspark) {
+        // The companion's weights, after every main-artifact weight. The DSpark drafter scores with
         // its own sub-vocabulary lm_head and remaps through d2t, so it declares no Use of the target
         // head (unlike DFlash2, which scores candidates through the target head).
         artifact::Binder draft_binder(*out->draft_reader);
         Bindings draft(draft_binder, out->pending.size());
         out->draft_first      = out->pending.size();
-        out->weights.dspark16 = bind_dspark16(draft, *out->config.dspark16, out->config.text);
+        out->weights.dspark = bind_dspark(draft, *out->config.dspark, out->config.text);
         for (auto& weight : draft.weights) { out->pending.push_back(std::move(weight)); }
         out->draft_materialization = std::move(draft_binder).finish();
     }
-    if (out->config.dspark16_alt) {
-        artifact::Binder alt_binder(*out->draft_alt_reader);
-        Bindings alt(alt_binder, out->pending.size());
-        out->draft_alt_first      = out->pending.size();
-        out->weights.dspark16_alt = bind_dspark16(alt, *out->config.dspark16_alt, out->config.text);
-        for (auto& weight : alt.weights) { out->pending.push_back(std::move(weight)); }
-        out->draft_alt_materialization = std::move(alt_binder).finish();
+    for (std::size_t i = 0; i < out->config.dspark_specialists.size(); ++i) {
+        if (!out->config.dspark_specialists[i]) { continue; }
+        artifact::Binder specialist_binder(*out->draft_specialist_reader[i]);
+        Bindings specialist(specialist_binder, out->pending.size());
+        out->draft_specialist_first[i] = out->pending.size();
+        out->weights.dspark_specialists[i] =
+            bind_dspark(specialist, *out->config.dspark_specialists[i], out->config.text);
+        for (auto& weight : specialist.weights) { out->pending.push_back(std::move(weight)); }
+        out->draft_specialist_materialization[i] = std::move(specialist_binder).finish();
     }
     out->materialization = std::move(binder).finish();
     if (out->weights.vision && options.overlay_vision()) {
@@ -870,9 +902,10 @@ Model::Model(Config config, LoadOptions options, TextWeights weights, std::vecto
              std::vector<ExpertBank> banks, FrontendResources resources, InstanceInfo info,
              std::optional<qwen3_5::VisionOverlayAssets> overlay_vision, artifact::MaterializedArtifact backing,
              std::optional<ExpertStore> expert_store, std::optional<artifact::MaterializedArtifact> draft_backing,
-             std::optional<artifact::MaterializedArtifact> draft_alt_backing, std::optional<LoraBinding> lora)
+             std::array<std::optional<artifact::MaterializedArtifact>, 3> draft_specialist_backings,
+             std::optional<LoraBinding> lora)
     : backing_(std::move(backing)), draft_backing_(std::move(draft_backing)),
-      draft_alt_backing_(std::move(draft_alt_backing)), expert_store_(std::move(expert_store)),
+      draft_specialist_backings_(std::move(draft_specialist_backings)), expert_store_(std::move(expert_store)),
       config_(std::move(config)), options_(options),
       weights_(std::move(weights)), bound_(std::move(bound)), banks_(std::move(banks)),
       resources_(std::move(resources)), info_(std::move(info)), overlay_vision_(std::move(overlay_vision)),
@@ -902,10 +935,11 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
         draft_backing = artifact::materialize(*data->draft_reader, std::move(*data->draft_materialization), device,
                                               &draft_observer);
     }
-    std::optional<artifact::MaterializedArtifact> draft_alt_backing;
-    if (data->draft_alt_materialization) {
-        draft_alt_backing =
-            artifact::materialize(*data->draft_alt_reader, std::move(*data->draft_alt_materialization), device, nullptr);
+    std::array<std::optional<artifact::MaterializedArtifact>, 3> draft_specialist_backings;
+    for (std::size_t i = 0; i < data->draft_specialist_materialization.size(); ++i) {
+        if (!data->draft_specialist_materialization[i]) { continue; }
+        draft_specialist_backings[i] = artifact::materialize(
+            *data->draft_specialist_reader[i], std::move(*data->draft_specialist_materialization[i]), device, nullptr);
     }
     std::vector<BoundWeight> bound;
     bound.reserve(data->pending.size());
@@ -915,10 +949,14 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
         weight.name   = item.reference.name;
         weight.policy = item.policy;
         if (item.reference.residency != Residency::Values) {
-            const artifact::MaterializedArtifact& src_backing =
-                (draft_alt_backing && i >= data->draft_alt_first) ? *draft_alt_backing
-                : (draft_backing && i >= data->draft_first)       ? *draft_backing
-                                                                  : backing;
+            const artifact::MaterializedArtifact* chosen = &backing;
+            if (draft_backing && i >= data->draft_first) { chosen = &*draft_backing; }
+            for (std::size_t s = 0; s < draft_specialist_backings.size(); ++s) {
+                if (draft_specialist_backings[s] && i >= data->draft_specialist_first[s]) {
+                    chosen = &*draft_specialist_backings[s];
+                }
+            }
+            const artifact::MaterializedArtifact& src_backing = *chosen;
             weight.view = artifact::bind_view(item.reference, src_backing);
         } else {
             weight.view.shape = item.reference.shape;
@@ -1024,7 +1062,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                                             std::move(banks), std::move(data->resources),
                                             std::move(data->info), std::move(overlay), std::move(backing),
                                             std::move(store), std::move(draft_backing),
-                                            std::move(draft_alt_backing), std::move(data->lora)));
+                                            std::move(draft_specialist_backings), std::move(data->lora)));
 }
 
 std::unique_ptr<Model> load_model(const std::filesystem::path& path, LoadOptions options,

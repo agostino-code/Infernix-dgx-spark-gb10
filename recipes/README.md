@@ -113,7 +113,6 @@ All non-exact base presets (`presets/qwen4-35b-a3b-*.sh`) and experimental prese
 | Decode `DFlash2-IncoAI + --lm-head-draft` — Code (`T=0.0`) | `114.4 tok/s` | **`128.7 tok/s`** (`167.7` w/ `EXPERT_TAIL_SKIP=1`) | **`+12.5%`** (`+46.6%` lossy) |
 | Decode `DFlash2-IncoAI + --lm-head-draft` — Prose (`T=0.0`) | `98.3 tok/s` | **`148.4 tok/s`** (`186.7` w/ `EXPERT_TAIL_SKIP=1`) | **`+51.0%`** (`+89.9%` lossy) |
 | Decode `DFlash2-IncoAI + --lm-head-draft` — Math `<think>` (`T=0.0`) | `260.8 tok/s` | **`292.6 tok/s`** | **`+12.2%`** |
-| Decode `DSpark16-32K` — Prose / C++20 Code (`T=0.0`) | `69.5` / `83.1 tok/s` | **`77.8`** / **`105.2 tok/s`** | **`+11.9%` / `+26.6%`** |
 | Multi-lane `llama-benchy` (`DFlash2-IncoAI`, `nvfp4` KV, `c=1 → c=8`) | `134.3 tok/s` (`c=1`) | **`317.6–325.7 tok/s`** (`c=8`, peak `347.0`) | `+18.1%..+20.1%` vs `rows=4` |
 
 See [`docs/gb10/20261214-changelog.md`](../docs/gb10/20261214-changelog.md) for the full kernel attribution, reverted experiments, and copy-paste CLI commands to reproduce every benchmark and oracle test.
@@ -124,13 +123,7 @@ See [`docs/gb10/20261214-changelog.md`](../docs/gb10/20261214-changelog.md) for 
 |---|---|---|---|---|---|---|
 | `experiments/qwen4-35b-a3b-dflash2-262k-1lane.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DFlash2` (`--lm-head-draft`) | 262,144 | int8 | 4,096 | Fastest short-context `DFlash2` baseline (`lm-head-draft = true`, `a8-activations = true`) |
 | `experiments/qwen4-35b-a3b-dflash2-incoai-1m.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DFlash2-IncoAI` (`--lm-head-draft`) | 1,048,576 | int8 | 4,096 | Best all-around long-context config: `125.4 t/s` code, `288.6 t/s` math `<think>`, `325.7 t/s` @c8, `8.02k t/s` prefill |
-| `experiments/qwen4-35b-a3b-dspark16-32k-tree.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DSpark16-32K` (tree) | 1,048,576 | int8 | 4,096 | ALDRISE `DSpark16` 32K sub-vocab + WideEngram-56 + tree verification |
-| `experiments/qwen4-35b-a3b-dspark16-32k-chain.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DSpark16-32K` (chain) | 1,048,576 | int8 | 4,096 | Chain + Sun 2024 exact `0-TV` `BlockVerification` |
-| `experiments/qwen4-35b-a3b-dspark16-32k-chain-prefill4k.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DSpark16-32K` (chain) | 1,048,576 | int8 | 4,096 | Prefill chunk A/B arm (4K; optimal on GB10) |
-| `experiments/qwen4-35b-a3b-dspark16-32k-chain-prefill8k.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DSpark16-32K` (chain) | 1,048,576 | int8 | 8,192 | Prefill chunk A/B arm (8K; ~150–170 t/s slower than 4K on GB10) |
-| `experiments/qwen4-35b-a3b-dspark16-32k-pure.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DSpark16-32K` (`ngram=0`) | 1,048,576 | int8 | 4,096 | Pure neural ablation without n-gram proposals |
-| `experiments/qwen4-35b-a3b-dspark16-96k-tree.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DSpark16-96K` (tree) | 1,048,576 | int8 | 4,096 | 96K extended sub-vocab (higher acceptance, lower decode t/s due to head BW) |
-| `experiments/swift-qwen4-35b-a3b-dspark16-32k-1m.toml` | `Swift-Qwen4-35B-A3B` NVFP4A16 (W4A16) | `DSpark16-32K` (chain) | 1,048,576 | int8 | 4,096 | Reasoning-efficient Swift finetune (`ExpertA4Residual`/`Decode`; override with `--spec dflash2` for multi-lane) |
+| `experiments/qwen4-35b-a3b-dspark24-v20-deep-nvfp4-1m.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DSpark24-v20 Deep` + 4-specialist pool | 1,048,576 | fp8 | 8,192 | Global agentic preset: auto K, ngram 31, lm-head-draft; Go/WebPy +32.7 % tok/s, C++ short -1.1 % |
 
 The non-exact Qwen4 recipes set `default-max-tokens = 65536`, high reasoning effort, A4 experts,
 and DRY with multiplier 0.8 and a 64-token window. They configure `draft-tokens = "auto"` with

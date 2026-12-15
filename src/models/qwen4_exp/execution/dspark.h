@@ -1,6 +1,6 @@
 #pragma once
 
-// The ALDRISE Q4-DSpark-16 drafter of Qwen4-35B-A3B (docs/tasks/20261211-aldrise-dspark16-port-tasks.md):
+// The ALDRISE Q4-DSpark-16 drafter of Qwen4-35B-A3B (docs/tasks/20261211-aldrise-dspark-port-tasks.md):
 // one masked block of 16 columns (the anchor and 15 masks) through the drafter's sliding-window layers
 // with dynamic convolutions, conditioned on the target's tap5 features plus a hyper-connection
 // 4-stream projection (tap5_hc4), then a 32,768-token sub-vocabulary head with an INT8 DP4A
@@ -24,7 +24,7 @@ namespace infernix::models::qwen4_exp::execution {
 
 // Committed target features into the ring: row b's first counts[b] columns (positions[i, b], a
 // sequential prefix) are stored in lane slots[b]; the other columns have no effect.
-struct DSpark16ContextCall {
+struct DSparkContextCall {
     Tensor features;  // BF16 [taps * H, W, B]
     Tensor hc4;       // BF16 [4 * H, W, B]: the hyper-connection 4-stream means
     Tensor positions; // I32 [W, B]
@@ -35,7 +35,7 @@ struct DSpark16ContextCall {
 
 // One proposal per row: the block [anchor, mask x 15] at positions frontier .. frontier + 15,
 // against the ring's committed context [frontier - window, frontier).
-struct DSpark16ProposalCall {
+struct DSparkProposalCall {
     Tensor anchors;         // I32 [B]: each row's unprocessed anchor token
     Tensor frontiers;       // I32 [B]: the anchor's position (the ring holds every earlier one)
     Tensor valid_columns;   // I32 [B]: live block columns 1..W (the tail past them is inert)
@@ -51,20 +51,20 @@ struct DSpark16ProposalCall {
     Tensor confidence;                            // FP32 [15, B]: each draft's selector probability (T 1)
 };
 
-class DSpark16 {
+class DSpark {
 public:
     // `ring` holds one layer view per drafter layer (capacity = the window). max_context bounds
     // every frontier.
-    DSpark16(const Parameters& parameters, const DSpark16Parameters& dspark_params, const Dspark16Config& config,
+    DSpark(const Parameters& parameters, const DSparkParameters& dspark_params, const DsparkConfig& config,
              DeviceContext& device, WorkspaceArena& work, std::vector<CyclicKVCacheLayerView> ring,
              std::uint32_t max_context);
 
-    void materialize(const DSpark16ContextCall& call);
-    void propose(const DSpark16ProposalCall& call);
+    void materialize(const DSparkContextCall& call);
+    void propose(const DSparkProposalCall& call);
 
     // Workspace of materialize over up to `context_columns` columns per row and of propose at
     // width `max_width` and up to `max_batch` rows. From the configuration alone.
-    [[nodiscard]] static std::size_t workspace_bytes(const TextConfig& text, const Dspark16Config& config,
+    [[nodiscard]] static std::size_t workspace_bytes(const TextConfig& text, const DsparkConfig& config,
                                                      std::int32_t max_batch, std::int32_t max_width,
                                                      std::int32_t context_columns, std::uint32_t max_context);
 
@@ -72,8 +72,8 @@ public:
 
 private:
     const Parameters& parameters_;
-    const DSpark16Parameters& p_;
-    const Dspark16Config& config_;
+    const DSparkParameters& p_;
+    const DsparkConfig& config_;
     const TextConfig& text_;
     DeviceContext& device_;
     WorkspaceArena& work_;

@@ -70,12 +70,13 @@ private:
           std::vector<ExpertBank> banks, FrontendResources resources, InstanceInfo info,
           std::optional<qwen3_5::VisionOverlayAssets> overlay_vision, artifact::MaterializedArtifact backing,
           std::optional<ExpertStore> expert_store, std::optional<artifact::MaterializedArtifact> draft_backing,
-          std::optional<artifact::MaterializedArtifact> draft_alt_backing, std::optional<LoraBinding> lora);
+          std::array<std::optional<artifact::MaterializedArtifact>, 3> draft_specialist_backings,
+          std::optional<LoraBinding> lora);
 
     // Borrowers are declared after the backing they view, so they are destroyed first.
     artifact::MaterializedArtifact backing_;
     std::optional<artifact::MaterializedArtifact> draft_backing_;     // primary drafter companion weights
-    std::optional<artifact::MaterializedArtifact> draft_alt_backing_; // optional resident specialist weights
+    std::array<std::optional<artifact::MaterializedArtifact>, 3> draft_specialist_backings_; // optional resident specialists
     std::optional<ExpertStore> expert_store_; // the streamed banks' multipliers back banks_
     Config config_;
     LoadOptions options_;

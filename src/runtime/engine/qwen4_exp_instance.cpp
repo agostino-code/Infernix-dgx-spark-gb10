@@ -109,18 +109,34 @@ void validate(const EngineOptions& options) {
         (options.speculative.draft_tokens == 0 || options.speculative.draft_tokens > 7)) {
         throw std::invalid_argument("Qwen3.8-Flash-Next DFlash2 drafts 1-7 tokens per round (--draft-tokens)");
     }
-    // DSpark16 supports tree verification (the reference's --dspark-2pass and tree-mode);
+    // DSpark supports tree verification (the reference's --dspark-2pass and tree-mode);
     // other backends (MTP, DFlash2) verify chains only.
-    const bool is_dspark16 = options.speculative.backend == SpeculativeBackend::DSpark16;
-    if (is_dspark16 && !options.speculative.draft_tokens_auto &&
-        (options.speculative.draft_tokens == 0 || options.speculative.draft_tokens > 15)) {
-        throw std::invalid_argument("Qwen4Exp DSpark16 drafts 1-15 tokens per round (--draft-tokens)");
+    const bool is_dspark = options.speculative.backend == SpeculativeBackend::DSpark;
+    if (is_dspark && !options.speculative.draft_tokens_auto &&
+        (options.speculative.draft_tokens == 0 || options.speculative.draft_tokens > 23)) {
+        throw std::invalid_argument("Qwen4Exp DSpark/24 drafts 1-23 tokens per round (--draft-tokens)");
     }
-    if (!is_dspark16 &&
+    // The dense verification routes are column-invariant up to 8 columns (design 11.3); DSpark's
+    // wider blocks are a measured fast path, like the reference's ordered-prefill caveat, and may
+    // change a token from the non-speculative route. The reproducible/lossless route therefore
+    // takes only the invariant widths (1..7 drafts, no tree), or runs without speculation.
+    if (is_dspark && !options.fast_paths) {
+        const bool trees = options.speculative.draft_tree_auto ||
+                           std::any_of(options.speculative.draft_tree_nodes.begin(),
+                                       options.speculative.draft_tree_nodes.end(),
+                                       [](std::uint32_t nodes) { return nodes != 0U; });
+        if (options.speculative.draft_tokens_auto || trees || options.speculative.draft_tokens == 0 ||
+            options.speculative.draft_tokens > 7) {
+            throw std::invalid_argument(
+                "Qwen4Exp DSpark/24 verification above 8 columns is a fast path; --reproducible/--lossless "
+                "needs --spec off or an explicit --draft-tokens 1..7 without tree nodes");
+        }
+    }
+    if (!is_dspark &&
         std::any_of(options.speculative.draft_tree_nodes.begin(), options.speculative.draft_tree_nodes.end(),
                     [](std::uint32_t nodes) { return nodes != 0; })) {
         throw std::invalid_argument("Qwen3.8-Flash-Next verifies chains: explicit --draft-tree-nodes N is only "
-                                    "supported with --spec dspark16");
+                                    "supported with --spec dspark");
     }
     // The lossless route (TextConfig::lossless; docs/maintainer/lossless-route.md §2a, §3a): every
     // operation correctly rounded; causal scoring takes each window in one call (its prefill chunk),
@@ -182,9 +198,9 @@ Qwen4ExpInstance::~Qwen4ExpInstance() = default;
 
 ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceContext& device, EnginePlan* planned) {
     validate(options);
-    if (options.speculative.backend != SpeculativeBackend::DSpark16 && options.speculative.draft_tree_auto) {
+    if (options.speculative.backend != SpeculativeBackend::DSpark && options.speculative.draft_tree_auto) {
         report(options, DiagnosticLevel::Warning,
-               "--draft-tree-nodes auto does not run with this Qwen4Exp backend (only --spec dspark16 verifies "
+               "--draft-tree-nodes auto does not run with this Qwen4Exp backend (only --spec dspark verifies "
                "trees); rounds verify chains");
     }
     const auto start = std::chrono::steady_clock::now();
@@ -310,11 +326,11 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     program_options.dflash2_draft_tokens = options.speculative.backend == SpeculativeBackend::DFlash2
                                                ? options.speculative.draft_tokens
                                                : 0U;
-    const bool is_dspark16 = options.speculative.backend == SpeculativeBackend::DSpark16;
-    program_options.dspark16_draft_tokens =
-        is_dspark16 ? (options.speculative.draft_tokens_auto ? 15U : options.speculative.draft_tokens) : 0U;
-    program_options.dspark16_trees =
-        is_dspark16 && (options.speculative.draft_tree_auto || options.speculative.draft_tree_nodes[0] > 0U);
+    const bool is_dspark = options.speculative.backend == SpeculativeBackend::DSpark;
+    program_options.dspark_draft_tokens =
+        is_dspark ? (options.speculative.draft_tokens_auto ? 15U : options.speculative.draft_tokens) : 0U;
+    program_options.dspark_trees =
+        is_dspark && (options.speculative.draft_tree_auto || options.speculative.draft_tree_nodes[0] > 0U);
     // A fixed draft length verifies every draft unless --spec-min-p asks for the cut.
     program_options.auto_draft_length = options.speculative.draft_tokens_auto;
     // MTP's automatic length cuts by its drafts' cumulative acceptance (MtpCumulative) and DFlash2's
@@ -926,7 +942,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     metadata.weight_bytes   = stats.device_capacity_bytes + stats.pinned_bytes;
 
     EngineOptions resolved = options;
-    if (resolved.speculative.backend != SpeculativeBackend::DSpark16) {
+    if (resolved.speculative.backend != SpeculativeBackend::DSpark) {
         resolved.speculative.draft_tree_auto = false;
     }
     if (prefix_auto) { resolved.context_cache.host_capacity_bytes = prefix_bytes; }

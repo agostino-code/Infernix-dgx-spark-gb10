@@ -36,10 +36,10 @@ void rmsnorm_pack_tail(const Tensor& input, const Tensor& weight, Tensor& output
     const std::int32_t rows  = input.ne[0];
     const std::int32_t batch = input.ne[2];
     const std::int32_t width = input.ne[1];
-    if ((rows != 5120 && rows != 2560 && rows != 3072 && rows != 2304 && rows != 2048) || (width < 2 || width > 16) ||
+    if ((rows != 5120 && rows != 2560 && rows != 3072 && rows != 2304 && rows != 2048) || (width < 2 || width > 24) ||
         batch < 1 || batch > 8 || input.ne[3] != 1) {
         throw std::invalid_argument(
-            "rmsnorm_pack_tail: input must have shape [H,W,B], H=5120|2560|3072|2304|2048, W=2..16, B=1..8");
+            "rmsnorm_pack_tail: input must have shape [H,W,B], H=5120|2560|3072|2304|2048, W=2..24, B=1..8");
     }
     if (weight.ne[0] != rows || weight.ne[1] != 1 || weight.ne[2] != 1 || weight.ne[3] != 1) {
         throw std::invalid_argument("rmsnorm_pack_tail: weight must have shape [H]");

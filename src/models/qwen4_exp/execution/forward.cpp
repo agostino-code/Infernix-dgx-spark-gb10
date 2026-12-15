@@ -298,11 +298,11 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
             }
         }
     }
-    // DSpark16 captures `xa` (the attention hyper-connection mix output) directly at
+    // DSpark captures `xa` (the attention hyper-connection mix output) directly at
     // `target_capture_layer_ids` (layers 20,24,28,32,36 in Q4Plan::DRAFT_CAPTURE_LAYER_IDS), plus
     // the final-mixer hyper-connection stream norms (batch.draft_hc4) at the end of the trunk.
-    if (const auto& dspark16 = parameters_.model.config().dspark16) {
-        draft_taps_                    = dspark16->target_capture_layer_ids;
+    if (const auto& dspark = parameters_.model.config().dspark) {
+        draft_taps_                    = dspark->target_capture_layer_ids;
         draft_taps_from_attn_mix_      = true;
         draft_taps_direct_layer_index_ = true;
     }
@@ -471,14 +471,14 @@ void Forward::run_range(const ForwardBatch& batch, Tensor& logits, std::uint32_t
         layer(l, batch, residual, tap, pre_norm, next_norm_weight, next_norm_out);
         pre_norm = next_norm_out;
     }
-    // The DSpark16 fc_hc4 conditioning: the hyper-connection stream norms of the completed
+    // The DSpark fc_hc4 conditioning: the hyper-connection stream norms of the completed
     // residual using the final mixer's norm (the reference's hn_buf with final_hc.hc_norm_w at
     // drafter-context-store time), into the call's hc4 region. A full-range call only: a walk's
     // spans capture through their own path.
     if (first_layer == 0 && end_layer == config_.num_hidden_layers && batch.draft_hc4.data != nullptr) {
         const std::int32_t n = batch.draft_hc4.ne[1];
         if (n > T || batch.draft_hc4.ne[0] != W) {
-            throw std::invalid_argument("Qwen4Exp forward: DSpark16 hc4 features do not match the call");
+            throw std::invalid_argument("Qwen4Exp forward: DSpark hc4 features do not match the call");
         }
         Tensor hn = work_.alloc(DType::BF16, {W, n});
         ops::hyper_connection_norm(residual.slice(1, T - n, n), parameters_.final_mixer.norm, S,

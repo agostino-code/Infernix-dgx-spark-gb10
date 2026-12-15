@@ -364,8 +364,8 @@ public:
 
     // The ALDRISE Q4-DSpark-16 drafter: the tap5_hc4 conditioning projections, the query block's
     // fused Q/K/V, the sub-vocabulary head, the Engram/Markov tables and the d2t/sub_ids remaps.
-    DSpark16Parameters dspark16(const Dspark16Weights& w, const Dspark16Config& d) const {
-        DSpark16Parameters out;
+    DSparkParameters dspark(const DsparkWeights& w, const DsparkConfig& d) const {
+        DSparkParameters out;
         out.rope               = ops::prepare_rope(static_cast<int>(d.attention.head_dim), d.rope_theta);
         out.feature_projection = linear({w.feature_projection});
         out.hc4_projection     = linear({w.hc4_projection});
@@ -374,7 +374,7 @@ public:
         for (std::size_t i = 0; i < w.layers.size(); ++i) {
             out.layers.push_back(with_context("layers/" + std::to_string(i), [&] {
                 const auto& l = w.layers[i];
-                DSpark16LayerParameters layer;
+                DSparkLayerParameters layer;
                 layer.input_norm           = tensor(l.input_norm);
                 layer.post_attention_norm  = tensor(l.post_attention_norm);
                 layer.query_key_value      = ops::prepare_attn_input_proj_weights(input(l.query), input(l.key),
@@ -598,12 +598,13 @@ Parameters::Parameters(const Model& source) : model(source) {
     if (w.dflash2) {
         dflash2 = with_context("dflash2", [&] { return prepare.dflash2(*w.dflash2, *model.config().dflash2); });
     }
-    if (w.dspark16) {
-        dspark16 = with_context("dspark16", [&] { return prepare.dspark16(*w.dspark16, *model.config().dspark16); });
+    if (w.dspark) {
+        dspark = with_context("dspark", [&] { return prepare.dspark(*w.dspark, *model.config().dspark); });
     }
-    if (w.dspark16_alt) {
-        dspark16_alt = with_context("dspark16_alt", [&] {
-            return prepare.dspark16(*w.dspark16_alt, *model.config().dspark16_alt);
+    for (std::size_t i = 0; i < w.dspark_specialists.size(); ++i) {
+        if (!w.dspark_specialists[i]) { continue; }
+        dspark_specialists[i] = with_context("dspark_specialist_" + std::to_string(i), [&] {
+            return prepare.dspark(*w.dspark_specialists[i], *model.config().dspark_specialists[i]);
         });
     }
     if (w.proposal) {

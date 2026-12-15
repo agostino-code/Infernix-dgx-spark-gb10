@@ -4,7 +4,7 @@
 
 namespace infernix::ops::detail {
 namespace {
-// ALDRISE DSpark16 MLP down projection [2048, 6144] (A16-only).
+// ALDRISE DSpark MLP down projection [2048, 6144] (A16-only).
 using Geometry = Nvfp4Geometry<2048, 6144>;
 using Gemv =
     Nvfp4A16GemvSchedule<8, 2, 16, 4, Nvfp4ScaleAccess::StagedRaw, Nvfp4CodeCache::Default, 2>;

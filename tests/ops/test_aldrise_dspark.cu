@@ -1,4 +1,4 @@
-// The ALDRISE Q4-DSpark-16 drafter Ops (include/infernix/ops/aldrise_dspark16.h) against independent
+// The ALDRISE Q4-DSpark-16 drafter Ops (include/infernix/ops/aldrise_dspark.h) against independent
 // FP64 oracles of the reference arithmetic (aldrise-qwen4-spark src/q4_arch_kernels.cuh, the
 // q4_dspark_* kernels). The BF16 rounding points the reference defines (the conditioning projections,
 // the Engram modulation, the INT8 quantization) are semantic boundaries the oracle applies too;
@@ -11,7 +11,7 @@
 //     log-probability within 2^-6 of the oracle's full-vocabulary log-softmax;
 //   select: the remapped candidate ids and the draft the oracle's, each probability and the top-1
 //     confidence within 2^-6, and the Engram history the oracle's roll.
-#include "infernix/ops/aldrise_dspark16.h"
+#include "infernix/ops/aldrise_dspark.h"
 #include "ops/common/canonical_math.h"
 #include "ops/op_family.h"
 #include "ops/op_tester.h"
@@ -135,7 +135,7 @@ static void condition_case() {
     std::uint16_t* d_norm = upload(norm);
     std::uint16_t* d_out = zeros<std::uint16_t>(static_cast<std::size_t>(columns * hidden));
 
-    ald::DSpark16ConditionArgs args;
+    ald::DSparkConditionArgs args;
     args.tap5 = d_tap5;
     args.hc4 = d_hc4;
     args.columns = columns;
@@ -146,7 +146,7 @@ static void condition_case() {
     args.out = d_out;
     args.taps = taps;
     args.eps = 1e-6F;
-    ald::dspark16_condition(args, 0);
+    ald::dspark_condition(args, 0);
     cuda_check(cudaDeviceSynchronize(), "condition sync");
 
     std::vector<std::uint16_t> gpu_out = download(d_out, columns * hidden);
@@ -300,7 +300,7 @@ static void engram_case() {
     std::int8_t* d_ei8 = zeros<std::int8_t>(static_cast<std::size_t>(columns * rank));
     float* d_esc = zeros<float>(static_cast<std::size_t>(columns));
 
-    ald::DSpark16EngramArgs engram_args;
+    ald::DSparkEngramArgs engram_args;
     engram_args.hp = d_hp;
     engram_args.q34 = d_q34;
     engram_args.q56 = d_q56;
@@ -323,7 +323,7 @@ static void engram_case() {
     engram_args.gate_dim = gate_dim;
     engram_args.ei8 = d_ei8;
     engram_args.esc = d_esc;
-    ald::dspark16_engram(engram_args, 0);
+    ald::dspark_engram(engram_args, 0);
     cuda_check(cudaDeviceSynchronize(), "engram sync");
 
     std::vector<std::int8_t> gpu_ei8 = download(d_ei8, columns * rank);
@@ -422,10 +422,10 @@ static void markov_score_topk_case(int draft_vocab = 32768, int markov_vocab = 3
     float* d_esc = upload(esc);
     std::int32_t* d_ids = zeros<std::int32_t>(static_cast<std::size_t>(16 * pitch));
     float* d_lp = zeros<float>(static_cast<std::size_t>(16 * pitch));
-    const std::size_t scratch_bytes = ald::dspark16_markov_scratch_bytes(columns, draft_vocab);
+    const std::size_t scratch_bytes = ald::dspark_markov_scratch_bytes(columns, draft_vocab);
     std::uint8_t* d_scratch = zeros<std::uint8_t>(scratch_bytes);
 
-    ald::DSpark16MarkovArgs args;
+    ald::DSparkMarkovArgs args;
     args.base = d_base;
     args.markov_q8 = d_q8;
     args.markov_sc = d_sc;
@@ -441,7 +441,7 @@ static void markov_score_topk_case(int draft_vocab = 32768, int markov_vocab = 3
     args.scratch = d_scratch;
     args.cand_ids = d_ids;
     args.cand_lprobs = d_lp;
-    ald::dspark16_markov_score_topk(args, 0);
+    ald::dspark_markov_score_topk(args, 0);
     cuda_check(cudaDeviceSynchronize(), "markov sync");
 
     std::vector<std::int32_t> gpu_ids = download(d_ids, 16 * pitch);
@@ -529,7 +529,7 @@ static void select_case() {
     float* d_q = zeros<float>(static_cast<std::size_t>(candidates * pitch));
     float* d_conf = zeros<float>(static_cast<std::size_t>(columns));
 
-    ald::DSpark16SelectArgs args;
+    ald::DSparkSelectArgs args;
     args.cand_lprobs = d_lp;
     args.cand_ids = d_ids;
     args.sub_ids = d_sub;
@@ -540,7 +540,7 @@ static void select_case() {
     args.proposal_q = d_q;
     args.confidence = d_conf;
     args.history = d_hist;
-    ald::dspark16_select(args, 0);
+    ald::dspark_select(args, 0);
     cuda_check(cudaDeviceSynchronize(), "select sync");
 
     std::vector<std::int32_t> gpu_cand = download(d_cand, candidates * pitch);
@@ -589,7 +589,7 @@ void prep_pass2_case() {
     }
     std::int32_t* d_ids = upload(ids);
     std::int32_t* d_drafts = upload(drafts);
-    ald::dspark16_prep_pass2(d_ids, d_drafts, width, batch, pitch, unmasked, nullptr);
+    ald::dspark_prep_pass2(d_ids, d_drafts, width, batch, pitch, unmasked, nullptr);
     cuda_check(cudaDeviceSynchronize(), "prep_pass2 sync");
     const std::vector<std::int32_t> got = download(d_ids, ids.size());
     int bad = 0;
@@ -642,7 +642,7 @@ static void select_sampled_and_strided_case() {
     float* d_q                                = zeros<float>(static_cast<std::size_t>(candidates * out_cols));
     float* d_conf                             = zeros<float>(static_cast<std::size_t>(out_cols));
 
-    ald::DSpark16SelectArgs args;
+    ald::DSparkSelectArgs args;
     args.cand_lprobs       = d_lp;
     args.cand_ids          = d_ids;
     args.sub_ids           = d_sub;
@@ -659,7 +659,7 @@ static void select_sampled_and_strided_case() {
     args.drafts            = d_draft;
     args.proposal_q        = d_q;
     args.confidence        = d_conf;
-    ald::dspark16_select(args, 0);
+    ald::dspark_select(args, 0);
     cuda_check(cudaDeviceSynchronize(), "select sampled sync");
 
     const auto gpu_cand  = download(d_cand, candidates * out_cols);
@@ -704,7 +704,7 @@ static void clamp_valid_case() {
     const std::vector<std::int32_t> in = {-2, 0, 3, 4, 16};
     std::int32_t* d_in  = upload(in);
     std::int32_t* d_out = zeros<std::int32_t>(in.size());
-    ald::dspark16_clamp_valid(d_in, d_out, static_cast<std::int32_t>(in.size()), 4, nullptr);
+    ald::dspark_clamp_valid(d_in, d_out, static_cast<std::int32_t>(in.size()), 4, nullptr);
     cuda_check(cudaDeviceSynchronize(), "clamp_valid sync");
     const auto got = download(d_out, in.size());
     const std::vector<std::int32_t> want = {0, 0, 3, 4, 4};
@@ -792,9 +792,9 @@ static void markov_draft_temp_cap_case() {
     auto* d_cfgs    = upload(cfgs);
     auto* d_ids     = zeros<std::int32_t>(static_cast<std::size_t>(16 * columns));
     auto* d_lp      = zeros<float>(static_cast<std::size_t>(16 * columns));
-    auto* d_scratch = zeros<std::uint8_t>(ald::dspark16_markov_scratch_bytes(columns, draft_vocab));
+    auto* d_scratch = zeros<std::uint8_t>(ald::dspark_markov_scratch_bytes(columns, draft_vocab));
 
-    ald::DSpark16MarkovArgs args;
+    ald::DSparkMarkovArgs args;
     args.base           = d_base;
     args.markov_q8      = d_q8;
     args.markov_sc      = d_sc;
@@ -811,7 +811,7 @@ static void markov_draft_temp_cap_case() {
     args.scratch        = d_scratch;
     args.cand_ids       = d_ids;
     args.cand_lprobs    = d_lp;
-    ald::dspark16_markov_score_topk(args, 0);
+    ald::dspark_markov_score_topk(args, 0);
     cuda_check(cudaDeviceSynchronize(), "markov draft_temp_cap sync");
 
     const auto gpu_ids = download(d_ids, 16 * columns);
@@ -828,7 +828,7 @@ static void markov_draft_temp_cap_case() {
     cudaFree(d_cfgs); cudaFree(d_ids); cudaFree(d_lp); cudaFree(d_scratch);
 }
 
-INFERNIX_OP_TEST(aldrise_dspark16) {
+INFERNIX_OP_TEST(aldrise_dspark) {
     condition_case();
     engram_case();
     markov_score_topk_case(32768, 30000);
@@ -838,7 +838,7 @@ INFERNIX_OP_TEST(aldrise_dspark16) {
     select_sampled_and_strided_case();
     prep_pass2_case();
     clamp_valid_case();
-    std::printf("ALDRISE DSpark16 Ops qualification: %s\n", g_failures == 0 ? "PASS" : "FAILED");
+    std::printf("ALDRISE DSpark Ops qualification: %s\n", g_failures == 0 ? "PASS" : "FAILED");
     if (g_failures != 0) { std::printf("failures: %d\n", g_failures); }
     return g_failures == 0 ? 0 : 1;
 }

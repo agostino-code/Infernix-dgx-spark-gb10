@@ -123,7 +123,7 @@ struct DFlash2Parameters {
 // the tap5_hc4 conditioning (a second projection over the hyper-connection 4-stream mean), a
 // 32,768-token sub-vocabulary head with a d2t remap, an INT8 DP4A Markov table and an 8-table
 // WideEngram-56 hashed memory.
-struct DSpark16LayerParameters {
+struct DSparkLayerParameters {
     Tensor input_norm, post_attention_norm; // BF16 [H]
     Weight query_key_value;                 // Q8 [q | k | v, H] for ops::attn_input_proj
     LinearParameters context_key, context_value; // [kv, H] (the K/V words, shared)
@@ -134,12 +134,12 @@ struct DSpark16LayerParameters {
     LinearParameters attention_projection, mlp_projection; // BF16 [2 * taps * H / group, H]
 };
 
-struct DSpark16Parameters {
+struct DSparkParameters {
     ops::PreparedRope rope;              // full-head 1-D, the drafter's theta
     LinearParameters feature_projection; // [H, taps * H]
     LinearParameters hc4_projection;     // [H, 4 * H]
     Tensor context_norm, final_norm;     // BF16 [H]
-    std::vector<DSpark16LayerParameters> layers;
+    std::vector<DSparkLayerParameters> layers;
     LinearParameters lm_head;             // [draft_vocab, H]
     LinearParameters selector_hidden;     // [rank, H]
     Tensor predecessor_codebook;          // BF16 [vocab, rank]
@@ -207,8 +207,9 @@ public:
     std::vector<BlockParameters> layers;
     std::optional<MtpParameters> mtp;
     std::optional<DFlash2Parameters> dflash2;
-    std::optional<DSpark16Parameters> dspark16;
-    std::optional<DSpark16Parameters> dspark16_alt;
+    std::optional<DSparkParameters> dspark;
+    // The optional resident specialists (INFERNIX_DSPARK_POOL), slots 1..3: think, go, webpy.
+    std::array<std::optional<DSparkParameters>, 3> dspark_specialists;
     DraftHeadParameters draft_head;
     std::optional<qwen3_5::execution::VisionParameters> vision; // --vision (shared tower types)
 

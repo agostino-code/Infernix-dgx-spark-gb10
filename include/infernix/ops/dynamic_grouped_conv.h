@@ -25,7 +25,7 @@ namespace infernix::ops {
  * Op: rmsnorm_dynamic_grouped_conv_prepare
  *
  * Math / indexing:
- *   H=5120 (Qwen3.8-27B's DFlash2) or H=2560 (Qwen3.8-Flash-Next's), W=2..16, group width 16,
+ *   H=5120 (Qwen3.8-27B's DFlash2) or H=2560 (Qwen3.8-Flash-Next's), W=2..24, group width 16,
  *   G=H/16, sides=2, taps=2. For h=16*g+j:
  *
  *     inv[i,b] = rsqrt(sum_h residual[h,i,b]^2 / H + eps)
@@ -83,7 +83,7 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
  *
  * Math / indexing:
  *   H=5120 with C in {4096, 17408} (Qwen3.8-27B's DFlash2) or H=2560 with C in {4096, 7680}
- *   (Qwen3.8-Flash-Next's), W=2..16, group width 16, G=H/16. For h=16*g+j:
+ *   (Qwen3.8-Flash-Next's), W=2..24, group width 16, G=H/16. For h=16*g+j:
  *
  *     z[h,i,b] = sum_c projection_weight[h,c] * x[c,i,b]
  *

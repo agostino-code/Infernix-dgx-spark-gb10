@@ -227,7 +227,7 @@ struct ForwardBatch {
     // for the call's last n columns, the stream mean of each tapped layer's completed residual
     // (tap i at rows [i * H, (i + 1) * H)). n <= T.
     Tensor draft_features;
-    Tensor draft_hc4; // BF16 [4 * H, n]: the hyper-connection stream norms for the DSpark16
+    Tensor draft_hc4; // BF16 [4 * H, n]: the hyper-connection stream norms for the DSpark
                       // fc_hc4 conditioning branch (the reference's hn at context-store time)
     const MtpChunk* mtp_chunk = nullptr;   // when set: the chunk's MTP cells (one sequence)
     // Prefix-cache copies of the call's lane in flight (a restore into it, a copy-out of it): each
@@ -347,8 +347,8 @@ public:
     // [taps * H, n], any column pitch); layer() applies it to ForwardBatch::draft_features, a layer
     // walk to its spans.
     void capture_draft_features(std::uint32_t layer, const Tensor& residual, const Tensor& features);
-    // Causal DFlash2 and DSpark16: captures `xa` (the attention hyper-connection mix output) at
-    // layer `tap + 1` (DFlash2) or `tap` (DSpark16 `target_capture_layer_ids`) into that tap's
+    // Causal DFlash2 and DSpark: captures `xa` (the attention hyper-connection mix output) at
+    // layer `tap + 1` (DFlash2) or `tap` (DSpark `target_capture_layer_ids`) into that tap's
     // rows of `features` (trailing `features.ne[1]` columns).
     void capture_draft_attn_mix(std::uint32_t layer, const Tensor& xa, const Tensor& features);
     // Workspace of one layer_moe call over `columns` columns, with the W4A16 experts' wide route
@@ -482,7 +482,7 @@ private:
     ops::PreparedRope rope_; // the text rotation (YaRN-scaled when the factor is above 1)
     std::vector<std::uint32_t> draft_taps_; // the drafter's target layers (empty without it)
     bool draft_taps_from_attn_mix_      = false; // true when capturing attn_hc mix output xa
-    bool draft_taps_direct_layer_index_ = false; // true when draft_taps_ lists the xa layer directly (DSpark16)
+    bool draft_taps_direct_layer_index_ = false; // true when draft_taps_ lists the xa layer directly (DSpark)
     // INFERNIX_TMP_ACTIVATION_SCAN (activation_scan.h): null when off; the layer mixer() last entered.
     std::unique_ptr<ActivationScan> scan_;
     std::uint32_t scan_layer_ = 0;

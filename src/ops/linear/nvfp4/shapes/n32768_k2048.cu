@@ -4,7 +4,7 @@
 
 namespace infernix::ops::detail {
 namespace {
-// ALDRISE DSpark16 sub-vocabulary lm_head [32768, 2048] (A16-only).
+// ALDRISE DSpark sub-vocabulary lm_head [32768, 2048] (A16-only).
 using Geometry = Nvfp4Geometry<32768, 2048>;
 using Gemv =
     Nvfp4A16GemvSchedule<8, 2, 16, 4, Nvfp4ScaleAccess::StagedRaw, Nvfp4CodeCache::Default, 2>;

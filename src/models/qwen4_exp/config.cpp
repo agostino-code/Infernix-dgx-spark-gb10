@@ -271,16 +271,16 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             throw ArtifactError("unknown loading purpose");
         }
         if (options.speculative != SpeculativeBackend::None && !options.mtp() && !options.dflash2() &&
-            !options.dspark16()) {
+            !options.dspark()) {
             throw ArtifactError("Qwen4Exp speculative decoding uses its MTP drafter (--spec mtp), a DFlash2 "
-                                "drafter (--spec dflash2 --draft-model FILE) or an ALDRISE DSpark16 drafter "
-                                "(--spec dspark16 --draft-model FILE)");
+                                "drafter (--spec dflash2 --draft-model FILE) or an ALDRISE DSpark drafter "
+                                "(--spec dspark --draft-model FILE)");
         }
-        if ((options.dflash2() || options.dspark16()) && options.draft_model.empty()) {
-            throw ArtifactError("--spec dflash2/dspark16 needs the drafter's companion artifact (--draft-model FILE)");
+        if ((options.dflash2() || options.dspark()) && options.draft_model.empty()) {
+            throw ArtifactError("--spec dflash2/dspark needs the drafter's companion artifact (--draft-model FILE)");
         }
-        if (!options.dflash2() && !options.dspark16() && !options.draft_model.empty()) {
-            throw ArtifactError("--draft-model is the drafter: it needs --spec dflash2 or dspark16");
+        if (!options.dflash2() && !options.dspark() && !options.draft_model.empty()) {
+            throw ArtifactError("--draft-model is the drafter: it needs --spec dflash2 or dspark");
         }
         if (!std::isfinite(options.rope_yarn_factor) || options.rope_yarn_factor < 1.0F ||
             options.rope_yarn_factor > 4.0F) {
@@ -427,12 +427,12 @@ DFlash2Config parse_dflash2_config(const artifact::Directory& companion, const T
     }
 }
 
-Dspark16Config parse_dspark16_config(const artifact::Directory& companion, const TextConfig& target) {
+DsparkConfig parse_dspark_config(const artifact::Directory& companion, const TextConfig& target) {
     try {
-        if (!companion.companion || companion.components.size() != 1 || !companion.components.contains("dspark16")) {
-            throw ArtifactError("the draft model must be an ALDRISE DSpark16 companion artifact (one dspark16 component, no text)");
+        if (!companion.companion || companion.components.size() != 1 || !companion.components.contains("dspark")) {
+            throw ArtifactError("the draft model must be an ALDRISE DSpark companion artifact (one dspark component, no text)");
         }
-        const Json& value = companion.component("dspark16").config;
+        const Json& value = companion.component("dspark").config;
         require_members(value,
                         {"architectures", "model_type", "hidden_size", "vocab_size", "intermediate_size",
                          "num_attention_heads", "num_key_value_heads", "head_dim", "num_hidden_layers",
@@ -440,25 +440,25 @@ Dspark16Config parse_dspark16_config(const artifact::Directory& companion, const
                          "sliding_window", "cond_mode", "target_capture_layer_ids", "mask_token_id",
                          "draft_vocab_size", "selector_rank", "engram_slots", "engram_slots_56",
                          "engram_gate_dim", "engram_order", "target_config"},
-                        {"is_causal", "two_pass", "markov_vocab_size"}, "DSpark16 config");
+                        {"is_causal", "two_pass", "markov_vocab_size"}, "DSpark config");
         const auto& names = value.at("architectures");
         if (!names.is_array() || names.size() != 1 || names[0] != "AldriseQ4DSpark16Model" ||
             value.at("model_type") != "aldrise_q4_dspark16") {
             throw ArtifactError("the draft model is not an AldriseQ4DSpark16Model");
         }
         if (value.at("cond_mode") != "tap5_hc4") {
-            throw ArtifactError("the DSpark16 drafter must use tap5_hc4 conditioning");
+            throw ArtifactError("the DSpark drafter must use tap5_hc4 conditioning");
         }
         // The target it was converted for: this architecture and geometry.
         const Json& t = value.at("target_config");
-        require_members(t, {"architectures", "hidden_size", "vocab_size", "num_hidden_layers"}, {}, "DSpark16 target");
+        require_members(t, {"architectures", "hidden_size", "vocab_size", "num_hidden_layers"}, {}, "DSpark target");
         if (!t.at("architectures").is_array() || t.at("architectures").size() != 1 ||
             t.at("architectures")[0] != "Qwen4ExpForCausalLM" || dimension(t, "hidden_size") != target.hidden_size ||
             dimension(t, "vocab_size") != target.vocab_size ||
             dimension(t, "num_hidden_layers") != target.num_hidden_layers) {
-            throw ArtifactError("the DSpark16 drafter was converted for another target (" + t.dump() + ")");
+            throw ArtifactError("the DSpark drafter was converted for another target (" + t.dump() + ")");
         }
-        Dspark16Config out;
+        DsparkConfig out;
         out.layers                = dimension(value, "num_hidden_layers");
         out.attention.heads       = dimension(value, "num_attention_heads");
         out.attention.kv_heads    = dimension(value, "num_key_value_heads");
@@ -466,19 +466,19 @@ Dspark16Config parse_dspark16_config(const artifact::Directory& companion, const
         out.intermediate          = dimension(value, "intermediate_size");
         out.window                = dimension(value, "sliding_window");
         out.rms_norm_eps          = positive_float(value, "rms_norm_eps");
-        require_members(value.at("rope_parameters"), {"rope_theta"}, {}, "DSpark16 RoPE");
+        require_members(value.at("rope_parameters"), {"rope_theta"}, {}, "DSpark RoPE");
         out.rope_theta = positive_float(value.at("rope_parameters"), "rope_theta");
         if (out.attention.heads % out.attention.kv_heads || out.attention.head_dim % 2) {
-            throw ArtifactError("invalid DSpark16 attention geometry");
+            throw ArtifactError("invalid DSpark attention geometry");
         }
         out.block_size = dimension(value, "block_size");
         if (out.block_size < 2 || out.block_size > 24) {
-            throw ArtifactError("the DSpark16/24 block size must be in [2, 24]");
+            throw ArtifactError("the DSpark/24 block size must be in [2, 24]");
         }
-        std::uint64_t max_block = 16;
-        if (const char* env = std::getenv("INFERNIX_DSPARK16_MAX_DEPTH"); env != nullptr && *env != '\0') {
+        std::uint64_t max_block = 24;
+        if (const char* env = std::getenv("INFERNIX_DSPARK_MAX_DEPTH"); env != nullptr && *env != '\0') {
             const int d = std::atoi(env);
-            if (d >= 1 && d <= 15) { max_block = static_cast<std::uint64_t>(d) + 1; }
+            if (d >= 1 && d <= 23) { max_block = static_cast<std::uint64_t>(d) + 1; }
         }
         if (out.block_size > max_block) { out.block_size = max_block; }
         const auto& taps = value.at("target_capture_layer_ids");
@@ -497,7 +497,7 @@ Dspark16Config parse_dspark16_config(const artifact::Directory& companion, const
                                   ? dimension(value, "markov_vocab_size")
                                   : out.draft_vocab;
         if (out.markov_vocab > out.draft_vocab) {
-            throw ArtifactError("the DSpark16 markov_vocab_size exceeds draft_vocab_size");
+            throw ArtifactError("the DSpark markov_vocab_size exceeds draft_vocab_size");
         }
         out.selector_rank   = dimension(value, "selector_rank");
         out.engram_slots    = dimension(value, "engram_slots");
@@ -514,11 +514,11 @@ Dspark16Config parse_dspark16_config(const artifact::Directory& companion, const
         }
         if (out.mask_token_id >= target.vocab_size) { throw ArtifactError("the mask token exceeds the embedding rows"); }
         if (out.draft_vocab > target.vocab_size) {
-            throw ArtifactError("the DSpark16 draft vocabulary exceeds the target's");
+            throw ArtifactError("the DSpark draft vocabulary exceeds the target's");
         }
         return out;
     } catch (const std::exception& error) {
-        throw ArtifactError(std::string("DSpark16 companion config: ") + error.what());
+        throw ArtifactError(std::string("DSpark companion config: ") + error.what());
     }
 }
 

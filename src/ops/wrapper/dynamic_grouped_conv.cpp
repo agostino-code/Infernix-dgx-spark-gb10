@@ -143,8 +143,8 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
     if (!registered_hidden(hidden)) {
         throw std::invalid_argument("dynamic grouped conv prepare: H must be 5120, 2560, 3072, 2304 or 2048");
     }
-    if (width < 2 || width > 16) {
-        throw std::invalid_argument("dynamic grouped conv prepare: W must be in [2,16]");
+    if (width < 2 || width > 24) {
+        throw std::invalid_argument("dynamic grouped conv prepare: W must be in [2,24]");
     }
     if (!(eps > 0.0F) || !std::isfinite(eps)) {
         throw std::invalid_argument(
@@ -193,8 +193,8 @@ void linear_dynamic_grouped_conv_add(const Tensor& x, const Weight& projection_w
     const std::int32_t input_rows = x.ne[0];
     const std::int32_t batch_size = x.ne[2];
     const std::int32_t width      = x.ne[1];
-    if (width < 2 || width > 16)
-        throw std::invalid_argument("linear dynamic grouped conv add: W must be in [2,16]");
+    if (width < 2 || width > 24)
+        throw std::invalid_argument("linear dynamic grouped conv add: W must be in [2,24]");
     if (!(hidden == 5120 && (input_rows == 4096 || input_rows == 17408)) &&
         !(hidden == 2560 && (input_rows == 4096 || input_rows == 7680)) &&
         !(hidden == 3072 && (input_rows == 4096 || input_rows == 9216)) &&

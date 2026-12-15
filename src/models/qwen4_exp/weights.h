@@ -105,7 +105,7 @@ struct DFlash2Weights {
 // The ALDRISE Q4-DSpark-16 drafter of a companion artifact: the DFlash2 backbone plus the
 // tap5_hc4 conditioning's second projection, the sub-vocabulary head and its d2t/sub_ids remaps,
 // the WideEngram-56 tables and projections, and the INT8 DP4A Markov table.
-struct Dspark16LayerWeights {
+struct DsparkLayerWeights {
     WeightId input_norm, post_attention_norm;
     WeightId query, key, value, context_key, context_value;
     WeightId query_norm, key_norm, output;
@@ -113,11 +113,11 @@ struct Dspark16LayerWeights {
     WeightId attention_base, attention_projection, mlp_base, mlp_projection;
 };
 
-struct Dspark16Weights {
+struct DsparkWeights {
     WeightId feature_projection; // [H, taps * H]
     WeightId hc4_projection;      // [H, 4 * H]
     WeightId context_norm, final_norm;
-    std::vector<Dspark16LayerWeights> layers;
+    std::vector<DsparkLayerWeights> layers;
     WeightId lm_head;             // [draft_vocab, H]
     WeightId selector_hidden;     // [rank, H]
     WeightId predecessor_codebook; // BF16 [vocab, rank]
@@ -175,8 +175,9 @@ struct TextWeights {
     std::vector<BlockWeights> layers;
     std::optional<MtpWeights> mtp;
     std::optional<DFlash2Weights> dflash2; // bound from the companion artifact
-    std::optional<Dspark16Weights> dspark16;     // primary ALDRISE companion artifact
-    std::optional<Dspark16Weights> dspark16_alt; // optional resident specialist (INFERNIX_DSPARK16_ALT_DRAFT)
+    std::optional<DsparkWeights> dspark;     // primary ALDRISE companion artifact
+    // The optional resident specialists (INFERNIX_DSPARK_POOL), slots 1..3: think, go, webpy.
+    std::array<std::optional<DsparkWeights>, 3> dspark_specialists;
     std::optional<ProposalWeights> proposal;
     std::optional<VisionWeights> vision;
 };

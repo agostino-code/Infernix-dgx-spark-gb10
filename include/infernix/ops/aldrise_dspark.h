@@ -1,6 +1,6 @@
 #pragma once
 
-// The ALDRISE Q4-DSpark-16 drafter's Ops (docs/tasks/20261211-aldrise-dspark16-port-tasks.md): the
+// The ALDRISE Q4-DSpark-16 drafter's Ops (docs/tasks/20261211-aldrise-dspark-port-tasks.md): the
 // block-diffusion drafter of Qwen4-35B-A3B. Unlike DFlash/DFlash2 (which propose over the target's
 // full vocabulary through a candidate selector), this drafter proposes over a 32,768-token
 // sub-vocabulary through an INT8 DP4A Markov table and an 8-table WideEngram-56 hashed memory,
@@ -21,16 +21,16 @@
 // plane's column count).
 //
 // A call processes `columns` batch rows. The drafter runs its head one draft slot at a time (the
-// per-column loop in dspark16_propose, like the reference's `run_dspark_head`), so every operator
+// per-column loop in dspark_propose, like the reference's `run_dspark_head`), so every operator
 // resolves a row's global column as `column_offset + row * column_stride`: a Program that packs a
 // request's block columns contiguously and runs slot j passes `column_stride = K`,
 // `column_offset = j` and the full planes, while a call over contiguous columns leaves both zero.
 // The Engram history is one {t5,t4,t3,t2,t1} row per batch row (`history[row * 5 + i]`), and
-// `dspark16_select` rolls a row forward with the token it selected, so slot j is conditioned on the
+// `dspark_select` rolls a row forward with the token it selected, so slot j is conditioned on the
 // drafts [0,j).
 //
 // Shapes: H = 2048 (the target's hidden width), 16 query heads and 2 KV heads of 128, MLP 6144,
-// a block of 16 rows (the anchor and 15 masks), Markov/Engram rank 256, Engram gate 64, Engram
+// a block of up to 24 rows (the anchor and up to 23 masks), Markov/Engram rank 256, Engram gate 64, Engram
 // slots 524,288, sub-vocabulary 32,768.
 
 #include "infernix/ops/sampling.h"
@@ -42,19 +42,19 @@
 
 namespace infernix::ops::aldrise {
 
-inline constexpr std::int32_t kDSpark16Block        = 16; // the anchor + 15 masks
-inline constexpr std::int32_t kDSpark16Rank        = 256; // the selector / Markov / Engram rank
-inline constexpr std::int32_t kDSpark16GateDim     = 64;  // the Engram q/k projection width
-inline constexpr std::int32_t kDSpark16DraftVocab  = 32768; // the sub-vocabulary
-inline constexpr std::int32_t kDSpark16EngramSlots = 524288; // the WideEngram-56 tables' slots
-inline constexpr std::int32_t kDSpark16EngramOrders = 4;   // orders 3,4,5,6 (two hashes each = 8 tables)
-inline constexpr std::int32_t kDSpark16History     = 5;    // the Engram's 5-token history {t5,t4,t3,t2,t1}
-inline constexpr std::int32_t kDSpark16Candidates  = 16;   // top-k candidates per position
+inline constexpr std::int32_t kDSparkMaxDepth     = 24; // the anchor + up to 23 masks
+inline constexpr std::int32_t kDSparkRank        = 256; // the selector / Markov / Engram rank
+inline constexpr std::int32_t kDSparkGateDim     = 64;  // the Engram q/k projection width
+inline constexpr std::int32_t kDSparkDraftVocab  = 32768; // the sub-vocabulary
+inline constexpr std::int32_t kDSparkEngramSlots = 524288; // the WideEngram-56 tables' slots
+inline constexpr std::int32_t kDSparkEngramOrders = 4;   // orders 3,4,5,6 (two hashes each = 8 tables)
+inline constexpr std::int32_t kDSparkHistory     = 5;    // the Engram's 5-token history {t5,t4,t3,t2,t1}
+inline constexpr std::int32_t kDSparkCandidates  = 16;   // top-k candidates per position
 
 // The tap5_hc4 conditioning: the target's tap5 features (the stream means of the completed target
 // layers) projected by fc, plus the hyper-connection 4-stream projected by fc_hc4, summed and
 // RMSNormed. out = bf16((fc(tap5) + fc_hc4(hc4)) * rsqrt(sum((fc+hc4)^2) * (1/H) + eps) * w).
-struct DSpark16ConditionArgs {
+struct DSparkConditionArgs {
     const std::uint16_t* tap5   = nullptr; // BF16 [columns][taps * H]
     const std::uint16_t* hc4    = nullptr; // BF16 [columns][4 * H]
     std::int32_t columns        = 0;
@@ -66,13 +66,13 @@ struct DSpark16ConditionArgs {
     std::int32_t taps          = 0;
     float eps                  = 1e-6F;
 };
-void dspark16_condition(const DSpark16ConditionArgs& args, cudaStream_t stream);
+void dspark_condition(const DSparkConditionArgs& args, cudaStream_t stream);
 
 // The WideEngram-56 hashed memory and the INT8 DP4A Markov modulation for one draft slot. The
 // 5-token history {t5,t4,t3,t2,t1} hashes (62-bit, bit-exact to the reference) into eight tables
 // (orders 3,4,5,6 x two hashes); the q/k projections and the gate scalars modulate the Engram
 // vector, which is quantized symmetrically to INT8 with a per-column scale.
-struct DSpark16EngramArgs {
+struct DSparkEngramArgs {
     const float* hp        = nullptr; // FP32 [columns][rank]: dot(sel_hidden_proj[r], hidden)
     const float* q34       = nullptr; // FP32 [columns][gate_dim]: dot(eng_q_proj[g], hidden)
     const float* q56       = nullptr; // FP32 [columns][gate_dim]: dot(eng_q_proj_56[g], hidden)
@@ -96,19 +96,19 @@ struct DSpark16EngramArgs {
     std::int8_t* ei8       = nullptr; // out: INT8 [columns][rank] the modulated Engram vector
     float* esc              = nullptr; // out: FP32 [columns] the per-column scale
 };
-void dspark16_engram(const DSpark16EngramArgs& args, cudaStream_t stream);
+void dspark_engram(const DSparkEngramArgs& args, cudaStream_t stream);
 
 // The INT8 DP4A Markov scoring and the exact top-k over the sub-vocabulary. For each draft slot
 // and each sub-vocabulary row v: score = (base[v][column] + dp4a(ei8[column], markov_q8[v]) *
 // markov_sc[v] * esc[column]) * inv_temp; rows beyond the Markov vocabulary take the extended-BPE
 // prior (base[v][column] + ext_bias) * inv_temp. The top-k candidates are returned with their
 // sub-vocabulary ids and their full-vocabulary log-probabilities.
-struct DSpark16MarkovArgs {
+struct DSparkMarkovArgs {
     const std::uint16_t* base = nullptr; // BF16 [columns][draft_vocab]: the lm_head logits
     const std::int32_t* markov_q8 = nullptr; // INT32 [draft_vocab][rank/4]: 4x INT8 codes packed LE per INT32
     const float* markov_sc       = nullptr; // FP32 [draft_vocab]
-    const std::int8_t* ei8       = nullptr; // INT8 [columns][rank] (dspark16_engram's output)
-    const float* esc              = nullptr; // FP32 [columns] (dspark16_engram's output)
+    const std::int8_t* ei8       = nullptr; // INT8 [columns][rank] (dspark_engram's output)
+    const float* esc              = nullptr; // FP32 [columns] (dspark_engram's output)
     std::int32_t columns   = 0; // the batch rows this call processes
     std::int32_t column_stride = 0; // a row's global-column stride (0 = 1)
     std::int32_t column_offset = 0; // the first row's global column
@@ -120,18 +120,18 @@ struct DSpark16MarkovArgs {
     float ext_bias = -0.65F;
     float draft_temp_cap = 0.0F; // > 0: 0-TV proposal temp cap (T_draft = min(T, cap)) when configs != nullptr & !gumbel_max
     const SamplingConfig* configs = nullptr; // optional device [columns]: reads temperature per row
-    void* scratch          = nullptr; // device scratch of dspark16_markov_scratch_bytes(columns, draft_vocab)
-    std::int32_t* cand_ids = nullptr; // out: I32 [columns][kDSpark16Candidates] sub-vocab ids
-    float* cand_lprobs    = nullptr; // out: FP32 [columns][kDSpark16Candidates] log-probs
+    void* scratch          = nullptr; // device scratch of dspark_markov_scratch_bytes(columns, draft_vocab)
+    std::int32_t* cand_ids = nullptr; // out: I32 [columns][kDSparkCandidates] sub-vocab ids
+    float* cand_lprobs    = nullptr; // out: FP32 [columns][kDSparkCandidates] log-probs
 };
-[[nodiscard]] std::size_t dspark16_markov_scratch_bytes(std::int32_t columns, std::int32_t draft_vocab);
-void dspark16_markov_score_topk(const DSpark16MarkovArgs& args, cudaStream_t stream);
+[[nodiscard]] std::size_t dspark_markov_scratch_bytes(std::int32_t columns, std::int32_t draft_vocab);
+void dspark_markov_score_topk(const DSparkMarkovArgs& args, cudaStream_t stream);
 
 // The sub-vocabulary selector: remap the top-k candidates to target ids, pick the draft (greedy
 // when configs is null or temperature <= 0, else sampled from the renormalized top-k proposal law),
-// write the [kDSpark16Candidates, pitch] (candidate-fastest) candidates and proposal_q planes and
+// write the [kDSparkCandidates, pitch] (candidate-fastest) candidates and proposal_q planes and
 // top-1 confidence, and roll the 5-token Engram history forward with the chosen token.
-struct DSpark16SelectArgs {
+struct DSparkSelectArgs {
     const float* cand_lprobs = nullptr;  // FP32 [C][pitch]: the full-vocabulary log-probabilities
     const std::int32_t* cand_ids = nullptr; // I32 [C][pitch]: the sub-vocabulary candidate ids
     const std::int32_t* sub_ids = nullptr;  // I32 [draft_vocab]: sub-vocabulary -> target id
@@ -150,18 +150,18 @@ struct DSpark16SelectArgs {
     float* confidence       = nullptr;  // out: FP32 [columns]: the top-1 probability (T = 1)
     std::int32_t* history   = nullptr;  // I32 [columns][5], shifted in place (nullable)
 };
-void dspark16_select(const DSpark16SelectArgs& args, cudaStream_t stream);
+void dspark_select(const DSparkSelectArgs& args, cudaStream_t stream);
 
 // Unmask the first `unmasked` draft tokens of each row into block columns 1..unmasked of the
 // [width][batch] ids plane (drafts are the [drafts_pitch][batch] draft tokens); the anchor
 // column and the mask tail are untouched. The pass-2 trunk conditioning of the 2-pass head.
-void dspark16_prep_pass2(std::int32_t* ids, const std::int32_t* drafts, std::int32_t width,
+void dspark_prep_pass2(std::int32_t* ids, const std::int32_t* drafts, std::int32_t width,
                          std::int32_t batch, std::int32_t drafts_pitch, std::int32_t unmasked,
                          cudaStream_t stream);
 
 // Clamp each batch row's valid-column count to [0, max_valid] into `out` (used by two-pass
 // proposal pass 1 when the causal trunk runs on a prefix width smaller than the full block).
-void dspark16_clamp_valid(const std::int32_t* valid_in, std::int32_t* valid_out, std::int32_t batch,
+void dspark_clamp_valid(const std::int32_t* valid_in, std::int32_t* valid_out, std::int32_t batch,
                           std::int32_t max_valid, cudaStream_t stream);
 
 } // namespace infernix::ops::aldrise

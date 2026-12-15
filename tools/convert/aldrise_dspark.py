@@ -29,7 +29,7 @@ from .sources.logical import LogicalSource
 from .sources.safetensors import SafetensorsSource
 
 # The target identity fields the companion records (the loader checks them).
-DSPARK16_TARGET_FIELDS = ("architectures", "hidden_size", "vocab_size", "num_hidden_layers")
+DSPARK_TARGET_FIELDS = ("architectures", "hidden_size", "vocab_size", "num_hidden_layers")
 
 MK8_MAGIC = 0x51344D4B49380100
 MK8_HEADER_BYTES = 24
@@ -50,7 +50,7 @@ def _f32(value, name):
     return result
 
 
-def dspark16_config(raw: dict, target: dict) -> dict:
+def dspark_config(raw: dict, target: dict) -> dict:
     """Validate the ALDRISE Q4-DSpark-16 drafter config and produce the logical config.
 
     ``raw`` is the drafter's ``config.json``; ``target`` is the Qwen4Exp text config of the model
@@ -200,7 +200,7 @@ def subvocab_source(path: Path) -> LogicalSource:
     return binary_source(path, (size // 4,), "int32")
 
 
-def build_dspark16_companion(base: SafetensorsSource, draft: SafetensorsSource) -> Model:
+def build_dspark_companion(base: SafetensorsSource, draft: SafetensorsSource) -> Model:
     """A companion artifact holding only the ALDRISE Q4-DSpark-16 drafter of a Qwen4Exp model,
     loaded beside any artifact of that model (``--draft-model``). ``base`` supplies the target's
     config and tokenizer (no weights are read from it); the drafter scores with its own sub-vocabulary
@@ -212,8 +212,8 @@ def build_dspark16_companion(base: SafetensorsSource, draft: SafetensorsSource) 
 
     draft_dir = draft.root
     target = text_config(base.config, mtp=False)
-    config = dspark16_config(draft_dir_config(draft_dir), target)
-    config["target_config"] = {key: target[key] for key in DSPARK16_TARGET_FIELDS}
+    config = dspark_config(draft_dir_config(draft_dir), target)
+    config["target_config"] = {key: target[key] for key in DSPARK_TARGET_FIELDS}
     _, _, count, special = load_resources(base.root, vocab_size=target["vocab_size"])
 
     # Optional ALDRISE V5.8.6 dynamic BPE-rank prose extension (q4_weight_loader.cpp:2396-2418):
@@ -241,16 +241,16 @@ def build_dspark16_companion(base: SafetensorsSource, draft: SafetensorsSource) 
     if config["draft_vocab_size"] > count:
         raise ValueError("ALDRISE draft_vocab_size exceeds public token domain")
 
-    # No external Uses: the DSpark16 drafter scores with its own sub-vocabulary lm_head and remaps
+    # No external Uses: the DSpark drafter scores with its own sub-vocabulary lm_head and remaps
     # to the target vocabulary through d2t, so it never consumes the target's output head (unlike
     # DFlash2, which scores candidates through the target head and must declare that Use).
     model = Model(
-        {"dspark16": {"config": config, "target": "text"}},
+        {"dspark": {"config": config, "target": "text"}},
         token_count=count,
         special_token_ids=special,
         target=target,
     )
-    _Dspark16Builder(model).draft(draft, base, config, target, ext_sub_ids=ext_sub_ids)
+    _DsparkBuilder(model).draft(draft, base, config, target, ext_sub_ids=ext_sub_ids)
     return model
 
 
@@ -263,7 +263,7 @@ def draft_dir_config(draft_dir: Path) -> dict:
     return json.loads(config_path.read_text())
 
 
-class _Dspark16Builder:
+class _DsparkBuilder:
     """Binds the ALDRISE Q4-DSpark-16 drafter weights into a companion Model."""
 
     def __init__(self, model: Model):
@@ -307,16 +307,16 @@ class _Dspark16Builder:
         vocab = config["vocab_size"]
 
         # Conditioning: tap5 projection + HC4 projection, then the context norm.
-        self.add("dspark16/feature_projection", store, "fc.weight", (h, taps * h),
-                 inputs=("dspark16/target_features",))
-        self.add("dspark16/hc4_projection", store, "fc_hc4.weight", (h, 4 * h),
-                 inputs=("dspark16/hc4_features",))
-        self.add("dspark16/context_norm", store, "hidden_norm.weight", (h,))
-        self.add("dspark16/final_norm", store, "norm.weight", (h,))
+        self.add("dspark/feature_projection", store, "fc.weight", (h, taps * h),
+                 inputs=("dspark/target_features",))
+        self.add("dspark/hc4_projection", store, "fc_hc4.weight", (h, 4 * h),
+                 inputs=("dspark/hc4_features",))
+        self.add("dspark/context_norm", store, "hidden_norm.weight", (h,))
+        self.add("dspark/final_norm", store, "norm.weight", (h,))
 
         # Backbone layers: identical structure to DFlash2 (attention + MLP + dynamic conv).
         for i in range(config["num_hidden_layers"]):
-            p, sp = f"dspark16/layers/{i}/", f"layers.{i}."
+            p, sp = f"dspark/layers/{i}/", f"layers.{i}."
             self.add(p + "input_norm", store, sp + "input_layernorm.weight", (h,))
             self.add(p + "post_attention_norm", store, sp + "post_attention_layernorm.weight", (h,))
             for role, field, rows in (
@@ -329,7 +329,7 @@ class _Dspark16Builder:
                 if role in ("key", "value"):
                     self.add(p + "attention/context_" + role, store,
                              sp + "self_attn." + field + ".weight", (rows, h),
-                             inputs=("dspark16/context_input",))
+                             inputs=("dspark/context_input",))
             self.model.packing_groups.append(tuple(
                 p + "attention/" + r for r in ("query", "key", "value")))
             for role, field in (("query_norm", "q_norm"), ("key_norm", "k_norm")):
@@ -370,25 +370,25 @@ class _Dspark16Builder:
 
             lm_src = LogicalSource((draft_vocab, h), f"{draft.root}:lm_head.weight+ext({draft_vocab})", read_ext_lm)
             self.model.add(Parameter(
-                "dspark16/lm_head", (draft_vocab, h), lm_src, lambda _s, format=None: lm_src,
-                ("dspark16/final_hidden",), "bf16", residency="dspark16",
+                "dspark/lm_head", (draft_vocab, h), lm_src, lambda _s, format=None: lm_src,
+                ("dspark/final_hidden",), "bf16", residency="dspark",
             ))
             sub_src = LogicalSource((draft_vocab,), f"{draft.root}:sub_ids+ext({draft_vocab})",
                                     lambda b, e: sub_tensor[b:e])
             d2t_src = LogicalSource((draft_vocab,), f"{draft.root}:d2t+ext({draft_vocab})",
                                     lambda b, e: d2t_tensor[b:e])
-            self.add_binary("dspark16/d2t", d2t_src, (draft_vocab,), direct="int32")
-            self.add_binary("dspark16/sub_ids", sub_src, (draft_vocab,), direct="int32")
+            self.add_binary("dspark/d2t", d2t_src, (draft_vocab,), direct="int32")
+            self.add_binary("dspark/sub_ids", sub_src, (draft_vocab,), direct="int32")
         else:
-            self.add("dspark16/lm_head", store, "lm_head.weight", (draft_vocab, h),
-                     inputs=("dspark16/final_hidden",))
-            self.add("dspark16/d2t", store, "d2t", (draft_vocab,), direct="int32")
-            self.add("dspark16/sub_ids", store, "sub_ids", (draft_vocab,), direct="int32")
-        self.add("dspark16/selector/hidden_projection", store, "sel_hidden_proj.weight",
-                 (rank, h), inputs=("dspark16/final_hidden",))
-        self.add("dspark16/selector/predecessor_codebook", store, "sel_pred_cb.weight",
+            self.add("dspark/lm_head", store, "lm_head.weight", (draft_vocab, h),
+                     inputs=("dspark/final_hidden",))
+            self.add("dspark/d2t", store, "d2t", (draft_vocab,), direct="int32")
+            self.add("dspark/sub_ids", store, "sub_ids", (draft_vocab,), direct="int32")
+        self.add("dspark/selector/hidden_projection", store, "sel_hidden_proj.weight",
+                 (rank, h), inputs=("dspark/final_hidden",))
+        self.add("dspark/selector/predecessor_codebook", store, "sel_pred_cb.weight",
                  (vocab, rank))
-        self.add("dspark16/selector/successor_codebook", store, "sel_succ_cb.weight",
+        self.add("dspark/selector/successor_codebook", store, "sel_succ_cb.weight",
                  (markov_vocab, rank))
 
         # WideEngram-56: 8 tables (orders 3,4,5,6 x 2 hashes) + q/k projections + gates.
@@ -397,16 +397,16 @@ class _Dspark16Builder:
         rank = config["selector_rank"]
         for order in (3, 4, 5, 6):
             for half in (0, 1):
-                self.add(f"dspark16/engram/e{order}_{half}", store, f"engram.e{order}_{half}.weight",
+                self.add(f"dspark/engram/e{order}_{half}", store, f"engram.e{order}_{half}.weight",
                          (slots, rank))
-        self.add("dspark16/engram/q_proj", store, "engram.q_proj.weight", (gate_dim, h),
-                 inputs=("dspark16/final_hidden",))
-        self.add("dspark16/engram/q_proj_56", store, "engram.q_proj_56.weight", (gate_dim, h),
-                 inputs=("dspark16/final_hidden",))
-        self.add("dspark16/engram/k_proj", store, "engram.k_proj.weight", (gate_dim, rank))
-        self.add("dspark16/engram/k_proj_56", store, "engram.k_proj_56.weight", (gate_dim, rank))
+        self.add("dspark/engram/q_proj", store, "engram.q_proj.weight", (gate_dim, h),
+                 inputs=("dspark/final_hidden",))
+        self.add("dspark/engram/q_proj_56", store, "engram.q_proj_56.weight", (gate_dim, h),
+                 inputs=("dspark/final_hidden",))
+        self.add("dspark/engram/k_proj", store, "engram.k_proj.weight", (gate_dim, rank))
+        self.add("dspark/engram/k_proj_56", store, "engram.k_proj_56.weight", (gate_dim, rank))
         for name in ("gate_scale", "gate_bias", "gate_scale_56", "gate_bias_56"):
-            self.add(f"dspark16/engram/{name}", store, f"engram.{name}", (1,), direct="fp32")
+            self.add(f"dspark/engram/{name}", store, f"engram.{name}", (1,), direct="fp32")
 
         # Binary Markov table (INT8 DP4A): 4 signed INT8 codes packed little-endian per INT32
         # ([draft_vocab, rank // 4] INT32 = 8.39 MB) plus FP32 per-row scales.
@@ -414,5 +414,5 @@ class _Dspark16Builder:
         q8_path = markov_dir / "q4_dspark16_markov_int8.bin"
         if q8_path.is_file():
             q8, scales = markov_source(q8_path)
-            self.add_binary("dspark16/markov/q8", q8, (markov_vocab, rank // 4), direct="int32")
-            self.add_binary("dspark16/markov/scales", scales, (markov_vocab,), direct="fp32")
+            self.add_binary("dspark/markov/q8", q8, (markov_vocab, rank // 4), direct="int32")
+            self.add_binary("dspark/markov/scales", scales, (markov_vocab,), direct="fp32")
