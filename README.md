@@ -16,7 +16,8 @@ A from-scratch C++20/CUDA single-GPU inference engine retuned for the **NVIDIA D
 | Model | Architecture | Artifact / Download | Notes |
 |---|---|---|---|
 | **Qwen3.8-Flash-Next** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ](https://huggingface.co/eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ) | `FastQ-RHT16` (`69.999 GiB`), `--vision`, `--expert-a4-activations`, PLE n-gram volume, MTP. |
-| **Qwen4-35B-A3B** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix) | `FastQ-RHT16` (`21.2 GiB`), `--vision`, `--expert-a4-activations`, PLE n-gram volume, MTP, DFlash2. |
+| **Qwen4-35B-A3B** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix) | `FastQ-RHT16` (`21.2 GiB`), `--vision`, `--expert-a4-activations`, PLE n-gram volume, MTP, DFlash2, DSpark24. |
+| **Qwen4-35B-A3B DSpark24** | `Qwen4ExpForCausalLM` (draft) | [agostino-code/Qwen4-35B-A3B-DSpark24-v20-Infernix](https://huggingface.co/agostino-code/Qwen4-35B-A3B-DSpark24-v20-Infernix) | Four DSpark24-v20 companions (Deep/Think/Go/WebPy, `2.47 GiB` each) for the global agentic preset; `./install.sh` downloads the target and the pool. |
 | **Qwen4-35B-A3B (Dense8)** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen4-35B-A3B-NVFP4-Dense8-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-Dense8-Infernix) | `Dense8` (`21.8 GiB`), `--vision`, W4A16 two-term A4R experts, PLE n-gram volume, MTP, DFlash2. |
 | **Qwen4-35B-A3B DFlash2** | `Qwen4ExpForCausalLM` (draft) | [eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix) | Companion DFlash2 draft artifact (`525 MiB`) for `Qwen4-35B-A3B` via `--spec dflash2 --draft-model`. |
 | **Inkling 2 Mini** | — | [wallawalla47/Inkling-2-Mini-Infernix](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix) | Pre-converted `.infernix` artifact. |
@@ -35,9 +36,22 @@ sudo apt-get update && sudo apt-get install -y \
   build-essential cmake ninja-build pkg-config \
   libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
   libcurl4-openssl-dev
+python3 -m pip install --user huggingface_hub
 ```
 
-### Build
+### Install
+
+```bash
+./install.sh
+```
+
+The installer builds `build-native/apps/infernix-serve` and downloads the Qwen4-35B-A3B target,
+its n-gram volume, and the four DSpark24-v20 companions into `models/`. The download is public;
+the default set is about 52 GiB. `./install.sh --check` verifies the binary and every required
+artifact. `HF_HUB_DISABLE_XET` defaults to `1` in the installer for reliable HTTPS transfers;
+set `HF_HUB_DISABLE_XET=0` to use xet.
+
+Manual build:
 
 ```bash
 cmake -B build-native -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=121a
@@ -48,58 +62,45 @@ ninja -C build-native -j "$(nproc)" infernix-serve infernix_bench
 
 ### Run
 
-Start the server with any `.infernix` artifact:
+Start the single supported Qwen4 preset:
 
 ```bash
-./build-native/apps/infernix-serve /path/to/model.infernix \
-  --chat-template tools/chat_templates/qwen3_8.jinja \
-  --host 0.0.0.0 --port 8000
+./presets/qwen4-35b-a3b-dspark24-v20-deep-nvfp4-1m.sh
 ```
 
-Or launch the `Qwen3.8-Flash-Next` (`FastQ-RHT16`) or `Qwen4-35B-A3B` (`FastQ-RHT16`, `Dense8`) preset via [`tools/run_qwen3.8_fn.sh`](tools/run_qwen3.8_fn.sh) or [`tools/run_qwen4_35b.sh`](tools/run_qwen4_35b.sh):
+This runs Qwen4-35B-A3B FastQ-RHT16 with DSpark24-v20 Deep and the resident
+Think/Go/WebPy specialist pool, auto K, n-gram 31, `lm-head-draft`, a 1,048,576-token window and
+fp8 KV. Set `HOST`/`PORT`, `MODELS_DIR`, or pass `infernix-serve` options after the script; set
+`INFERNIX_DSPARK_POOL=""` to run Deep only.
 
-```bash
-./tools/run_qwen3.8_fn.sh fastq
-./tools/run_qwen4_35b.sh --variant dense8
-SPEC_BACKEND=dflash2 ./tools/run_qwen4_35b.sh --variant dense8
-```
-
-See [Qwen3.8-Flash-Next Guide](docs/qwen3_8-flash-next.md) and [HTTP Serving](docs/serving.md) for concurrency queueing (`--pending-timeout-ms`, `--max-pending-requests`), PLE cache sizing (`--ngram-cache-mib`), and `INFERNIX_DRAFT_EXPERT_PRUNE`.
+See [HTTP Serving](docs/serving.md) for concurrency queueing (`--pending-timeout-ms`,
+`--max-pending-requests`), PLE cache sizing (`--ngram-cache-mib`), and
+`INFERNIX_DRAFT_EXPERT_PRUNE`.
 
 ### Serving Recipes & Launch Presets
 
-Ready-to-use server configurations live in [`recipes/`](recipes/README.md): TOML files read by
-`infernix-serve --config`, one per window and concurrency plan for `Qwen3.8-Flash-Next`,
-`Qwen4-35B-A3B`, and Inkling 2 Mini. Each recipe fixes the KV dtype, expert activation policy,
-context window, lane count, prefill chunk, n-gram cache, and speculation profile. The scripts in
-[`presets/`](presets/README.md) start the server with one recipe and its matching artifact:
+The Qwen4 preset above uses
+[`recipes/qwen4-35b-a3b-dspark24-v20-deep-nvfp4-1m.toml`](recipes/qwen4-35b-a3b-dspark24-v20-deep-nvfp4-1m.toml).
+Other TOML configurations remain in [`recipes/`](recipes/README.md) for manual
+`infernix-serve --config` use; the only preset launcher on Main is the Qwen4 global preset in
+[`presets/`](presets/README.md). To launch with a custom model directory:
 
 ```bash
-ninja -C build-native infernix-serve
-
-# Qwen4-35B-A3B (FastQ-RHT16): one session at the full native 1M-token window
-./presets/qwen4-35b-a3b-1m-1lane.sh
-
-# Qwen3.8-Flash-Next (FastQ-RHT16): four sessions sharing a 524K-token KV pool, on port 8000
-PORT=8000 ./presets/qwen3.8-fastq-262k-4lane-524k-pool.sh
+MODELS_DIR=/opt/etc/models ./presets/qwen4-35b-a3b-dspark24-v20-deep-nvfp4-1m.sh
 ```
 
-The presets resolve artifacts from `<repo>/models` by default. To serve from a shared model
-directory, set `MODELS_DIR`, or point `MODEL` and `NGRAM` at the artifact and n-gram volume
-directly:
+The preset resolves artifacts from `<repo>/models` by default. Point `MODEL` and `NGRAM` at the
+artifact and n-gram volume directly if needed.
 
-```bash
-MODELS_DIR=/opt/etc/models ./presets/qwen4-35b-a3b-262k-1lane.sh
-```
-
-Recipes can also be invoked without a preset. The artifact and n-gram volume always go on the
-command line; the TOML keys are the long option names without the leading `--`:
+The Qwen4 recipe can also be invoked without the preset. The artifact and n-gram volume always go
+on the command line; the TOML keys are the long option names without the leading `--`:
 
 ```bash
 INFERNIX_EXPERTS_ON_GPU=1 \
-./build-native/apps/infernix-serve /path/to/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix.infernix \
-  --ngram-volume /path/to/Qwen4-35B-A3B-NVFP4-Infernix.infernix.ngram \
-  --config recipes/qwen4-35b-a3b-1m-1lane.toml
+./build-native/apps/infernix-serve \
+  models/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix.infernix \
+  --ngram-volume models/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix/Qwen4-35B-A3B-NVFP4-Infernix.infernix.ngram \
+  --config recipes/qwen4-35b-a3b-dspark24-v20-deep-nvfp4-1m.toml
 ```
 
 Command-line options override the recipe file, but a flag set in the file cannot be turned off

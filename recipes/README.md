@@ -3,8 +3,8 @@
 Ready-to-use `infernix-serve --config` recipes for the Qwen3.8-Flash-Next **FastQ-RHT16** artifact and
 the Qwen4-35B-A3B **NVFP4 FastQ-RHT16** artifact on DGX Spark GB10 (128 GB unified LPDDR5X). They are
 TOML objects whose keys are the long option names without the leading `--`; the artifact path and the
-n-gram volume stay on the command line. The launcher scripts in [`presets/`](../presets/README.md) start
-the server with one of these recipes and the matching artifact.
+n-gram volume stay on the command line. The single Main preset in [`presets/`](../presets/README.md)
+starts the Qwen4 global configuration; the other recipes are manual `--config` configurations.
 
 ```bash
 MODEL=models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16.infernix
@@ -14,9 +14,6 @@ INFERNIX_DRAFT_EXPERT_PRUNE=0.10 \
 ./build-native/apps/infernix-serve "$MODEL" \
     --ngram-volume "$VOLUME" \
     --config recipes/qwen3.8-fastq-262k-1lane.toml
-
-# or, with the defaults of the launcher scripts:
-./presets/qwen3.8-fastq-262k-1lane.sh
 ```
 
 The artifact is published as `eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ` on
@@ -78,8 +75,8 @@ larger cache and prefill workspace. The server prints its resolved capacity at s
 The `qwen4-35b-a3b-*.toml` recipes serve
 [`eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix`](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix)
 (`Qwen4ExpForCausalLM`, 40 layers = 30 linear-attention + 10 full-attention, 256 routed experts, top-8,
-native context 1,048,576 tokens). Fetch it with `./tools/download_models.sh --qwen4`; the launcher
-presets in `presets/` resolve it under `models/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix/`.
+native context 1,048,576 tokens). Fetch it with `./tools/download_models.sh --qwen4`; the Qwen4
+preset resolves it under `models/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix/`.
 
 Only the 10 full-attention layers keep a KV cache (the linear layers keep a fixed-size recurrent
 state), so the whole native window fits with INT8 KV and no YaRN. `kv-capacity = "auto"` sizes the pool
@@ -90,6 +87,7 @@ of the pool. `--plan` prints a recipe's requirement before any weights load.
 
 | File | Window per lane | Lanes | Drafter | KV dtype | Experts / Activations | Prefill chunk | KV capacity |
 |---|---|---|---|---|---|---|---|
+| `qwen4-35b-a3b-dspark24-v20-deep-nvfp4-1m.toml` | 1,048,576 | 1 | `DSpark24-v20 Deep` + 4-specialist pool | fp8 | A4 + A8 prefill | 8,192 | `auto` |
 | `qwen4-35b-a3b-262k-1lane.toml` | 262,144 | 1 | `DFlash2-IncoAI` | int8 | A4 + A8 prefill | 4,096 | `auto` |
 | `qwen4-35b-a3b-1m-1lane.toml` | 1,048,576 (native) | 1 | `DFlash2-IncoAI` | int8 | A4 + A8 prefill | 4,096 | `auto` |
 | `qwen4-35b-a3b-1m-2lane.toml` | 1,048,576 (native) | 2 | `DFlash2-IncoAI` | int8 | A4 + A8 prefill | 4,096 | `auto` |
@@ -101,7 +99,8 @@ of the pool. `--plan` prints a recipe's requirement before any weights load.
 
 ### Measured GB10 Performance Comparison & Reproducibility (`Qwen4-35B-A3B`)
 
-All non-exact base presets (`presets/qwen4-35b-a3b-*.sh`) and experimental presets (`presets/experiments/*.sh`) share [`presets/_qwen4_35b_common.sh`](../presets/_qwen4_35b_common.sh), which enables the GB10 decode + prefill optimizations by default (all env-overridable; `qwen4-35b-a3b-exact.sh` keeps all approximate fast paths off):
+The Qwen4 global preset enables the GB10 decode + prefill optimizations by default (all
+env-overridable):
 - `INFERNIX_ADAPTIVE_GAMMA=1` (`0-TV` hysteresis verify-width downshift)
 - `INFERNIX_TIERED_LM_HEAD=1` + `--fast-path screened-lm-head` (79 MiB 3-bit hot + 1-bit cold Hadamard-32 + exact Top-64 refine)
 - `INFERNIX_PREFILL_MOE_A4_TERMS=1` & `INFERNIX_PREFILL_NVFP4_A4_TERMS=1` (1-term dynamic NVFP4 A4 prefill; set `=2` for 2-term default)
@@ -117,13 +116,12 @@ All non-exact base presets (`presets/qwen4-35b-a3b-*.sh`) and experimental prese
 
 See [`docs/gb10/20261214-changelog.md`](../docs/gb10/20261214-changelog.md) for the full kernel attribution, reverted experiments, and copy-paste CLI commands to reproduce every benchmark and oracle test.
 
-### Experimental Qwen4-35B-A3B & Swift recipes (`recipes/experiments/`, `presets/experiments/`)
+### Experimental Qwen4-35B-A3B & Swift recipes (`recipes/experiments/`)
 
 | File | Target artifact | Drafter | Window | KV dtype | Prefill chunk | Notes |
 |---|---|---|---|---|---|---|
 | `experiments/qwen4-35b-a3b-dflash2-262k-1lane.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DFlash2` (`--lm-head-draft`) | 262,144 | int8 | 4,096 | Fastest short-context `DFlash2` baseline (`lm-head-draft = true`, `a8-activations = true`) |
 | `experiments/qwen4-35b-a3b-dflash2-incoai-1m.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DFlash2-IncoAI` (`--lm-head-draft`) | 1,048,576 | int8 | 4,096 | Best all-around long-context config: `125.4 t/s` code, `288.6 t/s` math `<think>`, `325.7 t/s` @c8, `8.02k t/s` prefill |
-| `experiments/qwen4-35b-a3b-dspark24-v20-deep-nvfp4-1m.toml` | `Qwen4-35B-A3B` FastQ-RHT16 (W4A4) | `DSpark24-v20 Deep` + 4-specialist pool | 1,048,576 | fp8 | 8,192 | Global agentic preset: auto K, ngram 31, lm-head-draft; Go/WebPy +32.7 % tok/s, C++ short -1.1 % |
 
 The non-exact Qwen4 recipes set `default-max-tokens = 65536`, high reasoning effort, A4 experts,
 and DRY with multiplier 0.8 and a 64-token window. They configure `draft-tokens = "auto"` with
@@ -177,7 +175,7 @@ unified memory. The launcher exports `INFERNIX_DRAFT_EXPERT_PRUNE=0.10`.
 
 ```bash
 ./tools/download_models.sh --inkling2
-./presets/inkling2-mini-1m-4lane.sh
+./tools/run_inkling2_mini.sh
 ```
 
 Smoke-tested 2026-11-29: all three start and report their capacity (4,194,304 / 4,194,304 / 1,048,640
@@ -310,7 +308,7 @@ recipes started cleanly through `--config` and reported their capacity at startu
   `--max-context` per lane.
 - Prefill at these window sizes is minutes: size client timeouts accordingly.
 - The recipes set `chat-template` to the repository's `tools/chat_templates/qwen3_8.jinja` (relative to
-  the launch directory). The launcher scripts in `presets/` change to the repository root first, so the
+  the launch directory). The Qwen4 preset changes to the repository root first, so the
   path resolves; add `--chat-template` explicitly if you launch the binary from another directory.
 - Recipes are starting points, not a benchmark harness: `--context-cost-presets`, `--vram-headroom-mib`
   and `--ram-free-mib` still describe your machine, and the launcher script `tools/run_server.sh` keeps
