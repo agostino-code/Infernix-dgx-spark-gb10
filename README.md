@@ -120,7 +120,7 @@ workspace) before any weights load — useful for multi-lane plans near the unif
 
 Infernix supports loading a single Hugging Face PEFT LoRA adapter at startup via `--lora` and scaling its strength with `--lora-scale` (default `1.0`).
 
-For `Qwen4-35B-A3B`, the [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) adapter (`lm_head`, rank 29, 16 MiB VRAM) eliminates Simplified Chinese Hanzi leakage in non-Chinese languages (such as Thai, Korean, Japanese, and European languages) and works alongside DFlash2 speculative decoding without decode slowdown. Pass the `peft/` folder (containing `adapter_config.json` and `adapter_model.safetensors`, not the `.gguf` file):
+For `Qwen4-35B-A3B`, the [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) adapter (`lm_head`, rank 37 padded to 48, about 23 MiB of VRAM at scale 0.8) eliminates Simplified Chinese Hanzi leakage in non-Chinese languages (such as Thai, Korean, Japanese, and European languages) and works alongside DFlash2 speculative decoding without decode slowdown. Pass the `peft/` folder (containing `adapter_config.json` and `adapter_model.safetensors`, not the `.gguf` file):
 
 ```bash
 ./build-native/apps/infernix /path/to/Qwen4-35B-A3B-NVFP4-Infernix.infernix \
@@ -132,6 +132,15 @@ For `Qwen4-35B-A3B`, the [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://h
 ```
 
 > **Tip:** `--lora-scale 0.8` was measured as the lowest scale that eliminates Simplified Chinese Hanzi leakage on multilingual prompts while minimizing logit perturbation relative to the unadapted base model. Both `infernix` and `infernix-serve` accept `--lora` and `--lora-scale`.
+
+`lm_head` adapters cannot combine with the tiered/screened LM head: startup refuses
+`--fast-path screened-lm-head` with a `--lora` adapter. The presets add that fast path from
+`INFERNIX_TIERED_LM_HEAD=1`, so launch an adapted server with the tiered head off:
+
+```bash
+INFERNIX_TIERED_LM_HEAD=0 ./presets/qwen4-35b-a3b-dspark24-v20-deep-nvfp4-1m.sh \
+  --lora /path/to/Qwen4-35B-A3B-Multilingual-LORA/peft --lora-scale 0.8
+```
 
 ### RTX 5090 (`sm_120a`, x86-64)
 
