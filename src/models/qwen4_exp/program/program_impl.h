@@ -3574,6 +3574,11 @@ public:
             rows_last_width_   = width > 1 ? width : 1;
             rows_last_drafted_ = pair_k > 0;
         }
+        if (kUpstreamMultiRowModel && batch >= 2) {
+            rows_last_         = batch;
+            rows_last_width_   = width > 1 ? width : 1;
+            rows_last_drafted_ = pair_k > 0;
+        }
         if (batch == 1) {
             last_round_verify_k_   = width > 1 ? extents[0] : 0;
             last_round_draft_exec_ = mtp_ ? mtp_executed_[0] : 0;
