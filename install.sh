@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Infernix one-command install for the supported Qwen4-35B-A3B DSpark24 configuration.
+# Infernix one-command install for the Qwen4-35B-A3B presets (DSpark24 + DFlash2 multilane).
 #
-#   ./install.sh                 # build infernix-serve and download the Qwen4 target + DSpark24 pool
+#   ./install.sh                 # build infernix-serve and download Qwen4 target + DSpark24 + DFlash2
 #   ./install.sh --models-only   # download/verify only
 #   ./install.sh --build-only    # build infernix-serve only
 #   ./install.sh --check         # verify the binary and all required artifacts, then exit

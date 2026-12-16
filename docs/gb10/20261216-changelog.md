@@ -57,3 +57,51 @@ companions are new on `agostino-code`. The installer targets the GB10 (`sm_121a`
 build. Full quality/KL and long-context performance of the current Main DSpark24 configuration
 remain the previously recorded pre-refactor measurements; this follow-up changes installation and
 presets, not the model arithmetic.
+
+## Addendum — speed-first single-lane and best multilane presets (llama-benchy)
+
+Base: `feat/dspark` `40567b857`; this follow-up commit: 13 files, +303 / -122 (excluding `cuda-kernel-toolkit/`).
+
+- **Preset** `qwen4-35b-a3b-speed-single.sh` / `recipes/qwen4-35b-a3b-speed-single.toml`:
+  the global DSpark24-v20 Deep + 4-specialist, 1M/fp8 configuration with **greedy decoding
+  (`temperature=0`) and DRY disabled** (`dry-multiplier=0`). This changes the generation
+  behavior; the global preset remains the agentic T=1.0/DRY-0.8 configuration.
+- **Preset** `qwen4-35b-a3b-multilane.sh` / `recipes/qwen4-35b-a3b-multilane.toml`:
+  DFlash2-IncoAI, **8 lanes**, 262,144-token window per lane, 524,288-token shared KV pool,
+  **nvfp4 KV**, `decode-share=0`, T=1.0/DRY 0.8. A DSpark24 8-lane candidate with the same
+  262,144/524,288 layout was slower at every concurrency.
+- **Launchers**: `_qwen4_35b_common.sh` (generic Qwen4 helper), `_qwen4_35b_dspark_common.sh`
+  (DSpark env + 4-specialist pool), and the global preset refactored onto the DSpark helper.
+  `install.sh` / `tools/download_models.sh` now also download and verify the DFlash2-IncoAI
+  companion (`agostino-code/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix`, 549,501,440 bytes).
+
+### llama-benchy results (GB10, 3 runs, `pp=2048 tg=128 depth=0`, `--no-cache --exact-tg`)
+
+`llama-benchy` 0.4.0, server started from the named preset, Qwen4 tokenizer-compat tokenizer;
+numbers are aggregate `tg_throughput` means in tok/s.
+
+| Configuration | c=1 | c=2 | c=4 | c=8 |
+|---|---:|---:|---:|---:|
+| Global DSpark24, 1 lane, T=1.0, DRY 0.8 | **130.27** | — | — | — |
+| Speed-first DSpark24, 1 lane, T=0, DRY off | **146.13** (+12.2%) | — | — | — |
+| DFlash2-IncoAI, 8 lanes, 262K/524K, nvfp4 KV | 120.66 | **174.98** | **239.14** | **278.70** |
+| DSpark24, 8 lanes, 262K/524K, fp8 KV | 112.46 | 104.87 | 156.21 | 234.91 |
+
+A one-run DFlash2-IncoAI fp8 arm at the same 8-lane layout measured 137.46 / 176.21 / 233.46 /
+267.56; nvfp4 was chosen for the multilane high-concurrency configuration, but fp8 was faster at
+c1/c2 in that screen and is the quality-preserving alternative. Full quality/KL is not measured
+for the nvfp4-KV multilane configuration or the greedy/no-DRY speed preset.
+
+Rejected single-lane candidates on the current target (same harness, 3 runs): expert tail-skip 1
+110.74 (the target's experts are resident; tail-skip cannot help and adds overhead), no pool
+116.94, nvfp4 KV 124.24, DFlash2-IncoAI fp8 125.74, fixed K=23 108.27, DSpark draft tree 118.28,
+ngram min-match 4 112.89. `--spec-min-p` is refused for Qwen4 DSpark; the offloaded-expert path
+cannot run this NVFP4 geometry (`CpuExpertTeam`), so tail-skip is not a usable speed-first lever
+on GB10. A preliminary speed-first screen showed a higher number; the final 3-run measurement
+above is the reported result.
+
+The global/speed presets keep DSpark24 and fp8 KV; the multilane preset intentionally changes the
+drafter (DFlash2-IncoAI), KV precision (nvfp4) and lane/window/KV-pool plan. No model arithmetic
+changed; the measured decode deltas come from the preset configuration. The DSpark and DFlash2
+companions are downloaded from the user's `agostino-code` Hugging Face repos; the target remains
+on `eugene-kamenev`; no new HF upload was needed for this follow-up.

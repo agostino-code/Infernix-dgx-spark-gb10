@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Download the Qwen4-35B-A3B model artifacts this fork serves into models/ (or --dest).
 #
-#   ./tools/download_models.sh                 # Qwen4-35B-A3B target + n-gram + DSpark24 v20 pool
-#   ./tools/download_models.sh --qwen4         # the same Qwen4 best-configuration set
+#   ./tools/download_models.sh                 # Qwen4 target + n-gram + DSpark24 pool + DFlash2-IncoAI
+#   ./tools/download_models.sh --qwen4         # the same Qwen4 preset set
 #   ./tools/download_models.sh --qwen          # Qwen3.8-Flash-Next FastQ-RHT16 and its n-gram volume
 #   ./tools/download_models.sh --inkling2      # Inkling 2 Mini and its DFlash2 drafter
 #   ./tools/download_models.sh --all           # Qwen3.8 + Qwen4 best set + Inkling 2
@@ -43,10 +43,12 @@ done
 QWEN_REPO="eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ"
 QWEN4_REPO="eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix"
 QWEN4_DSPARK_REPO="agostino-code/Qwen4-35B-A3B-DSpark24-v20-Infernix"
+QWEN4_DFLASH2_REPO="agostino-code/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix"
 INKLING_REPO="wallawalla47/Inkling-2-Mini-Infernix"
 QWEN_DIR="$DEST/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix"
 QWEN4_DIR="$DEST/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix"
 DSPARK_DIR="$DEST/Qwen4-35B-A3B-DSpark-Infernix"
+DFLASH2_DIR="$DEST/Qwen4-35B-A3B-Dflash2-IncoAI-Infernix"
 INKLING_DIR="$DEST/Inkling-2-Mini-Infernix"
 
 check_file() { # path expected-bytes label
@@ -83,6 +85,7 @@ check_qwen4() {
     check_file "$DSPARK_DIR/Qwen4-35B-A3B-DSpark24-v20-Think-NVFP4.infernix" 2654461952 "Qwen4 DSpark24 Think" || ok=1
     check_file "$DSPARK_DIR/Qwen4-35B-A3B-DSpark24-v20-Go-NVFP4.infernix" 2654461952 "Qwen4 DSpark24 Go" || ok=1
     check_file "$DSPARK_DIR/Qwen4-35B-A3B-DSpark24-v20-WebPy-NVFP4.infernix" 2654461952 "Qwen4 DSpark24 WebPy" || ok=1
+    check_file "$DFLASH2_DIR/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix.infernix" 549501440 "Qwen4 DFlash2-IncoAI drafter" || ok=1
     return $ok
 }
 
@@ -125,12 +128,14 @@ if [[ $WANT_QWEN -eq 1 ]]; then
 fi
 if [[ $WANT_QWEN4 -eq 1 ]]; then
     if check_qwen4 >/dev/null 2>&1; then
-        echo "== Qwen4 models already present in $QWEN4_DIR and $DSPARK_DIR"
+        echo "== Qwen4 models already present in $QWEN4_DIR, $DSPARK_DIR and $DFLASH2_DIR"
     else
         echo "== $QWEN4_REPO -> $QWEN4_DIR"
         hf download "$QWEN4_REPO" --local-dir "$QWEN4_DIR"
         echo "== $QWEN4_DSPARK_REPO -> $DSPARK_DIR"
         hf download "$QWEN4_DSPARK_REPO" --local-dir "$DSPARK_DIR"
+        echo "== $QWEN4_DFLASH2_REPO -> $DFLASH2_DIR"
+        hf download "$QWEN4_DFLASH2_REPO" --local-dir "$DFLASH2_DIR"
     fi
 fi
 if [[ $WANT_INKLING2 -eq 1 ]]; then

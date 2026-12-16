@@ -3,8 +3,9 @@
 Ready-to-use `infernix-serve --config` recipes for the Qwen3.8-Flash-Next **FastQ-RHT16** artifact and
 the Qwen4-35B-A3B **NVFP4 FastQ-RHT16** artifact on DGX Spark GB10 (128 GB unified LPDDR5X). They are
 TOML objects whose keys are the long option names without the leading `--`; the artifact path and the
-n-gram volume stay on the command line. The single Main preset in [`presets/`](../presets/README.md)
-starts the Qwen4 global configuration; the other recipes are manual `--config` configurations.
+n-gram volume stay on the command line. The Main presets in [`presets/`](../presets/README.md)
+start the Qwen4 global, speed-first and multilane configurations; the other recipes are manual
+`--config` configurations.
 
 ```bash
 MODEL=models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16.infernix
@@ -76,7 +77,8 @@ The `qwen4-35b-a3b-*.toml` recipes serve
 [`eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix`](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix)
 (`Qwen4ExpForCausalLM`, 40 layers = 30 linear-attention + 10 full-attention, 256 routed experts, top-8,
 native context 1,048,576 tokens). Fetch it with `./tools/download_models.sh --qwen4`; the Qwen4
-preset resolves it under `models/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix/`.
+preset resolves it under `models/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix/`. The same download also
+fetches the DSpark24 companions and the DFlash2-IncoAI drafter used by the multilane preset.
 
 Only the 10 full-attention layers keep a KV cache (the linear layers keep a fixed-size recurrent
 state), so the whole native window fits with INT8 KV and no YaRN. `kv-capacity = "auto"` sizes the pool
@@ -88,6 +90,8 @@ of the pool. `--plan` prints a recipe's requirement before any weights load.
 | File | Window per lane | Lanes | Drafter | KV dtype | Experts / Activations | Prefill chunk | KV capacity |
 |---|---|---|---|---|---|---|---|
 | `qwen4-35b-a3b-dspark24-v20-deep-nvfp4-1m.toml` | 1,048,576 | 1 | `DSpark24-v20 Deep` + 4-specialist pool | fp8 | A4 + A8 prefill | 8,192 | `auto` |
+| `qwen4-35b-a3b-speed-single.toml` | 1,048,576 | 1 | `DSpark24-v20 Deep` + 4-specialist pool (greedy, DRY off) | fp8 | A4 + A8 prefill | 8,192 | `auto` |
+| `qwen4-35b-a3b-multilane.toml` | 262,144 | 8 | `DFlash2-IncoAI` | nvfp4 | A4 + A8 prefill | 8,192 | 524,288 |
 | `qwen4-35b-a3b-262k-1lane.toml` | 262,144 | 1 | `DFlash2-IncoAI` | int8 | A4 + A8 prefill | 4,096 | `auto` |
 | `qwen4-35b-a3b-1m-1lane.toml` | 1,048,576 (native) | 1 | `DFlash2-IncoAI` | int8 | A4 + A8 prefill | 4,096 | `auto` |
 | `qwen4-35b-a3b-1m-2lane.toml` | 1,048,576 (native) | 2 | `DFlash2-IncoAI` | int8 | A4 + A8 prefill | 4,096 | `auto` |
