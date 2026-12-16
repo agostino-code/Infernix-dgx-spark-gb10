@@ -2,9 +2,10 @@
 # Deep + 4-specialist pool, 1M context, fp8 KV, auto K, ngram 31, lm-head-draft.
 # Sampling stays non-greedy: this recipe uses the low end of the supported 0.6..1.0 window, and
 # DRY is disabled. The global preset keeps temperature 1.0 and DRY 0.8 for agentic use.
-# Measured (llama-benchy 0.4.0, pp2048 tg128 d0, 10 interleaved runs): T=0.6 133.3 tg tok/s,
-# T=0.8 133.9, T=1.0 132.2 -- no throughput difference outside run variance, so 0.6 is chosen
-# for its closer-to-greedy behavior.
+# Measured (llama-benchy 0.4.0, pp2048 tg128 d0, c1): T=0.6 133.3 (10 runs), T=0.8 133.9 (4),
+# T=1.0 132.2 (10) -- no difference outside run variance (sd 11-13), so 0.6 is chosen for its
+# closer-to-greedy behavior. Greedy T=0 measured 146.13 before this window was enforced: sampling
+# at any non-zero temperature lowers DSpark/ngram draft acceptance, so that gain is not available.
 reasoning-effort = "high"
 tolerant-tool-calls = true
 temperature = 0.6

@@ -90,8 +90,8 @@ of the pool. `--plan` prints a recipe's requirement before any weights load.
 | File | Window per lane | Lanes | Drafter | KV dtype | Experts / Activations | Prefill chunk | KV capacity |
 |---|---|---|---|---|---|---|---|
 | `qwen4-35b-a3b-dspark24-v20-deep-nvfp4-1m.toml` | 1,048,576 | 1 | `DSpark24-v20 Deep` + 4-specialist pool | fp8 | A4 + A8 prefill | 8,192 | `auto` |
-| `qwen4-35b-a3b-speed-single.toml` | 1,048,576 | 1 | `DSpark24-v20 Deep` + 4-specialist pool (greedy, DRY off) | fp8 | A4 + A8 prefill | 8,192 | `auto` |
-| `qwen4-35b-a3b-multilane.toml` | 262,144 | 8 | `DFlash2-IncoAI` | nvfp4 | A4 + A8 prefill | 8,192 | 524,288 |
+| `qwen4-35b-a3b-speed-single.toml` | 1,048,576 | 1 | `DSpark24-v20 Deep` + 4-specialist pool (T=0.6, DRY off) | fp8 | A4 + A8 prefill | 8,192 | `auto` |
+| `qwen4-35b-a3b-multilane.toml` | 262,144 | 8 | `DFlash2-IncoAI` | fp8 | A4 + A8 prefill | 8,192 | 524,288 |
 | `qwen4-35b-a3b-262k-1lane.toml` | 262,144 | 1 | `DFlash2-IncoAI` | int8 | A4 + A8 prefill | 4,096 | `auto` |
 | `qwen4-35b-a3b-1m-1lane.toml` | 1,048,576 (native) | 1 | `DFlash2-IncoAI` | int8 | A4 + A8 prefill | 4,096 | `auto` |
 | `qwen4-35b-a3b-1m-2lane.toml` | 1,048,576 (native) | 2 | `DFlash2-IncoAI` | int8 | A4 + A8 prefill | 4,096 | `auto` |
@@ -99,6 +99,7 @@ of the pool. `--plan` prints a recipe's requirement before any weights load.
 | `qwen4-35b-a3b-524k-2lane.toml` | 524,288 | 2 | `DFlash2-IncoAI` | int8 | A4 + A8 prefill | 4,096 | `auto` |
 | `qwen4-35b-a3b-262k-4lane-524k-pool.toml` | 262,144 | 4 | `DFlash2-IncoAI` | int8 | A4 + A8 prefill | 4,096 | 524,288 |
 | `qwen4-35b-a3b-262k-8lane-524k-pool.toml` | 262,144 | 8 | `DFlash2-IncoAI` | int8 | A4 + A8 prefill | 4,096 | 524,288 |
+| `qwen4-35b-a3b-fastest.toml` | 262,144 | 8 | `DFlash2-IncoAI` | fp8 | A4 + A8 prefill | 4,096 | 524,288 |
 | `qwen4-35b-a3b-exact.toml` | 262,144 | 1 | none (exact) | bf16 | A16 (exact) | 16,384 | `auto` |
 
 ### Measured GB10 Performance Comparison & Reproducibility (`Qwen4-35B-A3B`)
