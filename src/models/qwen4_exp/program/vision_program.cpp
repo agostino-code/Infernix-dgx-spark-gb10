@@ -82,11 +82,24 @@ std::uint64_t ProgramImpl::vision_lendable() const noexcept {
     if (residency_ && residency_->frames() > 0) {
         bytes = residency_->lendable_bytes();
     } else {
-        std::size_t free_bytes = 0, total_bytes = 0;
-        if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
-            constexpr std::size_t kHeadroom = 1ULL << 30;
-            bytes = free_bytes > kHeadroom ? static_cast<std::uint64_t>(free_bytes - kHeadroom) : 0U;
+        constexpr std::uint64_t kHeadroom = 1ULL << 30;
+        std::uint64_t reachable           = 0U;
+        if (vram_ != nullptr) {
+            try {
+                const VramSnapshot snap = vram_->query();
+                reachable               = static_cast<std::uint64_t>(snap.device_free) +
+                            (snap.integrated ? snap.reclaimable : 0U);
+            } catch (...) {
+                reachable = 0U;
+            }
         }
+        if (reachable == 0U) {
+            std::size_t free_bytes = 0, total_bytes = 0;
+            if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
+                reachable = static_cast<std::uint64_t>(free_bytes);
+            }
+        }
+        bytes = reachable > kHeadroom ? reachable - kHeadroom : 0U;
     }
     return limit != 0 ? std::min(bytes, limit) : bytes;
 }
