@@ -35,6 +35,7 @@
 #include "models/qwen4_exp/program/calibrated_order.h"
 #include "runtime/expert_offload/drafter_pool.h"
 #include "models/qwen4_exp/program/mtp_gating.h"
+#include "models/qwen4_exp/program/w8_adapt.h"
 #include "models/qwen4_exp/program/ngram_volume.h"
 #include "models/qwen4_exp/program/prefix/call_plan.h"
 #include "models/qwen4_exp/program/prefix/prefix_cache.h"
@@ -491,7 +492,8 @@ struct DFlash2Io {
 struct DSparkIo {
     std::size_t anchors = 0, frontiers = 0, valid = 0, slots = 0, history = 0, ids = 0, positions = 0, drafts = 0,
                 confidence = 0, candidates = 0, q = 0, verify_candidates = 0, verify_q = 0, context_positions = 0,
-                context_count = 0, context_slot = 0, words = 0;
+                context_count = 0, context_slot = 0, full_history = 0, full_history_position = 0,
+                poe_tree_tokens = 0, poe_tree_parents = 0, poe_tree_count = 0, words = 0;
 };
 
 // Sampled MTP drafts (sampled-mtp-drafts) draw from the draft head's sixteen most probable
@@ -776,11 +778,18 @@ public:
                                         d.dspark ? d.dspark_k : 0});
         d.columns       = std::max(d.chunk, d.lanes * d.max_width);
         d.pages_per_row = (dim(o.max_context) + kPagedKVPageSize - 1) / kPagedKVPageSize;
-        const auto kv_tokens = o.kv_capacity_tokens != 0 ? o.kv_capacity_tokens : o.max_context * o.max_concurrency;
-        d.kv_pages      = (kv_tokens + kPagedKVPageSize - 1) / kPagedKVPageSize;
+        // Page counts in wide arithmetic: the token sum and its rounding overflow 32 bits at the largest options.
+        const std::uint64_t kv_tokens = o.kv_capacity_tokens != 0
+                                            ? std::uint64_t{o.kv_capacity_tokens}
+                                            : std::uint64_t{o.max_context} * o.max_concurrency;
+        std::uint64_t kv_pages_wide = (kv_tokens + kPagedKVPageSize - 1) / kPagedKVPageSize;
         const std::int32_t lanes = d.lanes, W = d.max_width;
         // One copy-on-write page per lane, so a whole-extent resume always fits (design §19.3.1).
-        if (o.prefix_cache) { d.kv_pages += static_cast<std::uint32_t>(lanes); }
+        if (o.prefix_cache) { kv_pages_wide += static_cast<std::uint32_t>(lanes); }
+        if (kv_pages_wide > std::numeric_limits<std::uint32_t>::max()) {
+            throw std::invalid_argument("the KV pool's page count does not fit 32 bits");
+        }
+        d.kv_pages = static_cast<std::uint32_t>(kv_pages_wide);
         const std::size_t width = c.residual_width(), di = c.qsa.index_head_dim, r = c.qsa.compress_ratio;
 
         // Recurrent state: one slot per lane; the PLE history; one QSA tail slab per attention
@@ -1022,6 +1031,11 @@ public:
             d.dspark_io.context_positions = take(f.window);
             d.dspark_io.context_count     = take(1);
             d.dspark_io.context_slot      = take(1);
+            d.dspark_io.full_history          = take(4096);
+            d.dspark_io.full_history_position = take(1);
+            d.dspark_io.poe_tree_tokens       = take(8);
+            d.dspark_io.poe_tree_parents      = take(8);
+            d.dspark_io.poe_tree_count        = take(1);
             d.dspark_io.words             = take(0);
         }
 
@@ -1606,6 +1620,14 @@ public:
         for (auto& event : overlap_.shared_events) { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
         experts.shared_stream = overlap_.shared_stream;
         experts.shared_events = overlap_.shared_events;
+        // The branch a graphed DFlash2 commit runs its fold, tails and PLE commit on, beside the
+        // drafter's context (commit_body; device-resident experts only).
+        if (options_.device_experts) {
+            CUDA_CHECK(cudaStreamCreateWithPriority(&overlap_.commit_stream, cudaStreamNonBlocking, side_priority));
+            for (auto& event : overlap_.commit_events) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+            }
+        }
         // The stream on which a forked call's staged misses compute (their down rows stage beside the gate/up pass;
         // Dense8 MTP decode +6.7 / +1.3 / +10.3 %, Ornith +1.6 / +8.0 / +4.6 %, IQ3_S within spread, 2026-10-27).
         {
@@ -3156,6 +3178,7 @@ public:
             ngram_proposal_alt_q0_[b]     = 1.0F;
             const std::uint32_t remaining =
                 static_cast<std::size_t>(b) < budgets.size() ? budgets[b].generated_tokens_remaining : 0U;
+            round_remaining_[static_cast<std::size_t>(b)] = static_cast<std::int32_t>(remaining);
             if (remaining < 2) { continue; }
             auto limit = std::min<std::uint32_t>(static_cast<std::uint32_t>(max_width_ - 1), remaining - 1U);
             const auto mtp_limit =
@@ -6237,6 +6260,15 @@ private:
     }
     enum class ForwardPart { Full, Head, Tail };
     [[nodiscard]] std::uint32_t verify_split_layer() const noexcept {
+        // The release's 20→10 cut is a target mid-layer cut; this override lets the
+        // head/tail split be exercised at that layer while the width prune is built.
+        static const std::uint32_t requested = [] {
+            const char* raw = std::getenv("INFERNIX_VERIFY_SPLIT_LAYER");
+            if (raw == nullptr || *raw == '\0') { return 0U; }
+            const int value = std::atoi(raw);
+            return value > 0 ? static_cast<std::uint32_t>(value) : 0U;
+        }();
+        if (requested > 0 && requested < c_.num_hidden_layers) { return requested; }
         return c_.num_hidden_layers > 3 ? 3U : 0U;
     }
     DecodeGraph& verify_graph(std::int32_t batch, std::int32_t W, bool screened, bool tree = false) {
@@ -6262,6 +6294,78 @@ private:
         forward_call(batch, W, batch * W, &view, nullptr, nullptr, &gate, false, /*decode_round=*/true, screened,
                      part);
     }
+    // W8 adaptive width: choose 12/16/24 rows from the W20 DFS tree's total reach, keep the
+    // highest-reach ancestor-closed DFS subsequence and rebuild its host metadata. The source
+    // arrays are overwritten in their first m rows; the next proposal reloads the full tree.
+    std::int32_t adapt_w18_tree_width(std::int32_t W) {
+        if (W < 2 || W > static_cast<std::int32_t>(ops::kSpeculativeTreeMaxNodes)) { return W; }
+        float reach[32]{};
+        for (std::int32_t i = 0; i < W; ++i) { reach[i] = w18_reach_[0][static_cast<std::size_t>(i)]; }
+        const w8::Choice choice = w8::choose(reach, W);
+        const bool trace = std::getenv("INFERNIX_W8_ADAPT_TRACE") != nullptr;
+        if (choice.keep == 0) {
+            if (trace) { std::fprintf(stderr, "[W8] W=%d mass=%.5f keep=none m=%d\n", W, choice.mass, choice.m); }
+            return choice.m;
+        }
+        unsigned keep = choice.keep;
+        bool closed = true;
+        for (std::int32_t i = 0; i < W && closed; ++i) {
+            if ((keep & (1u << i)) == 0) { continue; }
+            for (std::int32_t p = w18_parents_[0][static_cast<std::size_t>(i)]; p >= 0;
+                 p = w18_parents_[0][static_cast<std::size_t>(p)]) {
+                if ((keep & (1u << p)) == 0) { closed = false; break; }
+            }
+        }
+        if (!closed) { keep = (1u << __builtin_popcount(keep)) - 1u; }
+        const std::int32_t m = __builtin_popcount(keep);
+        if (m < 2 || m >= W) { return m; }
+        std::array<std::int32_t, 32> tokens{}, parents{}, depths{}, ranks{};
+        std::array<float, 32> reaches{};
+        std::array<float, 160> sides{};
+        std::array<std::int32_t, 32> selected{};
+        std::int32_t count = 0;
+        for (std::int32_t i = 0; i < W; ++i) {
+            if ((keep & (1u << i)) == 0) { continue; }
+            const std::int32_t j = __builtin_popcount(keep & ((1u << i) - 1u));
+            selected[static_cast<std::size_t>(j)] = i;
+            tokens[static_cast<std::size_t>(j)] = w18_tokens_[0][static_cast<std::size_t>(i)];
+            const std::int32_t p = w18_parents_[0][static_cast<std::size_t>(i)];
+            parents[static_cast<std::size_t>(j)] =
+                i == 0 ? -1 : __builtin_popcount(keep & ((1u << p) - 1u));
+            depths[static_cast<std::size_t>(j)] = w18_depths_[0][static_cast<std::size_t>(i)];
+            reaches[static_cast<std::size_t>(j)] = w18_reach_[0][static_cast<std::size_t>(i)];
+            for (std::int32_t k = 0; k < 8; ++k) {
+                sides[static_cast<std::size_t>(j) * 8 + static_cast<std::size_t>(k)] =
+                    w18_side_[0][static_cast<std::size_t>(i) * 8 + static_cast<std::size_t>(k)];
+            }
+            ++count;
+        }
+        // Preserve the Wide rank order on the compact row set (a permutation of 0..m-1).
+        std::sort(selected.begin(), selected.begin() + m, [&](std::int32_t a, std::int32_t b) {
+            return w18_rank_[0][static_cast<std::size_t>(a)] <
+                   w18_rank_[0][static_cast<std::size_t>(b)];
+        });
+        for (std::int32_t pos = 0; pos < m; ++pos) {
+            const std::int32_t old = selected[static_cast<std::size_t>(pos)];
+            const std::int32_t j = __builtin_popcount(keep & ((1u << old) - 1u));
+            ranks[static_cast<std::size_t>(j)] = pos;
+        }
+        (void)count;
+        for (std::int32_t j = 0; j < m; ++j) {
+            w18_tokens_[0][static_cast<std::size_t>(j)] = tokens[static_cast<std::size_t>(j)];
+            w18_parents_[0][static_cast<std::size_t>(j)] = parents[static_cast<std::size_t>(j)];
+            w18_depths_[0][static_cast<std::size_t>(j)] = depths[static_cast<std::size_t>(j)];
+            w18_reach_[0][static_cast<std::size_t>(j)] = reaches[static_cast<std::size_t>(j)];
+            w18_rank_[0][static_cast<std::size_t>(j)] = ranks[static_cast<std::size_t>(j)];
+            for (std::int32_t k = 0; k < 8; ++k) {
+                w18_side_[0][static_cast<std::size_t>(j) * 8 + static_cast<std::size_t>(k)] =
+                    sides[static_cast<std::size_t>(j) * 8 + static_cast<std::size_t>(k)];
+            }
+        }
+        w18_primary_[0] = 0;
+        if (trace) { std::fprintf(stderr, "[W8] W=%d mass=%.5f keep=%08x m=%d\n", W, choice.mass, keep, m); }
+        return m;
+    }
     DecodeGraph& commit_graph(std::int32_t batch, std::int32_t W) {
         return commit_graphs_[static_cast<std::size_t>(batch - 1) * max_width_ + (W - 1)];
     }
@@ -6277,16 +6381,29 @@ private:
         const auto layers = dim(c_.attention_layers);
         Tensor tails(tails_backing_.p, DType::BF16, {di_, r_ - 1, dim(options_.max_concurrency), layers});
         Tensor ple_states(ple_backing_.p, DType::BF16, {width_, span_, dim(options_.max_concurrency)});
+        // A graphed commit with the drafter's context: the fold, QSA tails and PLE commit (no
+        // workspace; the recurrent state, tails and PLE history) run on a branch beside the
+        // context (the drafter's ring), which touches none of them, and the graph joins both.
+        // Same kernels, same inputs: same bits. Device-resident experts only.
+        const bool context    = rows.empty() && dflash2_ && !mtp_;
+        const bool fork       = context && options_.device_experts;
+        const cudaStream_t cs = fork ? overlap_.commit_stream : s;
+        if (fork) {
+            CUDA_CHECK(cudaEventRecord(overlap_.commit_events[0], s));
+            CUDA_CHECK(cudaStreamWaitEvent(cs, overlap_.commit_events[0], 0));
+        }
         if (rows.empty()) {
-            fold(W).execute_device(slots, commit_columns, batch, s);
+            fold(W).execute_device(slots, commit_columns, batch, cs);
         } else {
-            fold(W).execute(rows, s);
+            fold(W).execute(rows, cs);
         }
         ops::qsa_commit_tails(Tensor(qsa_records_.p, DType::BF16, {di_, W, batch, layers}), positions, commit_columns,
-                              tails, slots, execution::qsa_geometry(c_), s);
-        ops::ple_conv_commit(Tensor(ple_records_.p, DType::BF16, {width_, W, batch}), commit_columns, ple_states, slots, s);
+                              tails, slots, execution::qsa_geometry(c_), cs);
+        ops::ple_conv_commit(Tensor(ple_records_.p, DType::BF16, {width_, W, batch}), commit_columns, ple_states, slots, cs);
         if (rows.empty() && mtp_) { mtp_catch_body(batch, W); }
-        if (rows.empty() && dflash2_ && !mtp_) { drafter_->materialize(dflash2_context_call(batch, W)); }
+        if (fork) { CUDA_CHECK(cudaEventRecord(overlap_.commit_events[1], cs)); }
+        if (context) { drafter_->materialize(dflash2_context_call(batch, W)); }
+        if (fork) { CUDA_CHECK(cudaStreamWaitEvent(s, overlap_.commit_events[1], 0)); }
         if (rows.empty() && dspark_) {
             dspark_drafter_->materialize(dspark_context_call(batch, W));
         }
@@ -6906,10 +7023,43 @@ private:
                              lane_limit - (positions[b] + n + 1));
                 if (avail_sides <= 0) { continue; }
                 const std::int32_t avail_lite = std::min(avail_sides, kMaxLiteTreeSides);
+                // The PoE rank_tree's direct children of the selected chain are already ranked
+                // by the Wide-L2 ranker. This is opt-in because the short experiment measured no
+                // acceptance gain (and a small slowdown); the default keeps the slot-0 heuristic.
+                static const bool poe_tree_verify = [] {
+                    const char* raw = std::getenv("INFERNIX_SPANCAST_POE_TREE_VERIFY");
+                    return raw != nullptr && *raw != '\0' && *raw != '0';
+                }();
+                const std::int32_t poe_count =
+                    poe_tree_verify ? *dspark_host(dspark_io_.poe_tree_count) : 0;
+                static const bool log_poe_count = [] {
+                    const char* raw = std::getenv("INFERNIX_SPANCAST_POE_TREE_LOG");
+                    return raw != nullptr && *raw != '\0' && *raw != '0';
+                }();
+                static bool logged_poe_count = false;
+                if (poe_tree_verify && log_poe_count && !logged_poe_count) {
+                    std::fprintf(stderr, "[spancast] PoE tree count=%d main=%d\n", poe_count, n);
+                    logged_poe_count = true;
+                }
+                if (poe_tree_verify && poe_count > 0) {
+                    const std::int32_t use = std::min({poe_count, avail_lite, kMaxDualChainSideLen});
+                    if (use > 0) {
+                        row_is_tree_[b]     = true;
+                        tree_side_count_[b] = use;
+                        const std::int32_t* poe_tokens = dspark_host(dspark_io_.poe_tree_tokens);
+                        const std::int32_t* poe_parents = dspark_host(dspark_io_.poe_tree_parents);
+                        for (std::int32_t k = 0; k < use; ++k) {
+                            tree_side_tokens_[b][static_cast<std::size_t>(k)] = poe_tokens[k];
+                            tree_side_parents_[b][static_cast<std::size_t>(k)] = poe_parents[k];
+                        }
+                        width = std::max(width, n + 1 + use);
+                        continue;
+                    }
+                }
                 const std::size_t off         = static_cast<std::size_t>(b) * dspark_k_ * C;
                 const std::int32_t* dsp_cands = dspark_host(dspark_io_.candidates + off);
                 const auto* dsp_qs            = reinterpret_cast<const float*>(dspark_host(dspark_io_.q + off));
-                const LiteTreeDecision dec =
+                LiteTreeDecision dec =
                     lane.sampling.temperature <= 0.0F
                         ? choose_greedy_lite_tree(
                               drafts_[b],
@@ -6922,6 +7072,34 @@ private:
                               std::span<const float>(dsp_qs, static_cast<std::size_t>(n) * C), C, lane.mtp_accept,
                               positions[b], r_, lane.sampling.seed, dim(c_.moe.experts), dim(c_.moe.top_k),
                               dense_equiv_experts(lane.state_tokens), avail_lite);
+                static const std::int32_t forced_tree_sides = [] {
+                    const char* raw = std::getenv("INFERNIX_DSPARK_FORCE_TREE_SIDES");
+                    return raw != nullptr && *raw != '\0' ? std::atoi(raw) : 0;
+                }();
+                if (forced_tree_sides > 0) {
+                    const std::int32_t want =
+                        std::min({forced_tree_sides, static_cast<std::int32_t>(kMaxLiteTreeSides), avail_lite});
+                    if (dec.count > want) { dec.count = want; }
+                    while (dec.count < want) {
+                        bool added = false;
+                        for (std::int32_t ci = 0; ci < C && dec.count < want; ++ci) {
+                            const std::int32_t tok = dsp_cands[ci];
+                            bool seen = false;
+                            for (std::int32_t j = 0; j < n; ++j) {
+                                if (drafts_[b][static_cast<std::size_t>(j)] == tok) { seen = true; break; }
+                            }
+                            for (std::int32_t j = 0; j < dec.count && !seen; ++j) {
+                                if (dec.side_tokens[static_cast<std::size_t>(j)] == tok) { seen = true; break; }
+                            }
+                            if (seen) { continue; }
+                            dec.side_tokens[static_cast<std::size_t>(dec.count)] = tok;
+                            dec.side_parents[static_cast<std::size_t>(dec.count)] = 0;
+                            ++dec.count;
+                            added = true;
+                        }
+                        if (!added) { break; }
+                    }
+                }
                 if (dec.count > 0) {
                     row_is_tree_[b]     = true;
                     tree_side_count_[b] = dec.count;
@@ -6935,7 +7113,31 @@ private:
                 }
             }
         }
-        const std::int32_t W = verify_target_width(lanes, positions, width);
+        std::int32_t W = verify_target_width(lanes, positions, width);
+        const bool w18_tree = batch == 1 && w18_valid_[0] && w18_count_[0] == 20 &&
+                              !c_.lossless && !any_constrained;
+        if (w18_tree) {
+            const std::int32_t remaining = round_remaining_[0] > 0 ? round_remaining_[0] : 20;
+            W = std::min(20, std::max(2, remaining));
+            row_is_tree_.fill(false);
+            row_is_dual_chain_.fill(false);
+            tree_side_count_.fill(0);
+            row_is_tree_[0] = true;
+            drafts_[0].assign(w18_tokens_[0].begin() + 1, w18_tokens_[0].begin() + W);
+        }
+        if (w18_tree) {
+            static const bool w8_adapt = [] {
+                const char* raw = std::getenv("INFERNIX_W8_ADAPT_M");
+                return raw != nullptr && *raw != '\0' && std::atoi(raw) == 1;
+            }();
+            if (w8_adapt) {
+                const std::int32_t adapted = adapt_w18_tree_width(W);
+                if (adapted != W) {
+                    W = adapted;
+                    drafts_[0].assign(w18_tokens_[0].begin() + 1, w18_tokens_[0].begin() + W);
+                }
+            }
+        }
         if (W < width) {
             for (std::int32_t b = 0; b < batch; ++b) {
                 if (static_cast<std::int32_t>(drafts_[b].size()) > W - 1) {
@@ -6968,14 +7170,14 @@ private:
                 }
             }
         }
-        const bool tree_round =
+        bool tree_round =
             std::any_of(row_is_tree_.begin(), row_is_tree_.begin() + batch, [](bool t) { return t; });
         std::array<std::int32_t, kMaximumConcurrency> clamped_staged{};
         for (std::int32_t b = 0; b < batch; ++b) {
             clamped_staged[b] =
                 effective_staged_columns(staged[b], b, staged_width, W, tree_round && row_is_tree_[b]);
         }
-        const std::int32_t K = W - 1;
+        std::int32_t K = W - 1;
         if (batch == 1) {
             const auto n0 = static_cast<std::int32_t>(drafts_[0].size());
             last_round_verify_k_ = n0 + (row_is_tree_[0] ? tree_side_count_[0] : 0);
@@ -6992,7 +7194,23 @@ private:
             slots[b]             = static_cast<std::int32_t>(lanes[b]);
             rows[b]              = static_cast<std::int32_t>(lanes[b]);
             host_lanes_[b]       = static_cast<std::int32_t>(lanes[b]);
-            if (tree_round) {
+            if (w18_tree) {
+                auto* tree_rows_host = reinterpret_cast<ops::SpeculativeTreeRow*>(spec_host(spec_layout_.tree_rows));
+                build_poe_tree_row(tree_rows_host[b], W,
+                                   std::span<const std::int32_t>(w18_parents_[0].data(), W),
+                                   std::span<const std::int32_t>(w18_depths_[0].data(), W));
+                tree_rows_host[b].reserved[0] = ops::kSpeculativeTreeTargetWalk;
+                for (std::int32_t j = 0; j < W; ++j) {
+                    ids[b * W + j]     = w18_tokens_[0][static_cast<std::size_t>(j)];
+                    pos[b * W + j]     = p + w18_depths_[0][static_cast<std::size_t>(j)];
+                    columns[b * W + j] = b * W + j;
+                    stage_rope(lane.rope, static_cast<std::uint32_t>(p + w18_depths_[0][static_cast<std::size_t>(j)]), 1,
+                               io_words(io_layout_.rope, 3ULL * batch * W), batch * W, b * W + j);
+                }
+                stage_rope_value(block_start_rope(lane.rope, static_cast<std::uint32_t>(p), static_cast<std::uint32_t>(r_)),
+                                 io_words(io_layout_.block_rope, 3ULL * batch), batch, b);
+                spec_host(spec_layout_.valid)[b] = W;
+            } else if (tree_round) {
                 auto* tree_rows_host = reinterpret_cast<ops::SpeculativeTreeRow*>(spec_host(spec_layout_.tree_rows));
                 if (row_is_dual_chain_[b]) {
                     build_dual_chain_tree_row(tree_rows_host[b], n, row_is_tree_[b] ? tree_side_count_[b] : 0);
@@ -7179,7 +7397,16 @@ private:
         const bool dspark_round = std::exchange(dspark_round_, false);
         const bool sampled = std::exchange(mtp_sampled_round_, false);
         const bool sparse  = sampled || dflash_sampled || dspark_round;
+        const bool greedy_w18_tree = w18_tree && need_target && !constrained && !compact_accept;
         if (tree_round) {
+            if (greedy_w18_tree) {
+                Tensor tree_rows_dev(spec_device(spec_layout_.tree_rows), DType::I32,
+                                     {ops::kSpeculativeTreeRowWords, batch});
+                Tensor accepted_path(spec_device(spec_layout_.accepted_path), DType::I32, {W, batch});
+                Tensor accepted_branch(spec_device(spec_layout_.accepted_branch), DType::I32, {batch});
+                ops::speculative_accept_greedy_tree(target.view({W, batch}), drafts, tree_rows_dev, licensed,
+                                                    accepted_path, accepted_branch, counts, accepted, W, s);
+            } else {
             constexpr std::int32_t C = ops::kSparseSpeculativeCandidates;
             Tensor candidates, q;
             if (was_dflash) {
@@ -7269,6 +7496,7 @@ private:
                     target.view({W, batch}), logits.view({vocab_, W, batch}), drafts, candidates, q, extents,
                     tree_rows_dev, lengths, anchors, licensed, counts, accepted, accepted_path, accepted_branch,
                     token_domain_, static_cast<const ops::SamplingConfig*>(configs_.p), *work_, s);
+            }
             }
         } else if (dflash_sampled) {
             constexpr std::int32_t C = ops::kSparseSpeculativeCandidates;
@@ -9647,16 +9875,22 @@ private:
             for (auto event : split_events) {
                 if (event != nullptr) { cudaEventDestroy(event); }
             }
+            for (auto event : commit_events) {
+                if (event != nullptr) { cudaEventDestroy(event); }
+            }
             if (stream != nullptr) { cudaStreamDestroy(stream); }
             if (shared_stream != nullptr) { cudaStreamDestroy(shared_stream); }
             if (split_stream != nullptr) { cudaStreamDestroy(split_stream); }
+            if (commit_stream != nullptr) { cudaStreamDestroy(commit_stream); }
         }
         cudaStream_t stream = nullptr;
         std::array<cudaEvent_t, 5> events{};
         cudaStream_t shared_stream = nullptr;
-        std::array<cudaEvent_t, 4> shared_events{};
+        std::array<cudaEvent_t, 6> shared_events{};
         cudaStream_t split_stream = nullptr;         // forked calls' staged misses
         std::array<cudaEvent_t, 2> split_events{};
+        cudaStream_t commit_stream = nullptr;        // a graphed DFlash2 commit's fold, tails and PLE commit
+        std::array<cudaEvent_t, 2> commit_events{};  // its fork and join
     };
     OverlapResources overlap_;
     std::unique_ptr<execution::Forward> forward_;
@@ -9696,6 +9930,7 @@ private:
     std::array<std::int32_t, kMaximumConcurrency> host_lanes_{};
     std::vector<TokenId> pending_tokens_ = std::vector<TokenId>(kMaximumConcurrency, 0);
     std::array<std::int32_t, kMaximumConcurrency> pending_counts_{};
+    std::array<std::int32_t, kMaximumConcurrency> round_remaining_{};
 
     // MTP drafter.
     bool mtp_            = false;
@@ -10118,6 +10353,16 @@ private:
     std::array<std::vector<std::int32_t>, kMaximumConcurrency> dspark_drafts_;
     std::array<std::int32_t, kMaximumConcurrency> dspark_confident_{}; // per row: drafts above draft_min_p
     std::array<std::array<float, ops::aldrise::kDSparkMaxDepth>, kMaximumConcurrency> dspark_confidence_{}; // per row: each draft's
+    // RC18 full proposal tree (debug/target integration): rows 0..count-1 in DFS order.
+    std::array<std::array<std::int32_t, 32>, kMaximumConcurrency> w18_tokens_{};
+    std::array<std::array<std::int32_t, 32>, kMaximumConcurrency> w18_parents_{};
+    std::array<std::array<std::int32_t, 32>, kMaximumConcurrency> w18_depths_{};
+    std::array<std::array<float, 32>, kMaximumConcurrency> w18_reach_{};
+    std::array<std::array<float, 160>, kMaximumConcurrency> w18_side_{};
+    std::array<std::array<std::int32_t, 32>, kMaximumConcurrency> w18_rank_{};
+    std::array<std::int32_t, kMaximumConcurrency> w18_primary_{};
+    std::array<std::int32_t, kMaximumConcurrency> w18_count_{};
+    std::array<bool, kMaximumConcurrency> w18_valid_{};
     std::int32_t dspark_auto_length(Lane& lane, std::int32_t most) {
         std::int32_t best = runtime::speculative::calibrated_draft_length(
             lane.dflash_calibration,

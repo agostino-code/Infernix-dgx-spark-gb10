@@ -1362,6 +1362,53 @@ speculative_tree_warp_transport(SamplingWorkspace workspace, const SpeculativeTr
                                                    accepted_branch, &cfg);
 }
 
+// Exact target walk over a fixed child list (the W19 q.n == 0 walk). The tree contributes
+// candidate continuations only: at every node the target distribution is sampled once; if the
+// sample names a child the walk follows it, otherwise the sample is the terminal bonus token.
+// No proposal law, candidate plane or rejection step is read, so the result is an exact draw
+// from the target distribution truncated only by the tree's depth.
+template <bool UpdateTokenCounts = false>
+__device__ __forceinline__ void
+speculative_tree_warp_target(SamplingWorkspace workspace, const SpeculativeTreeRow& tree,
+                             const int* drafts, const SamplingConfig& cfg, int row, int columns,
+                             int* lengths, int* anchors, int* licensed_tokens, int* licensed_counts,
+                             int* accepted, int* accepted_path, int* accepted_branch) {
+    const int lane       = threadIdx.x & 31;
+    const int k          = columns - 1;
+    const int old_length = lengths[row];
+    int v = 0, a = 0, path_reg = lane == 0 ? 0 : -1, terminal = 0;
+    for (;;) {
+        const int n = workspace.dist_support[v];
+        int token   = 0;
+        float w     = 0.0f;
+        if (lane < n) {
+            const int at = sampling_dist_offset(v, lane);
+            token        = workspace.dist_idx[at];
+            w            = workspace.dist_prob[at];
+        }
+        const float u = sampling_uniform(cfg.seed, old_length + v,
+                                         kSamplePurposeSpeculativeBonus, 0);
+        const int sampled = speculative_tree_pick(token, w, n, u);
+        int next          = -1;
+        for (int s = tree.first_child[v]; s >= 0; s = tree.next_sibling[s]) {
+            if (drafts[row * k + s - 1] == sampled) {
+                next = s;
+                break;
+            }
+        }
+        if (next < 0) {
+            terminal = sampled;
+            break;
+        }
+        v = next;
+        ++a;
+        if (lane == a) path_reg = next;
+    }
+    speculative_tree_warp_store<UpdateTokenCounts>(
+        drafts, row, columns, a, path_reg, terminal, lengths, anchors, licensed_tokens,
+        licensed_counts, accepted, accepted_path, accepted_branch, &cfg);
+}
+
 // A chain row of a tree round: the chain acceptance above, then its main-chain path.
 __device__ __forceinline__ void speculative_tree_chain_path(int row, int columns,
                                                             const int* accepted, int* accepted_path,
@@ -1632,6 +1679,10 @@ __launch_bounds__(kSamplerGroupBlock) __global__
                 [&](int column) { return workspace.dist_idx[sampling_dist_offset(column, 0)]; },
                 drafts, row, cols, lengths, anchors, licensed_tokens, licensed_counts, accepted,
                 accepted_path, accepted_branch);
+        } else if (tree_row && tree.reserved[0] == kSpeculativeTreeTargetWalk) {
+            speculative_tree_warp_target(workspace, tree, drafts, cfg, row, cols, lengths, anchors,
+                                         licensed_tokens, licensed_counts, accepted, accepted_path,
+                                         accepted_branch);
         } else if (tree_row && tree.transport != 0 && !cfg.gumbel_max) {
             speculative_tree_warp_transport(workspace, tree, drafts, candidate_ids, proposal_q, cfg,
                                             row, cols, lengths, anchors, licensed_tokens,
@@ -2146,6 +2197,10 @@ __launch_bounds__(64) __global__ void speculative_accept_compact_sparse_tree_ker
                 row, cols, lengths, anchors, licensed_tokens, licensed_counts, accepted,
                 accepted_path, accepted_branch, static_cast<const __nv_bfloat16*>(nullptr), 0,
                 nullptr, &cfg);
+        } else if (tree_row && tree.reserved[0] == kSpeculativeTreeTargetWalk) {
+            speculative_tree_warp_target<UpdateTokenCounts>(sm_ws, tree, drafts, cfg, row, cols, lengths,
+                                                            anchors, licensed_tokens, licensed_counts,
+                                                            accepted, accepted_path, accepted_branch);
         } else if (tree_row && tree.transport != 0 && !cfg.gumbel_max) {
             speculative_tree_warp_transport<UpdateTokenCounts>(
                 sm_ws, tree, drafts, candidate_ids, proposal_q, cfg, row, cols, lengths, anchors,

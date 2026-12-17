@@ -297,9 +297,14 @@ enum class FastPath : std::uint8_t {
     // 8-bit FP8 E4M3 Hyper-Connection residual stream H for wide prefill (>= 2048 columns): halves
     // residual DRAM bandwidth across HC/MoE sub-layers.
     HcI8Residual,
+    // Qwen4-35B-A3B with Q8 dense weights: the wide dense projections of prefill calls
+    // (ops::LinearRoutes::Q8DualInt8) run on int8 tensor cores with each activation as a 16-bit
+    // fixed point per 32 values (two int8 limbs). Every prefill call of an admitted problem takes
+    // it; decode and verification keep the exact route.
+    Q8DualInt8,
 };
 
-inline constexpr std::array<FastPath, 48> kFastPaths{
+inline constexpr std::array<FastPath, 49> kFastPaths{
     FastPath::PromptPv8,           FastPath::DecodeSplit64,
     FastPath::Q8SlicedK,           FastPath::GdnConvFused,
     FastPath::QsaPrepareFused,     FastPath::Fp8A8Pair,
@@ -324,7 +329,8 @@ inline constexpr std::array<FastPath, 48> kFastPaths{
     FastPath::Bf16GdnState,        FastPath::BlockVerification,
     FastPath::UniverTrees,         FastPath::GdnTreeClosedForm,
     FastPath::GumbelSampling, FastPath::MtpRows,
-    FastPath::QsaBlk8Pool, FastPath::QsaHier64_16, FastPath::HcI8Residual};
+    FastPath::QsaBlk8Pool, FastPath::QsaHier64_16, FastPath::HcI8Residual,
+    FastPath::Q8DualInt8};
 
 [[nodiscard]] constexpr const char* fast_path_name(FastPath path) noexcept {
     switch (path) {
@@ -376,6 +382,7 @@ inline constexpr std::array<FastPath, 48> kFastPaths{
     case FastPath::QsaBlk8Pool: return "qsa-blk8-pool";
     case FastPath::QsaHier64_16: return "qsa-hier64-16";
     case FastPath::HcI8Residual: return "hc-i8-residual";
+    case FastPath::Q8DualInt8: return "q8-dual-int8";
     }
     return "unknown";
 }

@@ -14,8 +14,12 @@
 namespace infernix::ops {
 
 inline constexpr int kSpeculativeTreeMaxNodes      = 32;
-inline constexpr int kSpeculativeTreeMaxPaths      = 8;
+inline constexpr int kSpeculativeTreeMaxPaths      = 12;
 inline constexpr int kSpeculativeTreeMaxPathLength = 16;
+// reserved[0] marker: the row came from a target tree whose proposal law is not the DSpark
+// chain plane; sampled verification walks the target distribution over the fixed child list
+// (the W19 q.n == 0 walk). Greedy rows keep their own path.
+inline constexpr std::int32_t kSpeculativeTreeTargetWalk = 2;
 
 /**
  * One verification row's draft tree, built on the device every round by candidate_selector_tree
@@ -53,6 +57,9 @@ struct SpeculativeTreeRow {
     std::int8_t sibling_index[kSpeculativeTreeMaxNodes];
     std::int8_t path_length[kSpeculativeTreeMaxPaths];
     std::int8_t owned_from[kSpeculativeTreeMaxPaths];
+    static constexpr int path_padding_bytes =
+        (16 - ((16 + 5 * kSpeculativeTreeMaxNodes + 2 * kSpeculativeTreeMaxPaths) % 16)) % 16;
+    std::int8_t path_padding[path_padding_bytes];
     std::int8_t path_columns[kSpeculativeTreeMaxPaths][kSpeculativeTreeMaxPathLength];
     std::int32_t transport;
     std::uint32_t sampled;
@@ -153,6 +160,14 @@ void speculative_prepare_tree_verify_inputs(const Tensor& anchors, const Tensor&
  * Non-finite logits are reported as speculative_accept_sparse_drafts reports them, over the
  * path's columns c_0..c_A.
  */
+// Greedy tree acceptance: target_tokens I32 [W,B], drafts I32 [W-1,B], tree_rows
+// I32 [kSpeculativeTreeRowWords,B]; emits licensed_tokens/accepted_path [W,B], accepted_branch,
+// licensed_counts and accepted_drafts [B].
+void speculative_accept_greedy_tree(const Tensor& target_tokens, const Tensor& drafts, const Tensor& tree_rows,
+                                    Tensor& licensed_tokens, Tensor& accepted_path, Tensor& accepted_branch,
+                                    Tensor& licensed_counts, Tensor& accepted_drafts, std::int32_t width,
+                                    cudaStream_t stream, const Tensor* keep_mask = nullptr);
+
 void speculative_accept_sparse_tree(const Tensor& target_tokens, const Tensor& logits,
                                     const Tensor& drafts, const Tensor& candidate_ids,
                                     const Tensor& proposal_q, const Tensor& current_extents,

@@ -17,9 +17,11 @@
 #include "ops/linear/q6/q6_dispatch.h"
 #include "ops/linear/q8/q8_a8.h"
 #include "ops/linear/q8/q8_dispatch.h"
+#include "ops/linear/q8/q8_dual_int8_ops.h"
 #include "ops/linear/q8/q8_f16acc.h"
 #include "ops/linear/qsa_group.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -105,6 +107,14 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
         detail::q6_dispatch(x, w, out, policy, stream);
         return;
     case QType::Q8_G32_FP16:
+        // q8-dual-int8 / a8-activations: an admitted problem's activations encoded in the workspace, any width.
+        if (const int limbs = detail::q8_dual_int8_limbs(routes);
+            limbs != 0 && !has_route(routes, LinearRoutes::Q8A8) && workspace != nullptr &&
+            !column_invariant(policy) &&
+            detail::q8_dual_int8_admits(w.n, w.k, w.padded_shape[1])) {
+            detail::q8_dual_int8_linear(x, w, out, limbs, *workspace, stream);
+            return;
+        }
         detail::q8_dispatch(x, w, out, policy, routes, workspace, stream);
         return;
     case QType::BF16:
@@ -180,7 +190,7 @@ std::size_t linear_mxfp6_a8_workspace_bytes(std::int32_t input_rows, std::int32_
 
 std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_rows,
                                             std::int32_t input_rows, LinearPolicy policy,
-                                            std::int32_t min_tokens, std::int32_t max_tokens) {
+                                            std::int32_t min_tokens, std::int32_t max_tokens, LinearRoutes routes) {
     validate_linear_policy(policy);
     if (min_tokens <= 0 || max_tokens < min_tokens) {
         throw std::invalid_argument("linear workspace: invalid token interval");
@@ -188,7 +198,7 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
     if (column_invariant(policy) && !linear_column_invariant_route(qtype, output_rows, input_rows)) {
         // One A16 call per column.
         return linear_workspace_capacity_bytes(qtype, output_rows, input_rows, LinearPolicy::A16Only,
-                                               1, 1);
+                                               1, 1, routes);
     }
 
     switch (qtype) {
@@ -216,7 +226,9 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
                 detail::q8_f16acc_workspace_capacity_bytes(output_rows, input_rows, max_tokens);
             const std::size_t a8 =
                 detail::q8_a8_workspace_capacity_bytes(output_rows, input_rows, max_tokens);
-            return f16acc > a8 ? f16acc : a8;
+            const std::size_t dual =
+                detail::q8_dual_int8_workspace_bytes(output_rows, input_rows, input_rows, max_tokens, routes);
+            return std::max({f16acc, a8, dual});
         }
     case QType::BF16:
         (void)detail::select_bf16_launch(output_rows, input_rows, min_tokens, policy);

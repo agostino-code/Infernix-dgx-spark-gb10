@@ -614,6 +614,59 @@ int greedy_tree_case() {
     return failures;
 }
 
+// reserved[0] == kSpeculativeTreeTargetWalk: sampled tree rows walk the target distribution
+// over the fixed child list and ignore the DSpark proposal plane. A sharply peaked target makes
+// the expected path deterministic while the proposal candidates are deliberately unrelated.
+int target_tree_walk_case() {
+    constexpr int n = 4, k = 3, batch = 1;
+    auto row = host_row({-1, 0, 0, 1}, k, true);
+    row.reserved[0] = ops::kSpeculativeTreeTargetWalk;
+    AcceptBuffers b(n, batch);
+    const std::vector<int> drafts{101, 102, 103};
+    const std::vector<int> targets(n, 0);
+    const std::vector<int> candidates(static_cast<std::size_t>(kCandidates) * k, 0);
+    const std::vector<float> q(static_cast<std::size_t>(kCandidates) * k, 0.0F);
+    std::vector<std::uint16_t> logits(static_cast<std::size_t>(kPhysicalRows) * n, f32_to_bf16(0.0F));
+    logits[0 * kPhysicalRows + 101] = f32_to_bf16(40.0F);
+    logits[1 * kPhysicalRows + 103] = f32_to_bf16(40.0F);
+    logits[3 * kPhysicalRows + 777] = f32_to_bf16(40.0F);
+    write_logits(b.logits, logits);
+    write_buffer(b.drafts, drafts);
+    write_buffer(b.candidates, candidates);
+    write_buffer(b.q, q);
+    write_buffer(b.targets, targets);
+    const std::vector<int> extents{k}, lengths{10}, anchors{5};
+    write_buffer(b.extents, extents);
+    write_buffer(b.lengths, lengths);
+    write_buffer(b.anchors, anchors);
+    std::vector<ops::SamplingConfig> configs(batch);
+    configs[0].temperature = 1.0F;
+    configs[0].top_p       = 1.0F;
+    configs[0].top_k       = 0;
+    configs[0].min_p       = 0.0F;
+    configs[0].seed        = 0x9e3779b97f4a7c15ULL;
+    write_buffer(b.configs, configs);
+    b.licensed.fill(0xff);
+    b.path.fill(0xff);
+    auto tree_rows = upload_rows({row});
+    const auto capacity =
+        ops::speculative_accept_sparse_tree_workspace_capacity_bytes(kTokenDomain, n, batch, batch);
+    GuardedDeviceBuffer ws(capacity);
+    run_tree_accept(b, tree_rows, ws, nullptr);
+    cuda_synchronize();
+    const auto out = read_outputs(b);
+    int failures   = 0;
+    failures += expect(out.accepted[0] == 2 && out.counts[0] == 3 && out.lengths[0] == 13 &&
+                           out.anchors[0] == 777,
+                       "target tree walk accepted/counters");
+    failures += expect(out.licensed == std::vector<int>({101, 103, 777, 0}),
+                       "target tree walk licensed tokens");
+    failures += expect(out.path == std::vector<int>({0, 1, 3, -1}), "target tree walk accepted path");
+    failures += b.licensed.verify_guards("target tree walk licensed") +
+                ws.verify_guards("target tree walk ws");
+    return failures;
+}
+
 // Fills one row's proposal (16 distinct candidates, normalized q, a draft drawn from q) and the
 // target logits of every live column: candidates of the column's proposal get high logits.
 void fill_random_round(int n, int batch, std::uint32_t seed, std::vector<std::uint16_t>& logits,
@@ -2679,6 +2732,7 @@ INFERNIX_OP_TEST(speculative_tree) {
         g_logits_dtype = DType::FP32;
         try {
             failures += greedy_tree_case();
+            failures += target_tree_walk_case();
             failures += chain_equivalence_case();
             for (int m = 1; m <= 4; ++m) failures += distribution_case(m);
             failures += compact_tree_case();
@@ -2705,6 +2759,7 @@ INFERNIX_OP_TEST(speculative_tree) {
               KvCacheStorage::BFloat16})
             failures += compact_kv_case(storage);
         failures += greedy_tree_case();
+        failures += target_tree_walk_case();
         failures += chain_equivalence_case();
         for (int m = 1; m <= 4; ++m) failures += distribution_case(m);
         failures += compact_tree_case();

@@ -1,5 +1,12 @@
 # 2026-12-14 — GB10 Decode Quick-Wins (`GammaDownshift`, Tiered 3+1-bit LM-Head) & Prefill Optimization (`5.91k → 8.02k tok/s`)
 
+> **Terminology note (added 2026-12-16).** In this historical record, "0-TV" means the
+> proposal-law or named-workload check stated in the entry (greedy replay, a Monte-Carlo TVD
+> bound, or a same-hidden LM-head certificate), not universal equality across verification
+> widths or tree shapes. ALDRISE V8.0 §4.4 shows that a width/tree change alters accumulation
+> order; such changes are numerical fast paths and need the quality gate. "bit-identical" is
+> scoped to the named kernel, hidden vector or Op output.
+
 Base commit: `pr/dspark-prefill-dflash2-gb10` (`315e599f9`, branched off `origin/main` `67173a204`).
 Hardware / Toolchain: NVIDIA DGX Spark **GB10 (`sm_121a`, 48 SMs, 24–32 MiB L2, 128 GiB LPDDR5X UMA @ ~235 GB/s sustained)**, CUDA 13.0, Linux aarch64.
 Excluded directory: `cuda-kernel-toolkit/` (integrated profiling/math toolkit, unchanged).

@@ -196,3 +196,66 @@ depth as expected (273 / 1,310 / 2,552 ms at c1).
 - Not run: `bench/run_kv_matrix_bench.sh`. No kernel, op or numerical path changed in this addendum —
   only merge resolutions, preset configuration and documentation — so the campaign harness measured
   the requested scope (llama-benchy matrix) directly.
+
+## Addendum 3 — first Wallawalla47 upstream port batch
+
+Working tree on `16ace1070` (no commit yet), based on the audit in
+`docs/tasks/20261216-wallawalla47-upstream-audit.md`.
+
+- `c34b357cc`: `gdn-conv-fused` is classified as request-coupling when rows verify beside other
+  lanes (`FastPathSelection::verifying_lanes`); the fast-path unittest covers the flag and the
+  `qsa-prepare-fused` counterexample.
+- `f937845d3` + `a1aca44e0`: explicit Qwen4 KV pools must hold `max_context` for generation (not
+  for causal scoring), KV page counts are computed in 64 bits and refused past 32 bits, and the
+  startup RAM total subtracts the reserve first. The preemption real-case contexts now equal the
+  pools.
+- `2d8047db5` (RX-361/362/363) and the target-validity part of `8a8d22fea`: valid log-probability
+  rule (finite, at most 1e-3 above zero), refusal of trailing reference bytes, explicit
+  `perplexity_overflow`, and validation of both divergence targets. RX-413's reference-row
+  winner check is not ported (the local reader lacks the earlier row-validation layer).
+- `8ee4a38fd` partial: Qwen4-35B dedicated BF16 shapes (`shapes/qwen4_35b.cu`) and the GDN
+  control projection beside the input projection on the shared-expert side stream. The expert
+  in-place stage-kernel skip and four-CTA row-pair change are not ported.
+- `494cb1486` partial: the three-stage Q8 sliced-K pipeline for `[2048, 4096]` decode and the
+  K 2,048 tensor-core Q8 vocabulary head (`projection_fp32_q8_mma`). The head changes the head's
+  arithmetic on every route of the K 2,048 Q8 head, stays column-invariant, and passes the
+  FP64-bound oracle at `[248320, 2048]`; frameless expert records are not ported.
+- `8ee4a38fd` / `494cb1486` in-place expert call part: narrow NVFP4 A16 calls with all records
+  readable in place skip the stage kernel; the local direct resolver also handles frameless
+  expert records. `infernix_ops_offloaded_moe_test` (`offloaded_moe_layer`,
+  `offloaded_moe_cuda`) passes, including a new A16 in-place bit-identity case.
+- `963e759a8` MTP refit: greedy cumulative table, base 0.35 and floor 0.25. The updated
+  `infernix_qwen4_exp_speculative_test` passes.
+- `1c69bdaad`: graphed DFlash2 commit side stream (device-resident experts); the startup-capture
+  real test passes on the FastQ target with the DFlash2 drafter.
+- `0fa507b35` two-limb part: `q8-dual-int8` for Qwen4-35B-A3B's wide Q8 dense prefill projections,
+  with new `q8_dual_int8*` kernels, `LinearRoutes::Q8DualInt8` (local bit 16384), a Dense8-only
+  fast path at hidden 2,048, and a `prompt_dense` prefix-cache signature component. The local
+  Q8A8 route keeps precedence; the one-limb Q8Int8 route is not selected. Upstream kernel
+  follow-ups `b5fe76332` and `b19b3981b` are ported and build in the non-RDC archive; the TMA
+  follow-up `48f8a9215` is not. No Dense8 artifact is present, so no end-to-end measurement is
+  claimed.
+- `6381a6189` (masked attention key skip) was tried and reverted: the attention op test passed,
+  but `infernix_cuda_stack_check` found 16-byte stack in
+  `sliding_window_attention_split_partial_kernel` on `sm_121a`; after the revert the gate passed.
+
+Verification so far: `infernix_qwen4_exp_fast_paths_test`, `infernix_ops_linear_test
+linear_bf16_a16`, `infernix_ops_linear_test linear_q8_a16`,
+`infernix_ops_linear_test projection_fp32` and
+`infernix_perplexity_evaluation_test` pass.
+`infernix_qwen4_exp_speculative_test` and `infernix_ops_offloaded_moe_test`
+(`offloaded_moe_layer`, `offloaded_moe_cuda`), `infernix_ops_projection_test q8_dual_int8`,
+`infernix_ops_recurrent_test gdn_input_proj`, the DFlash2 startup-capture real test, and
+`infernix_cuda_stack_check` also pass (the stack gate is what reverted `6381a6189`).
+`infernix_qwen4_exp_preemption_real_test` with the
+FastQ artifact still reports `A equals its solo run` at the first difference in plain mode after
+the context adjustment; that remains open and is not explained by this batch.
+
+A fresh `global_agentic` workflow smoke on the rebuilt `build/` tools exits 0
+(`pp1024+tg32`: prefill 5,759.8 tok/s, decode 80.0 tok/s, load 18.09 s; one run). This only
+proves the rebuilt route runs; it is not an A/B measurement of the ported optimizations.
+
+The Q8 head's prefill quality screen against the pre-port reproducible reference (261,161
+positions) measured mean KL 0.078759 (before 0.078892), top-1 agreement 0.89475 (before
+0.89512), mean delta NLL 0.020565 (before 0.020177) and mean NLL 1.585151 (before 1.584764).
+This is a small, not quality-neutral, change; it is not the full IQS gate.

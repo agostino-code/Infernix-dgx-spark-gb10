@@ -99,6 +99,7 @@ void validate(const EngineOptions& options) {
     if (options.purpose != EnginePurpose::Generation && options.purpose != EnginePurpose::CausalScoring) {
         throw std::invalid_argument("Qwen3.8-Flash-Next serves generation and causal scoring");
     }
+    validate_fixed_kv_pool(options);
     if (options.speculative.backend == SpeculativeBackend::DFlash || options.speculative.ngram_archive_bytes != 0) {
         throw std::invalid_argument("Qwen3.8-Flash-Next speculates with its MTP drafter, a DFlash2 drafter "
                                     "(--spec dflash2 --draft-model FILE) and n-gram copy proposals");
@@ -765,6 +766,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // The fast paths qualified for this configuration (docs/maintainer/model-quality.md section 6.7).
     const models::qwen4_exp::FastPathSelection fast = models::qwen4_exp::select_fast_paths(instance->parameters, options);
     program_options.fast_paths        = fast.forward();
+    std::string prompt_dense          = fast.selected(FastPath::Q8DualInt8) ? "q8dual" : "exact";
     // Explicit mtp-rows candidates must work even with automatic fast paths disabled.
     program_options.pair_speculation  = fast.selected(FastPath::AdaptiveSpeculation) ||
                                         fast.selected(FastPath::MtpRows) ||
@@ -809,6 +811,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                 "prefill)");
         }
         a8.apply(program_options.fast_paths);
+        if (a8.q8_dense_prefill) { prompt_dense = "q8i8"; }
         report(options, DiagnosticLevel::Info,
                "--a8-activations (approximate): " + a8.describe() + "; every other call keeps its route");
     }
@@ -878,6 +881,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         }
         if (table.fp8_scale) { signature += ";scale=" + std::to_string(*table.fp8_scale); }
         if (table.nvfp4_scale) { signature += ";multiplier=" + std::to_string(*table.nvfp4_scale); }
+        signature += ";prompt_dense=" + prompt_dense;
         signature += instance->model->config().text.moe.a16_experts ? ";experts=a16" : ";experts=a4";
         // A DFlash2 drafter's ring rides in every snapshot: it belongs to that companion artifact.
         if (const auto& draft = instance->model->info().draft_artifact_id) {

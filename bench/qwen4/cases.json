@@ -1,0 +1,423 @@
+{
+  "schema": 1,
+  "description": "Qwen4-35B-A3B engine configurations for the phase/quality/load workflow. A case is a complete engine route; add candidates by copying the nearest baseline and changing one field or env var.",
+  "corpus": "bench/fixtures/bench_corpus.ids",
+  "defaults": {
+    "artifact": "models/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix.infernix",
+    "ngram": "models/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix/Qwen4-35B-A3B-NVFP4-Infernix.infernix.ngram",
+    "ngram_residency": "ram",
+    "kv": "fp8",
+    "prefill_chunk": 8192,
+    "spec": "none",
+    "draft_model": null,
+    "draft_tokens": null,
+    "draft_tree_nodes": null,
+    "lm_head_draft": false,
+    "ngram_draft_tokens": 0,
+    "ngram_min_match": 8,
+    "a8_activations": true,
+    "expert_a4_activations": true,
+    "reproducible": false,
+    "fast_paths": [],
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "seed": 0,
+    "concurrency": 1,
+    "max_context": 1048576,
+    "env": {
+      "INFERNIX_EXPERTS_ON_GPU": "1",
+      "INFERNIX_DRAFT_EXPERT_PRUNE": "0.10",
+      "INFERNIX_ADAPTIVE_GAMMA": "1",
+      "INFERNIX_TIERED_LM_HEAD": "1",
+      "INFERNIX_TMP_SCREENED_VERIFY": "0",
+      "INFERNIX_PREFILL_MOE_A4_TERMS": "1",
+      "INFERNIX_PREFILL_NVFP4_A4_TERMS": "1"
+    }
+  },
+  "quality": {
+    "prefill": {
+      "corpus": "eval/corpora/perplexity-1m/manifest.json",
+      "reference": "reproducible",
+      "screen": {
+        "quick": true,
+        "context": 4096,
+        "stride": 2048
+      },
+      "full": {
+        "quick": false,
+        "context": 16384,
+        "stride": 8192
+      }
+    },
+    "decode": {
+      "reference": "stored-activations",
+      "corpus_files": [
+        "eval/corpora/perplexity-1m/data/wikitext/00.txt",
+        "eval/corpora/perplexity-1m/data/pg19/00.txt",
+        "eval/corpora/perplexity-1m/data/zhwiki/00.txt",
+        "eval/corpora/perplexity-1m/data/ninfer/00.txt"
+      ],
+      "screen": {
+        "segments": 8,
+        "prompt_tokens": 1024,
+        "new_tokens": 128
+      },
+      "full": {
+        "segments": 32,
+        "prompt_tokens": 1536,
+        "new_tokens": 384
+      }
+    }
+  },
+  "gate": {
+    "qwen4_artifact": "models/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix.infernix",
+    "qwen4_ngram": "models/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix/Qwen4-35B-A3B-NVFP4-Infernix.infernix.ngram",
+    "qwen4_dflash2": "models/Qwen4-35B-A3B-Dflash2-IncoAI-Infernix/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix.infernix",
+    "full_exclude_regex": "infernix_qwen4_exp_(lossless|lossless_generation)_real_test"
+  },
+  "cases": [
+    {
+      "name": "exact_repro",
+      "group": "baseline",
+      "description": "Deterministic reference route: reproducible, BF16 KV, no speculation, no fast paths.",
+      "spec": "none",
+      "kv": "bf16",
+      "prefill_chunk": 16384,
+      "ngram_draft_tokens": 0,
+      "lm_head_draft": false,
+      "temperature": 0.0,
+      "reproducible": true,
+      "a8_activations": false,
+      "expert_a4_activations": false,
+      "max_context": 262144,
+      "env": {
+        "INFERNIX_DRAFT_EXPERT_PRUNE": "0",
+        "INFERNIX_ADAPTIVE_GAMMA": "0",
+        "INFERNIX_TIERED_LM_HEAD": "0",
+        "INFERNIX_PREFILL_MOE_A4_TERMS": "0",
+        "INFERNIX_PREFILL_NVFP4_A4_TERMS": "0"
+      }
+    },
+    {
+      "name": "global_agentic",
+      "group": "production",
+      "description": "Current global preset: DSpark-24 Deep + Think/Go/WebPy pool, fp8 KV, chunk 8192, T=1.0.",
+      "spec": "dspark",
+      "draft_model": "models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Deep-NVFP4.infernix",
+      "draft_tokens": "auto",
+      "draft_tree_nodes": "auto",
+      "lm_head_draft": true,
+      "ngram_draft_tokens": 31,
+      "ngram_min_match": 8,
+      "kv": "fp8",
+      "prefill_chunk": 8192,
+      "temperature": 1.0,
+      "env": {
+        "INFERNIX_DSPARK_TWO_PASS": "0",
+        "INFERNIX_DSPARK_MARKOV_VOCAB": "32768",
+        "INFERNIX_DSPARK_POOL": "think=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Think-NVFP4.infernix,go=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Go-NVFP4.infernix,webpy=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-WebPy-NVFP4.infernix"
+      },
+      "fast_paths": [
+        "screened-lm-head"
+      ]
+    },
+    {
+      "name": "global_share_engram",
+      "group": "candidate",
+      "description": "Global agentic route with explicit sharing of the four specialists' WideEngram-56 tables (now the default; kept as a stable candidate case).",
+      "spec": "dspark",
+      "draft_model": "models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Deep-NVFP4.infernix",
+      "draft_tokens": "auto",
+      "draft_tree_nodes": "auto",
+      "lm_head_draft": true,
+      "ngram_draft_tokens": 31,
+      "ngram_min_match": 8,
+      "kv": "fp8",
+      "prefill_chunk": 8192,
+      "temperature": 1.0,
+      "env": {
+        "INFERNIX_DSPARK_TWO_PASS": "0",
+        "INFERNIX_DSPARK_MARKOV_VOCAB": "32768",
+        "INFERNIX_DSPARK_POOL": "think=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Think-NVFP4.infernix,go=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Go-NVFP4.infernix,webpy=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-WebPy-NVFP4.infernix",
+        "INFERNIX_DSPARK_SHARE_ENGRAM": "1"
+      },
+      "fast_paths": [
+        "screened-lm-head"
+      ]
+    },
+    {
+      "name": "dspark_chain20_prune",
+      "group": "candidate",
+      "description": "Experimental DSpark 20-row chain target with the layer-13 20→10 width cut (not a tree).",
+      "spec": "dspark",
+      "draft_model": "models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Deep-NVFP4.infernix",
+      "draft_tokens": 19,
+      "draft_tree_nodes": 0,
+      "lm_head_draft": true,
+      "ngram_draft_tokens": 0,
+      "ngram_min_match": 8,
+      "kv": "fp8",
+      "prefill_chunk": 8192,
+      "temperature": 1.0,
+      "env": {
+        "INFERNIX_DSPARK_TWO_PASS": "0",
+        "INFERNIX_DSPARK_MARKOV_VOCAB": "32768",
+        "INFERNIX_DSPARK_POOL": "think=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Think-NVFP4.infernix,go=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Go-NVFP4.infernix,webpy=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-WebPy-NVFP4.infernix",
+        "INFERNIX_DSPARK_SHORT_K": "0",
+        "INFERNIX_DSPARK_MAX_DEPTH": "19",
+        "INFERNIX_DSPARK_TARGET_PRUNE": "13",
+        "INFERNIX_DSPARK_TARGET_PRUNE_WIDTH": "10",
+        "INFERNIX_DSPARK_TARGET_PRUNE_LOG": "1"
+      },
+      "fast_paths": []
+    },
+    {
+      "name": "dspark_tree20_prune",
+      "group": "candidate",
+      "description": "Experimental 20-row DSpark tree cut to a 10-row tree at layer 13; prototype only.",
+      "spec": "dspark",
+      "draft_model": "models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Deep-NVFP4.infernix",
+      "draft_tokens": 8,
+      "draft_tree_nodes": "auto",
+      "lm_head_draft": true,
+      "ngram_draft_tokens": 0,
+      "ngram_min_match": 8,
+      "kv": "fp8",
+      "prefill_chunk": 8192,
+      "temperature": 1.0,
+      "env": {
+        "INFERNIX_DSPARK_TWO_PASS": "0",
+        "INFERNIX_DSPARK_MARKOV_VOCAB": "32768",
+        "INFERNIX_DSPARK_POOL": "think=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Think-NVFP4.infernix,go=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Go-NVFP4.infernix,webpy=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-WebPy-NVFP4.infernix",
+        "INFERNIX_DSPARK_SHORT_K": "0",
+        "INFERNIX_DSPARK_MAX_DEPTH": "23",
+        "INFERNIX_ADAPTIVE_GAMMA": "0",
+        "INFERNIX_DSPARK_FORCE_TREE_SIDES": "11",
+        "INFERNIX_DSPARK_TARGET_PRUNE": "13",
+        "INFERNIX_DSPARK_TARGET_PRUNE_WIDTH": "10",
+        "INFERNIX_DSPARK_TARGET_PRUNE_LOG": "1"
+      },
+      "fast_paths": []
+    },
+    {
+      "name": "speed_single",
+      "group": "production",
+      "description": "Speed-first preset: same engine route as global_agentic, T=0.6 (DRY off is a serving option).",
+      "spec": "dspark",
+      "draft_model": "models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Deep-NVFP4.infernix",
+      "draft_tokens": "auto",
+      "draft_tree_nodes": "auto",
+      "lm_head_draft": true,
+      "ngram_draft_tokens": 31,
+      "ngram_min_match": 8,
+      "kv": "fp8",
+      "prefill_chunk": 8192,
+      "temperature": 0.6,
+      "env": {
+        "INFERNIX_DSPARK_TWO_PASS": "0",
+        "INFERNIX_DSPARK_MARKOV_VOCAB": "32768",
+        "INFERNIX_DSPARK_POOL": "think=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Think-NVFP4.infernix,go=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Go-NVFP4.infernix,webpy=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-WebPy-NVFP4.infernix"
+      },
+      "fast_paths": [
+        "screened-lm-head"
+      ]
+    },
+    {
+      "name": "multilane",
+      "group": "production",
+      "description": "Current 8-lane preset: DFlash2-IncoAI, 262144 context per lane, fp8 KV, chunk 8192.",
+      "spec": "dflash2",
+      "draft_model": "models/Qwen4-35B-A3B-Dflash2-IncoAI-Infernix/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix.infernix",
+      "draft_tokens": "auto",
+      "draft_tree_nodes": 0,
+      "lm_head_draft": true,
+      "ngram_draft_tokens": 31,
+      "ngram_min_match": 8,
+      "kv": "fp8",
+      "prefill_chunk": 8192,
+      "concurrency": 8,
+      "max_context": 262144,
+      "fast_paths": [
+        "screened-lm-head"
+      ]
+    },
+    {
+      "name": "fast_multilane",
+      "group": "production",
+      "description": "Upstream fast preset: DFlash2-IncoAI 8 lanes, chunk 4096, ngram 63, HC/QSA fast paths, mass cap 0.10.",
+      "spec": "dflash2",
+      "draft_model": "models/Qwen4-35B-A3B-Dflash2-IncoAI-Infernix/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix.infernix",
+      "draft_tokens": "auto",
+      "draft_tree_nodes": 0,
+      "lm_head_draft": true,
+      "ngram_draft_tokens": 63,
+      "ngram_min_match": 8,
+      "kv": "fp8",
+      "prefill_chunk": 4096,
+      "concurrency": 8,
+      "max_context": 262144,
+      "fast_paths": [
+        "screened-lm-head",
+        "hc-i8-residual",
+        "qsa-blk8-pool"
+      ],
+      "env": {
+        "INFERNIX_PREFILL_MOE_MASS_CAP": "0.10"
+      }
+    },
+    {
+      "name": "global_no_pool",
+      "group": "candidate",
+      "description": "Global route without the specialist pool (pool on/off A/B).",
+      "spec": "dspark",
+      "draft_model": "models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Deep-NVFP4.infernix",
+      "draft_tokens": "auto",
+      "draft_tree_nodes": "auto",
+      "lm_head_draft": true,
+      "ngram_draft_tokens": 31,
+      "ngram_min_match": 8,
+      "kv": "fp8",
+      "prefill_chunk": 8192,
+      "env": {
+        "INFERNIX_DSPARK_TWO_PASS": "0",
+        "INFERNIX_DSPARK_MARKOV_VOCAB": "32768",
+        "INFERNIX_DSPARK_POOL": ""
+      },
+      "fast_paths": [
+        "screened-lm-head"
+      ]
+    },
+    {
+      "name": "global_draft_temp_050",
+      "group": "candidate",
+      "description": "Global route with the V5.8.5 proposal-temperature cap 0.5.",
+      "spec": "dspark",
+      "draft_model": "models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Deep-NVFP4.infernix",
+      "draft_tokens": "auto",
+      "draft_tree_nodes": "auto",
+      "lm_head_draft": true,
+      "ngram_draft_tokens": 31,
+      "ngram_min_match": 8,
+      "kv": "fp8",
+      "prefill_chunk": 8192,
+      "env": {
+        "INFERNIX_DRAFT_TEMP_CAP": "0.5",
+        "INFERNIX_DSPARK_TWO_PASS": "0",
+        "INFERNIX_DSPARK_MARKOV_VOCAB": "32768",
+        "INFERNIX_DSPARK_POOL": "think=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Think-NVFP4.infernix,go=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Go-NVFP4.infernix,webpy=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-WebPy-NVFP4.infernix"
+      },
+      "fast_paths": [
+        "screened-lm-head"
+      ]
+    },
+    {
+      "name": "global_chunk_4096",
+      "group": "candidate",
+      "description": "Global route with prefill chunk 4096 (vs the preset's 8192).",
+      "spec": "dspark",
+      "draft_model": "models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Deep-NVFP4.infernix",
+      "draft_tokens": "auto",
+      "draft_tree_nodes": "auto",
+      "lm_head_draft": true,
+      "ngram_draft_tokens": 31,
+      "ngram_min_match": 8,
+      "kv": "fp8",
+      "prefill_chunk": 4096,
+      "env": {
+        "INFERNIX_DSPARK_TWO_PASS": "0",
+        "INFERNIX_DSPARK_MARKOV_VOCAB": "32768",
+        "INFERNIX_DSPARK_POOL": "think=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Think-NVFP4.infernix,go=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Go-NVFP4.infernix,webpy=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-WebPy-NVFP4.infernix"
+      },
+      "fast_paths": [
+        "screened-lm-head"
+      ]
+    },
+    {
+      "name": "global_kv_bf16",
+      "group": "candidate",
+      "description": "Global route with BF16 KV (quality-preserving alternative).",
+      "spec": "dspark",
+      "draft_model": "models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Deep-NVFP4.infernix",
+      "draft_tokens": "auto",
+      "draft_tree_nodes": "auto",
+      "lm_head_draft": true,
+      "ngram_draft_tokens": 31,
+      "ngram_min_match": 8,
+      "kv": "bf16",
+      "prefill_chunk": 8192,
+      "env": {
+        "INFERNIX_DSPARK_TWO_PASS": "0",
+        "INFERNIX_DSPARK_MARKOV_VOCAB": "32768",
+        "INFERNIX_DSPARK_POOL": "think=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Think-NVFP4.infernix,go=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Go-NVFP4.infernix,webpy=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-WebPy-NVFP4.infernix"
+      },
+      "fast_paths": [
+        "screened-lm-head"
+      ]
+    },
+    {
+      "name": "global_kv_nvfp4",
+      "group": "candidate",
+      "description": "Global route with NVFP4 KV (the fast, lossy KV alternative).",
+      "spec": "dspark",
+      "draft_model": "models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Deep-NVFP4.infernix",
+      "draft_tokens": "auto",
+      "draft_tree_nodes": "auto",
+      "lm_head_draft": true,
+      "ngram_draft_tokens": 31,
+      "ngram_min_match": 8,
+      "kv": "nvfp4",
+      "prefill_chunk": 8192,
+      "env": {
+        "INFERNIX_DSPARK_TWO_PASS": "0",
+        "INFERNIX_DSPARK_MARKOV_VOCAB": "32768",
+        "INFERNIX_DSPARK_POOL": "think=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Think-NVFP4.infernix,go=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Go-NVFP4.infernix,webpy=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-WebPy-NVFP4.infernix"
+      },
+      "fast_paths": [
+        "screened-lm-head"
+      ]
+    },
+    {
+      "name": "global_plain_fp8",
+      "group": "baseline",
+      "description": "Target-only decode, no speculation or n-gram drafting, fp8 KV, chunk 8192.",
+      "spec": "none",
+      "kv": "fp8",
+      "prefill_chunk": 8192,
+      "ngram_draft_tokens": 0,
+      "lm_head_draft": false,
+      "env": {
+        "INFERNIX_DSPARK_POOL": ""
+      },
+      "fast_paths": [
+        "screened-lm-head"
+      ]
+    },
+    {
+      "name": "swift_a16_global",
+      "group": "artifact",
+      "description": "Swift-Qwen4 A16 artifact with the global DSpark/pool route (artifact comparison).",
+      "artifact": "models/Swift-Qwen4-35B-A3B-NVFP4A16-FastQ-RHT16-Infernix/Swift-Qwen4-35B-A3B-NVFP4A16-FastQ-RHT16-Infernix.infernix",
+      "ngram": "models/Swift-Qwen4-35B-A3B-NVFP4A16-FastQ-RHT16-Infernix/Swift-Qwen4-35B-A3B-NVFP4A16-FastQ-RHT16-Infernix.infernix.ngram",
+      "spec": "dspark",
+      "draft_model": "models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Deep-NVFP4.infernix",
+      "draft_tokens": "auto",
+      "draft_tree_nodes": "auto",
+      "lm_head_draft": true,
+      "ngram_draft_tokens": 31,
+      "ngram_min_match": 8,
+      "kv": "fp8",
+      "prefill_chunk": 8192,
+      "expert_a4_activations": false,
+      "env": {
+        "INFERNIX_DSPARK_TWO_PASS": "0",
+        "INFERNIX_DSPARK_MARKOV_VOCAB": "32768",
+        "INFERNIX_DSPARK_POOL": "think=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Think-NVFP4.infernix,go=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-Go-NVFP4.infernix,webpy=models/Qwen4-35B-A3B-DSpark-Infernix/Qwen4-35B-A3B-DSpark24-v20-WebPy-NVFP4.infernix"
+      },
+      "fast_paths": [
+        "screened-lm-head"
+      ]
+    }
+  ]
+}

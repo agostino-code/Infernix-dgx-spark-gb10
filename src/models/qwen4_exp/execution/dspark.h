@@ -11,6 +11,7 @@
 #include "core/cyclic_kv_cache.h"
 #include "core/device.h"
 #include "core/tensor.h"
+#include "infernix/ops/aldrise_spancast.h"
 #include "infernix/ops/sampling.h"
 #include "infernix/types.h"
 #include "models/qwen4_exp/config.h"
@@ -42,6 +43,11 @@ struct DSparkProposalCall {
     Tensor slots;           // I32 [B]: ring lanes
     Tensor history;         // I32 [5, B]: the Engram history {t5,t4,t3,t2,anchor} per batch row,
                             // program-filled from each lane's last 5 committed tokens
+    Tensor full_history;     // I32 [4096]: committed target history tail (batch 1), oldest..newest
+    Tensor full_history_position; // I32 [1]: index of the newest token in full_history
+    Tensor poe_tree_tokens;  // I32 [8]: PoE rank_tree side-branch tokens (batch 1)
+    Tensor poe_tree_parents; // I32 [8]: their main-chain parent columns
+    Tensor poe_tree_count;   // I32 [1]: number of side branches, 0 when the chain is not from Tree
     const ops::SamplingConfig* configs = nullptr; // device [B]: temperature and seed of each row
     std::int32_t batch = 0, width = 0;            // width W = 16
     Tensor ids, positions;                        // I32 [W, B] scratch
@@ -79,6 +85,10 @@ private:
     WorkspaceArena& work_;
     std::vector<CyclicKVCacheLayerView> ring_;
     std::uint32_t max_context_ = 0;
+    ops::aldrise::SpancastWeights spancast_;
+    bool spancast_poe_ = false;
+    bool spancast_poe_tree_ = true;
+    float spancast_alpha_ = 0.0F;
 };
 
 } // namespace infernix::models::qwen4_exp::execution

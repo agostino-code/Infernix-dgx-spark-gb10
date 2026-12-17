@@ -11,6 +11,11 @@ prefix reuse and preemption. Its frozen request corpus is documented under
 [`fixtures/ttft/`](fixtures/ttft/README.md). That client does not call the benchmark executables or
 Engine directly.
 
+The [Qwen4 configuration workflow](qwen4/README.md) layers performance, numerical-quality, load-time
+and functionality gates over complete named engine configurations. Use it before promoting a
+preset or artifact change; it records the phase leaders only for configurations with quality
+evidence.
+
 The closed-loop agentic A/B suite under [`agentic_ab/`](agentic_ab/README.md) (NInfer + Windows
 port vs Infernix, black-box OpenAI API) replays interleaved agent sessions, subagent fan-outs,
 compaction, retries and aborts shaped from the production request logs, and reports cache hits,
@@ -238,7 +243,8 @@ are in [Model-level numerical quality](../docs/maintainer/model-quality.md).
   off. `ngram` adds the production n-gram drafting (15 drafts, minimum match 12); `mtp` drafts with
   the MTP layer instead (4 drafts), Qwen3.8-Flash-Next's production path, and `auto` with it lets each
   round choose its length with the `--spec-min-p` 0.5 cut (`--draft-tokens auto`), `min-p=P` sets that
-  cut for the fixed length; `plain` drafts nothing
+  cut for the fixed length; `dspark` selects the ALDRISE DSpark companion (with `draft-model=FILE`);
+  `expert-a4` selects 4-bit expert activations and `chunk=N` the prefill chunk; `plain` drafts nothing
   (one token per round through the single-column decode kernels). Fast paths run as in
   `infernix-serve`; `reproducible` runs the reproducible route and `path=NAME` also runs a candidate fast path.
   It writes one line per segment: the corpus token offset, the prompt length and the generated

@@ -52,8 +52,18 @@ verifies every file. Then:
 Each accepts `infernix-serve` options after the script (for example `--host`, `--port`), and the
 environment overrides below. Set `INFERNIX_DSPARK_POOL=""` on the DSpark presets to run Deep only.
 
-A `lm_head` LoRA adapter (`--lora`) cannot be combined with the tiered/screened LM head that
-`INFERNIX_TIERED_LM_HEAD=1` selects, so an adapted server needs that variable set to `0`.
+Every preset accepts the optional LoRA adapter through the environment: set `LORA` to the
+adapter's Hugging Face PEFT folder (or its `adapter_model.safetensors`) and `LORA_SCALE` to
+its strength (default `0.8`, the measured minimum for the Multilingual Fix). The shared
+launcher then passes `--lora`/`--lora-scale` to `infernix-serve` and turns the tiered/screened
+LM head off automatically, because a `lm_head` adapter cannot be combined with the
+`--fast-path screened-lm-head` that `INFERNIX_TIERED_LM_HEAD=1` selects:
+
+```bash
+hf download LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA peft \
+  --local-dir models/Qwen4-35B-A3B-Multilingual-Fix-LoRA
+LORA=models/Qwen4-35B-A3B-Multilingual-Fix-LoRA/peft ./presets/qwen4-35b-a3b-dspark24-v20-deep-nvfp4-1m.sh
+```
 
 ## Benchmark method
 
@@ -82,6 +92,7 @@ artifacts; no new quality/KL gate was run for the T=0.6/no-DRY or fp8-KV variant
 | `INFERNIX_DRAFT_EXPERT_PRUNE` | `0.10` |
 | `INFERNIX_ADAPTIVE_GAMMA` | `1` |
 | `INFERNIX_TIERED_LM_HEAD` | `1` (`--fast-path screened-lm-head`; set `0` with `--lora`) |
+| `LORA` / `LORA_SCALE` | unset / `0.8` (adapter PEFT folder or safetensors; setting `LORA` disables the tiered LM head) |
 | `INFERNIX_PREFILL_MOE_A4_TERMS` / `INFERNIX_PREFILL_NVFP4_A4_TERMS` | `1` / `1` |
 
 The two `_qwen4_35b_*.sh` helpers are internal launcher code, not user-facing presets. The

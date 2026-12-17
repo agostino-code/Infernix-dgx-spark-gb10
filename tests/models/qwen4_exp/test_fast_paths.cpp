@@ -10,6 +10,7 @@
 #include "models/qwen4_exp/config.h"
 #include "models/qwen4_exp/load.h"
 #include "models/qwen4_exp/program/fast_paths.h"
+#include "models/qwen4_exp/program/w8_adapt.h"
 
 #include <functional>
 #include <iostream>
@@ -295,6 +296,23 @@ int main() {
     namespace q = infernix::models::qwen4_exp;
     int failures = 0;
 
+    {
+        float reach[20];
+        reach[0] = 1.0F;
+        for (int i = 1; i < 20; ++i) { reach[i] = 0.05F; }
+        const auto low = infernix::models::qwen4_exp::detail::w8::choose(reach, 20);
+        failures += check(low.m == 12 && __builtin_popcount(low.keep) == 12 && (low.keep & 1u) != 0,
+                          "W8 adaptive keeps the narrow 12-row width below the mass threshold");
+        for (int i = 1; i < 20; ++i) { reach[i] = 0.4F; }
+        const auto high = infernix::models::qwen4_exp::detail::w8::choose(reach, 20);
+        failures += check(high.m == 16 && __builtin_popcount(high.keep) == 16 &&
+                              high.mass > 6.0F,
+                          "W8 adaptive keeps the 16-row width above the mass threshold");
+        reach[0] = 0.5F;
+        const auto bad = infernix::models::qwen4_exp::detail::w8::choose(reach, 20);
+        failures += check(bad.m == 20 && bad.keep == 0, "W8 adaptive rejects a non-unit root reach");
+    }
+
     const infernix::EngineOptions options;
     const FastPathConfiguration dense8{DenseKernels::Q8, true, KvCacheStorage::Int8Group64};
     failures += check(q::fast_path_applies(FastPath::Q8SlicedK, dense8, options), "q8-sliced-k runs on Q8 dense weights");
@@ -386,6 +404,29 @@ int main() {
     failures += check(!selection.request_invariant(), "q8-sliced-k couples a request to its round");
     selection.paths = {FastPath::GdnConvFused, FastPath::QsaPrepareFused};
     failures += check(selection.request_invariant(), "the fused kernels keep a request invariant");
+    // gdn-conv-fused gives plain decode other bits than verification: where rows verify beside
+    // other lanes, a row verifies in its own rounds and decodes plain beside others.
+    selection.verifying_lanes = true;
+    failures += check(!selection.request_invariant(), "gdn-conv-fused couples a verifying lane to the others");
+    selection.paths = {FastPath::QsaPrepareFused};
+    failures += check(selection.request_invariant(), "qsa-prepare-fused keeps a verifying lane invariant");
+    selection.verifying_lanes = false;
+    {
+        const q::FastPathConfiguration q35_q8{DenseKernels::Q8, false,
+                                              KvCacheStorage::Int8Group64, q::kQwen4MoeHidden};
+        const q::FastPathConfiguration q35_bf16{DenseKernels::Bf16, false,
+                                                KvCacheStorage::Int8Group64, q::kQwen4MoeHidden};
+        failures += check(q::fast_path_applies(FastPath::Q8DualInt8, q35_q8, options) &&
+                              !q::fast_path_applies(FastPath::Q8DualInt8, q35_bf16, options) &&
+                              !q::fast_path_applies(FastPath::Q8DualInt8,
+                                                    {DenseKernels::Q8, true, KvCacheStorage::Int8Group64}, options),
+                          "q8-dual-int8 applies to Qwen4-35B-A3B's Q8 dense only");
+        q::FastPathSelection dual{.configuration = q35_q8, .paths = {FastPath::Q8DualInt8}};
+        const auto flags = dual.forward();
+        failures += check(infernix::ops::has_route(flags.prefill_routes, infernix::ops::LinearRoutes::Q8DualInt8) &&
+                              flags.dense_routes == infernix::ops::LinearRoutes::Exact,
+                          "q8-dual-int8 is a prefill route only");
+    }
 
     // expert-a4-residual acts only on W4A16 experts (recipe C, NVIDIA FP4-Local and W4Dense with
     // --a16-experts), and routes an expert by its column count in the call, which batched rounds share
@@ -1159,6 +1200,20 @@ int main() {
                               [&] { (void)q::select_fast_paths(mxfp6, synthetic, resident, false, cand_opts); },
                               "Flash-Next or device-resident Qwen4-35B"),
                           "expert-a4-residual-decode candidate rejects unsupported geometry");
+        {
+            infernix::EngineOptions lanes = auto_opts;
+            lanes.max_concurrency         = 4;
+            infernix::EngineOptions drafter = lanes, copies = lanes, one = auto_opts;
+            drafter.speculative.backend           = infernix::SpeculativeBackend::DFlash2;
+            copies.speculative.ngram_draft_tokens = 4;
+            one.max_concurrency                   = 1;
+            one.speculative.backend               = infernix::SpeculativeBackend::Mtp;
+            failures += check(!q::select_fast_paths(nvfp4, qwen4_35b, resident, false, lanes).verifying_lanes &&
+                                  q::select_fast_paths(nvfp4, qwen4_35b, resident, false, drafter).verifying_lanes &&
+                                  q::select_fast_paths(nvfp4, qwen4_35b, resident, false, copies).verifying_lanes &&
+                                  !q::select_fast_paths(nvfp4, qwen4_35b, resident, false, one).verifying_lanes,
+                              "lanes verify beside others with a drafter or n-gram copies and two or more lanes");
+        }
     }
 
     // mtp-rows: the Qwen4-35B-A3B's MTP rounds of two or more rows (the 2,048-hidden geometry, the MTP drafter,

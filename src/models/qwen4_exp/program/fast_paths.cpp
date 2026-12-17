@@ -935,6 +935,16 @@ constexpr std::array kQualified{
     Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
     Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
     Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    // Qwen4-35B-A3B Dense8's wide Q8 dense projections of prefill calls on int8 tensor cores, each
+    // activation a 16-bit fixed point per 32 values as two int8 limbs. The upstream qualification;
+    // the local FastQ-RHT16 dense configuration (Nvfp4) does not select it.
+    Qualification{FastPath::Q8DualInt8, {DenseKernels::Q8, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::Q8DualInt8, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::Q8DualInt8, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::Q8DualInt8, {DenseKernels::Q8, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::Q8DualInt8, {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::Q8DualInt8, {DenseKernels::Q8, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::Q8DualInt8, {DenseKernels::Q8, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
 };
 
 const char* dense_name(DenseKernels dense) {
@@ -1044,6 +1054,9 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::MtpRows:
         return configuration.hidden == kQwen4MoeHidden && options.speculative.backend == SpeculativeBackend::Mtp &&
                options.max_concurrency > 1;
+    // Qwen4-35B-A3B's wide Q8 dense projections of prefill calls (the problems
+    // ops/linear/q8/q8_dual_int8_ops.h admits).
+    case FastPath::Q8DualInt8: return configuration.dense == DenseKernels::Q8 && configuration.hidden == kQwen4MoeHidden;
     case FastPath::FreeCacheResume: return options.context_cache.enabled;
     case FastPath::Preemption: return true;
     case FastPath::BatchedDecode:
@@ -1172,7 +1185,8 @@ bool fast_path_qualified(FastPath path, const FastPathConfiguration& configurati
     if (path == FastPath::GdnF16Accumulate) { return false; }
     return std::any_of(kQualified.begin(), kQualified.end(), [&](const Qualification& entry) {
          return entry.path == path && entry.configuration == configuration &&
-             (path != FastPath::MtpRows || entry.configuration.hidden == configuration.hidden);
+             ((path != FastPath::MtpRows && path != FastPath::Q8DualInt8) ||
+              entry.configuration.hidden == configuration.hidden);
     });
 }
 
@@ -1181,7 +1195,11 @@ bool FastPathSelection::selected(FastPath path) const noexcept {
 }
 
 bool FastPathSelection::request_invariant() const noexcept {
-    return std::none_of(paths.begin(), paths.end(), [](FastPath path) {
+    return std::none_of(paths.begin(), paths.end(), [this](FastPath path) {
+        // gdn-conv-fused feeds plain decode's GDN convolution the FP32 projection and verification its
+        // BF16 rounding; where rows verify beside other lanes, a row verifies in its own rounds and
+        // decodes plain beside others, so its bits depend on the other requests.
+        if (path == FastPath::GdnConvFused) { return verifying_lanes; }
         // q8-sliced-k picks its reduction order by the round's column count, so a decode column's bits
         // depend on the other requests of its round.
         // expert-a4-residual (either term count, and its narrow form) routes an expert, and fp8-a8-pair
@@ -1213,6 +1231,7 @@ execution::ForwardFastPaths FastPathSelection::forward() const noexcept {
     if (selected(FastPath::F16AccumulatePrefill)) { prefill = prefill | ops::LinearRoutes::F16Accumulate; }
     if (selected(FastPath::Mxfp8A8)) { prefill = prefill | ops::LinearRoutes::Mxfp8A8; }
     if (selected(FastPath::Mxfp6A8)) { prefill = prefill | ops::LinearRoutes::Mxfp6A8; }
+    if (selected(FastPath::Q8DualInt8)) { prefill = prefill | ops::LinearRoutes::Q8DualInt8; }
     return {.dense_routes          = routes,
             .prefill_routes        = prefill,
             .gdn_conv_fused        = selected(FastPath::GdnConvFused),
@@ -1242,7 +1261,12 @@ bool expert_a4_residual_decode_supported(const TextConfig& text, const models::L
 FastPathSelection select_fast_paths(const FastPathConfiguration& configuration, const TextConfig& text,
                                       const models::LoadOptions& load, bool has_output_head_screen,
                                       const EngineOptions& options) {
-    FastPathSelection out{.configuration = configuration, .paths = {}};
+    FastPathSelection out{
+        .configuration   = configuration,
+        .paths           = {},
+        .verifying_lanes = options.max_concurrency > 1 &&
+                           (options.speculative.backend != SpeculativeBackend::None ||
+                            options.speculative.ngram_draft_tokens != 0)};
     const bool a4r_decode_supported = expert_a4_residual_decode_supported(text, load);
     for (const FastPath path : options.fast_path_candidates) {
         if (!fast_path_applies(path, out.configuration, options)) {

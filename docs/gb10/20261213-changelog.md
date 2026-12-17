@@ -1,5 +1,12 @@
 # 2026-12-13 — ALDRISE DSpark Port, Qwen4-35B Prefill & Multi-Lane DFlash2 Optimizations on GB10
 
+> **Terminology note (added 2026-12-16).** In this historical record, "0-TV" means the
+> proposal-law or named-workload check stated in the entry (greedy replay, a Monte-Carlo TVD
+> bound, or a same-hidden LM-head certificate), not universal equality across verification
+> widths or tree shapes. ALDRISE V8.0 §4.4 shows that a width/tree change alters accumulation
+> order; such changes are numerical fast paths and need the quality gate. "bit-identical" is
+> scoped to the named kernel, hidden vector or Op output.
+
 Base commit: `origin/main` (`67173a204`), with three surgical `wallawalla47/infernix` (`upstream/main`) correctness fixes cherry-picked first:
 - `2d7f0cc63` (`RX-36`): pinned n-gram snapshot charged for lookup probes.
 - `38ef88669` (`RX-37`): failed or dropped n-gram fork can be retried.

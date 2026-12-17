@@ -104,6 +104,7 @@ struct Options {
     std::uint32_t kv_tokens    = 0;
     std::string ngram_volume;
     bool expert_a4_activations = false;
+    bool a8_activations        = false;
     std::vector<std::uint32_t> windows;
     std::uint32_t capture_tokens = 512;
     std::uint32_t capture_every  = 16;
@@ -228,6 +229,8 @@ Options parse(int argc, char** argv) {
             out.ngram_volume = value();
         } else if (option == "--expert-a4-activations") {
             out.expert_a4_activations = true;
+        } else if (option == "--a8-activations") {
+            out.a8_activations = true;
         } else if (option == "--windows") {
             out.windows = parse_list(value());
         } else if (option == "--tokens") {
@@ -329,6 +332,7 @@ void apply_route(const Options& options, infernix::EngineOptions& engine_options
     engine_options.fast_paths            = !options.reproducible;
     engine_options.fast_path_candidates  = options.candidates;
     engine_options.expert_a4_activations = options.expert_a4_activations;
+    engine_options.a8_activations        = options.a8_activations;
     if (options.prefill_chunk) { engine_options.prefill_chunk = *options.prefill_chunk; }
     if (!options.ngram_volume.empty()) { engine_options.ngram_volume_path = options.ngram_volume; }
 }
@@ -508,6 +512,7 @@ int run_reference(const Options& options) {
     meta["logits_dtype"] = options.logits;
     meta["noise_seed"] = options.noise_seed;
     meta["expert_a4_activations"] = options.expert_a4_activations;
+    meta["a8_activations"]        = options.a8_activations;
     meta["windows"]    = window_list;
     meta["load"]       = load_json(engine);
     meta["seconds"]    = seconds_since(started);
@@ -669,6 +674,8 @@ int run_prefill(const Options& options) {
     meta["windows"]          = options.windows;
     meta["kv_dtype"]         = options.kv;
     meta["logits_dtype"]     = options.logits;
+    meta["a8_activations"]   = options.a8_activations;
+    meta["expert_a4_activations"] = options.expert_a4_activations;
     meta["reference"]        = reference_paths(options);
     meta["prefill_chunk"]    = engine.options().prefill_chunk;
     meta["load"]             = load_json(engine);
@@ -823,6 +830,8 @@ int run_decode(const Options& options) {
     meta["route"]                = options.reproducible ? "reproducible" : "default";
     meta["kv_dtype"]             = options.kv;
     meta["logits_dtype"]         = options.logits;
+    meta["a8_activations"]       = options.a8_activations;
+    meta["expert_a4_activations"] = options.expert_a4_activations;
     meta["reference"]            = reference_paths(options);
     meta["windows"]              = options.windows;
     meta["concurrency"]          = options.concurrency;

@@ -1,5 +1,12 @@
 # 2026-12-15 — DSpark-24 v20 Main integration: 4-specialist pool, global preset, `dspark` name
 
+> **Terminology note (added 2026-12-16).** In this historical record, "0-TV" means the
+> proposal-law or named-workload check stated in the entry (greedy replay, a Monte-Carlo TVD
+> bound, or a same-hidden LM-head certificate), not universal equality across verification
+> widths or tree shapes. ALDRISE V8.0 §4.4 shows that a width/tree change alters accumulation
+> order; such changes are numerical fast paths and need the quality gate. "bit-identical" is
+> scoped to the named kernel, hidden vector or Op output.
+
 Base: `origin/main` `7257f5e5f`; this branch is based on `ad28609d7` (the DSpark/24 restore).
 Clean branch: `feat/dspark` (this commit, 86 files, +1747 / -1638, excluding `cuda-kernel-toolkit/`).
 Experiment branch: `test/aldrise-v8-experiments` at `8a2d76003` (QSA page-summary, Top-12 Eq.4,

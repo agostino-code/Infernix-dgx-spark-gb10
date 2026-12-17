@@ -24,6 +24,13 @@ export INFERNIX_PREFILL_MOE_A4_TERMS="${INFERNIX_PREFILL_MOE_A4_TERMS:-1}"
 export INFERNIX_PREFILL_NVFP4_A4_TERMS="${INFERNIX_PREFILL_NVFP4_A4_TERMS:-1}"
 EXPERT_TAIL_SKIP="${EXPERT_TAIL_SKIP:-0}"
 
+# Optional LoRA adapter (e.g. the Qwen4-35B-A3B Multilingual Fix, docs in README.md): LORA names the
+# adapter's Hugging Face PEFT folder (adapter_config.json + adapter_model.safetensors) or the
+# safetensors file itself; LORA_SCALE defaults to the measured 0.8. An lm_head adapter cannot combine
+# with the tiered/screened LM head, so setting LORA turns INFERNIX_TIERED_LM_HEAD off here.
+LORA="${LORA:-}"
+LORA_SCALE="${LORA_SCALE:-0.8}"
+
 if [[ ! -x "${BINARY}" ]]; then
     echo "presets: missing executable ${BINARY}" >&2
     echo "presets: run ./install.sh from ${REPO_ROOT}" >&2
@@ -46,6 +53,16 @@ if [[ ! -f "${RECIPE}" ]]; then
     echo "presets: missing recipe ${RECIPE}" >&2
     exit 1
 fi
+if [[ -n "${LORA}" && ! -e "${LORA}" ]]; then
+    echo "presets: missing LoRA adapter ${LORA}" >&2
+    echo "presets: fetch it with: hf download LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA peft --local-dir models/Qwen4-35B-A3B-Multilingual-Fix-LoRA" >&2
+    exit 1
+fi
+if [[ -n "${LORA}" && "${INFERNIX_TIERED_LM_HEAD}" != "0" ]]; then
+    echo "presets: LORA is set; disabling the tiered/screened LM head (an lm_head adapter cannot combine with --fast-path screened-lm-head)" >&2
+    INFERNIX_TIERED_LM_HEAD=0
+    export INFERNIX_TIERED_LM_HEAD
+fi
 
 # The recipes name the target/model paths repository-relative; run from the repository root.
 cd "${REPO_ROOT}"
@@ -54,6 +71,7 @@ args=()
 if [[ -n "${HOST:-}" ]]; then args+=(--host "${HOST}"); fi
 if [[ -n "${PORT:-}" ]]; then args+=(--port "${PORT}"); fi
 if [[ "${EXPERT_TAIL_SKIP}" != "0" ]]; then args+=(--expert-tail-skip "${EXPERT_TAIL_SKIP}"); fi
+if [[ -n "${LORA}" ]]; then args+=(--lora "${LORA}" --lora-scale "${LORA_SCALE}"); fi
 if [[ "${INFERNIX_TIERED_LM_HEAD}" != "0" ]]; then
     args+=(--fast-path screened-lm-head)
 fi

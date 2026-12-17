@@ -47,3 +47,9 @@ target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n2560_k640.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/q8_invariant_families.cu"
 )
+
+# The q8-dual-int8 GEMM hands the producer warpgroup's registers to its consumers with setmaxnreg, which ptxas keeps
+# only without RDC (under RDC it dropped the instruction and the consumers spilled).
+target_sources(infernix_nvfp4_non_rdc PRIVATE
+  "${CMAKE_CURRENT_LIST_DIR}/q8_dual_int8_ops.cu"
+)

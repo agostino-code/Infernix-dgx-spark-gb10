@@ -11,6 +11,8 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <algorithm>
 #include <array>
@@ -297,7 +299,8 @@ DFlash2Weights bind_dflash2(Bindings& b, const DFlash2Config& d, const TextConfi
 
 // The ALDRISE Q4-DSpark-16 drafter of a companion artifact (tools/convert/aldrise_dspark.py
 // _DsparkBuilder.draft names); the context K/V roles share the query block's K/V words.
-DsparkWeights bind_dspark(Bindings& b, const DsparkConfig& d, const TextConfig& c) {
+DsparkWeights bind_dspark(Bindings& b, const DsparkConfig& d, const TextConfig& c,
+                          bool shared_engram = false) {
     const std::uint64_t h = c.hidden_size, q = d.attention.query_width(), k = d.attention.key_width(),
                         i = d.intermediate, rows = 2ULL * 2 * (h / 16);
     DsparkWeights out;
@@ -341,7 +344,8 @@ DsparkWeights bind_dspark(Bindings& b, const DsparkConfig& d, const TextConfig& 
         "e3_0", "e3_1", "e4_0", "e4_1", "e5_0", "e5_1", "e6_0", "e6_1"};
     for (std::size_t t = 0; t < 8; ++t) {
         out.engram_tables[t] = b.direct("dspark/engram/" + std::string(kEngramNames[t]),
-                                       {d.engram_slots, d.selector_rank});
+                                       {d.engram_slots, d.selector_rank}, QType::BF16,
+                                       shared_engram ? Residency::Values : Residency::Device);
     }
     out.engram_q_proj     = b.parameter("dspark/engram/q_proj", {d.engram_gate_dim, h}, "dspark/final_hidden");
     out.engram_q_proj_56  = b.parameter("dspark/engram/q_proj_56", {d.engram_gate_dim, h}, "dspark/final_hidden");
@@ -357,6 +361,43 @@ DsparkWeights bind_dspark(Bindings& b, const DsparkConfig& d, const TextConfig& 
     out.markov_q8   = b.direct("dspark/markov/q8", {d.markov_vocab, d.selector_rank / 4}, QType::INT32);
     out.markov_scales = b.direct("dspark/markov/scales", {d.markov_vocab}, QType::FP32);
     return out;
+}
+
+// The DSpark-24 companion family shares the eight WideEngram-56 tables but not the engram
+// projections. Hash the stored bindings before aliasing them so a non-matching specialist cannot
+// silently run the primary's tables.
+std::array<std::uint64_t, 8> wide_engram_hashes(const artifact::Reader& reader) {
+    static constexpr std::string_view kNames[8] = {
+        "dspark/engram/e3_0", "dspark/engram/e3_1", "dspark/engram/e4_0", "dspark/engram/e4_1",
+        "dspark/engram/e5_0", "dspark/engram/e5_1", "dspark/engram/e6_0", "dspark/engram/e6_1"};
+    std::array<std::uint64_t, 8> hashes{};
+    const auto& bindings = reader.directory().bindings;
+    for (std::size_t t = 0; t < hashes.size(); ++t) {
+        const auto found = bindings.find(std::string(kNames[t]));
+        if (found == bindings.end() || found->second.parts.empty()) {
+            throw ArtifactError(std::string(kNames[t]) + ": missing WideEngram binding");
+        }
+        std::uint64_t hash = 1469598103934665603ULL;
+        for (const auto& part : found->second.parts) {
+            const auto& object = reader.directory().object(part.object);
+            const std::uint64_t offset = artifact::object_offset(object) + part.begin;
+            const std::uint64_t bytes  = part.end - part.begin;
+            const auto data = reader.read_range(offset, bytes);
+            std::size_t at = 0;
+            for (; at + sizeof(std::uint64_t) <= data.size(); at += sizeof(std::uint64_t)) {
+                std::uint64_t word = 0;
+                std::memcpy(&word, data.data() + at, sizeof(word));
+                hash ^= word;
+                hash *= 1099511628211ULL;
+            }
+            for (; at < data.size(); ++at) {
+                hash ^= static_cast<std::uint8_t>(data[at]);
+                hash *= 1099511628211ULL;
+            }
+        }
+        hashes[t] = hash;
+    }
+    return hashes;
 }
 
 // Qwen3.5's tower binding (qwen3_5/load/vision.cpp) with the same parameter names; the merger's
@@ -878,15 +919,43 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         for (auto& weight : draft.weights) { out->pending.push_back(std::move(weight)); }
         out->draft_materialization = std::move(draft_binder).finish();
     }
+    // Sharing is the default for the known DSpark pool. The content hashes below let a pool
+    // with different WideEngram tables fall back to its own copies instead of aliasing silently.
+    const bool share_engram = [] {
+        const char* raw = std::getenv("INFERNIX_DSPARK_SHARE_ENGRAM");
+        return raw == nullptr || *raw == '\0' || *raw != '0';
+    }();
+    const bool share_engram_tables = share_engram && out->weights.dspark.has_value() && out->draft_reader != nullptr;
+    std::array<std::uint64_t, 8> primary_engram_hashes{};
+    std::array<bool, 3> shared_specialists{};
+    if (share_engram_tables) { primary_engram_hashes = wide_engram_hashes(*out->draft_reader); }
     for (std::size_t i = 0; i < out->config.dspark_specialists.size(); ++i) {
         if (!out->config.dspark_specialists[i]) { continue; }
         artifact::Binder specialist_binder(*out->draft_specialist_reader[i]);
         Bindings specialist(specialist_binder, out->pending.size());
         out->draft_specialist_first[i] = out->pending.size();
+        if (share_engram_tables &&
+            wide_engram_hashes(*out->draft_specialist_reader[i]) != primary_engram_hashes) {
+            std::fprintf(stderr, "[dspark] sharing disabled for specialist %zu: WideEngram tables differ\n", i);
+        } else {
+            shared_specialists[i] = share_engram_tables;
+        }
         out->weights.dspark_specialists[i] =
-            bind_dspark(specialist, *out->config.dspark_specialists[i], out->config.text);
+            bind_dspark(specialist, *out->config.dspark_specialists[i], out->config.text,
+                        shared_specialists[i]);
         for (auto& weight : specialist.weights) { out->pending.push_back(std::move(weight)); }
         out->draft_specialist_materialization[i] = std::move(specialist_binder).finish();
+    }
+    if (share_engram_tables) {
+        // The ALDRISE DSpark-24 companion family shares the eight WideEngram-56 tables; the
+        // q/k projections remain specialist-specific.
+        for (std::size_t i = 0; i < out->weights.dspark_specialists.size(); ++i) {
+            auto& specialist = out->weights.dspark_specialists[i];
+            if (!specialist || !shared_specialists[i]) { continue; }
+            for (std::size_t t = 0; t < specialist->engram_tables.size(); ++t) {
+                specialist->engram_tables[t] = out->weights.dspark->engram_tables[t];
+            }
+        }
     }
     out->materialization = std::move(binder).finish();
     if (out->weights.vision && options.overlay_vision()) {

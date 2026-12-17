@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -447,6 +448,11 @@ execution::DSparkProposalCall ProgramImpl::dspark_proposal_call(std::int32_t bat
             .valid_columns   = Tensor(dspark_device(dspark_io_.valid), DType::I32, {batch}),
             .slots           = Tensor(dspark_device(dspark_io_.slots), DType::I32, {batch}),
             .history         = Tensor(dspark_device(dspark_io_.history), DType::I32, {5, batch}),
+            .full_history    = Tensor(dspark_device(dspark_io_.full_history), DType::I32, {4096}),
+            .full_history_position = Tensor(dspark_device(dspark_io_.full_history_position), DType::I32, {1}),
+            .poe_tree_tokens = Tensor(dspark_device(dspark_io_.poe_tree_tokens), DType::I32, {8}),
+            .poe_tree_parents = Tensor(dspark_device(dspark_io_.poe_tree_parents), DType::I32, {8}),
+            .poe_tree_count = Tensor(dspark_device(dspark_io_.poe_tree_count), DType::I32, {1}),
             .configs         = static_cast<const ops::SamplingConfig*>(configs_.p),
             .batch           = batch,
             .width           = W,
@@ -505,8 +511,12 @@ void ProgramImpl::dspark_propose(std::span<const std::uint32_t> lanes, const std
     // Adaptive proposal depth on GB10 (ALDRISE V8.0 Table 4): use K=10 on normal Code/Prose rounds
     // (EMA accepted < 4.2) to save trunk/head work, and switch to the artifact's full block (15 or
     // 23 masks) when acceptance climbs (e.g. Math, AL ~ 7-8).
+    static const bool short_k_enabled = [] {
+        const char* raw = std::getenv("INFERNIX_DSPARK_SHORT_K");
+        return raw == nullptr || *raw == '\0' || *raw != '0';
+    }();
     const bool use_short_k =
-        batch == 1 && dspark_k_ > 10 && lanes_[lanes[0]].dspark_accept_ema < 4.2;
+        short_k_enabled && batch == 1 && dspark_k_ > 10 && lanes_[lanes[0]].dspark_accept_ema < 4.2;
     const std::int32_t K = use_short_k ? 10 : dspark_k_, W = K + 1;
     // Each row's block starts at its unprocessed anchor; the ring holds every earlier position.
     auto* configs = static_cast<ops::SamplingConfig*>(host_configs_.data());
@@ -531,6 +541,18 @@ void ProgramImpl::dspark_propose(std::span<const std::uint32_t> lanes, const std
         configs[b].nonfinite                    = nullptr; // a draft's selection never fails the request
     }
     upload_pinned(dspark_device_.p, dspark_host_.data(), 4ULL * dspark_io_.ids, s);
+    if (batch == 1) {
+        // The PoE rank_tree's recall scans up to 4096 committed tokens; its inputs are the lane's
+        // history tail (oldest..newest) and the newest token's index.
+        const auto& history = lanes_[lanes[0]].history;
+        const std::size_t n = std::min<std::size_t>(history.size(), 4096);
+        std::int32_t* full = dspark_host(dspark_io_.full_history);
+        std::copy(history.end() - static_cast<std::ptrdiff_t>(n), history.end(), full);
+        *dspark_host(dspark_io_.full_history_position) = static_cast<std::int32_t>(n - 1);
+        upload_pinned(dspark_device(dspark_io_.full_history), full, 4ULL * 4096, s);
+        upload_pinned(dspark_device(dspark_io_.full_history_position),
+                      dspark_host(dspark_io_.full_history_position), 4ULL, s);
+    }
     upload_pinned(configs_.p, configs, sizeof(ops::SamplingConfig) * batch, s);
     const execution::DSparkProposalCall call = dspark_proposal_call(batch, K);
     const std::size_t graph_idx =
@@ -538,6 +560,11 @@ void ProgramImpl::dspark_propose(std::span<const std::uint32_t> lanes, const std
         static_cast<std::size_t>(batch - 1);
     auto& graph   = dspark_propose_graphs_at(shared_slot)[graph_idx];
     auto& drafter = dspark_drafter_at(shared_slot);
+    if (batch == 1) {
+        // The PoE chain kernel writes the side count; zero it first so the v28 path and the
+        // Outputs-beam fallback leave an explicit empty tree.
+        CUDA_CHECK(cudaMemsetAsync(dspark_device(dspark_io_.poe_tree_count), 0, sizeof(std::int32_t), s));
+    }
     replay(graph, [&] { drafter.propose(call); });
     // The drafts and their probabilities (adjacent regions) in one copy.
     CUDA_CHECK(cudaMemcpyAsync(dspark_host(dspark_io_.drafts), dspark_device(dspark_io_.drafts),
@@ -553,11 +580,47 @@ void ProgramImpl::dspark_propose(std::span<const std::uint32_t> lanes, const std
         CUDA_CHECK(cudaMemcpyAsync(dspark_host(dspark_io_.q), dspark_device(dspark_io_.q),
                                    law_bytes, cudaMemcpyDeviceToHost, s));
     }
+    if (batch == 1) {
+        CUDA_CHECK(cudaMemcpyAsync(dspark_host(dspark_io_.poe_tree_tokens),
+                                   dspark_device(dspark_io_.poe_tree_tokens), 8ULL * sizeof(std::int32_t),
+                                   cudaMemcpyDeviceToHost, s));
+        CUDA_CHECK(cudaMemcpyAsync(dspark_host(dspark_io_.poe_tree_parents),
+                                   dspark_device(dspark_io_.poe_tree_parents), 8ULL * sizeof(std::int32_t),
+                                   cudaMemcpyDeviceToHost, s));
+        CUDA_CHECK(cudaMemcpyAsync(dspark_host(dspark_io_.poe_tree_count),
+                                   dspark_device(dspark_io_.poe_tree_count), sizeof(std::int32_t),
+                                   cudaMemcpyDeviceToHost, s));
+    }
     if (while_drafting) {
         device_.flush();
         while_drafting();
     }
     device_.synchronize();
+    if (const char* dbg = std::getenv("INFERNIX_POE_W18_DEBUG"); dbg != nullptr && *dbg != '\0' && *dbg != '0') {
+        ops::aldrise::poe_w18_debug_dump();
+    }
+    if (const char* tree = std::getenv("INFERNIX_POE_W18_TREE"); tree != nullptr && *tree != '\0' && *tree != '0') {
+        w18_valid_.fill(false);
+        std::int32_t tokens[32]{}, parents[32]{}, depths[32]{};
+        float reach[32]{};
+        float side[160]{};
+        std::int32_t rank[32]{}, primary = 0;
+        if (batch == 1 && ops::aldrise::poe_w17_tree_read(tokens, parents, depths, reach, side, rank, &primary)) {
+            for (int j = 0; j < 20; ++j) {
+                w18_tokens_[0][static_cast<std::size_t>(j)] = tokens[j];
+                w18_parents_[0][static_cast<std::size_t>(j)] = parents[j];
+                w18_depths_[0][static_cast<std::size_t>(j)] = depths[j];
+                w18_reach_[0][static_cast<std::size_t>(j)] = reach[j];
+                w18_rank_[0][static_cast<std::size_t>(j)] = rank[j];
+            }
+            for (int j = 0; j < 160; ++j) {
+                w18_side_[0][static_cast<std::size_t>(j)] = side[j];
+            }
+            w18_primary_[0] = primary;
+            w18_count_[0] = 20;
+            w18_valid_[0] = true;
+        }
+    }
     const auto* confidence = reinterpret_cast<const float*>(dspark_host(dspark_io_.confidence));
     for (std::int32_t b = 0; b < batch; ++b) {
         dspark_confident_[b] = K;

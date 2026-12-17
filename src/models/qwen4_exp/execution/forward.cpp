@@ -1101,6 +1101,21 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
     Tensor ab = work_.alloc(DType::BF16, {2 * NV, T}); // the control projection: a's rows, then b's
     Tensor q, k, v;
     const bool ggml = p.projection.is_ggml() && p.projection.input_perm == nullptr;
+    // The control projection (a's and b's rows) reads only x, and only the gates read ab: a decode
+    // or verification call runs it on the shared expert's side stream (idle until the MoE) beside
+    // the input projection, joined after it. It allocates no workspace, so nothing the main stream
+    // allocates meanwhile can overlap it.
+    const bool control_side =
+        !ggml && !p.control.is_ggml() && !eager_chunk_ && experts_.shared_stream != nullptr &&
+        (decode || batch.verify != nullptr) &&
+        ops::linear_workspace_capacity_bytes(p.control.weight.qtype, p.control.weight.n,
+                                             p.control.weight.k, p.control.policy, T, T) == 0;
+    if (control_side) {
+        CUDA_CHECK(cudaEventRecord(experts_.shared_events[4], s));
+        CUDA_CHECK(cudaStreamWaitEvent(experts_.shared_stream, experts_.shared_events[4], 0));
+        project(x, p.control, ab, work_, experts_.shared_stream, dense_routes());
+        CUDA_CHECK(cudaEventRecord(experts_.shared_events[5], experts_.shared_stream));
+    }
     if (fused_conv) {
         q = work_.alloc(DType::BF16, {KW, T});
         k = work_.alloc(DType::BF16, {KW, T});
@@ -1111,7 +1126,7 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
                z_rows = z.view({VW, 1, T});
         ops::gdn_input_proj_conv_snapshot(x_rows, p.projection.weight, p.convolution, layer.conv, batch.slots,
                                           batch.slots, q_rows, k_rows, v_rows, z_rows, dense_routes(), s, &work_);
-        project(x, p.control, ab, work_, s, dense_routes());
+        if (!control_side) { project(x, p.control, ab, work_, s, dense_routes()); }
     } else if (ggml && p.control.is_ggml() && p.control.input_perm == nullptr) {
         // A GGUF import's two projections of x in one call (one encoding of x), each part written to
         // its own tensor.
@@ -1147,8 +1162,9 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
             Tensor* parts[] = {&qkv, &z};
             ops::split_rows(projected, parts, s);
         }
-        project(x, p.control, ab, work_, s, dense_routes());
+        if (!control_side) { project(x, p.control, ab, work_, s, dense_routes()); }
     }
+    if (control_side) { CUDA_CHECK(cudaStreamWaitEvent(s, experts_.shared_events[5], 0)); }
     // A verification of at most kGdnReplayConvMaxWidth columns evaluates its convolution and gates inside the
     // recurrence (gated_delta_net_replay_record_conv, the same bits as the composed kernels below; design §19.3.38).
     const bool has_tree    = batch.verify != nullptr && batch.verify->tree_rows.data != nullptr;

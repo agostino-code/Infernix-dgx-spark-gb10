@@ -21,7 +21,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
 
@@ -38,7 +40,8 @@ void project(const Tensor& x, const LinearParameters& p, Tensor& out, WorkspaceA
     ops::linear(x, p.weight, out, p.policy, work, s);
 }
 
-// Optional 0-TV lossless proposal-temperature cap (T_draft = min(T_target, cap)): sharpens the
+// Optional 0-TV proposal-temperature cap (T_draft = min(T_target, cap); "0-TV" is the proposal-law
+// sense, not equality across verify widths or tree shapes): sharpens the
 // sub-vocab Markov proposal distribution at higher sampling temperatures while passing the exact
 // sharpened proposal_q to sparse rejection/block verification so the target law is unchanged.
 // Off by default (0.0F) so calibrated Q8 drafters match T_target on general prose; set
@@ -65,6 +68,50 @@ DSpark::DSpark(const Parameters& parameters, const DSparkParameters& dspark_para
       ring_(std::move(ring)), max_context_(max_context) {
     if (ring_.size() != config_.layers || p_.layers.size() != config_.layers) {
         throw std::invalid_argument("ALDRISE DSpark: one context ring layer per drafter layer");
+    }
+    if (const char* sp_path = std::getenv("INFERNIX_SPANCAST_PATH"); sp_path != nullptr && *sp_path != '\0') {
+        spancast_ = ops::aldrise::load_spancast_weights(sp_path);
+        if (const char* alpha_s = std::getenv("INFERNIX_SPANCAST_ALPHA"); alpha_s != nullptr && *alpha_s != '\0') {
+            spancast_alpha_ = std::clamp(std::strtof(alpha_s, nullptr), 0.0F, 1.0F);
+        }
+        if (spancast_.device_tiles != nullptr) {
+            std::fprintf(stderr, "[dspark] Spancast v28 enabled: %s (alpha=%.3f)\n", sp_path,
+                         static_cast<double>(spancast_alpha_));
+            const std::filesystem::path tc3(sp_path);
+            std::filesystem::path poe_path, wide_path;
+            if (const char* p = std::getenv("INFERNIX_SPANCAST_POE_PATH"); p != nullptr && *p != '\0') {
+                poe_path = p;
+            }
+            if (const char* w = std::getenv("INFERNIX_SPANCAST_WIDE_PATH"); w != nullptr && *w != '\0') {
+                wide_path = w;
+            }
+            const auto dir = tc3.parent_path();
+            if (poe_path.empty() && std::filesystem::exists(dir / "poe.f32")) { poe_path = dir / "poe.f32"; }
+            if (wide_path.empty() && std::filesystem::exists(dir / "wide.f32")) { wide_path = dir / "wide.f32"; }
+            if (const char* home = std::getenv("HOME"); (poe_path.empty() || wide_path.empty()) &&
+                                    home != nullptr && *home != '\0') {
+                const std::filesystem::path quant_cal =
+                    std::filesystem::path(home) / ".cache" / "aldrise" / "v8" / "quant_cal";
+                if (poe_path.empty() && std::filesystem::exists(quant_cal / "poe.f32")) {
+                    poe_path = quant_cal / "poe.f32";
+                }
+                if (wide_path.empty() && std::filesystem::exists(quant_cal / "wide.f32")) {
+                    wide_path = quant_cal / "wide.f32";
+                }
+            }
+            const char* poe_env = std::getenv("INFERNIX_SPANCAST_POE");
+            if (!poe_path.empty() && !wide_path.empty() && !(poe_env != nullptr && *poe_env == '0') &&
+                ops::aldrise::configure_spancast_poe(poe_path, wide_path)) {
+                spancast_poe_ = true;
+                std::fprintf(stderr, "[dspark] Spancast PoE Wave-32 enabled: %s, %s\n",
+                             poe_path.string().c_str(), wide_path.string().c_str());
+                if (const char* tree = std::getenv("INFERNIX_SPANCAST_POE_TREE"); tree != nullptr && *tree == '0') {
+                    spancast_poe_tree_ = false;
+                }
+                std::fprintf(stderr, "[dspark] Spancast PoE chain: %s\n",
+                             spancast_poe_tree_ ? "rank_tree" : "Outputs beam");
+            }
+        }
     }
 }
 
@@ -371,9 +418,20 @@ void DSpark::propose(const DSparkProposalCall& call) {
     select_args.proposal_q  = static_cast<float*>(call.proposal_q.data);
     select_args.confidence  = static_cast<float*>(call.confidence.data);
     select_args.history     = static_cast<std::int32_t*>(call.history.data);
+    const bool use_spancast =
+        spancast_.device_tiles != nullptr && B == 1 && !patch_ids && slot_begin == 0 && k_pass >= 2 &&
+        parameters_.token_embedding.qtype == QType::BF16 &&
+        (p_.lm_head.weight.qtype == QType::NVFP4 || p_.lm_head.weight.qtype == QType::Q8_G32_FP16);
+    Tensor orig_hist;
+    if (use_spancast) {
+        orig_hist = work_.alloc(DType::I32, {5});
+        CUDA_CHECK(cudaMemcpyAsync(orig_hist.data, call.history.data, 5 * sizeof(std::int32_t),
+                                   cudaMemcpyDeviceToDevice, s));
+    }
+    const std::int32_t loop_end = use_spancast ? (slot_begin + 1) : slot_end;
     // The head runs one draft slot at a time on stream s (stream order serializes the in-place
     // history roll between slots without creating events during CUDA graph capture).
-    for (std::int32_t slot = slot_begin; slot < slot_end; ++slot) {
+    for (std::int32_t slot = slot_begin; slot < loop_end; ++slot) {
         const std::int32_t s_idx = slot - slot_begin;
         engram_args.columns       = B;
         engram_args.column_stride = k_pass;
@@ -392,6 +450,61 @@ void DSpark::propose(const DSparkProposalCall& call) {
         select_args.pitch             = n_cols;
         select_args.slot              = slot;
         ops::aldrise::dspark_select(select_args, s);
+    }
+    if (use_spancast) {
+        const std::size_t poe_bytes =
+            (spancast_poe_ && k_pass >= 10) ? ops::aldrise::spancast_poe_workspace_bytes(k_pass) : 0;
+        const auto sp_scratch = work_.alloc_bytes(
+            std::max(ops::aldrise::spancast_workspace_bytes(k_pass), poe_bytes));
+        ops::aldrise::SpancastRunArgs sp{};
+        sp.spancast_tiles = spancast_.device_tiles;
+        sp.z              = static_cast<const std::uint16_t*>(hidden.data);
+        sp.base_logits    = static_cast<const std::uint16_t*>(base_logits.data);
+        sp.hp             = static_cast<const float*>(hp.data);
+        sp.q34            = static_cast<const float*>(q34.data);
+        sp.q56            = static_cast<const float*>(q56.data);
+        sp.history        = static_cast<const std::int32_t*>(orig_hist.data);
+        sp.slot0_cands    = static_cast<const std::int32_t*>(call.candidates.data);
+        sp.slot0_q        = static_cast<const float*>(call.proposal_q.data);
+        sp.embedding      = static_cast<const std::uint16_t*>(parameters_.token_embedding.payload);
+        sp.lm_head        = p_.lm_head.weight;
+        sp.sub_ids        = static_cast<const std::int32_t*>(p_.sub_ids.data);
+        sp.markov_q8      = static_cast<const std::int32_t*>(p_.markov_q8.data);
+        sp.markov_scales  = static_cast<const float*>(p_.markov_scales.data);
+        sp.pred_cb        = static_cast<const std::uint16_t*>(p_.predecessor_codebook.data);
+        for (int t = 0; t < 8; ++t) {
+            sp.engram_tables[t] = static_cast<const std::uint16_t*>(p_.engram_tables[t].data);
+        }
+        sp.engram_k[0]    = static_cast<const std::uint16_t*>(p_.engram_k_proj.weight.payload);
+        sp.engram_k[1]    = static_cast<const std::uint16_t*>(p_.engram_k_proj_56.weight.payload);
+        sp.engram_gate[0] = engram_args.gate_scale;
+        sp.engram_gate[1] = engram_args.gate_bias;
+        sp.engram_gate[2] = engram_args.gate_scale_56;
+        sp.engram_gate[3] = engram_args.gate_bias_56;
+        sp.draft_vocab    = draft_vocab;
+        sp.depth          = k_pass;
+        sp.alpha          = spancast_alpha_;
+        sp.tau            = 1.0F;
+        sp.scratch        = sp_scratch.data;
+        sp.drafts         = static_cast<std::int32_t*>(call.drafts.data);
+        sp.confidence     = static_cast<float*>(call.confidence.data);
+        sp.candidates     = static_cast<std::int32_t*>(call.candidates.data);
+        sp.proposal_q     = static_cast<float*>(call.proposal_q.data);
+        sp.vocab_size     = dim(text_.vocab_size);
+        sp.full_history = spancast_poe_tree_
+                              ? static_cast<const std::int32_t*>(call.full_history.data)
+                              : nullptr;
+        sp.full_history_position = spancast_poe_tree_
+                                       ? static_cast<const std::int32_t*>(call.full_history_position.data)
+                                       : nullptr;
+        sp.poe_tree_tokens  = static_cast<std::int32_t*>(call.poe_tree_tokens.data);
+        sp.poe_tree_parents = static_cast<std::int32_t*>(call.poe_tree_parents.data);
+        sp.poe_tree_count   = static_cast<std::int32_t*>(call.poe_tree_count.data);
+        if (spancast_poe_ && k_pass >= 10) {
+            ops::aldrise::dspark_spancast_poe_propose(sp, s);
+        } else {
+            ops::aldrise::dspark_spancast_propose(sp, s);
+        }
     }
     };
     // Single-pass (two_pass=0) is faster on GB10 across Code, Prose, and Math; override with
@@ -473,7 +586,10 @@ std::size_t DSpark::workspace_bytes(const TextConfig& text, const DsparkConfig& 
         (config.selector_rank * masks * 4 + kSlack) + (2 * config.engram_gate_dim * masks * 4 + 2 * kSlack) +
         (config.selector_rank * masks + kSlack) + (masks * 4 + kSlack) +
         (ops::aldrise::kDSparkCandidates * masks * 8 + 2 * kSlack) +
-        (ops::aldrise::dspark_markov_scratch_bytes(max_batch, dim(config.draft_vocab)) + kSlack) + head_proj;
+        (ops::aldrise::dspark_markov_scratch_bytes(max_batch, dim(config.draft_vocab)) + kSlack) +
+        (std::max(ops::aldrise::spancast_workspace_bytes(max_width - 1),
+                  ops::aldrise::spancast_poe_workspace_bytes(max_width - 1)) + kSlack) +
+        head_proj;
     const std::size_t propose = (H * cells * 2 + kSlack) + std::max({attention, mlp, head_tensors});
     return std::max(context, propose) + (1ULL << 20);
 }

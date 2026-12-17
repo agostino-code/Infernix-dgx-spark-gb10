@@ -154,11 +154,15 @@ For `Qwen4-35B-A3B`, the [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://h
 
 `lm_head` adapters cannot combine with the tiered/screened LM head: startup refuses
 `--fast-path screened-lm-head` with a `--lora` adapter. The presets add that fast path from
-`INFERNIX_TIERED_LM_HEAD=1`, so launch an adapted server with the tiered head off:
+`INFERNIX_TIERED_LM_HEAD=1`, so every preset launcher also accepts the adapter through the
+environment: `LORA` names the PEFT folder (or the safetensors file), `LORA_SCALE` its strength
+(default `0.8`), and setting `LORA` turns the tiered head off automatically:
 
 ```bash
-INFERNIX_TIERED_LM_HEAD=0 ./presets/qwen4-35b-a3b-dspark24-v20-deep-nvfp4-1m.sh \
-  --lora /path/to/Qwen4-35B-A3B-Multilingual-LORA/peft --lora-scale 0.8
+hf download LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA peft \
+  --local-dir models/Qwen4-35B-A3B-Multilingual-Fix-LoRA
+LORA=models/Qwen4-35B-A3B-Multilingual-Fix-LoRA/peft \
+  ./presets/qwen4-35b-a3b-dspark24-v20-deep-nvfp4-1m.sh
 ```
 
 ### RTX 5090 (`sm_120a`, x86-64)
