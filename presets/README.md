@@ -1,11 +1,12 @@
 # Qwen4 Presets
 
-Main ships four Qwen4-35B-A3B presets. All use the public FastQ-RHT16 target (21.2 GiB plus its
-n-gram volume) and the DFlash2-IncoAI companion installed by [`../install.sh`](../install.sh):
+Main ships five Qwen4-35B-A3B presets. All use the public FastQ-RHT16 target (21.2 GiB plus its
+n-gram volume) and a DFlash2 companion installed by [`../install.sh`](../install.sh):
 
 | Preset | Drafter | Decode configuration | llama-benchy (aggregate tg tok/s) |
 |---|---|---|---:|
 | [`qwen4-35b-a3b-global.sh`](qwen4-35b-a3b-global.sh) | DFlash2-IncoAI | 1 lane, 1,048,576 window, fp8 KV, T=1.0, DRY 0.8, n-gram 31, chunk 8192 | c1 113.7–123.0 (two blocks) |
+| [`qwen4-35b-a3b-dflash2-infernix.sh`](qwen4-35b-a3b-dflash2-infernix.sh) | DFlash2-Infernix | same as `global` (T=1.0, DRY 0.8), with the DFlash2-Infernix drafter | c1 120.1 (one block) |
 | [`qwen4-35b-a3b-speed-single.sh`](qwen4-35b-a3b-speed-single.sh) | DFlash2-IncoAI | same, but **T=0.6** (never 0) and DRY off | c1 115.5–136.6 (two blocks) |
 | [`qwen4-35b-a3b-multilane.sh`](qwen4-35b-a3b-multilane.sh) | DFlash2-IncoAI | **8 lanes**, 262,144 per lane, 524,288 KV pool, **fp8 KV**, T=1.0, DRY 0.8, decode-share 0 | c1 116.3 · c2 165.7 · c4 200.0 · c8 259.7 |
 | [`qwen4-35b-a3b-fast.sh`](qwen4-35b-a3b-fast.sh) | DFlash2-IncoAI | **8 lanes**, 262,144 per lane, 524,288 KV pool, fp8 KV, T=1.0, DRY 0.8, decode-share 0.5, n-gram 63, `hc-i8-residual` + `qsa-blk8-pool` fast paths, prefill MoE mass cap 0.10 | c1 115.4 · c2 175.3 · c4 227.4 · c8 295.3 |
@@ -17,7 +18,9 @@ cap. It serves the model id `qwen4-35b-a3b` instead of `Qwen4ExpForCausalLM`.
 Sampling is never greedy: every preset runs a temperature inside the supported 0.6–1.0 window.
 The speed-first preset uses T=0.6 with DRY off; the global preset uses T=1.0 with DRY 0.8. The
 Qwen4 DSpark presets were retired; main now runs DFlash2 for both the single-lane and the
-multilane profiles.
+multilane profiles. `qwen4-35b-a3b-dflash2-infernix.sh` is the single-lane global profile with
+the DFlash2-Infernix drafter instead of DFlash2-IncoAI, for short-context A/Bs and as an
+alternative drafter.
 
 The multilane and fast profiles are the two DFlash2 concurrency choices: `multilane` keeps
 `decode-share=0` and no extra prefill fast paths; `fast` uses `decode-share=0.5`, n-gram 63,
@@ -31,10 +34,11 @@ higher-throughput choice at c2/c4/c8; `multilane` is the conservative alternativ
 ```
 
 The installer builds `build-native/apps/infernix-serve` and downloads the target, its n-gram volume,
-and the DFlash2-IncoAI companion into `models/`. `./install.sh --check` verifies every file. Then:
+and both DFlash2 companions into `models/`. `./install.sh --check` verifies every file. Then:
 
 ```bash
 ./presets/qwen4-35b-a3b-global.sh       # global single-lane (T=1.0, DRY 0.8)
+./presets/qwen4-35b-a3b-dflash2-infernix.sh # global single-lane with DFlash2-Infernix
 ./presets/qwen4-35b-a3b-speed-single.sh # single-lane speed-first (T=0.6, DRY off)
 ./presets/qwen4-35b-a3b-multilane.sh    # 8-lane conservative DFlash2 profile
 ./presets/qwen4-35b-a3b-fast.sh         # 8-lane higher-throughput profile

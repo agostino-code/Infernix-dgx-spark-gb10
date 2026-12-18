@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Infernix one-command install for the Qwen4-35B-A3B presets (DFlash2 single-lane and multilane).
 #
-#   ./install.sh                 # build infernix-serve and download Qwen4 target + DFlash2
+#   ./install.sh                 # build infernix-serve and download Qwen4 target + DFlash2 drafters
 #   ./install.sh --models-only   # download/verify only
 #   ./install.sh --build-only    # build infernix-serve only
 #   ./install.sh --check         # verify the binary and all required artifacts, then exit
@@ -115,7 +115,9 @@ else
     echo "Install complete."
     if [[ "${MODELS_DIR}" == "${REPO_ROOT}/models" ]]; then
         echo "Start: ${REPO_ROOT}/presets/qwen4-35b-a3b-global.sh"
+        echo "Start (DFlash2-Infernix): ${REPO_ROOT}/presets/qwen4-35b-a3b-dflash2-infernix.sh"
     else
         echo "Start: MODELS_DIR=${MODELS_DIR} ${REPO_ROOT}/presets/qwen4-35b-a3b-global.sh"
+        echo "Start (DFlash2-Infernix): MODELS_DIR=${MODELS_DIR} ${REPO_ROOT}/presets/qwen4-35b-a3b-dflash2-infernix.sh"
     fi
 fi

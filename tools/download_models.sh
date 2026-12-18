@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Download the Infernix model artifacts this fork serves into models/ (or --dest).
 #
-#   ./tools/download_models.sh                 # every model (Qwen3.8 FastQ, Qwen4-35B-A3B + DFlash2 drafter, Qwen3.8-Flash-Next uncensored, Inkling 2 Mini + drafter)
+#   ./tools/download_models.sh                 # every model (Qwen3.8 FastQ, Qwen4-35B-A3B + DFlash2 drafters, Qwen3.8-Flash-Next uncensored, Inkling 2 Mini + drafter)
 #   ./tools/download_models.sh --qwen          # Qwen3.8-Flash-Next FastQ-RHT16 and its n-gram volume
-#   ./tools/download_models.sh --qwen4         # Qwen4-35B-A3B NVFP4 FastQ-RHT16, its n-gram volume and the DFlash2-IncoAI drafter
+#   ./tools/download_models.sh --qwen4         # Qwen4-35B-A3B NVFP4 FastQ-RHT16, its n-gram volume, and the DFlash2-IncoAI and DFlash2-Infernix drafters
 #   ./tools/download_models.sh --qwen38fn-uncensored    # Qwen3.8-Flash-Next uncensored (Huihui) and the shared n-gram volume
 #   ./tools/download_models.sh --inkling2      # Inkling 2 Mini and its DFlash2 drafter
 #   ./tools/download_models.sh --all           # Qwen3.8 + Qwen4 best set + Inkling 2
@@ -46,11 +46,13 @@ done
 QWEN_REPO="eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ"
 QWEN4_REPO="eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix"
 QWEN4_DFLASH2_REPO="agostino-code/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix"
+QWEN4_DFLASH2_BASE_REPO="eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix"
 QWEN38FN_UNCENSORED_REPO="wallawalla47/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix"
 INKLING_REPO="wallawalla47/Inkling-2-Mini-Infernix"
 QWEN_DIR="$DEST/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix"
 QWEN4_DIR="$DEST/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix"
 DFLASH2_DIR="$DEST/Qwen4-35B-A3B-Dflash2-IncoAI-Infernix"
+DFLASH2_BASE_DIR="$DEST/Qwen4-35B-A3B-Dflash2-Infernix"
 QWEN38FN_UNCENSORED_DIR="$DEST/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix"
 INKLING_DIR="$DEST/Inkling-2-Mini-Infernix"
 
@@ -85,6 +87,7 @@ check_qwen4() {
     check_file "$QWEN4_DIR/Qwen4-35B-A3B-NVFP4-Infernix.infernix.ngram" 20480462848 "Qwen4-35B-A3B n-gram volume" || ok=1
     check_file "$QWEN4_DIR/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix.infernix.conversion.json" 645576 "Qwen4-35B-A3B conversion report" || ok=1
     check_file "$DFLASH2_DIR/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix.infernix" 549501440 "Qwen4 DFlash2-IncoAI drafter" || ok=1
+    check_file "$DFLASH2_BASE_DIR/Qwen4-35B-A3B-DFlash2-Infernix.infernix" 549497344 "Qwen4 DFlash2-Infernix drafter" || ok=1
     return $ok
 }
 
@@ -138,12 +141,14 @@ if [[ $WANT_QWEN -eq 1 ]]; then
 fi
 if [[ $WANT_QWEN4 -eq 1 ]]; then
     if check_qwen4 >/dev/null 2>&1; then
-        echo "== Qwen4 models already present in $QWEN4_DIR and $DFLASH2_DIR"
+        echo "== Qwen4 models already present in $QWEN4_DIR, $DFLASH2_DIR and $DFLASH2_BASE_DIR"
     else
         echo "== $QWEN4_REPO -> $QWEN4_DIR"
         hf download "$QWEN4_REPO" --local-dir "$QWEN4_DIR"
         echo "== $QWEN4_DFLASH2_REPO -> $DFLASH2_DIR"
         hf download "$QWEN4_DFLASH2_REPO" --local-dir "$DFLASH2_DIR"
+        echo "== $QWEN4_DFLASH2_BASE_REPO -> $DFLASH2_BASE_DIR"
+        hf download "$QWEN4_DFLASH2_BASE_REPO" --local-dir "$DFLASH2_BASE_DIR"
     fi
 fi
 if [[ $WANT_QWEN38FN_UNCENSORED -eq 1 ]]; then
