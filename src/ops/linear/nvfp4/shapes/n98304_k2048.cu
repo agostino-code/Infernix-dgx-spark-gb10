@@ -4,7 +4,7 @@
 
 namespace infernix::ops::detail {
 namespace {
-// ALDRISE DSpark24 v20 98K sub-vocabulary lm_head [98304, 2048] (A16-only).
+// Qwen4 companion 98K sub-vocabulary lm_head [98304, 2048] (A16-only).
 using Geometry = Nvfp4Geometry<98304, 2048>;
 using Gemv =
     Nvfp4A16GemvSchedule<8, 2, 16, 4, Nvfp4ScaleAccess::StagedRaw, Nvfp4CodeCache::Default, 2>;

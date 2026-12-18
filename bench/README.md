@@ -243,7 +243,7 @@ are in [Model-level numerical quality](../docs/maintainer/model-quality.md).
   off. `ngram` adds the production n-gram drafting (15 drafts, minimum match 12); `mtp` drafts with
   the MTP layer instead (4 drafts), Qwen3.8-Flash-Next's production path, and `auto` with it lets each
   round choose its length with the `--spec-min-p` 0.5 cut (`--draft-tokens auto`), `min-p=P` sets that
-  cut for the fixed length; `dspark` selects the ALDRISE DSpark companion (with `draft-model=FILE`);
+  cut for the fixed length; `dspark` selects Inkling 2's bundled DSpark drafter;
   `expert-a4` selects 4-bit expert activations and `chunk=N` the prefill chunk; `plain` drafts nothing
   (one token per round through the single-column decode kernels). Fast paths run as in
   `infernix-serve`; `reproducible` runs the reproducible route and `path=NAME` also runs a candidate fast path.

@@ -278,7 +278,7 @@ def bench_common_args(case: dict[str, Any], corpus: Path, build_dir: Path) -> li
         if case.get("draft_tokens") is not None:
             cmd += ["--draft-tokens", str(case["draft_tokens"])]
         tree = case.get("draft_tree_nodes")
-        if tree is not None and str(tree) != "0" and spec in ("dspark", "dflash2"):
+        if tree is not None and str(tree) != "0" and spec == "dflash2":
             cmd += ["--draft-tree-nodes", str(tree)]
         if case.get("lm_head_draft"):
             cmd += ["--lm-head-draft"]
@@ -635,8 +635,6 @@ def command_quality(args: argparse.Namespace) -> int:
                 gen_cmd += ["dflash"]
             elif spec == "mtp":
                 gen_cmd += ["mtp"]
-            elif spec == "dspark":
-                gen_cmd += ["dspark"]
             # dflash2 is this tool's default backend (no mode word).
             if spec != "none" and case.get("draft_model"):
                 gen_cmd += [f"draft-model={resolve_path(case['draft_model'])}"]
@@ -646,7 +644,7 @@ def command_quality(args: argparse.Namespace) -> int:
                 else:
                     gen_cmd += [f"drafts={int(case['draft_tokens'])}"]
             tree = case.get("draft_tree_nodes")
-            if spec in ("dflash2", "dspark") and tree is not None and str(tree) != "0":
+            if spec == "dflash2" and tree is not None and str(tree) != "0":
                 gen_cmd += [f"tree={tree}"]
             if spec != "none" and not case.get("lm_head_draft", False):
                 gen_cmd += ["full-head"]
@@ -759,12 +757,6 @@ def cache_paths(case: dict[str, Any]) -> list[Path]:
         path = resolve_path(case.get(key))
         if path is not None:
             paths.append(path)
-    pool = str((case.get("env") or {}).get("INFERNIX_DSPARK_POOL", ""))
-    for entry in pool.split(","):
-        if "=" in entry:
-            path = resolve_path(entry.split("=", 1)[1])
-            if path is not None:
-                paths.append(path)
     return paths
 
 
@@ -933,7 +925,7 @@ def command_gate(args: argparse.Namespace) -> int:
         # tests are reserved for the full gate (they load the real artifact and hold the GPU).
         regex = (
             "^(infernix_qwen4_exp_|infernix_cuda_stack_check$|infernix_screened_head_test$|"
-            "infernix_aldrise_dspark_test$|infernix_openai_schema_test$|infernix_openai_responses_test$|"
+            "infernix_openai_schema_test$|infernix_openai_responses_test$|"
             "infernix_openai_responses_store_test$|infernix_anthropic_schema_test$|"
             "infernix_tool_loop_guard_test$|infernix_serve_options_test$|infernix_qsa_select_test$|"
             "infernix_qsa_index_test$)"

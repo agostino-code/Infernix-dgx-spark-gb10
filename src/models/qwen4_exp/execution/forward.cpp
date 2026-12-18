@@ -298,14 +298,6 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
             }
         }
     }
-    // DSpark captures `xa` (the attention hyper-connection mix output) directly at
-    // `target_capture_layer_ids` (layers 20,24,28,32,36 in Q4Plan::DRAFT_CAPTURE_LAYER_IDS), plus
-    // the final-mixer hyper-connection stream norms (batch.draft_hc4) at the end of the trunk.
-    if (const auto& dspark = parameters_.model.config().dspark) {
-        draft_taps_                    = dspark->target_capture_layer_ids;
-        draft_taps_from_attn_mix_      = true;
-        draft_taps_direct_layer_index_ = true;
-    }
     scan_ = ActivationScan::from_environment(config_.num_hidden_layers);
     if (fast_.hc_i8_residual && !config_.lossless &&
         (config_.hidden_size == 2048 || config_.hidden_size == 2560)) {
@@ -525,29 +517,11 @@ void Forward::run_range(const ForwardBatch& batch, Tensor& logits, std::uint32_t
         pre_norm = next_norm_out;
     }
     // Invariant: `residual` is freshly allocated per run_range() call and only read by finish()
-    // when logit_columns > 0, residual_out is requested, mtp_chunk is active, or the DSpark fc_hc4
-    // conditioning below reads it. Any future consumer of `residual` after the layer loop must be
-    // added to this dequantize condition.
+    // when logit_columns > 0, residual_out is requested or mtp_chunk is active. Any future
+    // consumer of `residual` after the layer loop must be added to this dequantize condition.
     if (residual_is_fp8 &&
-        (batch.logit_columns.ne[0] > 0 || batch.residual_out.data != nullptr || batch.mtp_chunk != nullptr ||
-         batch.draft_hc4.data != nullptr)) {
+        (batch.logit_columns.ne[0] > 0 || batch.residual_out.data != nullptr || batch.mtp_chunk != nullptr)) {
         ops::hyper_connection_dequantize_fp8(h_fp8, h_scale, residual, S, device_.stream);
-    }
-    // The DSpark fc_hc4 conditioning: the hyper-connection stream norms of the completed
-    // residual using the final mixer's norm (the reference's hn_buf with final_hc.hc_norm_w at
-    // drafter-context-store time), into the call's hc4 region. A full-range call only: a walk's
-    // spans capture through their own path.
-    if (first_layer == 0 && end_layer == config_.num_hidden_layers && batch.draft_hc4.data != nullptr) {
-        const std::int32_t n = batch.draft_hc4.ne[1];
-        if (n > T || batch.draft_hc4.ne[0] != W) {
-            throw std::invalid_argument("Qwen4Exp forward: DSpark hc4 features do not match the call");
-        }
-        Tensor hn = work_.alloc(DType::BF16, {W, n});
-        ops::hyper_connection_norm(residual.slice(1, T - n, n), parameters_.final_mixer.norm, S,
-                                   config_.rms_norm_eps, hn, device_.stream);
-        CUDA_CHECK(cudaMemcpy2DAsync(batch.draft_hc4.data, batch.draft_hc4.nb[1], hn.data, hn.nb[1],
-                                     2ULL * static_cast<std::size_t>(W), static_cast<std::size_t>(n),
-                                     cudaMemcpyDeviceToDevice, device_.stream));
     }
     if (do_finish) { finish(batch, residual, &logits); }
 }
@@ -673,8 +647,8 @@ void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& resi
 
 void Forward::capture_draft_attn_mix(std::uint32_t layer, const Tensor& xa, const Tensor& features) {
     if (!draft_taps_from_attn_mix_ || features.data == nullptr) { return; }
-    if (!draft_taps_direct_layer_index_ && layer == 0) { return; }
-    const std::uint32_t tap_key = draft_taps_direct_layer_index_ ? layer : layer - 1U;
+    if (layer == 0) { return; }
+    const std::uint32_t tap_key = layer - 1U;
     const auto& taps            = draft_taps_;
     const auto it               = std::find(taps.begin(), taps.end(), tap_key);
     if (it == taps.end()) { return; }
@@ -1679,7 +1653,7 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
     // verification calls on its own stream while the routed experts compute too. It reads only x,
     // and its scoped workspace lies past every buffer the routed experts use; this stream allocates
     // nothing more until the join. Eager prefill chunks keep the serial order: the side stream there
-    // (candidates W18) measured flat twice (removed 2026-10-28).
+    // measured flat twice (removed 2026-10-28).
     const bool side = !eager_chunk_ && experts_.shared_stream != nullptr;
     // The routed experts' activation encoding needs x alone, so it runs on the side stream beside the router and
     // the route (it followed the route on the call's critical path, ~3 us a layer); a call without one (an NVFP4

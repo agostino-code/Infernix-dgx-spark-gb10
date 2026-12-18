@@ -16,9 +16,8 @@ A from-scratch C++20/CUDA single-GPU inference engine retuned for the **NVIDIA D
 | Model | Architecture | Artifact / Download | Notes |
 |---|---|---|---|
 | **Qwen3.8-Flash-Next** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ](https://huggingface.co/eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ) | `FastQ-RHT16` (`69.999 GiB`), `--vision`, `--expert-a4-activations`, PLE n-gram volume, MTP. |
-| **Qwen4-35B-A3B** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix) | `FastQ-RHT16` (`21.2 GiB`), `--vision`, `--expert-a4-activations`, PLE n-gram volume, MTP, DFlash2, DSpark24. |
-| **Qwen4-35B-A3B DSpark24** | `Qwen4ExpForCausalLM` (draft) | [agostino-code/Qwen4-35B-A3B-DSpark24-v20-Infernix](https://huggingface.co/agostino-code/Qwen4-35B-A3B-DSpark24-v20-Infernix) | Four DSpark24-v20 companions (Deep/Think/Go/WebPy, `2.47 GiB` each) for the global and speed-first presets; `./install.sh` downloads the target and the pool. |
-| **Qwen4-35B-A3B DFlash2-IncoAI** | `Qwen4ExpForCausalLM` (draft) | [agostino-code/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix](https://huggingface.co/agostino-code/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix) | Companion DFlash2-IncoAI drafter for the multilane preset. |
+| **Qwen4-35B-A3B** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix) | `FastQ-RHT16` (`21.2 GiB`), `--vision`, `--expert-a4-activations`, PLE n-gram volume, MTP, DFlash2. |
+| **Qwen4-35B-A3B DFlash2-IncoAI** | `Qwen4ExpForCausalLM` (draft) | [agostino-code/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix](https://huggingface.co/agostino-code/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix) | Companion DFlash2-IncoAI drafter for the single-lane and multilane presets. |
 | **Qwen4-35B-A3B (Dense8)** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen4-35B-A3B-NVFP4-Dense8-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-Dense8-Infernix) | `Dense8` (`21.8 GiB`), `--vision`, W4A16 two-term A4R experts, PLE n-gram volume, MTP, DFlash2. |
 | **Qwen4-35B-A3B DFlash2** | `Qwen4ExpForCausalLM` (draft) | [eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix) | Companion DFlash2 draft artifact (`525 MiB`) for `Qwen4-35B-A3B` via `--spec dflash2 --draft-model`. |
 | **Qwen3.8-Flash-Next abliterated** | `Qwen4ExpForCausalLM` | [wallawalla47/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix](https://huggingface.co/wallawalla47/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix) | The Huihui-abliterated conversion of the Flash-Next FP4 artifact (3 shards, `~72 GiB`), `--vision`, `--expert-a4-activations`, the shared PLE n-gram volume, MTP. |
@@ -34,7 +33,7 @@ Other `.infernix` artifacts for **Qwen3.5**, **Qwen3.6**, and **Qwen3.8** can be
 ```bash
 ./tools/download_models.sh                            # every artifact
 ./tools/download_models.sh --qwen                     # Qwen3.8-Flash-Next FastQ-RHT16 + its n-gram volume
-./tools/download_models.sh --qwen4                    # Qwen4-35B-A3B NVFP4 FastQ-RHT16 + n-gram volume + DSpark24 pool + DFlash2-IncoAI drafter
+./tools/download_models.sh --qwen4                    # Qwen4-35B-A3B NVFP4 FastQ-RHT16 + n-gram volume + DFlash2-IncoAI drafter
 ./tools/download_models.sh --qwen38fn-uncensored      # Qwen3.8-Flash-Next abliterated (Huihui)
 ./tools/download_models.sh --inkling2                 # Inkling 2 Mini + its DFlash2 drafter
 ./tools/download_models.sh --check                    # verify what is present; download nothing
@@ -66,9 +65,8 @@ python3 -m pip install --user huggingface_hub
 ```
 
 The installer builds `build-native/apps/infernix-serve` and downloads the Qwen4-35B-A3B target,
-its n-gram volume, the four DSpark24-v20 companions, and the DFlash2-IncoAI companion into
-`models/`. The download is public;
-the default set is about 52 GiB. `./install.sh --check` verifies the binary and every required
+its n-gram volume, and the DFlash2-IncoAI companion into `models/`. The download is public;
+the default set is about 41 GiB. `./install.sh --check` verifies the binary and every required
 artifact. `HF_HUB_DISABLE_XET` defaults to `1` in the installer for reliable HTTPS transfers;
 set `HF_HUB_DISABLE_XET=0` to use xet.
 
@@ -86,18 +84,17 @@ ninja -C build-native -j "$(nproc)" infernix-serve infernix_bench
 Start a Qwen4 preset:
 
 ```bash
-./presets/qwen4-35b-a3b-dspark24-v20-deep-nvfp4-1m.sh
+./presets/qwen4-35b-a3b-global.sh
 ./presets/qwen4-35b-a3b-speed-single.sh
 ./presets/qwen4-35b-a3b-multilane.sh
+./presets/qwen4-35b-a3b-fast.sh
 ```
 
-The first is the global agentic preset: Qwen4-35B-A3B FastQ-RHT16 with DSpark24-v20 Deep and the
-resident Think/Go/WebPy specialist pool, auto K, n-gram 31, `lm-head-draft`, a 1,048,576-token
-window and fp8 KV. `qwen4-35b-a3b-speed-single.sh` is the single-lane speed-first variant (greedy,
-DRY off) and `qwen4-35b-a3b-multilane.sh` is the measured concurrency configuration (DFlash2-IncoAI,
-8 lanes, 262,144 per lane, 524,288 shared KV, nvfp4 KV, aggregate decode share off). Set
-`HOST`/`PORT`, `MODELS_DIR`, or pass `infernix-serve` options after the script; set
-`INFERNIX_DSPARK_POOL=""` on the DSpark presets to run Deep only. See
+The first is the global single-lane agentic preset: Qwen4-35B-A3B FastQ-RHT16 with DFlash2-IncoAI,
+n-gram 31, `lm-head-draft`, a 1,048,576-token window and fp8 KV. `qwen4-35b-a3b-speed-single.sh`
+is the single-lane speed-first variant (T=0.6, DRY off), `qwen4-35b-a3b-multilane.sh` is the
+8-lane concurrency configuration and `qwen4-35b-a3b-fast.sh` the faster 8-lane profile. Set
+`HOST`/`PORT`, `MODELS_DIR`, or pass `infernix-serve` options after the script. See
 [`presets/README.md`](presets/README.md) for the caveats and llama-benchy results.
 
 See [HTTP Serving](docs/serving.md) for concurrency queueing (`--pending-timeout-ms`,
@@ -107,14 +104,14 @@ See [HTTP Serving](docs/serving.md) for concurrency queueing (`--pending-timeout
 ### Serving Recipes & Launch Presets
 
 The global Qwen4 preset above uses
-[`recipes/qwen4-35b-a3b-dspark24-v20-deep-nvfp4-1m.toml`](recipes/qwen4-35b-a3b-dspark24-v20-deep-nvfp4-1m.toml).
+[`recipes/qwen4-35b-a3b-global.toml`](recipes/qwen4-35b-a3b-global.toml).
 Other TOML configurations remain in [`recipes/`](recipes/README.md) for manual
 `infernix-serve --config` use; the Main preset launchers in
-[`presets/`](presets/README.md) are the three Qwen4 configurations above. To launch with a custom
+[`presets/`](presets/README.md) are the four Qwen4 configurations above. To launch with a custom
 model directory:
 
 ```bash
-MODELS_DIR=/opt/etc/models ./presets/qwen4-35b-a3b-dspark24-v20-deep-nvfp4-1m.sh
+MODELS_DIR=/opt/etc/models ./presets/qwen4-35b-a3b-global.sh
 ```
 
 The preset resolves artifacts from `<repo>/models` by default. Point `MODEL` and `NGRAM` at the
@@ -128,7 +125,7 @@ INFERNIX_EXPERTS_ON_GPU=1 \
 ./build-native/apps/infernix-serve \
   models/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix.infernix \
   --ngram-volume models/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix/Qwen4-35B-A3B-NVFP4-Infernix.infernix.ngram \
-  --config recipes/qwen4-35b-a3b-dspark24-v20-deep-nvfp4-1m.toml
+  --config recipes/qwen4-35b-a3b-global.toml
 ```
 
 Command-line options override the recipe file, but a flag set in the file cannot be turned off
@@ -162,7 +159,7 @@ environment: `LORA` names the PEFT folder (or the safetensors file), `LORA_SCALE
 hf download LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA peft \
   --local-dir models/Qwen4-35B-A3B-Multilingual-Fix-LoRA
 LORA=models/Qwen4-35B-A3B-Multilingual-Fix-LoRA/peft \
-  ./presets/qwen4-35b-a3b-dspark24-v20-deep-nvfp4-1m.sh
+  ./presets/qwen4-35b-a3b-global.sh
 ```
 
 ### RTX 5090 (`sm_120a`, x86-64)

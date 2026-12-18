@@ -102,39 +102,6 @@ struct DFlash2Weights {
     WeightId predecessor_codebook, successor_codebook;   // BF16 [vocab, rank]
 };
 
-// The ALDRISE Q4-DSpark-16 drafter of a companion artifact: the DFlash2 backbone plus the
-// tap5_hc4 conditioning's second projection, the sub-vocabulary head and its d2t/sub_ids remaps,
-// the WideEngram-56 tables and projections, and the INT8 DP4A Markov table.
-struct DsparkLayerWeights {
-    WeightId input_norm, post_attention_norm;
-    WeightId query, key, value, context_key, context_value;
-    WeightId query_norm, key_norm, output;
-    WeightId gate, up, down;
-    WeightId attention_base, attention_projection, mlp_base, mlp_projection;
-};
-
-struct DsparkWeights {
-    WeightId feature_projection; // [H, taps * H]
-    WeightId hc4_projection;      // [H, 4 * H]
-    WeightId context_norm, final_norm;
-    std::vector<DsparkLayerWeights> layers;
-    WeightId lm_head;             // [draft_vocab, H]
-    WeightId selector_hidden;     // [rank, H]
-    WeightId predecessor_codebook; // BF16 [vocab, rank]
-    WeightId successor_codebook;  // BF16 [draft_vocab, rank]
-    WeightId d2t, sub_ids;        // I32 [draft_vocab]
-    // WideEngram-56: eight [slots, rank] tables (orders 3,4,5,6 x two hashes), the q/k projections
-    // and the four gate scalars.
-    std::array<WeightId, 8> engram_tables;
-    WeightId engram_q_proj, engram_q_proj_56; // [gate_dim, H]
-    WeightId engram_k_proj, engram_k_proj_56; // [gate_dim, rank]
-    WeightId engram_gate_scale, engram_gate_bias;
-    WeightId engram_gate_scale_56, engram_gate_bias_56;
-    // The INT8 DP4A Markov table (stored as INT32) and its FP32 per-row scales.
-    WeightId markov_q8;   // [draft_vocab, rank]
-    WeightId markov_scales; // [draft_vocab]
-};
-
 // The optimized proposal head (--lm-head-draft): lm_head rows of a frequency shortlist.
 struct ProposalWeights {
     WeightId head;      // [rows, H]
@@ -175,9 +142,6 @@ struct TextWeights {
     std::vector<BlockWeights> layers;
     std::optional<MtpWeights> mtp;
     std::optional<DFlash2Weights> dflash2; // bound from the companion artifact
-    std::optional<DsparkWeights> dspark;     // primary ALDRISE companion artifact
-    // The optional resident specialists (INFERNIX_DSPARK_POOL), slots 1..3: think, go, webpy.
-    std::array<std::optional<DsparkWeights>, 3> dspark_specialists;
     std::optional<ProposalWeights> proposal;
     std::optional<VisionWeights> vision;
 };

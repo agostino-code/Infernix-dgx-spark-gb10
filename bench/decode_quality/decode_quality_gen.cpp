@@ -2,7 +2,7 @@
 // corpus, written as token ids, through the production decode path: DFlash2 with 7 drafts and the
 // optimized proposal head, INT8 KV, CUDA Graph decode (`dflash`: the artifact's DFlash drafter
 // instead, the Qwen3.6-35B-A3B's; `auto` with either: --draft-tokens auto, `drafts=N` its ceiling,
-// else the Engine's); with `dspark`, the ALDRISE DSpark-24 companion (§ Qwen4/Inkling 2); with
+// else the Engine's); with `dspark`, Inkling 2's bundled DSpark drafter; with
 // `mtp`, Qwen3.8-Flash-Next's: its MTP
 // drafter with 4 drafts and the optimized proposal head; with `plain`, no speculation (one token per
 // round, the single-column decode kernels). Fast paths run as in infernix-serve; `reproducible`

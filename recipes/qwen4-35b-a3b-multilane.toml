@@ -1,6 +1,6 @@
 # Best measured Qwen4 multilane configuration: Qwen4-35B-A3B NVFP4 FastQ-RHT16 + DFlash2-IncoAI,
 # 8 lanes, 262144-token window per lane, 524288-token shared KV pool, fp8 KV, aggregate-serving
-# decode share off. Use the global DSpark24 preset for the single-stream agentic configuration.
+# decode share off. Use the global preset for the single-stream agentic configuration.
 # Measured 2026-12-16 (llama-benchy 0.4.0, pp2048 tg128 d0, 3 runs): fp8 155/183/238/310-334
 # c1/2/4/8 vs nvfp4 141/214/247/316: the c8 difference is inside run variance, so the
 # quality-preserving fp8 KV is the default.

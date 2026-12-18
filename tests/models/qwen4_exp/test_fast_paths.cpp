@@ -10,7 +10,6 @@
 #include "models/qwen4_exp/config.h"
 #include "models/qwen4_exp/load.h"
 #include "models/qwen4_exp/program/fast_paths.h"
-#include "models/qwen4_exp/program/w8_adapt.h"
 
 #include <functional>
 #include <iostream>
@@ -295,23 +294,6 @@ bool refuses_with(const std::function<void()>& fn, const std::string& needle) {
 int main() {
     namespace q = infernix::models::qwen4_exp;
     int failures = 0;
-
-    {
-        float reach[20];
-        reach[0] = 1.0F;
-        for (int i = 1; i < 20; ++i) { reach[i] = 0.05F; }
-        const auto low = infernix::models::qwen4_exp::detail::w8::choose(reach, 20);
-        failures += check(low.m == 12 && __builtin_popcount(low.keep) == 12 && (low.keep & 1u) != 0,
-                          "W8 adaptive keeps the narrow 12-row width below the mass threshold");
-        for (int i = 1; i < 20; ++i) { reach[i] = 0.4F; }
-        const auto high = infernix::models::qwen4_exp::detail::w8::choose(reach, 20);
-        failures += check(high.m == 16 && __builtin_popcount(high.keep) == 16 &&
-                              high.mass > 6.0F,
-                          "W8 adaptive keeps the 16-row width above the mass threshold");
-        reach[0] = 0.5F;
-        const auto bad = infernix::models::qwen4_exp::detail::w8::choose(reach, 20);
-        failures += check(bad.m == 20 && bad.keep == 0, "W8 adaptive rejects a non-unit root reach");
-    }
 
     const infernix::EngineOptions options;
     const FastPathConfiguration dense8{DenseKernels::Q8, true, KvCacheStorage::Int8Group64};
@@ -1010,13 +992,11 @@ int main() {
                       "bf16-gdn-state stays an unqualified candidate on W4Dense (a4=true)");
     failures += check(infernix::parse_fast_path("bf16-gdn-state") == FastPath::Bf16GdnState, "bf16-gdn-state parses");
 
-    // block-verification: DFlash2, DSpark and MTP chains (the program accepts them through the sparse rule),
+    // block-verification: DFlash2 and MTP chains (the program accepts them through the sparse rule),
     // qualified on W4Dense (Nvfp4, a4=true), and a row's acceptance reads only that row.
     {
         infernix::EngineOptions dflash2  = options;
         dflash2.speculative.backend      = infernix::SpeculativeBackend::DFlash2;
-        infernix::EngineOptions dspark = options;
-        dspark.speculative.backend     = infernix::SpeculativeBackend::DSpark;
         infernix::EngineOptions mtp      = options;
         mtp.speculative.backend          = infernix::SpeculativeBackend::Mtp;
         infernix::EngineOptions none     = options;
@@ -1024,7 +1004,6 @@ int main() {
         const FastPathConfiguration dense{DenseKernels::Q8, false, KvCacheStorage::Int8Group64};
         const FastPathConfiguration w4dense{DenseKernels::Nvfp4, true, KvCacheStorage::Int8Group64};
         failures += check(q::fast_path_applies(FastPath::BlockVerification, dense, dflash2) &&
-                              q::fast_path_applies(FastPath::BlockVerification, dense, dspark) &&
                               q::fast_path_applies(FastPath::BlockVerification, dense, mtp) &&
                               !q::fast_path_applies(FastPath::BlockVerification, dense, none) &&
                               !q::fast_path_qualified(FastPath::BlockVerification, dense) &&

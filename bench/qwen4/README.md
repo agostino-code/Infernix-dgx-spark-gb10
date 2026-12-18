@@ -40,10 +40,10 @@ not a single flag:
   "group": "production",
   "artifact": "...infernix",
   "ngram": "...infernix.ngram",
-  "spec": "dspark",
-  "draft_model": "...DSpark24-v20-Deep...infernix",
+  "spec": "dflash2",
+  "draft_model": "...DFlash2-IncoAI...infernix",
   "draft_tokens": "auto",
-  "draft_tree_nodes": "auto",
+  "draft_tree_nodes": 0,
   "ngram_draft_tokens": 31,
   "ngram_min_match": 8,
   "lm_head_draft": true,
@@ -52,8 +52,7 @@ not a single flag:
   "concurrency": 1,
   "a8_activations": true,
   "expert_a4_activations": true,
-  "fast_paths": ["screened-lm-head"],
-  "env": {"INFERNIX_DSPARK_POOL": "..."}
+  "fast_paths": ["screened-lm-head"]
 }
 ```
 
@@ -226,7 +225,7 @@ not a free win.
 
 The gate is per **build**, not per case. The quick gate runs the non-real Qwen4 host/unit suite,
 `infernix_cuda_stack_check` (zero new stack/local symbols), `infernix_screened_head_test`,
-`infernix_aldrise_dspark_test`, the QSA index/select tests and the OpenAI/Anthropic/serve tool-loop
+the QSA index/select tests and the OpenAI/Anthropic/serve tool-loop
 protocol tests. The full gate is the whole configured CTest suite, excluding the two Qwen4
 lossless real-artifact tests for the current packed artifacts (the manifest's
 `gate.full_exclude_regex` removes them because `lossless_linear` has no route for these formats;
