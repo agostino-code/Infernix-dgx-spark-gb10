@@ -107,7 +107,7 @@ def main(argv=None):
     parser.add_argument(
         "--model",
         type=Path,
-        required=True,
+        required=False,
         help="primary checkpoint/config and default resources",
     )
     parser.add_argument(
@@ -207,6 +207,8 @@ def main(argv=None):
         raise ValueError("select the base source with --model")
     overrides = _pairs(args.resource, "resource")
     with ExitStack() as stack:
+        if not args.model:
+            raise ValueError("--model (a checkpoint/config) is required")
         base = stack.enter_context(SafetensorsSource(args.model))
         sources = SourceInputs(base, paths, stack)
         if dspine2.is_dspine2(base.config):

@@ -525,8 +525,8 @@ void Forward::run_range(const ForwardBatch& batch, Tensor& logits, std::uint32_t
         pre_norm = next_norm_out;
     }
     // Invariant: `residual` is freshly allocated per run_range() call and only read by finish()
-    // when logit_columns > 0, residual_out is requested, or mtp_chunk is active. Any future consumer
-    // of `residual` after the layer loop must be added to this dequantize condition.
+    // when logit_columns > 0, residual_out is requested or mtp_chunk is active. Any future
+    // consumer of `residual` after the layer loop must be added to this dequantize condition.
     if (residual_is_fp8 &&
         (batch.logit_columns.ne[0] > 0 || batch.residual_out.data != nullptr || batch.mtp_chunk != nullptr)) {
         ops::hyper_connection_dequantize_fp8(h_fp8, h_scale, residual, S, device_.stream);
@@ -654,7 +654,8 @@ void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& resi
 }
 
 void Forward::capture_draft_attn_mix(std::uint32_t layer, const Tensor& xa, const Tensor& features) {
-    if (!draft_taps_from_attn_mix_ || features.data == nullptr || layer == 0) { return; }
+    if (!draft_taps_from_attn_mix_ || features.data == nullptr) { return; }
+    if (layer == 0) { return; }
     const std::uint32_t tap_key = layer - 1U;
     const auto& taps            = draft_taps_;
     const auto it               = std::find(taps.begin(), taps.end(), tap_key);
@@ -1127,6 +1128,21 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
     Tensor ab = work_.alloc(DType::BF16, {2 * NV, T}); // the control projection: a's rows, then b's
     Tensor q, k, v;
     const bool ggml = p.projection.is_ggml() && p.projection.input_perm == nullptr;
+    // The control projection (a's and b's rows) reads only x, and only the gates read ab: a decode
+    // or verification call runs it on the shared expert's side stream (idle until the MoE) beside
+    // the input projection, joined after it. It allocates no workspace, so nothing the main stream
+    // allocates meanwhile can overlap it.
+    const bool control_side =
+        !ggml && !p.control.is_ggml() && !eager_chunk_ && experts_.shared_stream != nullptr &&
+        (decode || batch.verify != nullptr) &&
+        ops::linear_workspace_capacity_bytes(p.control.weight.qtype, p.control.weight.n,
+                                             p.control.weight.k, p.control.policy, T, T) == 0;
+    if (control_side) {
+        CUDA_CHECK(cudaEventRecord(experts_.shared_events[4], s));
+        CUDA_CHECK(cudaStreamWaitEvent(experts_.shared_stream, experts_.shared_events[4], 0));
+        project(x, p.control, ab, work_, experts_.shared_stream, dense_routes());
+        CUDA_CHECK(cudaEventRecord(experts_.shared_events[5], experts_.shared_stream));
+    }
     if (fused_conv) {
         q = work_.alloc(DType::BF16, {KW, T});
         k = work_.alloc(DType::BF16, {KW, T});
@@ -1137,7 +1153,7 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
                z_rows = z.view({VW, 1, T});
         ops::gdn_input_proj_conv_snapshot(x_rows, p.projection.weight, p.convolution, layer.conv, batch.slots,
                                           batch.slots, q_rows, k_rows, v_rows, z_rows, dense_routes(), s, &work_);
-        project(x, p.control, ab, work_, s, dense_routes());
+        if (!control_side) { project(x, p.control, ab, work_, s, dense_routes()); }
     } else if (ggml && p.control.is_ggml() && p.control.input_perm == nullptr) {
         // A GGUF import's two projections of x in one call (one encoding of x), each part written to
         // its own tensor.
@@ -1173,8 +1189,9 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
             Tensor* parts[] = {&qkv, &z};
             ops::split_rows(projected, parts, s);
         }
-        project(x, p.control, ab, work_, s, dense_routes());
+        if (!control_side) { project(x, p.control, ab, work_, s, dense_routes()); }
     }
+    if (control_side) { CUDA_CHECK(cudaStreamWaitEvent(s, experts_.shared_events[5], 0)); }
     // A verification of at most kGdnReplayConvMaxWidth columns evaluates its convolution and gates inside the
     // recurrence (gated_delta_net_replay_record_conv, the same bits as the composed kernels below; design §19.3.38).
     const bool has_tree    = batch.verify != nullptr && batch.verify->tree_rows.data != nullptr;
@@ -1701,7 +1718,7 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
     // verification calls on its own stream while the routed experts compute too. It reads only x,
     // and its scoped workspace lies past every buffer the routed experts use; this stream allocates
     // nothing more until the join. Eager prefill chunks keep the serial order: the side stream there
-    // (candidates W18) measured flat twice (removed 2026-10-28).
+    // measured flat twice (removed 2026-10-28).
     const bool side = !eager_chunk_ && experts_.shared_stream != nullptr;
     // The routed experts' activation encoding needs x alone, so it runs on the side stream beside the router and
     // the route (it followed the route on the call's critical path, ~3 us a layer); a call without one (an NVFP4

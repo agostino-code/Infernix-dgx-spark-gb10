@@ -99,6 +99,7 @@ void validate(const EngineOptions& options) {
     if (options.purpose != EnginePurpose::Generation && options.purpose != EnginePurpose::CausalScoring) {
         throw std::invalid_argument("Qwen3.8-Flash-Next serves generation and causal scoring");
     }
+    validate_fixed_kv_pool(options);
     if (options.speculative.backend == SpeculativeBackend::DFlash || options.speculative.ngram_archive_bytes != 0) {
         throw std::invalid_argument("Qwen3.8-Flash-Next speculates with its MTP drafter, a DFlash2 drafter "
                                     "(--spec dflash2 --draft-model FILE), a DSpine2 drafter (--spec dspine "
@@ -115,10 +116,9 @@ void validate(const EngineOptions& options) {
         (options.kv_cache == KvCacheStorage::Vq2 || options.kv_cache == KvCacheStorage::Q4KeyVq2Value)) {
         throw std::invalid_argument("Qwen4Exp DSpine2 does not read the vector-quantized KV storages (--kv-dtype vq2, k4v2)");
     }
-    if (options.speculative.draft_tree_auto ||
-        std::any_of(options.speculative.draft_tree_nodes.begin(), options.speculative.draft_tree_nodes.end(),
+    if (std::any_of(options.speculative.draft_tree_nodes.begin(), options.speculative.draft_tree_nodes.end(),
                     [](std::uint32_t nodes) { return nodes != 0; })) {
-        throw std::invalid_argument("Qwen3.8-Flash-Next verifies chains: --draft-tree-nodes is not supported");
+        throw std::invalid_argument("Qwen3.8-Flash-Next verifies chains: explicit --draft-tree-nodes N is not supported");
     }
     // The lossless route (TextConfig::lossless; docs/maintainer/lossless-route.md §2a, §3a): every
     // operation correctly rounded; causal scoring takes each window in one call (its prefill chunk),
@@ -180,6 +180,10 @@ Qwen4ExpInstance::~Qwen4ExpInstance() = default;
 
 ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceContext& device, EnginePlan* planned) {
     validate(options);
+    if (options.speculative.draft_tree_auto) {
+        report(options, DiagnosticLevel::Warning,
+               "--draft-tree-nodes auto does not run on Qwen4Exp; rounds verify chains");
+    }
     const auto start = std::chrono::steady_clock::now();
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     const artifact::Reader reader(options.artifact_path);
@@ -739,6 +743,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // The fast paths qualified for this configuration (docs/maintainer/model-quality.md section 6.7).
     const models::qwen4_exp::FastPathSelection fast = models::qwen4_exp::select_fast_paths(instance->parameters, options);
     program_options.fast_paths        = fast.forward();
+    std::string prompt_dense          = fast.selected(FastPath::Q8DualInt8) ? "q8dual" : "exact";
     // Explicit mtp-rows candidates must work even with automatic fast paths disabled.
     program_options.pair_speculation  = fast.selected(FastPath::AdaptiveSpeculation) ||
                                         fast.selected(FastPath::MtpRows) ||
@@ -785,6 +790,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                 "prefill)");
         }
         a8.apply(program_options.fast_paths);
+        if (a8.q8_dense_prefill) { prompt_dense = "q8i8"; }
         report(options, DiagnosticLevel::Info,
                "--a8-activations (approximate): " + a8.describe() + "; every other call keeps its route");
     }
@@ -854,6 +860,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         }
         if (table.fp8_scale) { signature += ";scale=" + std::to_string(*table.fp8_scale); }
         if (table.nvfp4_scale) { signature += ";multiplier=" + std::to_string(*table.nvfp4_scale); }
+        signature += ";prompt_dense=" + prompt_dense;
         signature += instance->model->config().text.moe.a16_experts ? ";experts=a16" : ";experts=a4";
         // A DFlash2 drafter's ring rides in every snapshot: it belongs to that companion artifact.
         if (const auto& draft = instance->model->info().draft_artifact_id) {
@@ -918,6 +925,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     metadata.weight_bytes   = stats.device_capacity_bytes + stats.pinned_bytes;
 
     EngineOptions resolved = options;
+    resolved.speculative.draft_tree_auto = false;
     if (prefix_auto) { resolved.context_cache.host_capacity_bytes = prefix_bytes; }
     return {std::move(instance), std::move(summary), std::move(metadata), std::move(resolved)};
 }

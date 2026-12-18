@@ -63,9 +63,10 @@ void ProgramImpl::create_prefix_cache() {
     prefix::DraftRingGeometry ring;
     std::vector<std::byte*> ring_k, ring_v;
     if (dflash2_) {
-        ring.layers = dflash_ring_->layer_count();
+        const CyclicKVCache& drafter_ring = *dflash_ring_;
+        ring.layers = drafter_ring.layer_count();
         for (std::uint32_t l = 0; l < ring.layers; ++l) {
-            const CyclicKVCacheLayerView view = dflash_ring_->layer_view(l);
+            const CyclicKVCacheLayerView view = drafter_ring.layer_view(l);
             ring.k_bytes                      = view.k.bytes() / lanes;
             ring.v_bytes                      = view.v.bytes() / lanes;
             ring_k.push_back(static_cast<std::byte*>(view.k.data));

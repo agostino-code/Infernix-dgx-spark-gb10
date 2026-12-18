@@ -104,7 +104,9 @@ struct ForwardExperts {
     // Decode and verification calls run the shared expert on this stream (forked at the layer's
     // input, joined before the combine) while the routed experts compute. Null: in order.
     cudaStream_t shared_stream = nullptr;
-    std::array<cudaEvent_t, 4> shared_events{};
+    // [0..3] the shared expert's and the routed experts' encoding forks and joins; [4], [5] the
+    // GDN control projection's fork and join (the stream is idle then).
+    std::array<cudaEvent_t, 6> shared_events{};
     // Decode and verification calls compute their staged misses on this stream while the overlap stream
     // stages their down rows (ops::MoeExpertSource::split_stream). Null: not split.
     cudaStream_t split_stream = nullptr;
@@ -228,6 +230,7 @@ struct ForwardBatch {
     // for the call's last n columns, the stream mean of each tapped layer's completed residual
     // (tap i at rows [i * H, (i + 1) * H)). n <= T.
     Tensor draft_features;
+                      // fc_hc4 conditioning branch (the reference's hn at context-store time)
     const MtpChunk* mtp_chunk = nullptr;   // when set: the chunk's MTP cells (one sequence)
     // Prefix-cache copies of the call's lane in flight (a restore into it, a copy-out of it): each
     // empty or one event per decoder layer, then one for the MTP block. Layer l waits for entry l
@@ -346,9 +349,8 @@ public:
     // [taps * H, n], any column pitch); layer() applies it to ForwardBatch::draft_features, a layer
     // walk to its spans.
     void capture_draft_features(std::uint32_t layer, const Tensor& residual, const Tensor& features);
-    // Causal DFlash2 and DSpark16: captures `xa` (the attention hyper-connection mix output) at
-    // layer `tap + 1` (DFlash2) or `tap` (DSpark16 `target_capture_layer_ids`) into that tap's
-    // rows of `features` (trailing `features.ne[1]` columns).
+    // Causal DFlash2: captures `xa` (the attention hyper-connection mix output) at layer `tap + 1`
+    // into that tap's rows of `features` (trailing `features.ne[1]` columns).
     void capture_draft_attn_mix(std::uint32_t layer, const Tensor& xa, const Tensor& features);
     // Workspace of one layer_moe call over `columns` columns, with the W4A16 experts' wide route
     // `wide_a16` (the expert-a4-residual layout is larger: Forward::moe carves it when selected).
