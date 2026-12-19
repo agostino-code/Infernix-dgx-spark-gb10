@@ -1053,8 +1053,47 @@ def qwen4_35b_a3b_rht16_all(model, recipe, sources):
             )
 
 
+def deepseek_v41(model, recipe, sources):
+    """DeepSeek-V4.1-Flash from the 1214 GGUF (``tools.convert --gguf``).
+
+    The routed experts are DQVL v3 VQ blobs imported verbatim — one 4 KiB-aligned record per layer,
+    decoded fused in-kernel on SM121 (design §4) — and the dense skeleton keeps its stored Q4_K
+    blocks (``ggml_q4_k``): dense matrices in ``ggml_tiles16_v1`` (the narrow kernels' 16-row
+    tiles), the token embedding in ``ggml_rows_v1`` (a row gather). Dequantizing the skeleton to
+    BF16 would add ~11 GB to an artifact already ~108 GB of experts on the GB10's ~121.6 GiB
+    unified memory; the stored blocks are the quantized release the model is meant to run. The
+    plain tensors (norms, mHC params, sinks, router biases) keep their direct binding. The Engram
+    tables, DSpark/MTP and vision components are added by their own recipes; this one binds the
+    text component's dense weights and the VQ expert blobs.
+    """
+    if model.config.get("model_type") != "deepseek_v41":
+        raise ValueError("this recipe requires DeepSeek-V4.1 mathematics")
+    from tools.artifact.layouts import GGML_TILES16_FORMATS
+
+    from .deepseek_v41 import import_vq_expert_blob
+    from .methods import import_ggml_rows
+    for name in model.parameters:
+        if name.endswith("moe/experts_vq"):
+            recipe.assign(name, format="vq_ds41", layout="vq_blob_v1", method=import_vq_expert_blob)
+        elif name.endswith("attention/sinks"):
+            # The MLA sink logits are stored FP32 and are not BF16-exact; bind them as FP32.
+            recipe.assign(name, format="fp32")
+        else:
+            parameter = model.parameters[name]
+            source = parameter.source
+            try:
+                stored = source.read_encoded(0, 1).format
+            except (TypeError, ValueError):
+                continue  # a plain BF16/F32 tensor: the direct binding (the recipe default)
+            if stored in GGML_TILES16_FORMATS and name != "token_embd":
+                recipe.assign(name, format=stored, layout="ggml_tiles16_v1", method=import_ggml_rows)
+            else:
+                recipe.assign(name, format=stored, method=import_ggml_rows)
+
+
 RECIPES = {
     "qwen3_6_27b": qwen3_6_27b,
+    "deepseek_v41": deepseek_v41,
     "qwen3_6_27b_nvfp4": qwen3_6_27b_nvfp4,
     "qwen3_8_27b": qwen3_8_27b,
     "qwen3_8_27b_q6": qwen3_8_27b_q6,

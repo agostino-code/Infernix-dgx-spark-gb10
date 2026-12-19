@@ -165,7 +165,7 @@ class PrepareRequest:
 
 
 Method = Callable[[PrepareRequest], PreparedMethod]
-_DIRECT_DTYPES = {"bf16": torch.bfloat16, "fp32": torch.float32, "int32": torch.int32}
+_DIRECT_DTYPES = {"bf16": torch.bfloat16, "fp32": torch.float32, "int32": torch.int32, "int64": torch.int64}
 
 
 def _preflight(request: PrepareRequest, *, values: bool = True) -> None:
@@ -233,6 +233,10 @@ def cast_direct(request: PrepareRequest) -> PreparedMethod:
                 raise ValueError(
                     "int32 conversion source is outside the representable range"
                 )
+            if dtype == torch.int64 and (
+                values.dtype.is_floating_point and bool((values != values.trunc()).any())
+            ):
+                raise ValueError("int64 conversion source is not integral")
             if values.dtype == torch.float64 and dtype == torch.bfloat16:
                 values = bf16_from_float64(values)
             else:

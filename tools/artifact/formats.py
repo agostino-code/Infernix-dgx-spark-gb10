@@ -18,6 +18,20 @@ class DirectFormat:
 
 
 @dataclass(frozen=True, slots=True)
+class VqBlobFormat:
+    """One DQVL v3 VQ blob imported verbatim as a single 4 KiB-aligned record.
+
+    The DeepSeek-V4.1 routed experts are stored as VQ (iVQ/hVQ) blobs — one E4M3 codebook, per-row
+    F16 gains, the 12-bit main stream and the 13th-bit plane — already holding every routed expert and
+    all three matrices for one layer. The converter imports the blob's bytes verbatim (no re-quantize,
+    no repack); the runtime MoE GEMM decodes ``e4m3(cb[idx])·gain`` fused in-kernel on SM121 (design §4).
+    """
+
+    name: str
+    record_alignment: int = 4096
+
+
+@dataclass(frozen=True, slots=True)
 class QuantFormat:
     """Signed grouped codes with one binary16 multiplier per group."""
 
@@ -112,12 +126,14 @@ NumericFormat: TypeAlias = (
     | Fp8BlockFormat
     | Fp8GroupFormat
     | Mxfp6GroupFormat
+    | VqBlobFormat
 )
 
 
 BF16 = DirectFormat("bf16", 2)
 FP32 = DirectFormat("fp32", 4)
 INT32 = DirectFormat("int32", 4)
+INT64 = DirectFormat("int64", 8)
 
 # Two-bit codes {-2, -1, 0, 1}: draft-only weights (the Qwen4Exp MTP drafter's experts), whose
 # precision moves only the drafts' acceptance.
@@ -130,6 +146,10 @@ NVFP4 = Nvfp4Format("nvfp4", 16)
 FP8_E4M3FN_ROW_BF16 = Fp8RowFormat("fp8_e4m3fn_row_bf16", 2)
 FP8_E4M3FN_ROW_F32 = Fp8RowFormat("fp8_e4m3fn_row_f32", 4)
 NVFP4_MUL = Nvfp4MulFormat("nvfp4_mul", 16)
+
+# The DeepSeek-V4.1 routed experts: one DQVL v3 VQ blob per layer, imported verbatim as one
+# 4 KiB-aligned record (design §4). The runtime MoE GEMM decodes it fused in-kernel on SM121.
+VQ_DS41 = VqBlobFormat("vq_ds41")
 
 GGML_Q2_0 = GgmlFormat("ggml_q2_0", 64, 18)
 GGML_Q4_K = GgmlFormat("ggml_q4_k", 256, 144)
@@ -146,7 +166,7 @@ MXFP6_E3M2_G32_E8M0 = Mxfp6GroupFormat("mxfp6_e3m2_g32_e8m0", 32, 3, 2)
 MXFP6_E2M3_G32_E8M0 = Mxfp6GroupFormat("mxfp6_e2m3_g32_e8m0", 32, 2, 3)
 
 
-DIRECT_FORMATS = MappingProxyType({item.name: item for item in (BF16, FP32, INT32)})
+DIRECT_FORMATS = MappingProxyType({item.name: item for item in (BF16, FP32, INT32, INT64)})
 QUANT_FORMATS = MappingProxyType(
     {item.name: item for item in (Q2_G64_FP16, Q4_G64_FP16, Q5_G64_FP16, Q6_G64_FP16, Q8_G32_FP16)}
 )
@@ -155,6 +175,7 @@ FP8_ROW_FORMATS = MappingProxyType(
     {item.name: item for item in (FP8_E4M3FN_ROW_BF16, FP8_E4M3FN_ROW_F32)}
 )
 NVFP4_MUL_FORMATS = MappingProxyType({NVFP4_MUL.name: NVFP4_MUL})
+VQ_BLOB_FORMATS = MappingProxyType({VQ_DS41.name: VQ_DS41})
 GGML_FORMATS = MappingProxyType(
     {
         item.name: item
@@ -180,6 +201,7 @@ NUMERIC_FORMATS = MappingProxyType(
         **FP8_BLOCK_FORMATS,
         **FP8_GROUP_FORMATS,
         **MXFP6_GROUP_FORMATS,
+        **VQ_BLOB_FORMATS,
     }
 )
 

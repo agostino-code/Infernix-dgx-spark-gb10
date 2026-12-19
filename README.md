@@ -155,17 +155,21 @@ For `Qwen4-35B-A3B`, the [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://h
 > **Tip:** `--lora-scale 0.8` was measured as the lowest scale that eliminates Simplified Chinese Hanzi leakage on multilingual prompts while minimizing logit perturbation relative to the unadapted base model. Both `infernix` and `infernix-serve` accept `--lora` and `--lora-scale`.
 
 `lm_head` adapters cannot combine with the tiered/screened LM head: startup refuses
-`--fast-path screened-lm-head` with a `--lora` adapter. The presets add that fast path from
-`INFERNIX_TIERED_LM_HEAD=1`, so every preset launcher also accepts the adapter through the
-environment: `LORA` names the PEFT folder (or the safetensors file), `LORA_SCALE` its strength
-(default `0.8`), and setting `LORA` turns the tiered head off automatically:
+`--fast-path screened-lm-head` with a `--lora` adapter. **The Qwen4 presets apply this adapter by
+default**: `./install.sh` (through `tools/download_models.sh --qwen4`) downloads it into `models/`,
+and every preset launcher runs with the Multilingual-Fix LoRA unless you opt out. `LORA` names the
+PEFT folder (or the safetensors file), `LORA_SCALE` its strength (default `0.8`), and a non-empty
+`LORA` turns the tiered head off automatically. Set `LORA=` (empty) to run a preset without the
+adapter, or `LORA=/path` to point at a different one:
 
 ```bash
-hf download LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA peft \
-  --local-dir models/Qwen4-35B-A3B-Multilingual-Fix-LoRA
-LORA=models/Qwen4-35B-A3B-Multilingual-Fix-LoRA/peft \
-  ./presets/qwen4-35b-a3b-global.sh
+./presets/qwen4-35b-a3b-global.sh                            # Multilingual-Fix LoRA on (default)
+LORA= ./presets/qwen4-35b-a3b-global.sh                      # opt out: run without the adapter
+LORA=models/other/peft ./presets/qwen4-35b-a3b-global.sh     # a different adapter
 ```
+
+To fetch the adapter manually: `hf download LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA peft
+--local-dir models/Qwen4-35B-A3B-Multilingual-Fix-LoRA`.
 
 ### RTX 5090 (`sm_120a`, x86-64)
 

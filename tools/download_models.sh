@@ -47,12 +47,14 @@ QWEN_REPO="eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ"
 QWEN4_REPO="eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix"
 QWEN4_DFLASH2_REPO="agostino-code/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix"
 QWEN4_DFLASH2_BASE_REPO="eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix"
+QWEN4_LORA_REPO="LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA"
 QWEN38FN_UNCENSORED_REPO="wallawalla47/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix"
 INKLING_REPO="wallawalla47/Inkling-2-Mini-Infernix"
 QWEN_DIR="$DEST/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix"
 QWEN4_DIR="$DEST/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix"
 DFLASH2_DIR="$DEST/Qwen4-35B-A3B-Dflash2-IncoAI-Infernix"
 DFLASH2_BASE_DIR="$DEST/Qwen4-35B-A3B-Dflash2-Infernix"
+LORA_DIR="$DEST/Qwen4-35B-A3B-Multilingual-Fix-LoRA"
 QWEN38FN_UNCENSORED_DIR="$DEST/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix"
 INKLING_DIR="$DEST/Inkling-2-Mini-Infernix"
 
@@ -91,6 +93,15 @@ check_qwen4() {
     return $ok
 }
 
+# The Multilingual-Fix LoRA the Qwen4 presets apply by default (lm_head adapter, ~23 MiB). Kept out
+# of check_qwen4 so a missing adapter never re-triggers the multi-gigabyte model download.
+check_lora() {
+    local ok=0
+    check_file "$LORA_DIR/peft/adapter_config.json" "" "Qwen4 Multilingual-Fix LoRA config" || ok=1
+    check_file "$LORA_DIR/peft/adapter_model.safetensors" "" "Qwen4 Multilingual-Fix LoRA weights" || ok=1
+    return $ok
+}
+
 check_qwen38fn_uncensored() {
     local ok=0
     check_file "$QWEN38FN_UNCENSORED_DIR/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix-00001-of-00003.infernix" 32000000000 "Uncensored Flash-Next shard 0" || ok=1
@@ -111,7 +122,7 @@ check_inkling2() {
 if [[ $CHECK -eq 1 ]]; then
     status=0
     if [[ $WANT_QWEN -eq 1 ]]; then check_qwen || status=1; fi
-    if [[ $WANT_QWEN4 -eq 1 ]]; then check_qwen4 || status=1; fi
+    if [[ $WANT_QWEN4 -eq 1 ]]; then check_qwen4 || status=1; check_lora || status=1; fi
     if [[ $WANT_QWEN38FN_UNCENSORED -eq 1 ]]; then check_qwen38fn_uncensored || status=1; fi
     if [[ $WANT_INKLING2 -eq 1 ]]; then check_inkling2 || status=1; fi
     exit $status
@@ -128,6 +139,13 @@ ensure_ngram() {
     mkdir -p "$QWEN_DIR"
     echo "== shared n-gram volume -> $QWEN_DIR"
     hf download "$QWEN_REPO" Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram --local-dir "$QWEN_DIR"
+}
+
+ensure_lora() {
+    check_lora >/dev/null 2>&1 && return 0
+    mkdir -p "$LORA_DIR"
+    echo "== $QWEN4_LORA_REPO -> $LORA_DIR"
+    hf download "$QWEN4_LORA_REPO" peft --local-dir "$LORA_DIR"
 }
 
 if [[ $WANT_QWEN -eq 1 ]]; then
@@ -150,6 +168,7 @@ if [[ $WANT_QWEN4 -eq 1 ]]; then
         echo "== $QWEN4_DFLASH2_BASE_REPO -> $DFLASH2_BASE_DIR"
         hf download "$QWEN4_DFLASH2_BASE_REPO" --local-dir "$DFLASH2_BASE_DIR"
     fi
+    ensure_lora
 fi
 if [[ $WANT_QWEN38FN_UNCENSORED -eq 1 ]]; then
     if check_qwen38fn_uncensored >/dev/null 2>&1; then
@@ -172,7 +191,7 @@ fi
 echo
 status=0
 if [[ $WANT_QWEN -eq 1 ]]; then check_qwen || status=1; fi
-if [[ $WANT_QWEN4 -eq 1 ]]; then check_qwen4 || status=1; fi
+if [[ $WANT_QWEN4 -eq 1 ]]; then check_qwen4 || status=1; check_lora || status=1; fi
 if [[ $WANT_QWEN38FN_UNCENSORED -eq 1 ]]; then check_qwen38fn_uncensored || status=1; fi
 if [[ $WANT_INKLING2 -eq 1 ]]; then check_inkling2 || status=1; fi
 exit $status

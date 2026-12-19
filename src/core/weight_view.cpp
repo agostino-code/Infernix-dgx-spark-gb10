@@ -41,8 +41,10 @@ std::uint64_t word_bytes(QType format) {
     case QType::FP32:
     case QType::INT32:
         return 4;
+    case QType::INT64:
+        return 8;
     default:
-        throw std::invalid_argument("direct weight requires BF16, FP32 or INT32");
+        throw std::invalid_argument("direct weight requires BF16, FP32, INT32 or INT64");
     }
 }
 
@@ -54,6 +56,8 @@ DType direct_dtype(QType format) {
         return DType::FP32;
     case QType::INT32:
         return DType::I32;
+    case QType::INT64:
+        return DType::I64;
     default:
         throw std::invalid_argument("quantized weight cannot be bound as a direct tensor");
     }
@@ -132,6 +136,15 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
         out.scale_offset   = out.code_bytes;
         out.scale_bytes    = mul(experts, 12);
         out.bytes          = add(out.scale_offset, out.scale_bytes);
+        return out;
+    }
+    if (layout == QuantLayout::VqBlob) {
+        if (format != QType::VQ_DS41) {
+            throw std::invalid_argument("vq_blob_v1 requires the vq_ds41 format");
+        }
+        out.alignment = 4096;
+        out.bytes     = aligned(out.elements, 4096);
+        out.code_bytes = out.bytes;
         return out;
     }
     if (layout == QuantLayout::Mxfp8ExpertRg16) {
