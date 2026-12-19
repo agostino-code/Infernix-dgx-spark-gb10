@@ -79,9 +79,12 @@ __global__ void wide_residual_write_kernel(const __nv_bfloat16* __restrict__ str
     __shared__ float retention_factors[8];
     if (threadIdx.x < 8) {
         if (threadIdx.x < s_count) {
-            write_factors[threadIdx.x] = 2.0F * wide_sigmoid(__bfloat162float(write_logit[threadIdx.x]));
-            retention_factors[threadIdx.x] =
-                1.0F - max_forget * wide_sigmoid(-__bfloat162float(retention_logit[threadIdx.x]));
+            // The reference casts both factors to the streams' dtype before the update
+            // (write.to(residuals.dtype), retention.to(residuals.dtype)).
+            write_factors[threadIdx.x] = __bfloat162float(__float2bfloat16_rn(
+                2.0F * wide_sigmoid(__bfloat162float(write_logit[threadIdx.x]))));
+            retention_factors[threadIdx.x] = __bfloat162float(__float2bfloat16_rn(
+                1.0F - max_forget * wide_sigmoid(-__bfloat162float(retention_logit[threadIdx.x]))));
         } else {
             write_factors[threadIdx.x] = 0.0F;
             retention_factors[threadIdx.x] = 1.0F;
@@ -97,7 +100,10 @@ __global__ void wide_residual_write_kernel(const __nv_bfloat16* __restrict__ str
     const std::int32_t i = row % h;
     const float x = __bfloat162float(streams[idx]);
     const float u = __bfloat162float(update[static_cast<std::int64_t>(i) + static_cast<std::int64_t>(t) * h]);
-    const float v = __fmaf_rn(u, write_factors[s], x * retention_factors[s]);
+    // residuals * retention is materialized as BF16 before addcmul(update, write) in the
+    // reference; the product and the sum are then FP32, rounded once to BF16.
+    const float retained = __bfloat162float(__float2bfloat16_rn(x * retention_factors[s]));
+    const float v = __fmaf_rn(u, write_factors[s], retained);
     out[idx] = __float2bfloat16_rn(v);
 }
 

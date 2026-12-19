@@ -4,6 +4,7 @@ conversion (no real weights are loaded)."""
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
 from pathlib import Path
@@ -389,8 +390,28 @@ def _mini_tensors() -> dict[str, torch.Tensor]:
     return t
 
 
+def _mini_tekken() -> str:
+    # A mini Tekken file: the runtime's generic tokenizer validates the n4-v6 pattern, and the
+    # resource builder needs merges (a regular token splits into two lower-ranked ones).
+    from tools.convert.nemochonk_tokenizer import TEKKEN_SPLIT_PATTERN
+
+    special = [{"rank": 0, "token_str": "<unk>", "is_control": True},
+               {"rank": 1, "token_str": "<s>", "is_control": True},
+               {"rank": 2, "token_str": "</s>", "is_control": True},
+               {"rank": 3, "token_str": "[INST]", "is_control": True}]
+    vocab = [{"token_bytes": base64.b64encode(b"a").decode(), "rank": 0},
+             {"token_bytes": base64.b64encode(b"b").decode(), "rank": 1},
+             {"token_bytes": base64.b64encode(b"ab").decode(), "rank": 2}]
+    return json.dumps({
+        "config": {"pattern": TEKKEN_SPLIT_PATTERN,
+                   "num_vocab_tokens": 3, "default_num_special_tokens": 4},
+        "vocab": vocab, "special_tokens": special,
+    })
+
+
 def _write_mini_checkpoint(path: Path) -> None:
     (path / "params.json").write_text(json.dumps(_mini_params()))
+    (path / "tekken.json").write_text(_mini_tekken())
     save_file(_mini_tensors(), str(path / "mini.safetensors"))
 
 
@@ -566,6 +587,11 @@ def test_build_model_synthetic(tmp_path: Path) -> None:
     assert model.parameters["text/layers/0/mlp/w1"].shape == (128, 64)
     assert model.parameters["text/layers/1/moe/experts/0/w1"].shape == (32, 32)
     assert model.parameters["text/layers/1/moe/experts/0/w2"].shape == (32, 32)
+    # The causal-conv weights are stored tap-major ([taps, channels]): the runtime Tensor
+    # {channels, taps} indexes them tap-major in memory.
+    assert model.parameters["text/layers/0/attention/q_conv1d"].shape == (4, 32)
+    assert model.parameters["text/layers/0/attention/k_conv1d"].shape == (4, 96)
+    assert model.parameters["text/layers/0/attention/v_conv1d"].shape == (4, 48)
     assert model.parameters["mtp/input_projection"].shape == (64, 128)
     assert model.parameters["vision/patch_conv"].shape == (32, 3, 4, 4)
     assert model.parameters["vision/patch_merger"].shape == (32, 128)

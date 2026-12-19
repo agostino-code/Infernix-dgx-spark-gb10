@@ -4,6 +4,7 @@
 #include "artifact/materializer.h"
 #include "artifact/reader.h"
 #include "artifact/views.h"
+#include "models/nemochonk/frontend/resources.h"
 #include "models/nemochonk/weights.h"
 #include "models/registry.h"
 
@@ -152,9 +153,11 @@ BlockWeights bind_block(Bindings& b, const Config& c, std::uint32_t layer) {
         out.gdp.w_decay  = b.direct(p + "attention/w_decay", {g.value_heads, h}, QType::BF16);
         out.gdp.a_log    = b.direct(p + "attention/decay/A_log", {g.value_heads}, QType::BF16);
         out.gdp.dt_bias  = b.direct(p + "attention/decay/dt_bias", {g.value_heads}, QType::BF16);
-        out.gdp.q_conv1d = b.direct(p + "attention/q_conv1d", {g.key_width(), g.conv_kernel}, QType::BF16);
-        out.gdp.k_conv1d = b.direct(p + "attention/k_conv1d", {g.k_width(), g.conv_kernel}, QType::BF16);
-        out.gdp.v_conv1d = b.direct(p + "attention/v_conv1d", {g.v_width(), g.conv_kernel}, QType::BF16);
+        // The artifact stores the conv weights tap-major ([taps, channels]); the execution
+        // Tensor {channels, taps} is tap-major in memory.
+        out.gdp.q_conv1d = b.direct(p + "attention/q_conv1d", {g.conv_kernel, g.key_width()}, QType::BF16);
+        out.gdp.k_conv1d = b.direct(p + "attention/k_conv1d", {g.conv_kernel, g.k_width()}, QType::BF16);
+        out.gdp.v_conv1d = b.direct(p + "attention/v_conv1d", {g.conv_kernel, g.v_width()}, QType::BF16);
         out.gdp.o_norm   = b.direct(p + "attention/o_norm", {g.value_width()}, QType::BF16);
     } else {
         const auto& a = t.attention;
@@ -259,6 +262,7 @@ struct LoadPlan::Impl {
     Config config;
     LoadOptions options;
     TextWeights weights;
+    FrontendResources resources;
     std::vector<PendingWeight> pending;
     artifact::MaterializationPlan materialization;
     InstanceInfo info;
@@ -274,6 +278,27 @@ const LoadOptions& LoadPlan::options() const { return impl_->options; }
 std::size_t LoadPlan::parameter_count() const { return impl_->pending.size(); }
 std::uint64_t LoadPlan::device_bytes() const { return impl_->materialization.device_capacity_bytes; }
 
+const FrontendResources& LoadPlan::resources() const { return impl_->resources; }
+
+namespace {
+
+// The text frontend resources bound from the artifact (the converter packed tokenizer.json,
+// tokenizer_config.json and generation_config.json rendered from the checkpoint's tekken.json).
+FrontendResources bind_resources(artifact::Binder& binder, const Config& config) {
+    const auto resource = [&](std::string_view role) {
+        const auto bytes = binder.host_object(binder.resource("text", role));
+        return std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    };
+    FrontendResources out;
+    out.tokenizer_json         = resource("tokenizer.json");
+    out.tokenizer_config_json  = resource("tokenizer_config.json");
+    out.generation_config_json = resource("generation_config.json");
+    parse_resources(out, config);
+    return out;
+}
+
+} // namespace
+
 LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     auto out     = std::make_unique<LoadPlan::Impl>();
     out->options = options;
@@ -282,6 +307,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     Bindings bindings(binder);
     out->weights = bind_text(bindings, out->config);
     out->pending = std::move(bindings.weights);
+    out->resources = bind_resources(binder, out->config);
     out->materialization = std::move(binder).finish();
     out->info.name = reader.directory().metadata.value(
         "name", std::string(architecture_name(Architecture::NemoChonk)));
@@ -291,10 +317,11 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     return LoadPlan(std::move(out));
 }
 
-Model::Model(Config config, LoadOptions options, TextWeights weights,
+Model::Model(Config config, LoadOptions options, TextWeights weights, FrontendResources resources,
              std::vector<BoundWeight> bound, InstanceInfo info, artifact::MaterializedArtifact backing)
     : backing_(std::move(backing)), config_(std::move(config)), options_(options),
-      weights_(std::move(weights)), bound_(std::move(bound)), info_(std::move(info)) {}
+      weights_(std::move(weights)), resources_(std::move(resources)), bound_(std::move(bound)),
+      info_(std::move(info)) {}
 Model::~Model() = default;
 
 std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
@@ -313,8 +340,9 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
         bound.push_back(std::move(weight));
     }
     return std::unique_ptr<Model>(new Model(std::move(data->config), std::move(data->options),
-                                            std::move(data->weights), std::move(bound),
-                                            std::move(data->info), std::move(backing)));
+                                            std::move(data->weights), std::move(data->resources),
+                                            std::move(bound), std::move(data->info),
+                                            std::move(backing)));
 }
 
 std::unique_ptr<Model> load_model(const std::filesystem::path& path, LoadOptions options,

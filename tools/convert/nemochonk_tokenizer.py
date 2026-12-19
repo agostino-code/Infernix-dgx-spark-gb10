@@ -21,6 +21,16 @@ from pathlib import Path
 
 _NUM_SPECIAL = 1000
 
+# The Mistral n4-v6 Tekken pretokenizer pattern (the checkpoint's tekken.json config.pattern).
+# Must stay byte-identical to kTekkenSplitPattern in src/text/tokenizer.cpp: the runtime tokenizer
+# validates tokenizer.json's Split pattern for exact equality.
+TEKKEN_SPLIT_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+
 
 def _byte_to_unicode() -> dict[int, str]:
     """The GPT-2 byte-level BPE alphabet (the inverse of HF's byte decoder)."""
@@ -51,6 +61,8 @@ def tokenizer_resources(root: Path | str) -> dict[str, bytes]:
     pattern = tekken.get("config", {}).get("pattern")
     if not isinstance(vocab_list, list) or not isinstance(special, list) or not isinstance(pattern, str):
         raise ValueError(f"{path}: tekken.json lacks the vocab/special_tokens/config.pattern")
+    if pattern != TEKKEN_SPLIT_PATTERN:
+        raise ValueError(f"{path}: the tekken.json pretokenizer pattern is not the n4-v6 pattern")
     num_special = tekken["config"].get("default_num_special_tokens", len(special))
     if num_special != len(special):
         raise ValueError(f"{path}: special token count differs from default_num_special_tokens")
@@ -60,8 +72,8 @@ def tokenizer_resources(root: Path | str) -> dict[str, bytes]:
         return "".join(byte_to_unicode[b] for b in raw)
 
     vocab: dict[str, int] = {}
-    ranks: dict[str, int] = {}
-    regular: list[tuple[int, str]] = []
+    ranks_by_raw: dict[bytes, int] = {}
+    regular: list[tuple[int, bytes]] = []
     for item in vocab_list:
         raw = base64.b64decode(item["token_bytes"])
         text = piece(raw)
@@ -69,24 +81,40 @@ def tokenizer_resources(root: Path | str) -> dict[str, bytes]:
         if text in vocab:
             raise ValueError(f"{path}: duplicate regular token {text!r}")
         vocab[text] = token_id
-        ranks[text] = int(item["rank"])
-        regular.append((int(item["rank"]), text))
+        ranks_by_raw[raw] = int(item["rank"])
+        regular.append((int(item["rank"]), raw))
     regular.sort()
-    # A merge (a, b) creates the token "ab" at its rank; recover one split per regular token in
-    # rank order (each piece must exist earlier: tiktoken's mergeable_ranks property).
+
+    # tiktoken's byte_pair_encode merges the lowest-ranked adjacent pair repeatedly. The merge that
+    # produces a token is therefore the last step of that greedy sequence over the token's bytes,
+    # not an arbitrary split into two lower-ranked tokens: "hel" becomes he + l, while h + el (also
+    # a lower-ranked split) never becomes adjacent because h + e merged first. Recovering the greedy
+    # path reproduces the exact merge set the reference BPE uses; a per-token split search does not.
+    def greedy_merge(raw: bytes) -> tuple[bytes, bytes] | None:
+        parts = [raw[i:i + 1] for i in range(len(raw))]
+        last = None
+        while len(parts) > 1:
+            best = None
+            for i in range(len(parts) - 1):
+                rank = ranks_by_raw.get(parts[i] + parts[i + 1])
+                if rank is not None and (best is None or rank < best[0]):
+                    best = (rank, i)
+            if best is None:
+                raise ValueError(f"{path}: token {piece(raw)!r} is not reachable by its own merges")
+            _, i = best
+            last = (parts[i], parts[i + 1])
+            parts[i:i + 2] = [parts[i] + parts[i + 1]]
+        return last
+
     merges: list[str] = []
-    ordered = [text for _, text in regular]
-    for rank, text in regular:
-        if len(text) < 2:
+    for rank, raw in regular:
+        if len(raw) < 2:
             continue
-        for split in range(1, len(text)):
-            a, b = text[:split], text[split:]
-            if a in ranks and b in ranks and ranks[a] < rank and ranks[b] < rank:
-                merges.append(f"{a} {b}")
-                break
-        else:
-            if text not in vocab:  # pragma: no cover - every regular token must decompose
-                raise ValueError(f"{path}: regular token {text!r} has no lower-rank split")
+        pair = greedy_merge(raw)
+        if pair is None:
+            continue
+        a, b = pair
+        merges.append(f"{piece(a)} {piece(b)}")
     added = [
         {
             "id": int(item["rank"]),
@@ -100,13 +128,28 @@ def tokenizer_resources(root: Path | str) -> dict[str, bytes]:
         for item in special
     ]
     special_by_id = {int(item["rank"]): item["token_str"] for item in special}
+    byte_level = {
+        "type": "ByteLevel",
+        "add_prefix_space": False,
+        "trim_offsets": False,
+        "use_regex": False,
+    }
+    # The runtime's generic tokenizer (src/text/tokenizer.cpp, the Tekken pipeline) validates this
+    # shape: no normalizer, the Mistral Split regex with the byte-level wrapper, a byte-level
+    # decoder, and a BPE that merges every word (ignore_merges false).
     tokenizer = {
         "version": "1.0",
         "added_tokens": added,
         "normalizer": None,
-        "pre_tokenizer": {"type": "Regex", "pattern": {"Regex": pattern}},
-        "post_processor": None,
-        "decoder": None,
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": pattern}, "behavior": "Isolated", "invert": False},
+                byte_level,
+            ],
+        },
+        "post_processor": byte_level,
+        "decoder": byte_level,
         "model": {
             "type": "BPE",
             "dropout": None,
@@ -115,6 +158,7 @@ def tokenizer_resources(root: Path | str) -> dict[str, bytes]:
             "end_of_word_suffix": None,
             "fuse_unk": False,
             "byte_fallback": False,
+            "ignore_merges": False,
             "vocab": vocab,
             "merges": merges,
         },
@@ -131,8 +175,24 @@ def tokenizer_resources(root: Path | str) -> dict[str, bytes]:
         "add_bos_token": True,
         "add_eos_token": False,
         "chat_template": "",
+        # The runtime tokenizer requires the object and cross-checks it against
+        # tokenizer.json's added_tokens.
+        "added_tokens_decoder": {
+            str(token["id"]): {
+                "content": token["content"],
+                "single_word": token["single_word"],
+                "lstrip": token["lstrip"],
+                "rstrip": token["rstrip"],
+                "normalized": token["normalized"],
+                "special": token["special"],
+            }
+            for token in added
+        },
     }
+    # The runtime tokenizer takes its stop set from generation_config.json's eos_token_id.
+    generation = {"bos_token_id": bos, "eos_token_id": [eos]}
     return {
         "tokenizer.json": json.dumps(tokenizer, ensure_ascii=False).encode(),
         "tokenizer_config.json": json.dumps(config).encode(),
+        "generation_config.json": json.dumps(generation).encode(),
     }

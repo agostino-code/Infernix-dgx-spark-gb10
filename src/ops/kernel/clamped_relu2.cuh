@@ -14,8 +14,9 @@ __global__ void clamped_relu2_kernel(const __nv_bfloat16* __restrict__ x,
     const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float value = __bfloat162float(x[i]);
-    const float clamped =
-        __bfloat162float(__float2bfloat16_rn(clamp_scale * tanhf(value / clamp_scale)));
+    // The clamped value stays FP32: the reference squares it before the single BF16 store
+    // (relu(scale * tanh(x / scale)).square().to(x.dtype)).
+    const float clamped = clamp_scale * tanhf(value / clamp_scale);
     const float r = clamped > 0.0F ? clamped : 0.0F;
     out[i] = __float2bfloat16_rn(r * r);
 }

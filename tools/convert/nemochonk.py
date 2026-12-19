@@ -33,7 +33,7 @@ from tools.artifact.codecs.mxfp4_g32 import (
 
 from .model import Model, Parameter
 from .qwen3_5 import _f32, _fixed, _positive
-from .sources.logical import EncodedRows, LogicalSource
+from .sources.logical import EncodedRows, LogicalSource, transpose_source
 from .sources.safetensors import SafetensorsSource, tensor_source
 
 ARCHITECTURES = (
@@ -612,12 +612,26 @@ def build_model(
         raise ValueError("select text and supported optional components")
     params = load_params(base.root)
     config = text_config(params)
-    records: dict = {"text": {"config": config}}
+    # The text frontend resources: the Tekken tokenizer rendered from the checkpoint's tekken.json
+    # (tokenizer.json, tokenizer_config.json, generation_config.json). The runtime validates the
+    # tokenizer's public domain against the embedding rows.
+    from .nemochonk_tokenizer import tokenizer_resources
+    from .resources import token_domain
+
+    tokenizer_files = tokenizer_resources(base.root)
+    tokenizer_refs = {name: f"resource/text/{name}" for name in tokenizer_files}
+    resources = {object_id: tokenizer_files[name] for name, object_id in tokenizer_refs.items()}
+    token_count, special_token_ids = token_domain(
+        json.loads(tokenizer_files["tokenizer.json"]),
+        json.loads(tokenizer_files["tokenizer_config.json"]),
+        int(config["vocab_size"]),
+    )
+    records: dict = {"text": {"config": config, "resources": tokenizer_refs}}
     if "vision" in selected:
         records["vision"] = {"config": vision_config(params, config), "target": "text"}
     if "mtp" in selected:
         records["mtp"] = {"config": mtp_config(params), "target": "text"}
-    model = Model(records)
+    model = Model(records, resources=resources, token_count=token_count, special_token_ids=special_token_ids)
 
     planned = plan_parameters(base, params, components=selected)
     hidden = config["hidden_size"]
@@ -725,6 +739,26 @@ def build_model(
         info = base.describe(source_name)
         if info.dtype not in ("BF16", "F32"):
             raise ValueError(f"{source_name}: expected a BF16 or FP32 tensor, got {info.dtype}")
+        if logical.rsplit("/", 1)[-1] in ("q_conv1d", "k_conv1d", "v_conv1d"):
+            # The checkpoint stores the causal-conv weight as [channels, taps]; the runtime's
+            # Tensor {channels, taps} is tap-major in memory, so the converter transposes the
+            # payload to [taps, channels] (the Qwen3.5 convolution plan does the same).
+            kernel = int(config["linear_conv_kernel_dim"])
+            if len(info.shape) != 2 or info.shape[1] != kernel:
+                raise ValueError(f"{source_name}: expected [channels, {kernel}] conv weight, got {info.shape}")
+            channels = int(info.shape[0])
+            shape = (kernel, channels)
+            source = transpose_source(tensor_source(base, source_name, info.shape), (1, 0), shape)
+            model.add(
+                Parameter(
+                    logical,
+                    shape,
+                    source,
+                    direct_format="bf16",
+                    residency=logical.split("/", 1)[0],
+                )
+            )
+            continue
         shape = tuple(info.shape)
         want = expected.get(logical)
         if want is not None and want != shape:

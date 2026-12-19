@@ -244,8 +244,10 @@ void dense_ffn(const Config& c, const LayerParameters& lp, const Tensor& x, Tens
 }
 
 // Latent shortcut MoE: router on the normed shortcut, MXFP4 experts on the down-projected
-// shortcut, latent norm + up projection, shared expert on the FFN input.
-void moe_ffn(const Config& c, const LayerParameters& lp, const Tensor& streams_in, const Tensor& ffn_in,
+// shortcut, latent norm + up projection, shared expert on the FFN input. `shortcut` is the
+// read+norm of the residual streams at the block entry (before the attention write), as the
+// reference's block_input shortcut read is.
+void moe_ffn(const Config& c, const LayerParameters& lp, const Tensor& shortcut, const Tensor& ffn_in,
              Tensor& update, WorkspaceArena& arena, DeviceExecutionView execution) {
     const cudaStream_t stream = execution.stream;
     const auto& t = c.text;
@@ -258,11 +260,6 @@ void moe_ffn(const Config& c, const LayerParameters& lp, const Tensor& streams_i
     const std::int32_t top_k = static_cast<std::int32_t>(t.moe.top_k);
     const float clamp = t.activation_tanh_clamp_scale;
     auto scope = arena.scope();
-
-    // The shortcut read: from the streams at the block entry (before the attention write).
-    Tensor shortcut = alloc_bf16(arena, hidden, tokens);
-    ops::wide_residual_read(streams_in, m.shortcut_reader, m.shortcut_norm, t.rms_norm_eps,
-                            static_cast<std::int32_t>(t.residual.streams), shortcut, stream);
 
     Tensor idx = arena.alloc(DType::I32, {top_k, tokens});
     Tensor wt = arena.alloc(DType::FP32, {top_k, tokens});
@@ -386,6 +383,12 @@ void prefill_forward(const Parameters& p, const Config& c, const Tensor& ids, Te
         const auto& lp = p.layers[static_cast<std::size_t>(layer)];
         ops::wide_residual_read(*in, lp.attention_connection.read, lp.attention_norm, t.rms_norm_eps,
                                 streams_count, attn_in, stream);
+        Tensor shortcut;
+        if (lp.is_moe) {
+            shortcut = alloc_bf16(arena, hidden_size, tokens);
+            ops::wide_residual_read(*in, lp.moe.shortcut_reader, lp.moe.shortcut_norm, t.rms_norm_eps,
+                                    streams_count, shortcut, stream);
+        }
         LayerDecodeState* layer_state = state != nullptr ? &state->layers[static_cast<std::size_t>(layer)] : nullptr;
         if (lp.is_gdp) {
             gdp_attention(c, lp.gdp, attn_in, mixer, arena, execution, layer_state);
@@ -399,7 +402,7 @@ void prefill_forward(const Parameters& p, const Config& c, const Tensor& ids, Te
             ops::wide_residual_read(*in, lp.ffn_connection.read, lp.ffn_norm, t.rms_norm_eps, streams_count,
                                     ffn_in, stream);
             if (lp.is_moe) {
-                moe_ffn(c, lp, *in, ffn_in, update, arena, execution);
+                moe_ffn(c, lp, shortcut, ffn_in, update, arena, execution);
             } else {
                 dense_ffn(c, lp, ffn_in, update, arena, stream);
             }
@@ -466,6 +469,12 @@ void decode_forward(const Parameters& p, const Config& c, std::int32_t token, Te
         auto* layer_state = &state.layers[static_cast<std::size_t>(layer)];
         ops::wide_residual_read(*in, lp.attention_connection.read, lp.attention_norm, t.rms_norm_eps,
                                 streams_count, attn_in, stream);
+        Tensor shortcut;
+        if (lp.is_moe) {
+            shortcut = alloc_bf16(arena, hidden_size, 1);
+            ops::wide_residual_read(*in, lp.moe.shortcut_reader, lp.moe.shortcut_norm, t.rms_norm_eps,
+                                    streams_count, shortcut, stream);
+        }
         if (lp.is_gdp) {
             gdp_attention(c, lp.gdp, attn_in, mixer, arena, execution, layer_state);
         } else {
@@ -478,7 +487,7 @@ void decode_forward(const Parameters& p, const Config& c, std::int32_t token, Te
             ops::wide_residual_read(*in, lp.ffn_connection.read, lp.ffn_norm, t.rms_norm_eps, streams_count,
                                     ffn_in, stream);
             if (lp.is_moe) {
-                moe_ffn(c, lp, *in, ffn_in, update, arena, execution);
+                moe_ffn(c, lp, shortcut, ffn_in, update, arena, execution);
             } else {
                 dense_ffn(c, lp, ffn_in, update, arena, stream);
             }

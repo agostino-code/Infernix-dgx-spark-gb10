@@ -114,3 +114,31 @@ Needed for the fork to serve the model; none of it exists yet on `feat/nemochonk
   kMinTokens=8) vs the recurrent decode route (3 steps) — the same chunked-prefill /
   recurrent-decode split as the reference. Open: Program (EngineCore contract), Frontend (Tekken
   resources + Mistral chat template + output session), engine instance + wiring, nsys.
+
+- 2026-12-19 (round 5, Engine path + numerical bugs): the whole Engine route is live and the
+  trunk is numerically checked. Frontend resources (`tokenizer.json` / `tokenizer_config.json` /
+  `generation_config.json` from tekken.json) are wired into the converter's `build_model` and the
+  C++ loader (`Model::resources`; `FrontendResources` carries the V15 control token ids);
+  the artifact was re-converted with the resources (31,056 objects). The generic
+  `text::Tokenizer` gained the Tekken pipeline (`kTekkenSplitPattern`, digit runs grouped from the
+  right, no contraction suffix; 68-case golden vs mistral-common). The Mistral V15 chat encoding
+  (`frontend/prompt.cpp`: normalizer's consecutive-role merging, tool-result ordering, Python
+  json.dumps tool/settings/argument form, `[SYSTEM_PROMPT]`, `[AVAILABLE_TOOLS]`,
+  `[MODEL_SETTINGS]`, `[INST]`, `[THINK]`, `[TOOL_CALLS]`/`[ARGS]`, `[TOOL_RESULTS]`) matches
+  mistral-common on 20 prompt cases (tokenizer.json match too). The output session implements the
+  `[THINK]` reasoning channel, EOS/stop strings, the thinking budget's injected `[/THINK]` and
+  the Mistral tool-call parser; `Frontend`, `Program` (flat per-lane decode state, whole-prompt
+  prefill, per-lane decode, sampling, commit) and `NemoChonkInstance` + Engine dispatch are wired.
+  Real artifact: forward, decode, Program and Engine tests pass; the Engine generates
+  `Hello! How can I help you today?` after the reasoning turn.
+  Numerical verification: block 0 (GDP + dense FFN) was compared against a torch reference over
+  the HF weights. That found and fixed three bugs: the causal-conv weights were read in the
+  checkpoint's `[channels, taps]` order instead of the runtime's tap-major Tensor (converter now
+  transposes them to `[taps, channels]`, loader binds that shape); the MoE shortcut read+norm is
+  taken from the block-entry streams (not the post-attention streams, as the reference's
+  `block_input` is); `clamped_relu2` rounds the squared activation once (not the clamped value),
+  and `wide_residual_write` rounds the write/retention factors to BF16 like the reference. The
+  model now answers `The capital of France is` with ` Paris` (argmax 13125, logit 18.3) and the
+  chat prompt with the expected `[THINK]` first token (argmax 34, logit 35.5). Open: MTP/vision
+  and constraints are not wired, and the new ops still lack permanent naive-oracle tests (the
+  block-0 torch reference was a one-off); nsys profiling not started.

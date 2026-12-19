@@ -1,0 +1,125 @@
+#include "runtime/engine/nemochonk_instance.h"
+
+#include "core/device.h"
+#include "core/startup.h"
+#include "models/nemochonk/load.h"
+#include "runtime/engine/diagnostics.h"
+#include "runtime/engine/engine_plan.h"
+
+#include <chrono>
+#include <stdexcept>
+#include <string>
+
+namespace infernix::runtime {
+namespace {
+
+void refuse(bool condition, const char* what) {
+    if (condition) { throw std::invalid_argument(std::string("NemoChonk: ") + what); }
+}
+
+} // namespace
+
+bool artifact_is_nemochonk(const artifact::Reader& reader) { return models::nemochonk::is_nemochonk(reader); }
+
+EngineOptions normalize_nemochonk_options(EngineOptions options) {
+    refuse(options.purpose == EnginePurpose::CausalScoring, "causal scoring is not supported yet");
+    refuse(options.speculative.backend != SpeculativeBackend::None ||
+               options.speculative.backend_auto || !options.speculative.draft_model.empty(),
+           "speculative drafting is not supported yet");
+    refuse(options.lossless || options.reference, "the lossless route is not supported yet");
+    refuse(options.enable_vision, "vision inputs are not supported yet");
+    if (options.prefill_chunk == 0) { options.prefill_chunk = 256; }
+    if (options.max_concurrency == 0) { options.max_concurrency = 1; }
+    return options;
+}
+
+NemoChonkInstance::NemoChonkInstance(std::unique_ptr<models::nemochonk::Model> source,
+                                     const EngineOptions& options)
+    : model(std::move(source)), parameters(*model),
+      frontend(model->resources(), models::nemochonk::FrontendOptions{
+                                       .max_context = options.max_context,
+                                       .thinking_budget_message = options.thinking_budget_message}),
+      capacity(options.max_context) {}
+
+NemoChonkInstance::~NemoChonkInstance() = default;
+
+ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceContext& device, EnginePlan* planned) {
+    const auto start = std::chrono::steady_clock::now();
+    const artifact::Reader reader(requested.artifact_path);
+    if (!models::nemochonk::is_nemochonk(reader)) {
+        throw std::invalid_argument("artifact is not NemoChonkForCausalLM");
+    }
+    const EngineOptions options = normalize_nemochonk_options(requested);
+    models::LoadOptions load_options = models::load_options(options, models::Architecture::NemoChonk);
+    auto plan = models::nemochonk::plan_load(reader, load_options);
+    const std::uint32_t concurrency =
+        std::max<std::uint32_t>(1, std::min<std::uint32_t>(options.max_concurrency,
+                                                            models::nemochonk::kMaximumConcurrency));
+    models::nemochonk::ProgramOptions program_options;
+    program_options.max_context = options.max_context;
+    program_options.max_concurrency = concurrency;
+    program_options.prefill_chunk = options.prefill_chunk;
+    const models::nemochonk::ProgramDevicePlan device_plan =
+        models::nemochonk::Program::plan_device(program_options, plan.config());
+    if (planned != nullptr) {
+        const VramSnapshot vram = open_vram_budget_source(device.device, options.vram_past_budget)->query();
+        const HostMemorySnapshot host = host_memory_snapshot();
+        plan_readings(*planned, device.props.name, vram, host, options);
+        planned->architecture = std::string(models::architecture_name(models::Architecture::NemoChonk));
+        planned->max_context = options.max_context;
+        planned->vram.weights_bytes = plan.device_bytes();
+        planned->vram.state_bytes = device_plan.state;
+        planned->vram.workspace_bytes = device_plan.workspace + device_plan.io;
+        planned->vram.kv_bytes = 0;
+        planned->vram.minimum_reservation_bytes = device_plan.fixed_bytes();
+        planned->vram.planned_bytes = plan.device_bytes() + device_plan.fixed_bytes();
+        planned->vram.left_bytes = planned->vram.planned_bytes <= vram.device_free
+                                       ? vram.device_free - planned->vram.planned_bytes
+                                       : 0;
+        if (planned->vram.planned_bytes > vram.device_free) {
+            plan_refuse(*planned, "NemoChonk: the model and the Program's fixed buffers exceed the free device memory");
+        }
+        return {nullptr, LoadSummary{}, ModelMetadata{}, options};
+    }
+    auto model = models::nemochonk::materialize_model(std::move(plan), device, &options.startup_observer);
+    auto instance = std::make_unique<NemoChonkInstance>(std::move(model), options);
+    instance->program = std::make_unique<models::nemochonk::Program>(instance->parameters, device, program_options);
+    // The state capacity resolution (the Program's own fixed buffers; no paged pool).
+    KvCapacityResolution& resolution = instance->kv_capacity_resolution;
+    resolution.mode = KvCapacityMode::Explicit;
+    resolution.main_page_groups = 1;
+    resolution.maximum_main_page_groups = 1;
+    resolution.resolved_tokens = instance->capacity;
+    resolution.minimum_runtime_reservation_bytes = device_plan.fixed_bytes();
+    resolution.runtime_reservation_bytes = device_plan.fixed_bytes();
+    resolution.bytes_per_additional_main_page_group = 0;
+    resolution.available_after_weights_bytes = 0;
+    resolution.available_after_startup_bytes = 0;
+    resolution.automatic_headroom_bytes = 0;
+    resolution.planned_slack_bytes = 0;
+
+    const auto& stats = instance->model->storage_stats();
+    const auto& text = instance->model->config().text;
+    LoadSummary summary;
+    summary.architecture = std::string(models::architecture_name(models::Architecture::NemoChonk));
+    summary.model_name = instance->model->info().name;
+    summary.load_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    summary.upload_seconds = stats.upload_seconds;
+    summary.artifact_bytes_read = stats.read_bytes;
+    summary.host_to_device_bytes = stats.h2d_bytes;
+    summary.peak_staging_bytes = stats.peak_staging_bytes;
+    summary.device_object_count = stats.device_object_count;
+    summary.host_object_count = stats.host_object_count;
+    summary.weight_formats = {"mxfp4_e2m1_g32_e8m0", "bf16", "fp32"};
+    summary.request_invariant = true;
+    ModelMetadata metadata;
+    metadata.model_id = instance->model->info().name;
+    metadata.vocab_size = text.vocab_size;
+    metadata.embedding_size = text.hidden_size;
+    metadata.native_context = text.max_position_embeddings;
+    metadata.weights_id = "mxfp4_e2m1_g32_e8m0";
+    metadata.weight_bytes = stats.h2d_bytes;
+    return {std::move(instance), std::move(summary), std::move(metadata), options};
+}
+
+} // namespace infernix::runtime

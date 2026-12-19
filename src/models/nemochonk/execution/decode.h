@@ -29,6 +29,14 @@ struct SequenceState {
     std::int32_t mtp_position = 0;
 };
 
+// The state's byte size for a sequence of at most `capacity` positions, and the view of an
+// already allocated device buffer of that size (the caller zeroes it once for a fresh sequence;
+// every tensor is 256-byte aligned). The MTP caches are not part of the layout: the trunk
+// execution does not run the MTP layer yet.
+[[nodiscard]] std::size_t sequence_state_bytes(const TextConfig& t, std::int32_t capacity);
+[[nodiscard]] SequenceState sequence_state_view(const TextConfig& t, std::int32_t capacity,
+                                                std::uint8_t* base);
+
 // One decode token at `position = state.position`: writes hidden BF16 [H, 1] and, when `logits`
 // is non-null, the vocab logits ([V, 1]; FP32 when the config records head_dtype float32), then
 // advances state.position.

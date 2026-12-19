@@ -1,0 +1,800 @@
+// infernix::models::nemochonk - the Program: lanes, their decode states, the prefill and decode
+// calls, sampling and the commit of each round.
+
+#include "models/nemochonk/program/program.h"
+
+#include "core/arena.h"
+#include "core/device.h"
+#include "infernix/ops/linear.h"
+#include "infernix/ops/sampling.h"
+#include "models/nemochonk/execution/decode.h"
+#include "models/nemochonk/execution/forward.h"
+
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+
+#include <cuda_runtime.h>
+
+namespace infernix::models::nemochonk {
+namespace detail {
+
+struct QuoteImpl {};
+struct ResumeStateImpl {};
+
+struct BasePlanImpl {
+    std::vector<TokenId> tokens;
+    runtime::ResolvedExecutionOptions options;
+    runtime::RequestPlanSummary summary;
+};
+
+struct ContractAccess {
+    static SequenceHandle handle(const void* owner, std::uint32_t lane, std::uint64_t epoch) {
+        SequenceHandle h;
+        h.owner_ = owner;
+        h.lane_ = lane;
+        h.epoch_ = epoch;
+        return h;
+    }
+    static const void* owner(SequenceHandle h) noexcept { return h.owner_; }
+    static std::uint32_t lane(SequenceHandle h) noexcept { return h.lane_; }
+    static std::uint64_t epoch(SequenceHandle h) noexcept { return h.epoch_; }
+    static ResumeStateImpl* resume(ResumeState* r) noexcept { return r != nullptr ? r->impl_.get() : nullptr; }
+    static void set_pending(PendingBatch& p, const void* owner, std::uint64_t transaction,
+                            std::span<const SequenceHandle> rows, std::span<const TokenId> tokens,
+                            std::span<const std::int32_t> counts, std::uint32_t stride,
+                            runtime::ExecutionTiming timing) {
+        p.owner_ = owner;
+        p.transaction_ = transaction;
+        p.row_count_ = rows.size();
+        for (std::size_t i = 0; i < rows.size() && i < kMaximumConcurrency; ++i) p.rows_[i] = rows[i];
+        p.tokens_ = tokens;
+        p.row_counts_ = counts;
+        p.row_stride_ = stride;
+        p.timing_ = timing;
+    }
+};
+
+} // namespace detail
+
+ResumeState::ResumeState(std::unique_ptr<detail::ResumeStateImpl> impl, std::uint32_t frontier) noexcept
+    : impl_(std::move(impl)), frontier_(frontier) {}
+ResumeState::ResumeState(ResumeState&&) noexcept            = default;
+ResumeState& ResumeState::operator=(ResumeState&&) noexcept = default;
+ResumeState::~ResumeState()                                 = default;
+
+RequestBasePlan::RequestBasePlan(std::unique_ptr<detail::BasePlanImpl> impl) noexcept : impl_(std::move(impl)) {}
+RequestBasePlan::RequestBasePlan(RequestBasePlan&&) noexcept            = default;
+RequestBasePlan& RequestBasePlan::operator=(RequestBasePlan&&) noexcept = default;
+RequestBasePlan::~RequestBasePlan()                                     = default;
+const runtime::RequestPlanSummary& RequestBasePlan::summary() const noexcept { return impl_->summary; }
+
+namespace {
+
+// The forward's workspace for a prefill of `T` columns: the per-column allocations of the
+// prefill_forward (the arena peak is one layer's scope over the persistent outer buffers) plus a
+// margin for the fixed expert-dequant and chunk buffers.
+std::uint64_t forward_workspace_bytes(const Config& c, std::uint32_t T) {
+    const TextConfig& t = c.text;
+    const std::uint64_t h = t.hidden_size;
+    const std::uint64_t columns = T;
+    // The outer buffers: the embedding, the two wide-residual stream sets, attn_in, mixer, ffn_in
+    // and update ([H, T] BF16 each; the streams [H, S, T] BF16 each).
+    const std::uint64_t outer = h * columns * (4 * t.residual.streams + 10);
+
+    // GDP: the projections, the conv outputs, q/k/v prepared views, the decay/beta FP32 arrays,
+    // the recurrent output and the compacted gated-norm input.
+    const std::uint64_t key_w = t.gdp.key_width();
+    const std::uint64_t k_w   = t.gdp.k_width();
+    const std::uint64_t v_w   = t.gdp.value_width();
+    const std::uint64_t v_h   = t.gdp.value_heads;
+    const std::uint64_t hh    = t.gdp.householder;
+    const std::uint64_t kd    = t.gdp.key_head_dim;
+    const std::uint64_t vd    = t.gdp.value_head_dim;
+    const std::uint64_t gdp =
+        columns * (2 * (key_w + k_w + 2 * v_w + v_h + v_h * hh) + 2 * (key_w + k_w + v_w) +
+                   2 * (2 * kd * t.gdp.key_heads * hh + 128 * v_h * hh) + 8 * v_h * hh +
+                   2 * 128 * v_h * hh + 4 * vd * v_h) +
+        4096;
+
+    // DSA: the q/k/v and indexer projections, the attention output, the chunked score tile
+    // (FP32 [n, len] with n <= T, len <= 256) and the index tile ([top_k, len] I32).
+    const std::uint64_t q_w = t.attention.query_width();
+    const std::uint64_t kv  = t.attention.key_width();
+    const std::uint64_t dsa =
+        columns * 2 * (2 * q_w + 2 * kv + h + t.indexer.heads * t.indexer.head_dim + 2 * t.indexer.head_dim +
+                       t.indexer.heads) +
+        4 * columns * std::min<std::uint64_t>(columns, 256) + 4 * t.indexer.top_k * 256 + 4096;
+
+    // The dense FFN: its intermediate is four times the hidden size in this family (the config
+    // does not carry it); ten byte-columns of [2 * 4H, T] cover the up projection and its input.
+    const std::uint64_t dense = columns * 2 * (2 * 4 * h) + 1024;
+
+    // MoE: the shortcut, the latent routing path, the shared expert and the per-expert dequant
+    // weights (four [inter, latent] BF16 matrices, freed per expert scope) plus the router pairs.
+    const std::uint64_t moe =
+        columns * (8 * h + 10 * t.moe.latent + 10 * t.moe.intermediate + 8 * t.moe.top_k) +
+        4 * t.moe.intermediate * t.moe.latent + (64ULL << 20);
+    return outer + std::max({gdp, dsa, dense, moe}) + (32ULL << 20);
+}
+
+// The io layout's byte total: every section 16-byte aligned (the sampling configs and the ops'
+// vector reads need it), the per-lane arrays contiguous.
+std::uint64_t io_bytes(std::uint32_t concurrency, std::uint32_t vocab, std::uint32_t H,
+                       std::uint32_t head_bytes) {
+    const auto align = [](std::uint64_t x) { return (x + 15) & ~15ULL; };
+    std::uint64_t off = 0;
+    off += align(std::uint64_t{concurrency} * sizeof(ops::SamplingConfig));  // d_configs
+    off += align(std::uint64_t{concurrency} * vocab * 4);                    // counts
+    off += align(std::uint64_t{concurrency} * H * 2);                        // hidden
+    off += align(std::uint64_t{concurrency} * vocab * head_bytes);           // logits
+    off += align(std::uint64_t{concurrency} * 4);                            // ids
+    off += align(std::uint64_t{concurrency} * 4);                            // positions
+    off += align(std::uint64_t{concurrency} * 4);                            // sampled
+    return off + 16;
+}
+
+void check_cuda(cudaError_t status, const char* what) {
+    if (status != cudaSuccess) {
+        throw std::runtime_error(std::string("nemochonk program: ") + what + ": " + cudaGetErrorString(status));
+    }
+}
+
+} // namespace
+
+namespace detail {
+
+class ProgramImpl {
+public:
+    ProgramImpl(const execution::Parameters& parameters, DeviceContext& device, ProgramOptions o)
+        : params(parameters), config(parameters.config()), text(params.config().text), options(std::move(o)) {
+        stream    = device.stream;
+        execution = device.execution_view();
+        vocab     = static_cast<std::int32_t>(text.vocab_size);
+        H         = static_cast<std::int32_t>(text.hidden_size);
+        S         = static_cast<std::int32_t>(text.residual.streams);
+        W         = S * H;
+        head_bytes = text.head_fp32 ? 4U : 2U;
+        max_context = options.max_context;
+        concurrency = std::max<std::uint32_t>(1, std::min<std::uint32_t>(options.max_concurrency, kMaximumConcurrency));
+        prefill_chunk = std::max<std::uint32_t>(1, options.prefill_chunk);
+        // The prefill processes the whole prompt in one call, so the forward workspace is sized for
+        // the largest prompt the Program admits (max_context), not a fixed chunk.
+        state_bytes = execution::sequence_state_bytes(text, static_cast<std::int32_t>(max_context));
+        lanes.resize(concurrency);
+        h_configs.resize(concurrency);
+
+        // The states: one decode state image per lane.
+        check_cuda(cudaMalloc(&state_base, state_bytes * concurrency), "the state allocation");
+        states.reserve(concurrency);
+        for (std::uint32_t i = 0; i < concurrency; ++i) {
+            states.push_back(execution::sequence_state_view(text, static_cast<std::int32_t>(max_context),
+                                                           state_base + state_bytes * i));
+        }
+        const std::uint64_t forward_bytes = forward_workspace_bytes(config, max_context);
+        const std::uint64_t sample_bytes = ops::sampling_workspace_capacity_bytes(
+            vocab, 1, static_cast<std::int32_t>(concurrency));
+        plan.state = state_bytes * concurrency;
+        plan.workspace = forward_bytes + sample_bytes;
+        plan.io = io_bytes(concurrency, static_cast<std::uint32_t>(vocab), static_cast<std::uint32_t>(H),
+                           head_bytes);
+        arena = std::make_unique<DeviceArena>(static_cast<std::size_t>(plan.workspace));
+        check_cuda(cudaMalloc(&io, static_cast<std::size_t>(plan.io)), "the io allocation");
+        std::uint8_t* cursor = static_cast<std::uint8_t*>(io);
+        const auto align = [&](std::uint64_t x) {
+            cursor = reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(cursor) + 15) & ~std::uintptr_t{15});
+            (void)x;
+        };
+        align(0);
+        d_configs = cursor;
+        cursor += concurrency * sizeof(ops::SamplingConfig);
+        align(0);
+        counts = reinterpret_cast<std::int32_t*>(cursor);
+        cursor += static_cast<std::size_t>(concurrency) * vocab * 4;
+        align(0);
+        hidden = cursor;
+        cursor += static_cast<std::size_t>(concurrency) * H * 2;
+        align(0);
+        logits = cursor;
+        cursor += static_cast<std::size_t>(concurrency) * vocab * head_bytes;
+        align(0);
+        ids = reinterpret_cast<TokenId*>(cursor);
+        cursor += concurrency * sizeof(TokenId);
+        align(0);
+        positions = reinterpret_cast<std::int32_t*>(cursor);
+        cursor += concurrency * 4;
+        align(0);
+        sampled = reinterpret_cast<TokenId*>(cursor);
+        cursor += concurrency * sizeof(TokenId);
+        check_cuda(cudaMemsetAsync(io, 0, static_cast<std::size_t>(plan.io), stream), "the io zero");
+    }
+
+    ~ProgramImpl() {
+        if (io != nullptr) cudaFree(io);
+        if (state_base != nullptr) cudaFree(state_base);
+        arena.reset();
+    }
+
+    struct Lane {
+        bool bound = false;
+        std::uint64_t epoch = 0;
+        std::vector<TokenId> prompt;
+        std::uint32_t processed = 0;  // prompt tokens consumed (the whole prompt after the prefill)
+        std::int32_t pos = 0;         // the next position the state will consume
+        TokenId last = -1;            // the token the next decode consumes (the last accepted output)
+        TokenId pending = -1;         // the sampled token of the open pending batch
+        std::uint64_t seed = 0;
+        std::uint32_t generated = 0;
+        std::optional<runtime::ResolvedExecutionOptions> options;
+        std::int32_t round_start = 0;  // the position the open pending round consumed from
+        std::uint32_t round_count = 0; // the tokens the open pending round produced
+        std::uint64_t prefill_ns = 0;  // the prompt calls' wall time
+        std::uint64_t decode_ns = 0;   // the decode rounds' wall time
+        bool terminal = false;
+        std::uint64_t transaction = 0;
+    };
+
+    const execution::Parameters& params;
+    const Config& config;
+    const TextConfig& text;
+    ProgramOptions options;
+    ProgramDevicePlan plan;
+    std::int32_t vocab = 0, H = 0, S = 0, W = 0;
+    std::uint32_t head_bytes = 2;
+    std::uint32_t max_context = 0, concurrency = 1, prefill_chunk = 256;
+    std::size_t state_bytes = 0;
+    std::uint8_t* state_base = nullptr;
+    std::vector<execution::SequenceState> states;
+    std::unique_ptr<DeviceArena> arena;
+    void* io = nullptr;
+    TokenId* ids = nullptr;
+    std::int32_t* positions = nullptr;
+    TokenId* sampled = nullptr;
+    std::vector<ops::SamplingConfig> h_configs;
+    void* d_configs = nullptr;
+    std::int32_t* counts = nullptr;
+    std::uint8_t* hidden = nullptr;
+    std::uint8_t* logits = nullptr;
+    std::vector<Lane> lanes;
+    bool binding = false;
+    std::uint32_t binding_lane = 0;
+    std::uint64_t next_transaction = 1;
+    std::uint64_t pending_transaction = 0;
+    // the pending batch's host storage
+    std::array<TokenId, kMaximumConcurrency * 8> batch_tokens{};
+    std::array<std::int32_t, kMaximumConcurrency> batch_counts{};
+    std::array<SequenceHandle, kMaximumConcurrency> batch_rows{};
+    std::size_t batch_row_count = 0;
+    std::uint32_t batch_stride = 1;
+    std::uint64_t reserved_bytes = 0;
+    std::function<void()> waker;
+    cudaStream_t stream = nullptr;
+    DeviceExecutionView execution;
+
+    // ---- helpers ----
+    Lane& lane_for(SequenceHandle h) {
+        if (ContractAccess::owner(h) != this || ContractAccess::lane(h) >= lanes.size()) {
+            throw std::invalid_argument("nemochonk program: the sequence handle does not belong to this Program");
+        }
+        Lane& lane = lanes[ContractAccess::lane(h)];
+        if (!lane.bound || lane.epoch != ContractAccess::epoch(h)) {
+            throw std::invalid_argument("nemochonk program: stale sequence handle");
+        }
+        return lane;
+    }
+    SequenceHandle handle_for(std::uint32_t idx) const {
+        return ContractAccess::handle(this, idx, lanes[idx].epoch);
+    }
+    const execution::SequenceState& state_for(std::uint32_t idx) const { return states[idx]; }
+    execution::SequenceState& state_for(std::uint32_t idx) { return states[idx]; }
+    std::uint32_t lane_index_of(const Lane& lane) const {
+        return static_cast<std::uint32_t>(&lane - lanes.data());
+    }
+    DType logit_dtype() const noexcept { return text.head_fp32 ? DType::FP32 : DType::BF16; }
+    Tensor logits_tensor(std::uint32_t lane) {
+        return Tensor(logits + static_cast<std::size_t>(lane) * vocab * head_bytes, logit_dtype(),
+                      {vocab, 1});
+    }
+
+    // The prefill's last hidden column through the output head (the whole [V, T] logits are not
+    // materialized; only the sampled column is projected).
+    void project_head(const std::uint8_t* hidden_row, std::uint32_t lane) {
+        Tensor x(const_cast<std::uint8_t*>(hidden_row), DType::BF16, {H, 1});
+        Tensor out = logits_tensor(lane);
+        ops::linear(x, params.output_head.weight, out, params.output_head.policy, *arena, stream);
+    }
+
+    void sample_lane(std::uint32_t lane_index) {
+        Lane& lane = lanes[lane_index];
+        const auto& ro = *lane.options;
+        ops::SamplingConfig& cfg = h_configs[lane_index];
+        cfg = ops::SamplingConfig{};
+        cfg.temperature = ro.sampling.temperature;
+        cfg.top_k = ro.sampling.top_k;
+        cfg.top_p = ro.sampling.top_p;
+        cfg.min_p = ro.sampling.min_p;
+        cfg.presence_penalty = ro.sampling.presence_penalty;
+        cfg.frequency_penalty = ro.sampling.frequency_penalty;
+        cfg.seed = ro.sampling.seed;
+        cfg.token_counts = counts + static_cast<std::size_t>(lane_index) * vocab;
+        cfg.nonfinite = nullptr;
+        check_cuda(cudaMemcpyAsync(static_cast<std::uint8_t*>(d_configs) +
+                                       static_cast<std::size_t>(lane_index) * sizeof(ops::SamplingConfig),
+                                   &cfg, sizeof(ops::SamplingConfig), cudaMemcpyHostToDevice, stream),
+                   "the sampling config copy");
+        // One row: the lane's logits column; the RNG key's logical position is the produced
+        // token's position (the lane's next position after the forward).
+        const std::int32_t logical = lane.pos;
+        check_cuda(cudaMemcpyAsync(positions + lane_index, &logical, 4, cudaMemcpyHostToDevice, stream),
+                   "the sampling position copy");
+        Tensor lg = logits_tensor(lane_index);
+        Tensor out(sampled + lane_index, DType::I32, {1});
+        Tensor pos(positions + lane_index, DType::I32, {1});
+        ops::sample(lg, out, vocab, reinterpret_cast<const ops::SamplingConfig*>(d_configs) + lane_index, pos,
+                    ops::kSamplePurposeDecode, *arena, stream);
+        TokenId value = 0;
+        check_cuda(cudaMemcpyAsync(&value, sampled + lane_index, sizeof(TokenId), cudaMemcpyDeviceToHost, stream),
+                   "the sampled token copy");
+        check_cuda(cudaStreamSynchronize(stream), "the sampled token read");
+        lane.pending = value;
+    }
+
+    // ---- prefill/decode ----
+    void run_decode_step(std::uint32_t lane_index) {
+        Lane& lane = lanes[lane_index];
+        Tensor hidden_tensor(hidden + static_cast<std::size_t>(lane_index) * H * 2, DType::BF16, {H, 1});
+        Tensor logits_out = logits_tensor(lane_index);
+        execution::decode_forward(params, config, static_cast<std::int32_t>(lane.last), hidden_tensor,
+                                  &logits_out, *arena, execution, state_for(lane_index));
+        lane.pos = state_for(lane_index).position;
+    }
+
+    // The lane's output logits for the next sample: decode the last token, then sample.
+    void prepare_logits(std::uint32_t lane_index) {
+        run_decode_step(lane_index);
+        sample_lane(lane_index);
+    }
+
+    void increment_counts(std::uint32_t lane_index, TokenId token) {
+        if (token < 0 || token >= vocab) return;
+        std::int32_t c = 0;
+        check_cuda(cudaMemcpyAsync(&c, counts + static_cast<std::size_t>(lane_index) * vocab + token, 4,
+                                   cudaMemcpyDeviceToHost, stream),
+                   "the count read");
+        check_cuda(cudaStreamSynchronize(stream), "the count read wait");
+        c += 1;
+        check_cuda(cudaMemcpyAsync(counts + static_cast<std::size_t>(lane_index) * vocab + token, &c, 4,
+                                   cudaMemcpyHostToDevice, stream),
+                   "the count write");
+    }
+
+    // ---- the contract methods ----
+    RequestBasePlan plan_request(PreparedPrompt&& prompt, const runtime::ResolvedExecutionOptions& ro) {
+        if (!prompt) throw std::invalid_argument("nemochonk: an empty prepared prompt");
+        std::unique_ptr<PreparedPromptData> data = std::move(prompt).take();
+        const auto n = static_cast<std::uint32_t>(data->token_ids.size());
+        if (n == 0 || n > max_context) {
+            throw std::invalid_argument("nemochonk: the prompt is empty or exceeds max_context");
+        }
+        auto base = std::make_unique<BasePlanImpl>();
+        base->tokens = std::move(data->token_ids);
+        base->options = ro;
+        base->summary.prompt_tokens = n;
+        base->summary.requested_output_tokens = ro.requested_output_tokens;
+        const std::uint32_t capacity_output = max_context - n + 1U;
+        base->summary.effective_output_tokens = std::min(ro.requested_output_tokens, capacity_output);
+        base->summary.effective_limit_reason =
+            ro.requested_output_tokens <= capacity_output ? FinishReason::OutputLimit : FinishReason::ContextCapacity;
+        base->summary.publish_continuation = false;
+        return RequestBasePlan(std::move(base));
+    }
+
+    std::vector<SourceCandidate> sources() {
+        SourceCandidate root;
+        root.reused_tokens = 0;
+        root.reuse_path = PrefixReusePath::Root;
+        return {root};
+    }
+
+    BindingReservation start_binding(const RequestBasePlan& base, runtime::LaneId lane_id, const SourceCandidate&) {
+        if (binding) throw std::logic_error("nemochonk: a context transaction is already open");
+        if (lane_id.value >= lanes.size() || lanes[lane_id.value].bound) {
+            throw std::logic_error("nemochonk: the binding's lane is not free");
+        }
+        const BasePlanImpl& b = *base.impl_;
+        Lane& lane = lanes[lane_id.value];
+        lane = Lane{};
+        lane.bound = true;
+        lane.epoch += 1;
+        lane.prompt = b.tokens;
+        lane.options = b.options;
+        lane.seed = b.options.sampling.seed;
+        check_cuda(cudaMemsetAsync(state_base + state_bytes * lane_id.value, 0, state_bytes, stream), "the state zero");
+        check_cuda(cudaMemsetAsync(counts + static_cast<std::size_t>(lane_id.value) * vocab, 0,
+                                   static_cast<std::size_t>(vocab) * 4, stream),
+                   "the counts zero");
+        binding = true;
+        binding_lane = lane_id.value;
+        BindingReservation out;
+        out.reserved = true;
+        return out;
+    }
+
+    ContextProgress poll_context() {
+        ContextProgress p;
+        p.kind = ContextOperationKind::Bind;
+        if (!binding) {
+            p.complete = true;
+            return p;
+        }
+        binding = false;
+        p.advanced = true;
+        p.complete = true;
+        p.published = true;
+        p.sequence = handle_for(binding_lane);
+        return p;
+    }
+
+    bool has_context_transaction() const noexcept { return binding; }
+    bool context_blocks(SequenceHandle) const noexcept { return false; }
+
+    runtime::ResourceReservation reserve_units(std::span<const ExecutionUnit> units) {
+        for (const ExecutionUnit& u : units) {
+            const std::uint32_t ln = ContractAccess::lane(u.sequence);
+            if (ContractAccess::owner(u.sequence) != this || ln >= lanes.size() || !lanes[ln].bound ||
+                lanes[ln].epoch != ContractAccess::epoch(u.sequence)) {
+                runtime::ResourceReservation out;
+                out.reserved = false;
+                out.shortage = runtime::ContextResourceUsage{};
+                return out;
+            }
+        }
+        runtime::ResourceReservation out;
+        out.reserved = true;
+        return out;
+    }
+
+    PrefillProgress advance_prefill(SequenceHandle sequence) {
+        PrefillProgress progress;
+        Lane& lane = lane_for(sequence);
+        const auto prefill_start = std::chrono::steady_clock::now();
+        const auto n = static_cast<std::uint32_t>(lane.prompt.size());
+        progress.summary.prompt_tokens = n;
+        progress.summary.reused_prompt_tokens = 0;
+        progress.summary.prefix_reuse_path = PrefixReusePath::Root;
+        if (lane.processed != 0) {
+            throw std::logic_error("nemochonk prefill: the prompt was already prefilled");
+        }
+        if (n == 0 || n > max_context) {
+            throw std::invalid_argument("nemochonk prefill: the prompt is empty or exceeds max_context");
+        }
+        const std::uint32_t idx = lane_index_of(lane);
+        {
+            auto scope = arena->scope();
+            Tensor ids_tensor = arena->alloc(DType::I32, {static_cast<std::int32_t>(n)});
+            check_cuda(cudaMemcpyAsync(ids_tensor.data, lane.prompt.data(), std::size_t{n} * 4,
+                                       cudaMemcpyHostToDevice, stream),
+                       "the prompt ids copy");
+            Tensor hidden_tensor = arena->alloc(DType::BF16, {H, static_cast<std::int32_t>(n)});
+            execution::prefill_forward(params, config, ids_tensor, hidden_tensor, nullptr, *arena,
+                                       execution, &state_for(idx));
+            lane.processed = n;
+            lane.pos = state_for(idx).position;
+            progress.processed_prompt_tokens = n;
+            // The last hidden column's logits (only the sampled column is projected).
+            project_head(static_cast<const std::uint8_t*>(hidden_tensor.data) +
+                             static_cast<std::size_t>(n - 1) * H * 2,
+                         idx);
+            sample_lane(idx);
+        }
+        progress.complete = true;
+        progress.pending.emplace(make_pending(sequence, lane));
+        lane.prefill_ns += static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - prefill_start).count());
+        return progress;
+    }
+
+    PendingBatch make_pending(SequenceHandle sequence, Lane& lane) {
+        batch_tokens[0] = lane.pending;
+        batch_counts[0] = 1;
+        batch_rows[0] = sequence;
+        lane.round_start = lane.pos - 1;
+        lane.round_count = 1;
+        batch_stride = 1;
+        batch_row_count = 1;
+        pending_transaction = next_transaction++;
+        lane.transaction = pending_transaction;
+        PendingBatch batch;
+        ContractAccess::set_pending(batch, this, pending_transaction,
+                                    std::span<const SequenceHandle>(batch_rows.data(), 1),
+                                    std::span<const TokenId>(batch_tokens.data(), 1),
+                                    std::span<const std::int32_t>(batch_counts.data(), 1), 1,
+                                    runtime::ExecutionTiming{});
+        return batch;
+    }
+
+    PendingBatch decode(std::span<const SequenceHandle> sequences) {
+        const std::size_t rows = std::min(sequences.size(), kMaximumConcurrency);
+        const auto decode_start = std::chrono::steady_clock::now();
+        batch_row_count = rows;
+        batch_stride = 1;
+        for (std::size_t i = 0; i < rows; ++i) {
+            Lane& lane = lane_for(sequences[i]);
+            const std::uint32_t idx = static_cast<std::uint32_t>(ContractAccess::lane(sequences[i]));
+            const std::int32_t start = lane.pos;
+            prepare_logits(idx);
+            lane.round_start = start;
+            batch_tokens[i] = lane.pending;
+            batch_counts[i] = 1;
+            batch_rows[i] = sequences[i];
+            lane.round_count = 1;
+            lane.pending = batch_tokens[i];
+            lane.transaction = 0;
+        }
+        const std::uint64_t decode_elapsed = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - decode_start).count());
+        for (std::size_t i = 0; i < rows; ++i) {
+            lane_for(sequences[i]).decode_ns += decode_elapsed;
+            lane_for(sequences[i]).transaction = next_transaction;
+        }
+        pending_transaction = next_transaction++;
+        PendingBatch batch;
+        ContractAccess::set_pending(batch, this, pending_transaction,
+                                    std::span<const SequenceHandle>(batch_rows.data(), rows),
+                                    std::span<const TokenId>(batch_tokens.data(), rows * batch_stride),
+                                    std::span<const std::int32_t>(batch_counts.data(), rows),
+                                    batch_stride, runtime::ExecutionTiming{});
+        return batch;
+    }
+
+    runtime::ExecutionTiming append_forced(std::span<const SequenceHandle> sequences,
+                                           std::span<const TokenId> row_major, std::uint32_t row_stride) {
+        for (std::size_t i = 0; i < sequences.size() && i < kMaximumConcurrency; ++i) {
+            Lane& lane = lane_for(sequences[i]);
+            const std::uint32_t idx = static_cast<std::uint32_t>(ContractAccess::lane(sequences[i]));
+            for (std::uint32_t j = 0; j < row_stride; ++j) {
+                const TokenId id = row_major[i * row_stride + j];
+                Tensor hidden_tensor(hidden + static_cast<std::size_t>(idx) * H * 2, DType::BF16, {H, 1});
+                Tensor logits_out = logits_tensor(idx);
+                execution::decode_forward(params, config, static_cast<std::int32_t>(id), hidden_tensor,
+                                          &logits_out, *arena, execution, state_for(idx));
+                lane.pos = state_for(idx).position;
+                lane.generated += 1;
+            }
+            lane.last = row_major[i * row_stride + row_stride - 1];
+        }
+        return runtime::ExecutionTiming{};
+    }
+
+    CommitResult commit(std::span<const runtime::CommitDecision> decisions) {
+        CommitResult result;
+        result.row_count = batch_row_count;
+        for (std::size_t i = 0; i < batch_row_count; ++i) {
+            CommitRowResult& row = result.rows[i];
+            const runtime::CommitDecision& d = decisions[i];
+            Lane& lane = lane_for(batch_rows[i]);
+            const std::uint32_t idx = static_cast<std::uint32_t>(ContractAccess::lane(batch_rows[i]));
+            if (d.cancelled) {
+                row.disposition = runtime::CommitDisposition::CancelledReleased;
+                lane.bound = false;
+                continue;
+            }
+            if (d.failed) {
+                row.disposition = runtime::CommitDisposition::FailedReleased;
+                lane.bound = false;
+                continue;
+            }
+            if (d.accepted_tokens > 0) {
+                const std::uint32_t take =
+                    std::min<std::uint32_t>(d.accepted_tokens, lane.round_count ? lane.round_count : 1);
+                for (std::uint32_t j = 0; j < take; ++j)
+                    increment_counts(idx, batch_tokens[i * batch_stride + j]);
+                lane.generated += take;
+                lane.last = batch_tokens[i * batch_stride + take - 1];
+                lane.pos = lane.round_start + static_cast<std::int32_t>(take);
+            }
+            row.timings.prefill_seconds = static_cast<double>(lane.prefill_ns) * 1e-9;
+            row.timings.decode_seconds = static_cast<double>(lane.decode_ns) * 1e-9;
+            row.timings.decode_share_seconds = static_cast<double>(lane.decode_ns) * 1e-9;
+            if (d.terminal) {
+                row.disposition = runtime::CommitDisposition::Finishable;
+            } else {
+                row.disposition = runtime::CommitDisposition::Active;
+            }
+            lane.transaction = 0;
+        }
+        pending_transaction = 0;
+        batch_row_count = 0;
+        return result;
+    }
+
+    DiscardResult discard(PendingBatch&&) noexcept {
+        DiscardResult out;
+        out.status = runtime::ConsumeStatus::Consumed;
+        out.row_count = batch_row_count;
+        for (std::size_t i = 0; i < batch_row_count; ++i) {
+            const std::uint32_t ln = ContractAccess::lane(batch_rows[i]);
+            if (ContractAccess::owner(batch_rows[i]) == this && ln < lanes.size()) {
+                lanes[ln].transaction = 0;
+            }
+        }
+        batch_row_count = 0;
+        pending_transaction = 0;
+        return out;
+    }
+
+    void lane_timings(const Lane& lane, GenerationTimings& timings) const {
+        timings.prefill_seconds = static_cast<double>(lane.prefill_ns) * 1e-9;
+        timings.decode_seconds = static_cast<double>(lane.decode_ns) * 1e-9;
+        timings.decode_share_seconds = static_cast<double>(lane.decode_ns) * 1e-9;
+    }
+    FinishResult finish(SequenceHandle sequence) noexcept {
+        FinishResult out;
+        try {
+            Lane& lane = lane_for(sequence);
+            lane_timings(lane, out.timings);
+            lane.bound = false;
+            lane.terminal = true;
+            out.status = runtime::ConsumeStatus::Consumed;
+        } catch (...) {
+            out.status = runtime::ConsumeStatus::InvariantMismatch;
+        }
+        return out;
+    }
+    AbortResult abort(SequenceHandle sequence) noexcept {
+        AbortResult out;
+        try {
+            Lane& lane = lane_for(sequence);
+            lane_timings(lane, out.timings);
+            lane.bound = false;
+            out.status = runtime::ConsumeStatus::Consumed;
+        } catch (...) {
+            out.status = runtime::ConsumeStatus::InvariantMismatch;
+        }
+        return out;
+    }
+    void release_all() noexcept {
+        for (Lane& lane : lanes) lane.bound = false;
+        binding = false;
+        batch_row_count = 0;
+    }
+    bool recover() noexcept { return false; }
+
+    MemoryUsage memory_usage() const noexcept {
+        MemoryUsage out;
+        out.device.state = plan.state;
+        out.device.workspace = plan.workspace + plan.io;
+        out.device.reserved = reserved_bytes;
+        return out;
+    }
+    void set_reserved_bytes(std::uint64_t bytes) noexcept { reserved_bytes = bytes; }
+    MemorySummary memory_summary() const noexcept {
+        MemorySummary out;
+        out.max_context = max_context;
+        out.kv_capacity = max_context;
+        out.sequence.capacity_bytes = plan.state;
+        out.sequence.used_bytes = plan.state;
+        out.workspace.capacity_bytes = plan.workspace + plan.io;
+        out.workspace.used_bytes = plan.workspace + plan.io;
+        out.workspace_logical_peak_bytes = plan.workspace + plan.io;
+        return out;
+    }
+    HybridPrefixCacheStats prefix_stats() const noexcept { return {}; }
+    PhysicalUsageSnapshot physical_usage() const noexcept {
+        PhysicalUsageSnapshot out;
+        std::uint32_t bound = 0;
+        for (const Lane& lane : lanes) bound += lane.bound ? 1 : 0;
+        out.occupied.state_slots = bound;
+        out.capacity.state_slots = concurrency;
+        return out;
+    }
+    bool reclaim(runtime::ContextResourceUsage) { return false; }
+    void hold_queue(std::span<const RequestBasePlan* const>, std::span<const ResumeState* const>) {}
+    std::uint32_t pause_replay_tokens(SequenceHandle) const noexcept { return 0; }
+    bool start_pause(SequenceHandle) { return false; }
+    ReplayProgress advance_replay(SequenceHandle) noexcept { return ReplayProgress{}; }
+    void set_waker(std::function<void()> w) { waker = std::move(w); }
+};
+
+} // namespace detail
+
+Program::Program(const execution::Parameters& parameters, DeviceContext& device, ProgramOptions options)
+    : impl_(std::make_unique<detail::ProgramImpl>(parameters, device, std::move(options))) {}
+Program::~Program() noexcept = default;
+
+ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Config& config) {
+    const TextConfig& text = config.text;
+    ProgramDevicePlan plan;
+    const std::uint32_t concurrency =
+        std::max<std::uint32_t>(1, std::min<std::uint32_t>(options.max_concurrency, kMaximumConcurrency));
+    plan.state = execution::sequence_state_bytes(text, static_cast<std::int32_t>(options.max_context)) * concurrency;
+    plan.workspace = forward_workspace_bytes(config, options.max_context) +
+                     ops::sampling_workspace_capacity_bytes(static_cast<std::int32_t>(text.vocab_size), 1,
+                                                            static_cast<std::int32_t>(concurrency));
+    plan.io = io_bytes(concurrency, static_cast<std::uint32_t>(text.vocab_size),
+                       static_cast<std::uint32_t>(text.hidden_size), text.head_fp32 ? 4U : 2U);
+    return plan;
+}
+
+const ProgramDevicePlan& Program::device_plan() const noexcept { return impl_->plan; }
+
+RequestBasePlan Program::plan_request(PreparedPrompt&& prompt, const runtime::ResolvedExecutionOptions& options) {
+    return impl_->plan_request(std::move(prompt), options);
+}
+std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base, const ResumeState*) {
+    (void)base;
+    return impl_->sources();
+}
+BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::LaneId lane,
+                                          const SourceCandidate& source, ResumeState*, ExecutionUnitKind,
+                                          std::uint32_t) {
+    return impl_->start_binding(base, lane, source);
+}
+ContextProgress Program::poll_context(runtime::CancellationFlagView) { return impl_->poll_context(); }
+bool Program::has_context_transaction() const noexcept { return impl_->has_context_transaction(); }
+bool Program::context_blocks(SequenceHandle sequence) const noexcept {
+    (void)sequence;
+    return impl_->context_blocks(sequence);
+}
+runtime::ResourceReservation Program::reserve_units(std::span<const ExecutionUnit> units) {
+    return impl_->reserve_units(units);
+}
+PrefillProgress Program::advance_prefill(SequenceHandle sequence, runtime::ExecutionTiming*,
+                                         runtime::TokenMaskProvider*) {
+    return impl_->advance_prefill(sequence);
+}
+PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHandle> sequences,
+                                                    runtime::ExecutionTiming*, runtime::TokenMaskProvider*) {
+    PrefillGroupProgress out;
+    for (const SequenceHandle& s : sequences) {
+        out.lanes.push_back(impl_->advance_prefill(s));
+        out.lanes.back().pending.reset();
+        out.completed.push_back(static_cast<std::uint32_t>(out.lanes.size() - 1));
+    }
+    if (!sequences.empty()) {
+        out.pending.emplace(impl_->make_pending(sequences.front(), impl_->lane_for(sequences.front())));
+    }
+    return out;
+}
+PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::span<const runtime::RoundBudget>,
+                             runtime::ExecutionTiming*, runtime::TokenMaskProvider*) {
+    return impl_->decode(sequences);
+}
+runtime::ExecutionTiming Program::append_forced_tokens(std::span<const SequenceHandle> sequences,
+                                                       std::span<const TokenId> row_major_tokens,
+                                                       std::uint32_t row_stride,
+                                                       std::span<const std::optional<std::uint32_t>>,
+                                                       runtime::ExecutionTiming*) {
+    return impl_->append_forced(sequences, row_major_tokens, row_stride);
+}
+CommitResult Program::commit(PendingBatch&&, std::span<const runtime::CommitDecision> decisions,
+                             runtime::CommitObservation, runtime::ExecutionTiming*) {
+    return impl_->commit(decisions);
+}
+DiscardResult Program::abort_pending(PendingBatch&& pending) noexcept { return impl_->discard(std::move(pending)); }
+FinishResult Program::finish(SequenceHandle sequence) noexcept { return impl_->finish(sequence); }
+AbortResult Program::abort(SequenceHandle sequence) noexcept { return impl_->abort(sequence); }
+void Program::fail_all_cleanup() noexcept { impl_->release_all(); }
+bool Program::recover_after_failure() noexcept { return impl_->recover(); }
+void Program::shutdown_cleanup() noexcept { impl_->release_all(); }
+void Program::set_maintenance_waker(std::function<void()> waker) { impl_->set_waker(std::move(waker)); }
+HybridPrefixCacheStats Program::hybrid_stats() const noexcept { return impl_->prefix_stats(); }
+PhysicalUsageSnapshot Program::physical_usage() const noexcept { return impl_->physical_usage(); }
+bool Program::hybrid_reclaim(runtime::ContextResourceUsage shortage) { return impl_->reclaim(shortage); }
+void Program::hybrid_hold_queue(std::span<const RequestBasePlan* const> q, std::span<const ResumeState* const> r) {
+    impl_->hold_queue(q, r);
+}
+std::uint32_t Program::pause_replay_tokens(SequenceHandle sequence) const noexcept {
+    return impl_->pause_replay_tokens(sequence);
+}
+bool Program::start_pause(SequenceHandle sequence, runtime::ExecutionTiming*) {
+    return impl_->start_pause(sequence);
+}
+ReplayProgress Program::advance_replay(SequenceHandle sequence, runtime::ExecutionTiming*) {
+    return impl_->advance_replay(sequence);
+}
+MemoryUsage Program::memory_usage() const noexcept { return impl_->memory_usage(); }
+void Program::set_reserved_bytes(std::uint64_t bytes) noexcept { impl_->set_reserved_bytes(bytes); }
+MemorySummary Program::memory_summary() const noexcept { return impl_->memory_summary(); }
+
+} // namespace infernix::models::nemochonk
