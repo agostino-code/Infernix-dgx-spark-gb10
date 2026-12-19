@@ -1053,6 +1053,25 @@ def qwen4_35b_a3b_rht16_all(model, recipe, sources):
             )
 
 
+def nemochonk_nanobf16(model, recipe, sources):
+    """Faithful BF16 conversion of NemoChonk (Mistral 5 Nano): every BF16 tensor keeps its dtype
+    (the router biases keep FP32) and the checkpoint's pre-packed MXFP4 routed experts keep their
+    codes and UE8M0 scales verbatim (``mxfp4_e2m1_g32_e8m0`` in ``g32_scale_rows16_v1``). The
+    derived FP8 block scales (``qscale_weight``) are dropped by the adapter: the BF16 weights are
+    exact and the scales are recomputable at quantization time."""
+    if model.config.get("architectures") != ["NemoChonkForCausalLM"]:
+        raise ValueError("this official recipe requires NemoChonk mathematics")
+    experts = [name for name in model.parameters if "/moe/experts/" in name]
+    if not experts:
+        raise ValueError("this recipe requires the routed experts of a NemoChonk checkpoint")
+    recipe.assign(
+        experts,
+        format="mxfp4_e2m1_g32_e8m0",
+        layout="g32_scale_rows16_v1",
+        method=import_encoded,
+    )
+
+
 RECIPES = {
     "qwen3_6_27b": qwen3_6_27b,
     "qwen3_6_27b_nvfp4": qwen3_6_27b_nvfp4,
@@ -1080,4 +1099,5 @@ RECIPES = {
     "qwen3_8_flash_next_gsq_rco_iq3s": qwen3_8_flash_next_gsq_rco_iq3s,
     "qwen3_8_flash_next_dflash2": qwen3_8_flash_next_dflash2,
     "qwen3_8_flash_next_nvfp4_w4dense": qwen3_8_flash_next_nvfp4_w4dense,
+    "nemochonk_nanobf16": nemochonk_nanobf16,
 }

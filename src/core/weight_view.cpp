@@ -272,12 +272,13 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
         return out;
     } else if (layout == QuantLayout::G32ScaleRows16) {
         const bool mxfp6 = is_mxfp6(format);
-        if ((format != QType::FP8_E4M3FN_G32_E8M0 && !mxfp6) || n % 16 || k % 32) {
-            throw std::invalid_argument("g32_scale_rows16_v1 requires MXFP8/MXFP6 with N%16=0 and K%32=0");
+        const bool mxfp4 = is_mxfp4(format);
+        if ((format != QType::FP8_E4M3FN_G32_E8M0 && !mxfp6 && !mxfp4) || n % 16 || k % 32) {
+            throw std::invalid_argument("g32_scale_rows16_v1 requires MXFP8/MXFP6/MXFP4 with N%16=0 and K%32=0");
         }
         // A 16-row tile's scales are contiguous, so whole tiles of rows own scale_bytes_per_row each.
         out.group_size          = 32;
-        out.code_bytes_per_row  = mxfp6 ? (k / 4) * 3 : k;
+        out.code_bytes_per_row  = mxfp4 ? k / 2 : mxfp6 ? (k / 4) * 3 : k;
         out.scale_bytes_per_row = k / 32;
         out.code_bytes          = mul(n, out.code_bytes_per_row);
         out.scale_offset        = aligned(out.code_bytes, 256);

@@ -21,6 +21,7 @@ from .formats import (
     Fp8GroupFormat,
     Fp8RowFormat,
     GgmlFormat,
+    Mxfp4GroupFormat,
     Nvfp4Format,
     Nvfp4MulFormat,
     NumericFormat,
@@ -84,10 +85,11 @@ class RowScaleGeometry:
 
 @dataclass(frozen=True, slots=True)
 class GroupScaleGeometry:
-    """``g32_scale_rows16_v1``: the E4M3FN codes row-major ``[n][k]``, then (256-byte aligned) the
-    UE8M0 group scales in 16-row tiles: the scale of row ``r``, group ``g`` (K elements
-    ``[32 g, 32 g + 32)``) is byte ``(r // 16) * groups * 16 + g * 16 + r % 16``. A tile's scales of one
-    group are one 16-byte run, so a 16-row slice of a K step loads as one aligned vector or TMA box."""
+    """``g32_scale_rows16_v1``: the packed code plane row-major ``[n][code_bytes]`` (E4M3FN
+    ``k`` bytes per row, MXFP6 ``3k/4``, MXFP4 ``k/2``), then (256-byte aligned) the UE8M0 group
+    scales in 16-row tiles: the scale of row ``r``, group ``g`` (K elements ``[32 g, 32 g + 32)``)
+    is byte ``(r // 16) * groups * 16 + g * 16 + r % 16``. A tile's scales of one group are one
+    16-byte run, so a 16-row slice of a K step loads as one aligned vector or TMA box."""
 
     n: int
     k: int
@@ -209,7 +211,14 @@ ROW_SCALE_V1 = Layout(
 G32_SCALE_ROWS16_V1 = Layout(
     "g32_scale_rows16_v1",
     256,
-    frozenset(("fp8_e4m3fn_g32_e8m0", "mxfp6_e3m2_g32_e8m0", "mxfp6_e2m3_g32_e8m0")),
+    frozenset(
+        (
+            "fp8_e4m3fn_g32_e8m0",
+            "mxfp6_e3m2_g32_e8m0",
+            "mxfp6_e2m3_g32_e8m0",
+            "mxfp4_e2m1_g32_e8m0",
+        )
+    ),
 )
 
 NVFP4_EXPERT_RG16_V1 = Layout(
@@ -401,17 +410,22 @@ def row_scale_geometry(
 
 
 def group_scale_geometry(
-    format: str | Fp8GroupFormat | Mxfp6GroupFormat, shape: Sequence[int]
+    format: str | Fp8GroupFormat | Mxfp6GroupFormat | Mxfp4GroupFormat, shape: Sequence[int]
 ) -> GroupScaleGeometry:
     from .formats import Mxfp6GroupFormat
 
     spec = _format(format)
-    if not isinstance(spec, (Fp8GroupFormat, Mxfp6GroupFormat)):
-        raise ValueError("g32_scale_rows16_v1 requires a group-scaled FP8 or MXFP6 format")
+    if not isinstance(spec, (Fp8GroupFormat, Mxfp6GroupFormat, Mxfp4GroupFormat)):
+        raise ValueError("g32_scale_rows16_v1 requires a group-scaled FP8, MXFP6 or MXFP4 format")
     n, k = _shape(shape, rank=2)
     if n % 16 or k % spec.group:
         raise ValueError(f"g32_scale_rows16_v1 needs 16-row tiles and whole {spec.group}-element groups")
-    code_bytes_per_row = (k // 4) * 3 if isinstance(spec, Mxfp6GroupFormat) else k
+    if isinstance(spec, Mxfp6GroupFormat):
+        code_bytes_per_row = (k // 4) * 3
+    elif isinstance(spec, Mxfp4GroupFormat):
+        code_bytes_per_row = k // 2
+    else:
+        code_bytes_per_row = k
     code_plane_bytes = n * code_bytes_per_row
     scale_plane_offset = align_up(code_plane_bytes, PLANE_ALIGNMENT)
     scale_plane_bytes = n * (k // spec.group)

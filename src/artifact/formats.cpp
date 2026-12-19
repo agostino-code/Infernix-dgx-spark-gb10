@@ -33,6 +33,7 @@ constexpr std::array kFormats = {
     std::pair{QType::FP8_E4M3FN_ROW_F32, std::string_view{"fp8_e4m3fn_row_f32"}},
     std::pair{QType::MXFP6_E3M2_G32_E8M0, std::string_view{"mxfp6_e3m2_g32_e8m0"}},
     std::pair{QType::MXFP6_E2M3_G32_E8M0, std::string_view{"mxfp6_e2m3_g32_e8m0"}},
+    std::pair{QType::MXFP4_E2M1_G32_E8M0, std::string_view{"mxfp4_e2m1_g32_e8m0"}},
 };
 constexpr std::array kLayouts = {
     std::pair{QuantLayout::Contiguous, std::string_view{"contiguous_le_v1"}},
