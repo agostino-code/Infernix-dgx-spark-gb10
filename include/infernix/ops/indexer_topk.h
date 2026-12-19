@@ -2,6 +2,7 @@
 
 #include "core/tensor.h"
 
+#include <cuda_runtime.h>
 #include <cstdint>
 
 namespace infernix::ops {
@@ -24,6 +25,6 @@ namespace infernix::ops {
  * the integer masks.
  */
 void indexer_topk(const Tensor& scores, const Tensor& lens, const Tensor* blocks, Tensor& out,
-                  std::int32_t topk, std::int32_t offset);
+                  std::int32_t topk, std::int32_t offset, cudaStream_t stream = nullptr);
 
 }  // namespace infernix::ops

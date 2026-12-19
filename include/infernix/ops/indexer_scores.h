@@ -2,6 +2,7 @@
 
 #include "core/tensor.h"
 
+#include <cuda_runtime.h>
 #include <cstdint>
 
 namespace infernix::ops {
@@ -23,6 +24,7 @@ namespace infernix::ops {
  * tensors are contiguous.
  */
 void indexer_scores(const Tensor& q, const Tensor& k, const Tensor& wts, Tensor& out,
-                    std::int32_t heads, std::int32_t head_dim, float wts_scale);
+                    std::int32_t heads, std::int32_t head_dim, float wts_scale,
+                    cudaStream_t stream = nullptr);
 
 }  // namespace infernix::ops

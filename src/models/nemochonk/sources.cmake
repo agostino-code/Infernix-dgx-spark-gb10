@@ -1,0 +1,9 @@
+# NemoChonk (Mistral 5 Nano, NemoChonkForCausalLM / model type nemochonk_text): its own model
+# architecture. The config joins infernix_model_loading; execution and the Program join as they land.
+target_sources(infernix_model_loading PRIVATE
+  "${CMAKE_CURRENT_LIST_DIR}/config.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/load.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/execution/parameters.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/execution/forward.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/execution/decode.cpp"
+)

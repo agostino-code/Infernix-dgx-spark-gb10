@@ -12,7 +12,7 @@
 namespace infernix::ops {
 
 void indexer_scores(const Tensor& q, const Tensor& k, const Tensor& wts, Tensor& out,
-                    std::int32_t heads, std::int32_t head_dim, float wts_scale) {
+                    std::int32_t heads, std::int32_t head_dim, float wts_scale, cudaStream_t stream) {
     if (heads <= 0 || head_dim <= 0) {
         throw std::invalid_argument("indexer_scores: heads and head_dim must be positive");
     }
@@ -36,7 +36,7 @@ void indexer_scores(const Tensor& q, const Tensor& k, const Tensor& wts, Tensor&
     if (!std::isfinite(wts_scale)) {
         throw std::invalid_argument("indexer_scores: wts_scale must be finite");
     }
-    detail::indexer_scores_launch(q, k, wts, out, heads, head_dim, wts_scale, 0, nullptr);
+    detail::indexer_scores_launch(q, k, wts, out, heads, head_dim, wts_scale, 0, stream);
 }
 
 }  // namespace infernix::ops
