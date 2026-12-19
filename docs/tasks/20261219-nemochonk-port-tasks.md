@@ -97,3 +97,20 @@ Needed for the fork to serve the model; none of it exists yet on `feat/nemochonk
    14x14, image 1540, image token ids), reasoning-effort/tool-call protocol if in scope.
 5. Tests: synthetic op oracles, engine config/load tests; real-weight artifact tests are the
    user's to run (they load ~59 GiB into RAM).
+
+## Progress log
+
+- 2026-12-19 (round 2): text trunk execution live. New ops `mxfp4_dequant`,
+  `wide_residual_read/write`, `clamped_relu2`, `gated_rmsnorm_groups`, `sigmoid_router`,
+  `dsa_attention`, `gdp_prepare`/`gdp_compact`, `column_gather`/`column_accumulate`; stream
+  parameters on `indexer_scores`/`indexer_topk` (the DeviceContext compute stream is
+  non-blocking — ops launching on the legacy default stream were unordered). Execution:
+  `execution/parameters`, `execution/forward` (chunked indexer+attention, host-side MoE expert
+  grouping, per-active-expert MXFP4 dequant to BF16). Tests: `test_forward_real` (PASS on the
+  57 GiB artifact: 4 ids, hidden [3072,4], logits [262144,4] FP32, last argmax 172826).
+- 2026-12-19 (round 3/4): decode state `SequenceState` (DSA k/v + indexer k caches, GDP conv/SSM
+  states) with state-seeded prefill and `decode_forward` (T=1); `test_decode_real`: T=2 exact
+  against the full prefill; T>=3 differs by the `gated_delta_net` chunked route (T'=3T >= 8,
+  kMinTokens=8) vs the recurrent decode route (3 steps) — the same chunked-prefill /
+  recurrent-decode split as the reference. Open: Program (EngineCore contract), Frontend (Tekken
+  resources + Mistral chat template + output session), engine instance + wiring, nsys.
