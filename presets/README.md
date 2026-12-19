@@ -47,17 +47,18 @@ and both DFlash2 companions into `models/`. `./install.sh --check` verifies ever
 Each accepts `infernix-serve` options after the script (for example `--host`, `--port`), and the
 environment overrides below.
 
-Every preset accepts the optional LoRA adapter through the environment: set `LORA` to the
-adapter's Hugging Face PEFT folder (or its `adapter_model.safetensors`) and `LORA_SCALE` to
-its strength (default `0.8`, the measured minimum for the Multilingual Fix). The shared
-launcher then passes `--lora`/`--lora-scale` to `infernix-serve` and turns the tiered/screened
-LM head off automatically, because a `lm_head` adapter cannot be combined with the
-`--fast-path screened-lm-head` that `INFERNIX_TIERED_LM_HEAD=1` selects:
+Every preset applies the Multilingual-Fix LoRA adapter **by default**: `./install.sh` (through
+`tools/download_models.sh --qwen4`) downloads it into `models/`, and the shared launcher passes
+`--lora`/`--lora-scale` to `infernix-serve` (`LORA_SCALE` defaults to `0.8`, the measured minimum
+for the Multilingual Fix) and turns the tiered/screened LM head off automatically, because a
+`lm_head` adapter cannot be combined with the `--fast-path screened-lm-head` that
+`INFERNIX_TIERED_LM_HEAD=1` selects. Opt out with `LORA=` (empty), or point `LORA` at a different
+adapter (its PEFT folder or `adapter_model.safetensors`):
 
 ```bash
-hf download LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA peft \
-  --local-dir models/Qwen4-35B-A3B-Multilingual-Fix-LoRA
-LORA=models/Qwen4-35B-A3B-Multilingual-Fix-LoRA/peft ./presets/qwen4-35b-a3b-global.sh
+./presets/qwen4-35b-a3b-global.sh                            # Multilingual-Fix LoRA on (default)
+LORA= ./presets/qwen4-35b-a3b-global.sh                      # opt out: run without the adapter
+LORA=models/other/peft ./presets/qwen4-35b-a3b-global.sh     # a different adapter
 ```
 
 ## Benchmark method

@@ -24,11 +24,15 @@ export INFERNIX_PREFILL_MOE_A4_TERMS="${INFERNIX_PREFILL_MOE_A4_TERMS:-1}"
 export INFERNIX_PREFILL_NVFP4_A4_TERMS="${INFERNIX_PREFILL_NVFP4_A4_TERMS:-1}"
 EXPERT_TAIL_SKIP="${EXPERT_TAIL_SKIP:-0}"
 
-# Optional LoRA adapter (e.g. the Qwen4-35B-A3B Multilingual Fix, docs in README.md): LORA names the
-# adapter's Hugging Face PEFT folder (adapter_config.json + adapter_model.safetensors) or the
-# safetensors file itself; LORA_SCALE defaults to the measured 0.8. An lm_head adapter cannot combine
-# with the tiered/screened LM head, so setting LORA turns INFERNIX_TIERED_LM_HEAD off here.
-LORA="${LORA:-}"
+# Multilingual-Fix LoRA (Qwen4-35B-A3B, docs in README.md): applied by DEFAULT to every preset. It
+# eliminates Simplified Chinese Hanzi leakage in non-Chinese languages (Thai, Korean, Japanese,
+# European languages) and works alongside DFlash2 without decode slowdown. LORA names the adapter's
+# Hugging Face PEFT folder (adapter_config.json + adapter_model.safetensors) or the safetensors file
+# itself; LORA_SCALE defaults to the measured 0.8. Opt out with LORA= (empty) or point LORA at a
+# different adapter. An lm_head adapter cannot combine with the tiered/screened LM head, so a
+# non-empty LORA turns INFERNIX_TIERED_LM_HEAD off here.
+_LORA_DEFAULT="${MODELS_DIR}/Qwen4-35B-A3B-Multilingual-Fix-LoRA/peft"
+LORA="${LORA-$_LORA_DEFAULT}"
 LORA_SCALE="${LORA_SCALE:-0.8}"
 
 if [[ ! -x "${BINARY}" ]]; then
@@ -54,12 +58,13 @@ if [[ ! -f "${RECIPE}" ]]; then
     exit 1
 fi
 if [[ -n "${LORA}" && ! -e "${LORA}" ]]; then
-    echo "presets: missing LoRA adapter ${LORA}" >&2
+    echo "presets: missing the default Multilingual-Fix LoRA adapter ${LORA}" >&2
     echo "presets: fetch it with: hf download LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA peft --local-dir models/Qwen4-35B-A3B-Multilingual-Fix-LoRA" >&2
+    echo "presets: or opt out of the adapter for this run with LORA= (empty)" >&2
     exit 1
 fi
 if [[ -n "${LORA}" && "${INFERNIX_TIERED_LM_HEAD}" != "0" ]]; then
-    echo "presets: LORA is set; disabling the tiered/screened LM head (an lm_head adapter cannot combine with --fast-path screened-lm-head)" >&2
+    echo "presets: the Multilingual-Fix LoRA is on (lm_head adapter); disabling the tiered/screened LM head, which cannot combine with --fast-path screened-lm-head" >&2
     INFERNIX_TIERED_LM_HEAD=0
     export INFERNIX_TIERED_LM_HEAD
 fi

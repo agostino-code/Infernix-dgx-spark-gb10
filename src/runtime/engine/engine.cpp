@@ -15,6 +15,7 @@
 #include "runtime/engine/engine_core.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/context_cache/hybrid_resource_manager.h"
+#include "runtime/engine/deepseek_v41_instance.h"
 #include "runtime/engine/inkling2_instance.h"
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/qwen4_exp_instance.h"
@@ -67,6 +68,13 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
     std::optional<models::qwen3_5::BundledDrafters> drafters;
     bool inkling2 = false, inkling2_drafter = false;
     std::vector<std::filesystem::path> inkling2_companions;
+    try {
+        const artifact::Reader reader(engine_options.artifact_path);
+        if (runtime::artifact_is_deepseek_v41(reader)) {
+            architecture = models::Architecture::DeepseekV41;
+            return runtime::normalize_deepseek_v41_options(std::move(engine_options));
+        }
+    } catch (const std::exception&) {}
     try {
         const artifact::Reader reader(engine_options.artifact_path);
         inkling2         = runtime::artifact_is_inkling2(reader);
@@ -198,7 +206,8 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
 
 class PreparedPrompt::Impl {
 public:
-    using Value = std::variant<models::qwen3_5::PreparedPrompt, models::inkling2::PreparedPrompt>;
+    using Value = std::variant<models::qwen3_5::PreparedPrompt, models::inkling2::PreparedPrompt,
+                              models::deepseek_v41::PreparedPrompt>;
 
     template <class Prepared>
     Impl(PromptSummary prompt_summary, PromptPreparationStats preparation, SamplingMode mode,
@@ -320,9 +329,12 @@ public:
     // Inkling 2: the common cores over its own frontend and Program.
     using Inkling2Core        = runtime::EngineCore<runtime::Inkling2Instance>;
     using Inkling2ScoringCore = runtime::CausalScoreCore<runtime::Inkling2Instance>;
+    // DeepSeek-V4.1-Flash: the common core over its own frontend and Program.
+    using DeepSeekV41Core     = runtime::EngineCore<runtime::DeepSeekV41Instance>;
     using Core = std::variant<std::monostate, std::unique_ptr<GenerationCore>, std::unique_ptr<ScoringCore>,
                               std::unique_ptr<Qwen4ExpCore>, std::unique_ptr<Qwen4ExpScoringCore>,
-                              std::unique_ptr<Inkling2Core>, std::unique_ptr<Inkling2ScoringCore>>;
+                              std::unique_ptr<Inkling2Core>, std::unique_ptr<Inkling2ScoringCore>,
+                              std::unique_ptr<DeepSeekV41Core>>;
     template <class CoreState>
     static constexpr bool kScoring = std::is_same_v<CoreState, std::unique_ptr<ScoringCore>> ||
                                      std::is_same_v<CoreState, std::unique_ptr<Qwen4ExpScoringCore>> ||
@@ -346,6 +358,19 @@ public:
         if (options.lossless) {
             ops::lossless_set_noise(options.lossless_noise_seed, options.lossless_noise_units,
                                     options.lossless_noise_scale);
+        }
+        if (architecture == models::Architecture::DeepseekV41) {
+            auto constructed    = runtime::construct_deepseek_v41(options, device);
+            options             = std::move(constructed.options);
+            deepseek            = std::move(constructed.instance);
+            load                = std::move(constructed.load);
+            model_metadata      = std::move(constructed.model_metadata);
+            load.cuda_sync_mode = device.sync_mode();
+            sampling_defaults   = deepseek->frontend.sampling_defaults();
+            StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
+            core = std::make_unique<DeepSeekV41Core>(*deepseek, device, options);
+            finalize_phase.complete();
+            return;
         }
         if (architecture == models::Architecture::Inkling2Loop) {
             auto constructed        = runtime::construct_inkling2(options, device);
@@ -455,6 +480,8 @@ public:
         try {
             if (inkling) {
                 report_prefix_cache_save(inkling->program->prefix_shutdown_save());
+            } else if (deepseek) {
+                // DeepSeek-V4.1 has no persisted prefix cache.
             } else if (qwen4) {
                 report_prefix_cache_save(qwen4->program->prefix_shutdown_save());
             } else {
@@ -491,11 +518,13 @@ public:
     template <class F>
     decltype(auto) with_frontend(F&& f) const {
         if (inkling != nullptr) { return std::forward<F>(f)(inkling->frontend); }
+        if (deepseek != nullptr) { return std::forward<F>(f)(deepseek->frontend); }
         return std::forward<F>(f)(qwen4 != nullptr ? qwen4->frontend : active->frontend);
     }
 
     [[nodiscard]] std::uint32_t capacity() const {
         if (inkling != nullptr) { return inkling->capacity; }
+        if (deepseek != nullptr) { return deepseek->capacity; }
         return qwen4 != nullptr ? qwen4->capacity : active->capacity;
     }
 
@@ -505,6 +534,7 @@ public:
     std::unique_ptr<runtime::ModelInstance> active;
     std::unique_ptr<runtime::Qwen4ExpInstance> qwen4;
     std::unique_ptr<runtime::Inkling2Instance> inkling;
+    std::unique_ptr<runtime::DeepSeekV41Instance> deepseek;
     LoadSummary load;
     ModelMetadata model_metadata;
     ModelSamplingDefaults sampling_defaults;
@@ -566,6 +596,10 @@ EnginePlan Engine::plan(EngineOptions engine_options) {
     EngineOptions options             = normalize_options(std::move(engine_options), architecture);
     DeviceContext device              = initialize_device(options);
     EnginePlan plan;
+    if (architecture == models::Architecture::DeepseekV41) {
+        (void)runtime::construct_deepseek_v41(options, device, &plan);
+        return plan;
+    }
     if (architecture == models::Architecture::Inkling2Loop) {
         (void)runtime::construct_inkling2(options, device, &plan);
         return plan;

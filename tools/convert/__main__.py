@@ -108,8 +108,9 @@ def main(argv=None):
     parser.add_argument(
         "--model",
         type=Path,
-        required=True,
-        help="primary checkpoint/config and default resources",
+        required=False,
+        help="primary checkpoint/config and default resources (DeepSeek-V4.1 is GGUF-only; "
+        "every other family requires it)",
     )
     parser.add_argument(
         "--recipe",
@@ -208,7 +209,19 @@ def main(argv=None):
         raise ValueError("select the base source with --model")
     overrides = _pairs(args.resource, "resource")
     with ExitStack() as stack:
-        base = stack.enter_context(SafetensorsSource(args.model))
+        # DeepSeek-V4.1 is GGUF-only (the 1214 VQ release has no safetensors checkpoint), so its
+        # base config comes from the GGUF metadata; every other family keeps --model.
+        from .deepseek_v41 import gguf_base_config as _ds41_base_config
+        if args.model:
+            base = stack.enter_context(SafetensorsSource(args.model))
+        elif args.gguf:
+            from .sources.gguf_raw import GgufStore as _ProbeStore
+
+            _probe = _ProbeStore(args.gguf)
+            base = type("GGUFBase", (), {"config": _ds41_base_config(_probe), "path": Path(args.gguf[0])})()
+            _probe.close()
+        else:
+            raise ValueError("--model (a safetensors checkpoint) or --gguf (a DeepSeek-V4.1 VQ release) is required")
         sources = SourceInputs(base, paths, stack)
         qwen4 = qwen4_exp.is_qwen4_exp(base.config)
         nemochonk_src = nemochonk.is_nemochonk(base.config, base.root)
@@ -234,6 +247,10 @@ def main(argv=None):
             from .sources.gguf_raw import GgufStore
 
             gguf_store = stack.enter_context(GgufStore(args.gguf))
+        from .deepseek_v41 import is_deepseek_v41 as _is_ds41
+        deepseek = _is_ds41(base.config)
+        if deepseek and gguf_store is None:
+            raise ValueError("a DeepSeek-V4.1 import requires --gguf (the 1214 VQ release)")
         mmproj = None
         if args.mmproj is not None:
             if gguf_store is None or not qwen4:
@@ -242,7 +259,11 @@ def main(argv=None):
 
             mmproj = stack.enter_context(GGUFSource(args.mmproj))
         ngram_out = None
-        if companion:
+        if deepseek:
+            from . import deepseek_v41
+
+            model = deepseek_v41.build_model(gguf_store, base.config)
+        elif companion:
             model = qwen4_exp.build_dflash2_companion(base, sources["dflash2"])
         elif nemochonk_src:
             if (

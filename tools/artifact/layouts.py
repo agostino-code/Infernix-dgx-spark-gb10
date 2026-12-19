@@ -26,6 +26,7 @@ from .formats import (
     Nvfp4MulFormat,
     NumericFormat,
     QuantFormat,
+    VqBlobFormat,
     get_format,
 )
 
@@ -187,7 +188,7 @@ class Fp8ExpertGeometry:
 EXPERT_UNIT_BYTES = 144
 EXPERT_RECORD_ALIGNMENT = 4096
 
-CONTIGUOUS_LE_V1 = Layout("contiguous_le_v1", 256, frozenset(("bf16", "fp32", "int32")))
+CONTIGUOUS_LE_V1 = Layout("contiguous_le_v1", 256, frozenset(("bf16", "fp32", "int32", "int64")))
 ROW_SPLIT_K128_V1 = Layout(
     "row_split_k128_v1",
     256,
@@ -226,6 +227,14 @@ NVFP4_EXPERT_RG16_V1 = Layout(
     EXPERT_RECORD_ALIGNMENT,
     frozenset(("nvfp4_mul",)),
 )
+
+# The DeepSeek-V4.1 routed experts: one DQVL v3 VQ blob per layer, imported verbatim as one
+# 4 KiB-aligned record (design §4). The runtime MoE GEMM decodes it fused in-kernel on SM121.
+VQ_BLOB_V1 = Layout(
+    "vq_blob_v1",
+    4096,
+    frozenset(("vq_ds41",)),
+)
 NVFP4_RG16_V1 = Layout("nvfp4_rg16_v1", 256, frozenset(("nvfp4_mul",)))
 
 GGML_ROWS_V1 = Layout("ggml_rows_v1", 256, frozenset(GGML_FORMATS))
@@ -257,6 +266,7 @@ LAYOUTS = MappingProxyType(
             G32_SCALE_ROWS16_V1,
             NVFP4_EXPERT_RG16_V1,
             NVFP4_RG16_V1,
+            VQ_BLOB_V1,
             GGML_ROWS_V1,
             GGML_TILES16_V1,
             GGML_EXPERT_IQ4_NL_V1,
@@ -613,4 +623,9 @@ def encoded_size(
         return ggml_expert_geometry(layout_spec, numeric_spec, shape).payload_bytes
     if layout_spec is FP8_EXPERT_B128_V1:
         return fp8_expert_geometry(numeric_spec, shape).payload_bytes
+    if layout_spec is VQ_BLOB_V1:
+        # One DQVL v3 VQ blob per layer, imported verbatim as one 4 KiB-aligned record (design §4).
+        if not isinstance(numeric_spec, VqBlobFormat):
+            raise ValueError("vq_blob_v1 requires the vq_ds41 format")
+        return align_up(prod(shape), VQ_BLOB_V1.alignment)
     raise ValueError(f"unsupported tensor layout: {layout_spec.name!r}")
