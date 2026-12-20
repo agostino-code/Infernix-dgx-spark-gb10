@@ -681,45 +681,51 @@ void run_trunk_forward(const Parameters& p, const Config& c, const Tensor& ids, 
     }
     auto scope = arena.scope();
 
-    Tensor emb = alloc_bf16(arena, hidden_size, tokens);
-    ops::embedding(ids, p.token_embedding, emb, stream);
-    Tensor streams_a = alloc_bf16(arena, hidden_size, streams_count, tokens);
-    Tensor streams_b = alloc_bf16(arena, hidden_size, streams_count, tokens);
-    for (std::int32_t s = 0; s < streams_count; ++s) {
-        if (cudaMemcpy2DAsync(static_cast<std::uint8_t*>(streams_a.data) +
-                                  static_cast<std::size_t>(s) * hidden_size * 2,
-                              static_cast<std::size_t>(hidden_size * streams_count) * 2, emb.data,
-                              static_cast<std::size_t>(hidden_size) * 2, static_cast<std::size_t>(hidden_size) * 2,
-                              static_cast<std::size_t>(tokens), cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
-            throw std::runtime_error("nemochonk forward: the stream copy failed");
+    const bool use_i8_res = fast.hc_i8_residual && tokens >= 1024 && hidden_size == 3072 &&
+                            streams_count >= 1 && streams_count <= 8;
+    Tensor streams_a;
+    Tensor streams_i8;
+    Tensor streams_scale;
+    if (use_i8_res) {
+        streams_i8    = arena.alloc(DType::I8, {hidden_size, streams_count, tokens});
+        streams_scale = arena.alloc(DType::FP32, {24, streams_count, tokens});
+    } else {
+        streams_a = alloc_bf16(arena, hidden_size, streams_count, tokens);
+    }
+    Tensor attn_in  = alloc_bf16(arena, hidden_size, tokens);
+    Tensor shortcut = alloc_bf16(arena, hidden_size, tokens);
+    Tensor mixer    = alloc_bf16(arena, hidden_size, tokens);
+    Tensor ffn_in   = alloc_bf16(arena, hidden_size, tokens);
+    Tensor update   = alloc_bf16(arena, hidden_size, tokens);
+    {
+        auto escope = arena.scope();
+        Tensor emb  = alloc_bf16(arena, hidden_size, tokens);
+        ops::embedding(ids, p.token_embedding, emb, stream);
+        const auto& l0    = p.layers[0];
+        const Tensor* rd2 = l0.is_moe ? &l0.moe.shortcut_reader : nullptr;
+        const Tensor* w2  = l0.is_moe ? &l0.moe.shortcut_norm : nullptr;
+        Tensor* out2      = l0.is_moe ? &shortcut : nullptr;
+        if (use_i8_res) {
+            ops::wide_residual_expand_read2_i8(
+                emb, l0.attention_connection.read, l0.attention_norm, rd2, w2, t.rms_norm_eps,
+                streams_count, streams_i8, streams_scale, attn_in, out2, stream);
+        } else {
+            ops::wide_residual_expand_read2(emb, l0.attention_connection.read, l0.attention_norm, rd2,
+                                            w2, t.rms_norm_eps, streams_count, streams_a, attn_in,
+                                            out2, stream);
         }
     }
-    Tensor* in = &streams_a;
-    Tensor* out = &streams_b;
-    Tensor attn_in = alloc_bf16(arena, hidden_size, tokens);
-    Tensor mixer = alloc_bf16(arena, hidden_size, tokens);
-    Tensor ffn_in = alloc_bf16(arena, hidden_size, tokens);
-    Tensor update = alloc_bf16(arena, hidden_size, tokens);
 
     const bool use_side = (moe_side != nullptr && moe_side->enabled && moe_side->stream != nullptr &&
                            moe_side->arena != nullptr && tokens <= 2048);
     std::int32_t gdp_idx = 0;
     for (std::int32_t layer = 0; layer < layers; ++layer) {
-        auto lscope = arena.scope();
+        auto lscope    = arena.scope();
         const auto& lp = p.layers[static_cast<std::size_t>(layer)];
-        ops::wide_residual_read(*in, lp.attention_connection.read, lp.attention_norm, t.rms_norm_eps,
-                                streams_count, attn_in, stream);
-        Tensor shortcut;
         Tensor routed_out;
-        if (lp.is_moe) {
-            shortcut = alloc_bf16(arena, hidden_size, tokens);
-            ops::wide_residual_read(*in, lp.moe.shortcut_reader, lp.moe.shortcut_norm, t.rms_norm_eps,
-                                    streams_count, shortcut, stream);
-            if (use_side && lp.has_ffn) {
-                routed_out = alloc_bf16(arena, hidden_size, tokens);
-                moe_fork_side(c, lp.moe, shortcut, routed_out, stream, *moe_side, false, 0xFFU,
-                              fast);
-            }
+        if (lp.is_moe && use_side && lp.has_ffn) {
+            routed_out = alloc_bf16(arena, hidden_size, tokens);
+            moe_fork_side(c, lp.moe, shortcut, routed_out, stream, *moe_side, false, 0xFFU, fast);
         }
         LayerDecodeState* layer_state = state != nullptr ? &state->layers[static_cast<std::size_t>(layer)] : nullptr;
         if (lp.is_gdp) {
@@ -729,11 +735,19 @@ void run_trunk_forward(const Parameters& p, const Config& c, const Tensor& ids, 
             dsa_attention(c, lp, attn_in, mixer, arena, execution, layer_state, start_position, fast);
         }
         if (lp.has_ffn) {
-            ops::wide_residual_write_read(*in, mixer, lp.attention_connection.write,
-                                          lp.attention_connection.retention, t.residual.max_forget,
-                                          lp.ffn_connection.read, lp.ffn_norm, t.rms_norm_eps,
-                                          streams_count, *out, ffn_in, stream);
-            std::swap(in, out);
+            if (use_i8_res) {
+                ops::wide_residual_write_read2_i8(
+                    streams_i8, streams_scale, mixer, lp.attention_connection.write,
+                    lp.attention_connection.retention, t.residual.max_forget,
+                    lp.ffn_connection.read, lp.ffn_norm, nullptr, nullptr, t.rms_norm_eps,
+                    streams_count, &streams_i8, &streams_scale, ffn_in, nullptr, stream);
+            } else {
+                ops::wide_residual_write_read2(
+                    streams_a, mixer, lp.attention_connection.write,
+                    lp.attention_connection.retention, t.residual.max_forget,
+                    lp.ffn_connection.read, lp.ffn_norm, nullptr, nullptr, t.rms_norm_eps,
+                    streams_count, &streams_a, ffn_in, nullptr, stream);
+            }
             if (lp.is_moe) {
                 if (use_side) {
                     moe_shared_into(c, lp.moe, ffn_in, update, arena, stream, fast);
@@ -745,18 +759,42 @@ void run_trunk_forward(const Parameters& p, const Config& c, const Tensor& ids, 
             } else {
                 dense_ffn(c, lp, ffn_in, update, arena, stream, fast);
             }
-            ops::wide_residual_write(*in, update, lp.ffn_connection.write, lp.ffn_connection.retention,
-                                     t.residual.max_forget, streams_count, *out, stream);
-            std::swap(in, out);
+        }
+        const Tensor& final_upd = lp.has_ffn ? update : mixer;
+        const auto& final_conn  = lp.has_ffn ? lp.ffn_connection : lp.attention_connection;
+        if (layer + 1 < layers) {
+            const auto& next_lp = p.layers[static_cast<std::size_t>(layer + 1)];
+            const Tensor* rd2   = next_lp.is_moe ? &next_lp.moe.shortcut_reader : nullptr;
+            const Tensor* w2    = next_lp.is_moe ? &next_lp.moe.shortcut_norm : nullptr;
+            Tensor* out2        = next_lp.is_moe ? &shortcut : nullptr;
+            if (use_i8_res) {
+                ops::wide_residual_write_read2_i8(
+                    streams_i8, streams_scale, final_upd, final_conn.write, final_conn.retention,
+                    t.residual.max_forget, next_lp.attention_connection.read,
+                    next_lp.attention_norm, rd2, w2, t.rms_norm_eps, streams_count, &streams_i8,
+                    &streams_scale, attn_in, out2, stream);
+            } else {
+                ops::wide_residual_write_read2(
+                    streams_a, final_upd, final_conn.write, final_conn.retention,
+                    t.residual.max_forget, next_lp.attention_connection.read,
+                    next_lp.attention_norm, rd2, w2, t.rms_norm_eps, streams_count, &streams_a,
+                    attn_in, out2, stream);
+            }
         } else {
-            ops::wide_residual_write(*in, mixer, lp.attention_connection.write, lp.attention_connection.retention,
-                                     t.residual.max_forget, streams_count, *out, stream);
-            std::swap(in, out);
+            if (use_i8_res) {
+                ops::wide_residual_write_read2_i8(
+                    streams_i8, streams_scale, final_upd, final_conn.write, final_conn.retention,
+                    t.residual.max_forget, p.wide_residual_readout, p.final_norm, nullptr, nullptr,
+                    t.rms_norm_eps, streams_count, nullptr, nullptr, hidden, nullptr, stream);
+            } else {
+                ops::wide_residual_write_read2(
+                    streams_a, final_upd, final_conn.write, final_conn.retention,
+                    t.residual.max_forget, p.wide_residual_readout, p.final_norm, nullptr, nullptr,
+                    t.rms_norm_eps, streams_count, nullptr, hidden, nullptr, stream);
+            }
         }
     }
 
-    ops::wide_residual_read(*in, p.wide_residual_readout, p.final_norm, t.rms_norm_eps, streams_count,
-                            hidden, stream);
     if (logits != nullptr) {
         project_into(p.output_head, hidden, *logits, arena, stream);
     }
@@ -1118,42 +1156,31 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
         begin_segment(stream);
         bool capturing = true;
         try {
-            Tensor emb = alloc_bf16(ga, hidden_size, tokens);
-            ops::embedding(ids, p.token_embedding, emb, stream);
             Tensor streams_a = alloc_bf16(ga, hidden_size, streams_count, tokens);
-            Tensor streams_b = alloc_bf16(ga, hidden_size, streams_count, tokens);
-            for (std::int32_t s = 0; s < streams_count; ++s) {
-                if (cudaMemcpy2DAsync(static_cast<std::uint8_t*>(streams_a.data) +
-                                          static_cast<std::size_t>(s) * hidden_size * 2,
-                                      static_cast<std::size_t>(hidden_size * streams_count) * 2,
-                                      emb.data, static_cast<std::size_t>(hidden_size) * 2,
-                                      static_cast<std::size_t>(hidden_size) * 2,
-                                      static_cast<std::size_t>(tokens), cudaMemcpyDeviceToDevice,
-                                      stream) != cudaSuccess) {
-                    throw std::runtime_error("nemochonk batch graph: stream copy failed");
-                }
+            Tensor attn_in   = alloc_bf16(ga, hidden_size, tokens);
+            Tensor shortcut  = alloc_bf16(ga, hidden_size, tokens);
+            Tensor mixer     = alloc_bf16(ga, hidden_size, tokens);
+            Tensor ffn_in    = alloc_bf16(ga, hidden_size, tokens);
+            Tensor update    = alloc_bf16(ga, hidden_size, tokens);
+            {
+                auto escope       = ga.scope();
+                Tensor emb        = alloc_bf16(ga, hidden_size, tokens);
+                ops::embedding(ids, p.token_embedding, emb, stream);
+                const auto& l0    = p.layers[0];
+                const Tensor* rd2 = l0.is_moe ? &l0.moe.shortcut_reader : nullptr;
+                const Tensor* w2  = l0.is_moe ? &l0.moe.shortcut_norm : nullptr;
+                Tensor* out2      = l0.is_moe ? &shortcut : nullptr;
+                ops::wide_residual_expand_read2(emb, l0.attention_connection.read,
+                                                l0.attention_norm, rd2, w2, t.rms_norm_eps,
+                                                streams_count, streams_a, attn_in, out2, stream);
             }
-            Tensor* in     = &streams_a;
-            Tensor* out    = &streams_b;
-            Tensor attn_in = alloc_bf16(ga, hidden_size, tokens);
-            Tensor mixer   = alloc_bf16(ga, hidden_size, tokens);
-            Tensor ffn_in  = alloc_bf16(ga, hidden_size, tokens);
-            Tensor update  = alloc_bf16(ga, hidden_size, tokens);
             std::int32_t gdp_idx = 0;
 
             for (std::int32_t layer = 0; layer < layers; ++layer) {
                 auto lscope    = ga.scope();
                 const auto& lp = p.layers[static_cast<std::size_t>(layer)];
-                ops::wide_residual_read(*in, lp.attention_connection.read, lp.attention_norm,
-                                        t.rms_norm_eps, streams_count, attn_in, stream);
-                Tensor shortcut;
                 Tensor routed_out;
-                if (lp.is_moe) {
-                    shortcut = alloc_bf16(ga, hidden_size, tokens);
-                    ops::wide_residual_read(*in, lp.moe.shortcut_reader, lp.moe.shortcut_norm,
-                                            t.rms_norm_eps, streams_count, shortcut, stream);
-                    routed_out = alloc_bf16(ga, hidden_size, tokens);
-                }
+                if (lp.is_moe) { routed_out = alloc_bf16(ga, hidden_size, tokens); }
 
                 bool side_forked = false;
                 if (lp.is_gdp) {
@@ -1199,12 +1226,11 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
                 }
 
                 if (lp.has_ffn) {
-                    ops::wide_residual_write_read(*in, mixer, lp.attention_connection.write,
-                                                  lp.attention_connection.retention,
-                                                  t.residual.max_forget, lp.ffn_connection.read,
-                                                  lp.ffn_norm, t.rms_norm_eps, streams_count, *out,
-                                                  ffn_in, stream);
-                    std::swap(in, out);
+                    ops::wide_residual_write_read2(
+                        streams_a, mixer, lp.attention_connection.write,
+                        lp.attention_connection.retention, t.residual.max_forget,
+                        lp.ffn_connection.read, lp.ffn_norm, nullptr, nullptr, t.rms_norm_eps,
+                        streams_count, &streams_a, ffn_in, nullptr, stream);
                     if (lp.is_moe) {
                         if (side_forked) {
                             moe_shared_into(c, lp.moe, ffn_in, update, ga, stream, fast);
@@ -1219,20 +1245,27 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
                     } else {
                         dense_ffn(c, lp, ffn_in, update, ga, stream, fast);
                     }
-                    ops::wide_residual_write(*in, update, lp.ffn_connection.write,
-                                             lp.ffn_connection.retention, t.residual.max_forget,
-                                             streams_count, *out, stream);
-                    std::swap(in, out);
+                }
+                const Tensor& final_upd = lp.has_ffn ? update : mixer;
+                const auto& final_conn  = lp.has_ffn ? lp.ffn_connection : lp.attention_connection;
+                if (layer + 1 < layers) {
+                    const auto& next_lp = p.layers[static_cast<std::size_t>(layer + 1)];
+                    const Tensor* rd2   = next_lp.is_moe ? &next_lp.moe.shortcut_reader : nullptr;
+                    const Tensor* w2    = next_lp.is_moe ? &next_lp.moe.shortcut_norm : nullptr;
+                    Tensor* out2        = next_lp.is_moe ? &shortcut : nullptr;
+                    ops::wide_residual_write_read2(
+                        streams_a, final_upd, final_conn.write, final_conn.retention,
+                        t.residual.max_forget, next_lp.attention_connection.read,
+                        next_lp.attention_norm, rd2, w2, t.rms_norm_eps, streams_count, &streams_a,
+                        attn_in, out2, stream);
                 } else {
-                    ops::wide_residual_write(*in, mixer, lp.attention_connection.write,
-                                             lp.attention_connection.retention,
-                                             t.residual.max_forget, streams_count, *out, stream);
-                    std::swap(in, out);
+                    ops::wide_residual_write_read2(
+                        streams_a, final_upd, final_conn.write, final_conn.retention,
+                        t.residual.max_forget, p.wide_residual_readout, p.final_norm, nullptr,
+                        nullptr, t.rms_norm_eps, streams_count, nullptr, hidden, nullptr, stream);
                 }
             }
 
-            ops::wide_residual_read(*in, p.wide_residual_readout, p.final_norm, t.rms_norm_eps,
-                                    streams_count, hidden, stream);
             if (logits != nullptr) { project_into(p.output_head, hidden, *logits, ga, stream); }
             if (do_screen) {
                 ops::screened_head_argmax_fp8(hidden, p.output_head.weight, *p.output_head_screen,
@@ -1265,40 +1298,32 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
     Tensor d_lens_t   = arena.alloc(DType::I32, {tokens_per_lane});
     Tensor d_idx_t    = arena.alloc(DType::I32, {static_cast<std::int32_t>(t.indexer.top_k), tokens_per_lane});
 
-    Tensor emb = alloc_bf16(arena, hidden_size, tokens);
-    ops::embedding(ids, p.token_embedding, emb, stream);
     Tensor streams_a = alloc_bf16(arena, hidden_size, streams_count, tokens);
-    Tensor streams_b = alloc_bf16(arena, hidden_size, streams_count, tokens);
-    for (std::int32_t s = 0; s < streams_count; ++s) {
-        if (cudaMemcpy2DAsync(static_cast<std::uint8_t*>(streams_a.data) +
-                                  static_cast<std::size_t>(s) * hidden_size * 2,
-                              static_cast<std::size_t>(hidden_size * streams_count) * 2, emb.data,
-                              static_cast<std::size_t>(hidden_size) * 2,
-                              static_cast<std::size_t>(hidden_size) * 2,
-                              static_cast<std::size_t>(tokens), cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
-            throw std::runtime_error("nemochonk batch eager: stream copy failed");
-        }
+    Tensor attn_in   = alloc_bf16(arena, hidden_size, tokens);
+    Tensor shortcut  = alloc_bf16(arena, hidden_size, tokens);
+    Tensor mixer     = alloc_bf16(arena, hidden_size, tokens);
+    Tensor ffn_in    = alloc_bf16(arena, hidden_size, tokens);
+    Tensor update    = alloc_bf16(arena, hidden_size, tokens);
+    {
+        auto escope       = arena.scope();
+        Tensor emb        = alloc_bf16(arena, hidden_size, tokens);
+        ops::embedding(ids, p.token_embedding, emb, stream);
+        const auto& l0    = p.layers[0];
+        const Tensor* rd2 = l0.is_moe ? &l0.moe.shortcut_reader : nullptr;
+        const Tensor* w2  = l0.is_moe ? &l0.moe.shortcut_norm : nullptr;
+        Tensor* out2      = l0.is_moe ? &shortcut : nullptr;
+        ops::wide_residual_expand_read2(emb, l0.attention_connection.read, l0.attention_norm, rd2,
+                                        w2, t.rms_norm_eps, streams_count, streams_a, attn_in, out2,
+                                        stream);
     }
-    Tensor* in     = &streams_a;
-    Tensor* out    = &streams_b;
-    Tensor attn_in = alloc_bf16(arena, hidden_size, tokens);
-    Tensor mixer   = alloc_bf16(arena, hidden_size, tokens);
-    Tensor ffn_in  = alloc_bf16(arena, hidden_size, tokens);
-    Tensor update  = alloc_bf16(arena, hidden_size, tokens);
     std::int32_t gdp_idx = 0;
 
     for (std::int32_t layer = 0; layer < layers; ++layer) {
-        auto lscope    = arena.scope();
-        const auto& lp = p.layers[static_cast<std::size_t>(layer)];
-        ops::wide_residual_read(*in, lp.attention_connection.read, lp.attention_norm, t.rms_norm_eps,
-                                streams_count, attn_in, stream);
-        Tensor shortcut;
+        auto lscope      = arena.scope();
+        const auto& lp   = p.layers[static_cast<std::size_t>(layer)];
         Tensor routed_out;
         bool side_forked = false;
         if (lp.is_moe) {
-            shortcut = alloc_bf16(arena, hidden_size, tokens);
-            ops::wide_residual_read(*in, lp.moe.shortcut_reader, lp.moe.shortcut_norm, t.rms_norm_eps,
-                                    streams_count, shortcut, stream);
             routed_out = alloc_bf16(arena, hidden_size, tokens);
             if (lp.has_ffn && use_side) {
                 moe_fork_side(c, lp.moe, shortcut, routed_out, stream, *moe_side,
@@ -1340,11 +1365,10 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
             project_into(lp.dsa.wo, attn, mixer, arena, stream, fast);
         }
         if (lp.has_ffn) {
-            ops::wide_residual_write_read(*in, mixer, lp.attention_connection.write,
-                                          lp.attention_connection.retention, t.residual.max_forget,
-                                          lp.ffn_connection.read, lp.ffn_norm, t.rms_norm_eps,
-                                          streams_count, *out, ffn_in, stream);
-            std::swap(in, out);
+            ops::wide_residual_write_read2(
+                streams_a, mixer, lp.attention_connection.write, lp.attention_connection.retention,
+                t.residual.max_forget, lp.ffn_connection.read, lp.ffn_norm, nullptr, nullptr,
+                t.rms_norm_eps, streams_count, &streams_a, ffn_in, nullptr, stream);
             if (lp.is_moe) {
                 if (side_forked) {
                     moe_shared_into(c, lp.moe, ffn_in, update, arena, stream, fast);
@@ -1359,19 +1383,26 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
             } else {
                 dense_ffn(c, lp, ffn_in, update, arena, stream, fast);
             }
-            ops::wide_residual_write(*in, update, lp.ffn_connection.write, lp.ffn_connection.retention,
-                                     t.residual.max_forget, streams_count, *out, stream);
-            std::swap(in, out);
+        }
+        const Tensor& final_upd = lp.has_ffn ? update : mixer;
+        const auto& final_conn  = lp.has_ffn ? lp.ffn_connection : lp.attention_connection;
+        if (layer + 1 < layers) {
+            const auto& next_lp = p.layers[static_cast<std::size_t>(layer + 1)];
+            const Tensor* rd2   = next_lp.is_moe ? &next_lp.moe.shortcut_reader : nullptr;
+            const Tensor* w2    = next_lp.is_moe ? &next_lp.moe.shortcut_norm : nullptr;
+            Tensor* out2        = next_lp.is_moe ? &shortcut : nullptr;
+            ops::wide_residual_write_read2(
+                streams_a, final_upd, final_conn.write, final_conn.retention, t.residual.max_forget,
+                next_lp.attention_connection.read, next_lp.attention_norm, rd2, w2, t.rms_norm_eps,
+                streams_count, &streams_a, attn_in, out2, stream);
         } else {
-            ops::wide_residual_write(*in, mixer, lp.attention_connection.write,
-                                     lp.attention_connection.retention, t.residual.max_forget,
-                                     streams_count, *out, stream);
-            std::swap(in, out);
+            ops::wide_residual_write_read2(
+                streams_a, final_upd, final_conn.write, final_conn.retention, t.residual.max_forget,
+                p.wide_residual_readout, p.final_norm, nullptr, nullptr, t.rms_norm_eps,
+                streams_count, nullptr, hidden, nullptr, stream);
         }
     }
 
-    ops::wide_residual_read(*in, p.wide_residual_readout, p.final_norm, t.rms_norm_eps, streams_count,
-                            hidden, stream);
     if (logits != nullptr) { project_into(p.output_head, hidden, *logits, arena, stream); }
     if (do_screen) {
         ops::screened_head_argmax_fp8(hidden, p.output_head.weight, *p.output_head_screen, vocab,
@@ -1829,38 +1860,28 @@ void decode_forward(const Parameters& p, const Config& c, std::int32_t token, Te
         begin_segment(stream);
         bool capturing = true;
         try {
-            Tensor emb = alloc_bf16(arena, hidden_size, 1);
-            ops::embedding(ids, p.token_embedding, emb, stream);
             Tensor streams_a = alloc_bf16(arena, hidden_size, streams_count, 1);
-            Tensor streams_b = alloc_bf16(arena, hidden_size, streams_count, 1);
-            for (std::int32_t s = 0; s < streams_count; ++s) {
-                if (cudaMemcpy2DAsync(static_cast<std::uint8_t*>(streams_a.data) +
-                                          static_cast<std::size_t>(s) * hidden_size * 2,
-                                      static_cast<std::size_t>(hidden_size * streams_count) * 2,
-                                      emb.data, static_cast<std::size_t>(hidden_size) * 2,
-                                      static_cast<std::size_t>(hidden_size) * 2, 1,
-                                      cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
-                    throw std::runtime_error("nemochonk decode: the stream copy failed");
-                }
+            Tensor attn_in   = alloc_bf16(arena, hidden_size, 1);
+            Tensor shortcut  = alloc_bf16(arena, hidden_size, 1);
+            Tensor mixer     = alloc_bf16(arena, hidden_size, 1);
+            Tensor ffn_in    = alloc_bf16(arena, hidden_size, 1);
+            Tensor update    = alloc_bf16(arena, hidden_size, 1);
+            {
+                auto escope       = arena.scope();
+                Tensor emb        = alloc_bf16(arena, hidden_size, 1);
+                ops::embedding(ids, p.token_embedding, emb, stream);
+                const auto& l0    = p.layers[0];
+                const Tensor* rd2 = l0.is_moe ? &l0.moe.shortcut_reader : nullptr;
+                const Tensor* w2  = l0.is_moe ? &l0.moe.shortcut_norm : nullptr;
+                Tensor* out2      = l0.is_moe ? &shortcut : nullptr;
+                ops::wide_residual_expand_read2(emb, l0.attention_connection.read,
+                                                l0.attention_norm, rd2, w2, t.rms_norm_eps,
+                                                streams_count, streams_a, attn_in, out2, stream);
             }
-            Tensor* in     = &streams_a;
-            Tensor* out    = &streams_b;
-            Tensor attn_in = alloc_bf16(arena, hidden_size, 1);
-            Tensor mixer   = alloc_bf16(arena, hidden_size, 1);
-            Tensor ffn_in  = alloc_bf16(arena, hidden_size, 1);
-            Tensor update  = alloc_bf16(arena, hidden_size, 1);
             for (std::int32_t layer = 0; layer < layers; ++layer) {
                 auto lscope       = arena.scope();
                 const auto& lp    = p.layers[static_cast<std::size_t>(layer)];
                 auto* layer_state = &state.layers[static_cast<std::size_t>(layer)];
-                ops::wide_residual_read(*in, lp.attention_connection.read, lp.attention_norm,
-                                        t.rms_norm_eps, streams_count, attn_in, stream);
-                Tensor shortcut;
-                if (lp.is_moe) {
-                    shortcut = alloc_bf16(arena, hidden_size, 1);
-                    ops::wide_residual_read(*in, lp.moe.shortcut_reader, lp.moe.shortcut_norm,
-                                            t.rms_norm_eps, streams_count, shortcut, stream);
-                }
                 if (lp.is_gdp) {
                     gdp_attention(c, lp.gdp, attn_in, mixer, arena, execution, layer_state);
                 } else {
@@ -1889,26 +1910,37 @@ void decode_forward(const Parameters& p, const Config& c, std::int32_t token, Te
                     capturing = true;
                     project_into(lp.dsa.wo, attn, mixer, arena, stream);
                 }
-                ops::wide_residual_write(*in, mixer, lp.attention_connection.write,
-                                         lp.attention_connection.retention, t.residual.max_forget,
-                                         streams_count, *out, stream);
-                std::swap(in, out);
                 if (lp.has_ffn) {
-                    ops::wide_residual_read(*in, lp.ffn_connection.read, lp.ffn_norm, t.rms_norm_eps,
-                                            streams_count, ffn_in, stream);
+                    ops::wide_residual_write_read2(
+                        streams_a, mixer, lp.attention_connection.write,
+                        lp.attention_connection.retention, t.residual.max_forget,
+                        lp.ffn_connection.read, lp.ffn_norm, nullptr, nullptr, t.rms_norm_eps,
+                        streams_count, &streams_a, ffn_in, nullptr, stream);
                     if (lp.is_moe) {
                         moe_ffn(c, lp, shortcut, ffn_in, update, arena, execution);
                     } else {
                         dense_ffn(c, lp, ffn_in, update, arena, stream);
                     }
-                    ops::wide_residual_write(*in, update, lp.ffn_connection.write,
-                                             lp.ffn_connection.retention, t.residual.max_forget,
-                                             streams_count, *out, stream);
-                    std::swap(in, out);
+                }
+                const Tensor& final_upd = lp.has_ffn ? update : mixer;
+                const auto& final_conn  = lp.has_ffn ? lp.ffn_connection : lp.attention_connection;
+                if (layer + 1 < layers) {
+                    const auto& next_lp = p.layers[static_cast<std::size_t>(layer + 1)];
+                    const Tensor* rd2   = next_lp.is_moe ? &next_lp.moe.shortcut_reader : nullptr;
+                    const Tensor* w2    = next_lp.is_moe ? &next_lp.moe.shortcut_norm : nullptr;
+                    Tensor* out2        = next_lp.is_moe ? &shortcut : nullptr;
+                    ops::wide_residual_write_read2(
+                        streams_a, final_upd, final_conn.write, final_conn.retention,
+                        t.residual.max_forget, next_lp.attention_connection.read,
+                        next_lp.attention_norm, rd2, w2, t.rms_norm_eps, streams_count, &streams_a,
+                        attn_in, out2, stream);
+                } else {
+                    ops::wide_residual_write_read2(
+                        streams_a, final_upd, final_conn.write, final_conn.retention,
+                        t.residual.max_forget, p.wide_residual_readout, p.final_norm, nullptr,
+                        nullptr, t.rms_norm_eps, streams_count, nullptr, hidden, nullptr, stream);
                 }
             }
-            ops::wide_residual_read(*in, p.wide_residual_readout, p.final_norm, t.rms_norm_eps,
-                                    streams_count, hidden, stream);
             if (logits != nullptr) { project_into(p.output_head, hidden, *logits, arena, stream); }
             graph->segments.push_back(end_segment(stream));
             capturing = false;

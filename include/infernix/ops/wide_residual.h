@@ -49,4 +49,54 @@ void wide_residual_write_read(const Tensor& streams, const Tensor& update,
                               float eps, std::int32_t streams_count, Tensor& streams_out,
                               Tensor& read_out, cudaStream_t stream = nullptr);
 
+/**
+ * Broadcasts embedding `emb` [H, T] into `streams_out` [H, S, T] and computes one or two
+ * wide-residual read+RMSNorm outputs (`read_out1` [H, T], optional `read_out2` [H, T]) in one
+ * pass. `read_logit2`, `weight2`, and `read_out2` must all be null or all non-null.
+ */
+void wide_residual_expand_read2(const Tensor& emb, const Tensor& read_logit1,
+                                const Tensor& weight1, const Tensor* read_logit2,
+                                const Tensor* weight2, float eps, std::int32_t streams_count,
+                                Tensor& streams_out, Tensor& read_out1, Tensor* read_out2,
+                                cudaStream_t stream = nullptr);
+
+/**
+ * Fused wide-residual write followed by one or two read+RMSNorms on the updated streams.
+ * - `streams_out` may alias `streams` (race-free in-place update) or be `nullptr` on the final
+ *   layer to skip writing dead streams back to DRAM.
+ * - `read_logit2`, `weight2`, and `read_out2` must all be null or all non-null.
+ */
+void wide_residual_write_read2(const Tensor& streams, const Tensor& update,
+                               const Tensor& write_logit, const Tensor& retention_logit,
+                               float max_forget, const Tensor& read_logit1, const Tensor& weight1,
+                               const Tensor* read_logit2, const Tensor* weight2, float eps,
+                               std::int32_t streams_count, Tensor* streams_out, Tensor& read_out1,
+                               Tensor* read_out2, cudaStream_t stream = nullptr);
+
+/**
+ * Per-128-group symmetric INT8 compressed wide-residual expand + read2 (`HcI8Residual`, H=3072,
+ * S in [1, 8]). `streams_i8_out` is I8 [H, S, T], `scales_out` is FP32 [H/128, S, T].
+ * Layer-0 reads `read_out1` / `read_out2` are computed directly from BF16 `emb`.
+ */
+void wide_residual_expand_read2_i8(const Tensor& emb, const Tensor& read_logit1,
+                                   const Tensor& weight1, const Tensor* read_logit2,
+                                   const Tensor* weight2, float eps, std::int32_t streams_count,
+                                   Tensor& streams_i8_out, Tensor& scales_out, Tensor& read_out1,
+                                   Tensor* read_out2, cudaStream_t stream = nullptr);
+
+/**
+ * Per-128-group symmetric INT8 compressed wide-residual write + read2 (`HcI8Residual`, H=3072,
+ * S in [1, 8]). `streams_i8` / `streams_i8_out` are I8 [H, S, T]; `scales` / `scales_out` are
+ * FP32 [H/128, S, T]. `streams_i8_out` and `scales_out` may both alias inputs (race-free in-place
+ * per warp) or both be `nullptr` on the final readout layer.
+ */
+void wide_residual_write_read2_i8(const Tensor& streams_i8, const Tensor& scales,
+                                  const Tensor& update, const Tensor& write_logit,
+                                  const Tensor& retention_logit, float max_forget,
+                                  const Tensor& read_logit1, const Tensor& weight1,
+                                  const Tensor* read_logit2, const Tensor* weight2, float eps,
+                                  std::int32_t streams_count, Tensor* streams_i8_out,
+                                  Tensor* scales_out, Tensor& read_out1, Tensor* read_out2,
+                                  cudaStream_t stream = nullptr);
+
 } // namespace infernix::ops

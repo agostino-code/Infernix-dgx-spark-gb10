@@ -223,6 +223,196 @@ int run_case(int H, int S, int T, std::uint32_t seed) {
     return 0;
 }
 
+int run_fused_and_fp8_case(int S, int T, std::uint32_t seed) {
+    constexpr int H            = 3072;
+    constexpr float kEps       = 1.0e-5F;
+    constexpr float kMaxForget = 0.25F;
+
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.0F, 0.5F);
+
+    const std::size_t stream_elems = static_cast<std::size_t>(H) * S * T;
+    const std::size_t tok_elems    = static_cast<std::size_t>(H) * T;
+
+    std::vector<__nv_bfloat16> h_emb(tok_elems), h_update1(tok_elems), h_update2(tok_elems);
+    std::vector<__nv_bfloat16> h_rl1(S), h_rl2(S), h_wl(S), h_retl(S), h_w1(H), h_w2(H);
+    for (auto& v : h_emb) v = to_bf16(nd(rng));
+    for (auto& v : h_update1) v = to_bf16(nd(rng));
+    for (auto& v : h_update2) v = to_bf16(nd(rng));
+    for (auto& v : h_rl1) v = to_bf16(nd(rng));
+    for (auto& v : h_rl2) v = to_bf16(nd(rng));
+    for (auto& v : h_wl) v = to_bf16(nd(rng));
+    for (auto& v : h_retl) v = to_bf16(nd(rng));
+    for (auto& v : h_w1) v = to_bf16(0.8F + 0.3F * nd(rng));
+    for (auto& v : h_w2) v = to_bf16(0.8F + 0.3F * nd(rng));
+
+    auto* d_emb      = dev_alloc<__nv_bfloat16>(tok_elems);
+    auto* d_u1       = dev_alloc<__nv_bfloat16>(tok_elems);
+    auto* d_u2       = dev_alloc<__nv_bfloat16>(tok_elems);
+    auto* d_rl1      = dev_alloc<__nv_bfloat16>(S);
+    auto* d_rl2      = dev_alloc<__nv_bfloat16>(S);
+    auto* d_wl       = dev_alloc<__nv_bfloat16>(S);
+    auto* d_retl     = dev_alloc<__nv_bfloat16>(S);
+    auto* d_w1       = dev_alloc<__nv_bfloat16>(H);
+    auto* d_w2       = dev_alloc<__nv_bfloat16>(H);
+    auto* d_ref_s    = dev_alloc<__nv_bfloat16>(stream_elems);
+    auto* d_ref_r1   = dev_alloc<__nv_bfloat16>(tok_elems);
+    auto* d_ref_r2   = dev_alloc<__nv_bfloat16>(tok_elems);
+    auto* d_f_s      = dev_alloc<__nv_bfloat16>(stream_elems);
+    auto* d_f_r1     = dev_alloc<__nv_bfloat16>(tok_elems);
+    auto* d_f_r2     = dev_alloc<__nv_bfloat16>(tok_elems);
+    auto* d_f_final  = dev_alloc<__nv_bfloat16>(tok_elems);
+    auto* d_i8_s     = dev_alloc<std::int8_t>(stream_elems);
+    auto* d_i8_sc    = dev_alloc<float>(static_cast<std::size_t>(24) * S * T);
+    auto* d_i8_r1    = dev_alloc<__nv_bfloat16>(tok_elems);
+    auto* d_i8_r2    = dev_alloc<__nv_bfloat16>(tok_elems);
+    auto* d_i8_fin   = dev_alloc<__nv_bfloat16>(tok_elems);
+
+    dev_upload(d_emb, h_emb);
+    dev_upload(d_u1, h_update1);
+    dev_upload(d_u2, h_update2);
+    dev_upload(d_rl1, h_rl1);
+    dev_upload(d_rl2, h_rl2);
+    dev_upload(d_wl, h_wl);
+    dev_upload(d_retl, h_retl);
+    dev_upload(d_w1, h_w1);
+    dev_upload(d_w2, h_w2);
+
+    Tensor temb(d_emb, DType::BF16, {H, T});
+    Tensor tu1(d_u1, DType::BF16, {H, T});
+    Tensor tu2(d_u2, DType::BF16, {H, T});
+    Tensor trl1(d_rl1, DType::BF16, {S});
+    Tensor trl2(d_rl2, DType::BF16, {S});
+    Tensor twl(d_wl, DType::BF16, {S});
+    Tensor tretl(d_retl, DType::BF16, {S});
+    Tensor tw1(d_w1, DType::BF16, {H});
+    Tensor tw2(d_w2, DType::BF16, {H});
+    Tensor tref_s(d_ref_s, DType::BF16, {H, S, T});
+    Tensor tref_r1(d_ref_r1, DType::BF16, {H, T});
+    Tensor tref_r2(d_ref_r2, DType::BF16, {H, T});
+    Tensor tf_s(d_f_s, DType::BF16, {H, S, T});
+    Tensor tf_r1(d_f_r1, DType::BF16, {H, T});
+    Tensor tf_r2(d_f_r2, DType::BF16, {H, T});
+    Tensor tf_fin(d_f_final, DType::BF16, {H, T});
+    Tensor ti8_s(d_i8_s, DType::I8, {H, S, T});
+    Tensor ti8_sc(d_i8_sc, DType::FP32, {24, S, T});
+    Tensor ti8_r1(d_i8_r1, DType::BF16, {H, T});
+    Tensor ti8_r2(d_i8_r2, DType::BF16, {H, T});
+    Tensor ti8_fin(d_i8_fin, DType::BF16, {H, T});
+
+    // 1. Reference unfused expand + read1 + read2.
+    for (int s = 0; s < S; ++s) {
+        cudaMemcpy2D(d_ref_s + static_cast<std::size_t>(s) * H,
+                     static_cast<std::size_t>(H * S) * 2, d_emb, static_cast<std::size_t>(H) * 2,
+                     static_cast<std::size_t>(H) * 2, static_cast<std::size_t>(T),
+                     cudaMemcpyDeviceToDevice);
+    }
+    infernix::ops::wide_residual_read(tref_s, trl1, tw1, kEps, S, tref_r1, nullptr);
+    infernix::ops::wide_residual_read(tref_s, trl2, tw2, kEps, S, tref_r2, nullptr);
+
+    // Fused BF16 expand_read2 and per-128-group INT8 expand_read2 (exact layer-0 reads!).
+    infernix::ops::wide_residual_expand_read2(temb, trl1, tw1, &trl2, &tw2, kEps, S, tf_s, tf_r1,
+                                              &tf_r2, nullptr);
+    infernix::ops::wide_residual_expand_read2_i8(temb, trl1, tw1, &trl2, &tw2, kEps, S, ti8_s,
+                                                 ti8_sc, ti8_r1, &ti8_r2, nullptr);
+    cudaDeviceSynchronize();
+
+    auto g_ref_s  = dev_download(d_ref_s, stream_elems);
+    auto g_ref_r1 = dev_download(d_ref_r1, tok_elems);
+    auto g_ref_r2 = dev_download(d_ref_r2, tok_elems);
+    auto g_f_s    = dev_download(d_f_s, stream_elems);
+    auto g_f_r1   = dev_download(d_f_r1, tok_elems);
+    auto g_f_r2   = dev_download(d_f_r2, tok_elems);
+    auto g_p_r1   = dev_download(d_i8_r1, tok_elems);
+    auto g_p_r2   = dev_download(d_i8_r2, tok_elems);
+
+    const bool exp_exact =
+        (std::memcmp(g_ref_s.data(), g_f_s.data(), stream_elems * 2) == 0) &&
+        (std::memcmp(g_ref_r1.data(), g_f_r1.data(), tok_elems * 2) == 0) &&
+        (std::memcmp(g_ref_r2.data(), g_f_r2.data(), tok_elems * 2) == 0) &&
+        (std::memcmp(g_ref_r1.data(), g_p_r1.data(), tok_elems * 2) == 0) &&
+        (std::memcmp(g_ref_r2.data(), g_p_r2.data(), tok_elems * 2) == 0);
+
+    // 2. Write1 + read1 + read2 (in-place) followed by final write2 + readout (no stream write).
+    infernix::ops::wide_residual_write(tref_s, tu1, twl, tretl, kMaxForget, S, tref_s, nullptr);
+    infernix::ops::wide_residual_read(tref_s, trl1, tw1, kEps, S, tref_r1, nullptr);
+    infernix::ops::wide_residual_read(tref_s, trl2, tw2, kEps, S, tref_r2, nullptr);
+
+    infernix::ops::wide_residual_write_read2(tf_s, tu1, twl, tretl, kMaxForget, trl1, tw1, &trl2,
+                                             &tw2, kEps, S, &tf_s, tf_r1, &tf_r2, nullptr);
+    infernix::ops::wide_residual_write_read2_i8(ti8_s, ti8_sc, tu1, twl, tretl, kMaxForget, trl1,
+                                                tw1, &trl2, &tw2, kEps, S, &ti8_s, &ti8_sc, ti8_r1,
+                                                &ti8_r2, nullptr);
+    cudaDeviceSynchronize();
+
+    g_ref_s  = dev_download(d_ref_s, stream_elems);
+    g_ref_r1 = dev_download(d_ref_r1, tok_elems);
+    g_ref_r2 = dev_download(d_ref_r2, tok_elems);
+    g_f_s    = dev_download(d_f_s, stream_elems);
+    g_f_r1   = dev_download(d_f_r1, tok_elems);
+    g_f_r2   = dev_download(d_f_r2, tok_elems);
+    g_p_r1   = dev_download(d_i8_r1, tok_elems);
+    g_p_r2   = dev_download(d_i8_r2, tok_elems);
+
+    const bool wr2_exact =
+        (std::memcmp(g_ref_s.data(), g_f_s.data(), stream_elems * 2) == 0) &&
+        (std::memcmp(g_ref_r1.data(), g_f_r1.data(), tok_elems * 2) == 0) &&
+        (std::memcmp(g_ref_r2.data(), g_f_r2.data(), tok_elems * 2) == 0);
+
+    // Final readout (streams_out == nullptr) must leave d_f_s untouched and match unfused readout!
+    infernix::ops::wide_residual_write(tref_s, tu2, twl, tretl, kMaxForget, S, tref_s, nullptr);
+    infernix::ops::wide_residual_read(tref_s, trl1, tw1, kEps, S, tref_r1, nullptr);
+    infernix::ops::wide_residual_write_read2(tf_s, tu2, twl, tretl, kMaxForget, trl1, tw1, nullptr,
+                                             nullptr, kEps, S, nullptr, tf_fin, nullptr, nullptr);
+    infernix::ops::wide_residual_write_read2_i8(ti8_s, ti8_sc, tu2, twl, tretl, kMaxForget, trl1,
+                                                tw1, nullptr, nullptr, kEps, S, nullptr, nullptr,
+                                                ti8_fin, nullptr, nullptr);
+    cudaDeviceSynchronize();
+
+    auto g_ref_fin = dev_download(d_ref_r1, tok_elems);
+    auto g_f_fin   = dev_download(d_f_final, tok_elems);
+    auto g_p_fin   = dev_download(d_i8_fin, tok_elems);
+    auto g_f_s_after = dev_download(d_f_s, stream_elems);
+
+    const bool fin_exact =
+        (std::memcmp(g_ref_fin.data(), g_f_fin.data(), tok_elems * 2) == 0) &&
+        (std::memcmp(g_f_s.data(), g_f_s_after.data(), stream_elems * 2) == 0);
+
+    auto rel_rms_bf16 = [](const std::vector<__nv_bfloat16>& got,
+                           const std::vector<__nv_bfloat16>& ref) {
+        double se = 0.0, sr = 0.0;
+        for (std::size_t i = 0; i < ref.size(); ++i) {
+            const double r = static_cast<double>(from_bf16(ref[i]));
+            const double d = static_cast<double>(from_bf16(got[i])) - r;
+            se += d * d;
+            sr += r * r;
+        }
+        return std::sqrt(se / std::max(sr, 1e-30));
+    };
+
+    const double i8_rms_r1  = rel_rms_bf16(g_p_r1, g_ref_r1);
+    const double i8_rms_r2  = rel_rms_bf16(g_p_r2, g_ref_r2);
+    const double i8_rms_fin = rel_rms_bf16(g_p_fin, g_ref_fin);
+    std::printf(
+        "wide_residual_fused_i8 S=%d T=%d: exp_exact=%d wr2_exact=%d fin_exact=%d "
+        "i8_r1=%.3e i8_r2=%.3e i8_fin=%.3e\n",
+        S, T, exp_exact ? 1 : 0, wr2_exact ? 1 : 0, fin_exact ? 1 : 0, i8_rms_r1, i8_rms_r2,
+        i8_rms_fin);
+
+    cudaFree(d_emb); cudaFree(d_u1); cudaFree(d_u2); cudaFree(d_rl1); cudaFree(d_rl2);
+    cudaFree(d_wl); cudaFree(d_retl); cudaFree(d_w1); cudaFree(d_w2); cudaFree(d_ref_s);
+    cudaFree(d_ref_r1); cudaFree(d_ref_r2); cudaFree(d_f_s); cudaFree(d_f_r1); cudaFree(d_f_r2);
+    cudaFree(d_f_final); cudaFree(d_i8_s); cudaFree(d_i8_sc); cudaFree(d_i8_r1);
+    cudaFree(d_i8_r2); cudaFree(d_i8_fin);
+
+    if (!exp_exact || !wr2_exact || !fin_exact || i8_rms_r1 > 1e-2 || i8_rms_r2 > 1e-2 ||
+        i8_rms_fin > 1.2e-2) {
+        std::fprintf(stderr, "FAIL: wide_residual_fused_i8 S=%d T=%d\n", S, T);
+        return 1;
+    }
+    return 0;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(wide_residual) {
@@ -232,6 +422,9 @@ INFERNIX_OP_TEST(wide_residual) {
     }
     for (const int T : {1, 5, 64, 131}) {
         if (run_case(3072, 4, T, static_cast<std::uint32_t>(300 + T)) != 0) return 1;
+    }
+    for (const int T : {1, 8, 128, 1024}) {
+        if (run_fused_and_fp8_case(3, T, static_cast<std::uint32_t>(700 + T)) != 0) return 1;
     }
     // Also exercise general (non-3072) fallback path.
     if (run_case(512, 4, 17, 999) != 0) return 1;

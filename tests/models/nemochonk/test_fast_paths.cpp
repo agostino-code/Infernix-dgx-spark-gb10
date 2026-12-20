@@ -64,17 +64,28 @@ int main() {
         check(!sel.selected(FastPath::QsaHier64_16), "QsaHier64_16 opt-in pending qualification");
         check(sel.selected(FastPath::GdnConvFused), "default selects GdnConvFused");
         check(sel.selected(FastPath::QsaPrepareFused), "default selects QsaPrepareFused");
+        check(sel.selected(FastPath::HcI8Residual), "default selects HcI8Residual");
         check(!sel.request_invariant(), "default fast paths are not request_invariant");
         const auto fwd = sel.forward();
         check(ops::has_route(fwd.prefill_routes, ops::LinearRoutes::Nvfp4A4Pair), "prefill Nvfp4A4Pair");
         check(fwd.router_mma && fwd.screened_lm_head && fwd.expert_a4_prefill &&
                   fwd.batched_decode && fwd.fp16_gdn_state && !fwd.bf16_gdn_state &&
                   fwd.fp8_kv_cache && fwd.fp8_indexer && fwd.qsa_blk8_pool && !fwd.qsa_hier64_16 &&
-                  fwd.gdn_conv_fused && fwd.qsa_prepare_fused,
+                  fwd.gdn_conv_fused && fwd.qsa_prepare_fused && fwd.hc_i8_residual,
               "default forward flags set");
     }
 
-    // 2b. Fp16GdnState alone on reproducible keeps request_invariant() == true; Fp16+Bf16 throws.
+    // 2b. Fp16GdnState alone on reproducible keeps request_invariant() == true; Fp16+Bf16 throws;
+    //     HcI8Residual candidate enables hc_i8_residual and clears request_invariant().
+    {
+        EngineOptions opts;
+        opts.fast_paths           = false;
+        opts.fast_path_candidates = {FastPath::HcI8Residual};
+        const auto sel            = select_fast_paths(nvfp4_screen, opts);
+        check(sel.selected(FastPath::HcI8Residual), "candidate HcI8Residual selected");
+        check(sel.forward().hc_i8_residual, "candidate HcI8Residual sets forward flag");
+        check(!sel.request_invariant(), "HcI8Residual is not request_invariant");
+    }
     {
         EngineOptions opts;
         opts.fast_paths           = false;

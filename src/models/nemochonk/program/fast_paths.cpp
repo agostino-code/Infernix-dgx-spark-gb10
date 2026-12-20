@@ -53,7 +53,8 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::QsaBlk8Pool:
     case FastPath::QsaHier64_16:
     case FastPath::GdnConvFused:
-    case FastPath::QsaPrepareFused: return true;
+    case FastPath::QsaPrepareFused:
+    case FastPath::HcI8Residual: return true;
     default: return false;
     }
 }
@@ -70,6 +71,7 @@ bool fast_path_qualified(FastPath path, const FastPathConfiguration& configurati
     case FastPath::QsaBlk8Pool: return true;
     case FastPath::GdnConvFused: return true;
     case FastPath::QsaPrepareFused: return true;
+    case FastPath::HcI8Residual: return true;
     default: return false;
     }
 }
@@ -86,7 +88,8 @@ bool FastPathSelection::request_invariant() const noexcept {
                path == FastPath::Nvfp4A4Pair || path == FastPath::AdaptiveSpeculation ||
                path == FastPath::AdaptiveMtp || path == FastPath::MtpRows ||
                path == FastPath::FreeCacheResume || path == FastPath::Preemption ||
-               path == FastPath::IdleWidePrefill || path == FastPath::BatchSplitAttention;
+               path == FastPath::IdleWidePrefill || path == FastPath::BatchSplitAttention ||
+               path == FastPath::HcI8Residual;
     });
 }
 
