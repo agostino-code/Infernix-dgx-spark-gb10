@@ -16,7 +16,17 @@ void sigmoid_router_launch(const Tensor& x, const Tensor& gate, const Tensor& bi
     constexpr std::int32_t kWarps    = 8;
     constexpr std::int32_t kThreads  = 32 * kWarps;
     const std::uint32_t expert_blocks = static_cast<std::uint32_t>((experts + kWarps - 1) / kWarps);
-    if ((k & 7) == 0) {
+    if (tokens >= 16 && (k & 31) == 0) {
+        const pdl::LaunchConfig scores_cfg{
+            dim3(static_cast<std::uint32_t>((experts + 127) / 128),
+                 static_cast<std::uint32_t>((tokens + 63) / 64)),
+            dim3(256), 0, stream};
+        CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, scores_cfg,
+                                    sigmoid_router_scores_mma_kernel,
+                                    static_cast<const __nv_bfloat16*>(x.data),
+                                    static_cast<const __nv_bfloat16*>(gate.data),
+                                    static_cast<float*>(scores.data), k, experts, tokens));
+    } else if ((k & 7) == 0) {
         const std::uint32_t tok_tiles = static_cast<std::uint32_t>((tokens + 3) / 4);
         const pdl::LaunchConfig scores_cfg{dim3(expert_blocks, tok_tiles), dim3(kThreads), 0, stream};
         CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, scores_cfg,

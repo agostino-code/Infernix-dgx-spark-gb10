@@ -54,8 +54,19 @@ __device__ __forceinline__ __nv_bfloat162 e2m1_pair_to_bf162(unsigned byte, floa
     return __floats2bfloat162_rn(f.x * scale, f.y * scale);
 }
 
-__device__ __forceinline__ std::uint32_t pack_bf16x2(const __nv_bfloat16* p) {
-    return *reinterpret_cast<const std::uint32_t*>(p);
+__device__ __forceinline__ uint2 ld_global_cs_u2_pf(const void* ptr) {
+    uint2 v;
+    asm volatile("ld.global.cs.v2.u32 {%0, %1}, [%2];\n"
+                 : "=r"(v.x), "=r"(v.y)
+                 : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ void ldmatrix_x4_bf16(std::uint32_t (&dst)[4], const void* smem_ptr) {
+    const std::uint32_t addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(dst[0]), "=r"(dst[1]), "=r"(dst[2]), "=r"(dst[3])
+                 : "r"(addr));
 }
 
 __device__ __forceinline__ void mma_m16n8k16_bf16(float (&c)[4], const std::uint32_t (&a)[4],
@@ -203,53 +214,59 @@ __global__ void __launch_bounds__(mxfp4_moe_prefill_detail::kThreads)
     }
     __syncthreads();
 
-    // All 256 threads work in parallel during load_stage:
-    //   tid < 128: loads 128 rows of B (1 full 32-elem MXFP4 group = 1 uint4 ld.global.cs + 1 scale byte)
-    //   tid >= 128: loads 64 rows x 32 elems of A (256 uint4s -> 2 uint4s per thread)
-    const auto load_stage = [&](int st, int g) {
+    // All 256 threads participate in both A and B loads & dequant:
+    //   A: 1 uint4 per thread (m = tid >> 2, k4 = (tid & 3) * 8)
+    //   B: 1 uint2 per thread (rn = tid >> 1, half = tid & 1, 8 MXFP4 bytes = 16 weights)
+    const std::int32_t a_m    = tid >> 2;
+    const std::int32_t a_k4   = (tid & 3) * 8;
+    const std::int32_t a_tok  = s_tok[a_m];
+    const std::int32_t b_rn   = tid >> 1;
+    const std::int32_t b_half = tid & 1;
+    const std::int32_t b_nr   = n0 + b_rn;
+
+    uint4 a_reg        = make_uint4(0U, 0U, 0U, 0U);
+    uint2 b_reg        = make_uint2(0U, 0U);
+    std::uint8_t s_reg = 0U;
+
+    const auto prefetch_stage = [&](int g) {
         const std::int32_t k0 = g * kTileK;
-        if (tid < 128) {
-            const std::int32_t rn = tid;
-            const std::int32_t nr = n0 + rn;
-            if (nr < n_dim && k0 < k_dim) {
-                const float sc = ue8m0_f32(
-                    scales[static_cast<std::int64_t>(nr >> 4) * groups * 16 + g * 16 + (nr & 15)]);
-                const uint4 w4 = ld_global_cs_u4_pf(
-                    codes + static_cast<std::int64_t>(nr) * (k_dim >> 1) + static_cast<std::int64_t>(g) * 16);
-                const std::uint32_t words[4] = {w4.x, w4.y, w4.z, w4.w};
+        if (a_tok >= 0 && k0 + a_k4 < k_dim) {
+            a_reg = *reinterpret_cast<const uint4*>(
+                x + static_cast<std::int64_t>(a_tok) * k_dim + k0 + a_k4);
+        } else {
+            a_reg = make_uint4(0U, 0U, 0U, 0U);
+        }
+        if (b_nr < n_dim && k0 < k_dim) {
+            s_reg = scales[static_cast<std::int64_t>(b_nr >> 4) * groups * 16 + g * 16 +
+                           (b_nr & 15)];
+            b_reg = ld_global_cs_u2_pf(codes + static_cast<std::int64_t>(b_nr) * (k_dim >> 1) +
+                                       static_cast<std::int64_t>(g) * 16 + b_half * 8);
+        } else {
+            s_reg = 0U;
+            b_reg = make_uint2(0U, 0U);
+        }
+    };
+
+    const auto commit_stage = [&](int st) {
+        *reinterpret_cast<uint4*>(&smem_a[st][a_m][a_k4]) = a_reg;
+        if (b_nr < n_dim) {
+            const float sc               = ue8m0_f32(s_reg);
+            const std::uint32_t words[2] = {b_reg.x, b_reg.y};
 #pragma unroll
-                for (int c = 0; c < 4; ++c) {
-                    const std::uint32_t word = words[c];
-                    __nv_bfloat162 out2[4];
-                    out2[0] = e2m1_pair_to_bf162(word, sc);
-                    out2[1] = e2m1_pair_to_bf162(word >> 8, sc);
-                    out2[2] = e2m1_pair_to_bf162(word >> 16, sc);
-                    out2[3] = e2m1_pair_to_bf162(word >> 24, sc);
-                    *reinterpret_cast<uint4*>(&smem_b[st][rn][c * 8]) =
-                        *reinterpret_cast<const uint4*>(out2);
-                }
-            } else {
-                const uint4 z = make_uint4(0U, 0U, 0U, 0U);
-#pragma unroll
-                for (int c = 0; c < 4; ++c) {
-                    *reinterpret_cast<uint4*>(&smem_b[st][rn][c * 8]) = z;
-                }
+            for (int c = 0; c < 2; ++c) {
+                const std::uint32_t word = words[c];
+                __nv_bfloat162 out2[4];
+                out2[0] = e2m1_pair_to_bf162(word, sc);
+                out2[1] = e2m1_pair_to_bf162(word >> 8, sc);
+                out2[2] = e2m1_pair_to_bf162(word >> 16, sc);
+                out2[3] = e2m1_pair_to_bf162(word >> 24, sc);
+                *reinterpret_cast<uint4*>(&smem_b[st][b_rn][b_half * 16 + c * 8]) =
+                    *reinterpret_cast<const uint4*>(out2);
             }
         } else {
-            const std::int32_t at = tid - 128; // 0..127
-#pragma unroll
-            for (int it = 0; it < 2; ++it) {
-                const std::int32_t u   = it * 128 + at; // 0..255
-                const std::int32_t m   = u >> 2;        // 0..63
-                const std::int32_t k4  = (u & 3) * 8;   // 0, 8, 16, 24
-                const std::int32_t tok = s_tok[m];
-                uint4 val = make_uint4(0U, 0U, 0U, 0U);
-                if (tok >= 0 && k0 + k4 < k_dim) {
-                    val = *reinterpret_cast<const uint4*>(
-                        x + static_cast<std::int64_t>(tok) * k_dim + k0 + k4);
-                }
-                *reinterpret_cast<uint4*>(&smem_a[st][m][k4]) = val;
-            }
+            const uint4 z = make_uint4(0U, 0U, 0U, 0U);
+            *reinterpret_cast<uint4*>(&smem_b[st][b_rn][b_half * 16])     = z;
+            *reinterpret_cast<uint4*>(&smem_b[st][b_rn][b_half * 16 + 8]) = z;
         }
     };
 
@@ -257,36 +274,44 @@ __global__ void __launch_bounds__(mxfp4_moe_prefill_detail::kThreads)
     const std::int32_t gid = lane >> 2; // 0..7
     const std::int32_t l4  = lane & 3;  // 0..3
 
-    load_stage(0, 0);
+    // Exact ldmatrix.x4 lane offsets for A (16x16) and B (pair of 8x16 tiles).
+    const std::int32_t ldm_a_m = lane & 15;
+    const std::int32_t ldm_a_k = ((lane >> 4) & 1) * 8;
+    const std::int32_t ldm_b_n = ((lane >> 4) * 8) + (lane & 7);
+    const std::int32_t ldm_b_k = ((lane >> 3) & 1) * 8;
+
+    prefetch_stage(0);
+    commit_stage(0);
     __syncthreads();
 
     for (std::int32_t g = 0; g < groups; ++g) {
         const int st = g & 1;
         if (g + 1 < groups) {
-            load_stage(st ^ 1, g + 1);
+            prefetch_stage(g + 1);
         }
 #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
-            const int kk = ks * 16 + l4 * 2;
+            const int k_base = ks * 16;
             std::uint32_t a_frag[2][4];
 #pragma unroll
             for (int mi = 0; mi < 2; ++mi) {
                 const int m_base = wm * 32 + mi * 16;
-                a_frag[mi][0] = pack_bf16x2(&smem_a[st][m_base + gid][kk]);
-                a_frag[mi][1] = pack_bf16x2(&smem_a[st][m_base + gid + 8][kk]);
-                a_frag[mi][2] = pack_bf16x2(&smem_a[st][m_base + gid][kk + 8]);
-                a_frag[mi][3] = pack_bf16x2(&smem_a[st][m_base + gid + 8][kk + 8]);
+                ldmatrix_x4_bf16(a_frag[mi], &smem_a[st][m_base + ldm_a_m][k_base + ldm_a_k]);
             }
 #pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-                const int n_row = wn * 32 + ni * 8 + gid;
-                const std::uint32_t b0 = pack_bf16x2(&smem_b[st][n_row][kk]);
-                const std::uint32_t b1 = pack_bf16x2(&smem_b[st][n_row][kk + 8]);
+            for (int np = 0; np < 2; ++np) {
+                const int n_base = wn * 32 + np * 16;
+                std::uint32_t b_frag[4];
+                ldmatrix_x4_bf16(b_frag, &smem_b[st][n_base + ldm_b_n][k_base + ldm_b_k]);
 #pragma unroll
                 for (int mi = 0; mi < 2; ++mi) {
-                    mma_m16n8k16_bf16(acc[mi][ni], a_frag[mi], b0, b1);
+                    mma_m16n8k16_bf16(acc[mi][np * 2], a_frag[mi], b_frag[0], b_frag[1]);
+                    mma_m16n8k16_bf16(acc[mi][np * 2 + 1], a_frag[mi], b_frag[2], b_frag[3]);
                 }
             }
+        }
+        if (g + 1 < groups) {
+            commit_stage(st ^ 1);
         }
         __syncthreads();
     }
