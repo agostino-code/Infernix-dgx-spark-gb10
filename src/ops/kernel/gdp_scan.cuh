@@ -218,7 +218,7 @@ __global__ void __launch_bounds__(256)
                                     __nv_bfloat16* __restrict__ out,
                                     std::int32_t heads, std::int32_t v_dim,
                                     std::int32_t tokens, float q_scale) {
-    constexpr int kChunk = 8;
+    constexpr int kChunk = 16;
     constexpr int kK     = gdp_scan_detail::kKeyDim; // 128
     constexpr int kVTile = 16;                       // 8 warps * 2 v_rows/warp
 
@@ -249,31 +249,31 @@ __global__ void __launch_bounds__(256)
     for (std::int32_t t0 = 0; t0 < tokens; t0 += kChunk) {
         const std::int32_t c_len = min(kChunk, tokens - t0);
         // Load q_norm [c_len, 128] (c_len * 32 float4).
-        for (std::int32_t u = tid; u < c_len * (kK / 4); u += 256) {
-            const std::int32_t dt = u / (kK / 4);
-            const std::int32_t kk = (u % (kK / 4)) * 4;
+        for (std::int32_t u = tid; u < c_len * 32; u += 256) {
+            const std::int32_t dt = u >> 5;
+            const std::int32_t kk = (u & 31) << 2;
             const std::int64_t qh = static_cast<std::int64_t>(t0 + dt) * heads + head;
             *reinterpret_cast<float4*>(&s_q[dt][kk]) =
                 *reinterpret_cast<const float4*>(q_norm + qh * kK + kk);
         }
         // Load k_norm [c_len, kH, 128].
-        for (std::int32_t u = tid; u < c_len * kH * (kK / 4); u += 256) {
-            const std::int32_t dt = u / (kH * (kK / 4));
-            const std::int32_t rem = u % (kH * (kK / 4));
-            const std::int32_t hh = rem / (kK / 4);
-            const std::int32_t kk = (rem % (kK / 4)) * 4;
-            const std::int64_t kh = (static_cast<std::int64_t>(t0 + dt) * heads + head) * kH + hh;
+        for (std::int32_t u = tid; u < c_len * kH * 32; u += 256) {
+            const std::int32_t dt  = u / (kH * 32);
+            const std::int32_t rem = u % (kH * 32);
+            const std::int32_t hh  = rem >> 5;
+            const std::int32_t kk  = (rem & 31) << 2;
+            const std::int64_t kh  = (static_cast<std::int64_t>(t0 + dt) * heads + head) * kH + hh;
             *reinterpret_cast<float4*>(&s_k[dt][hh][kk]) =
                 *reinterpret_cast<const float4*>(k_norm + kh * kK + kk);
         }
         // Load v [c_len, kH, 16].
         for (std::int32_t u = tid; u < c_len * kH * kVTile; u += 256) {
-            const std::int32_t dt = u / (kH * kVTile);
+            const std::int32_t dt  = u / (kH * kVTile);
             const std::int32_t rem = u % (kH * kVTile);
-            const std::int32_t hh = rem / kVTile;
-            const std::int32_t vi = rem % kVTile;
-            const std::int64_t kh = (static_cast<std::int64_t>(t0 + dt) * heads + head) * kH + hh;
-            s_v[dt][hh][vi] = v[kh * v_dim + v_tile * kVTile + vi];
+            const std::int32_t hh  = rem >> 4;
+            const std::int32_t vi  = rem & 15;
+            const std::int64_t kh  = (static_cast<std::int64_t>(t0 + dt) * heads + head) * kH + hh;
+            s_v[dt][hh][vi]        = v[kh * v_dim + v_tile * kVTile + vi];
         }
         if (tid < c_len) {
             s_decay[tid] = decay[static_cast<std::int64_t>(t0 + tid) * heads + head];
