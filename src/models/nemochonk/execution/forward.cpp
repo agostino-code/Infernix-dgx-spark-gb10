@@ -153,6 +153,30 @@ void gdp_attention(const Config& c, const GdpParameters& g, const Tensor& x, Ten
             zero(arena, v_state, stream);
         }
     }
+    if (fast.gdn_conv_fused && !recording && tokens >= 128 && kd == 128 && vd == 64 && h == 3) {
+        ops::GdpScanConfig scfg;
+        scfg.heads                 = heads;
+        scfg.key_dim               = kd;
+        scfg.value_dim             = vd;
+        scfg.householder           = h;
+        scfg.decay_lower_bound     = gc.decay_lower_bound;
+        scfg.has_decay_lower_bound = gc.decay_lower_bound_set;
+        scfg.q_scale               = 1.0F / std::sqrt(static_cast<float>(kd));
+
+        Tensor ssm_in = state != nullptr && state->ssm.data != nullptr
+                            ? state->ssm
+                            : arena.alloc(DType::FP32, {kd, vd, vh});
+        if (state == nullptr || state->ssm.data == nullptr) { zero(arena, ssm_in, stream); }
+        Tensor compact = alloc_bf16(arena, vd, vh, tokens);
+        ops::gdp_prefill_fused_conv_native(scfg, q, k, v, g.q_conv1d, g.k_conv1d, g.v_conv1d,
+                                           q_state, k_state, v_state, a, beta_logits, g.a_log,
+                                           g.dt_bias, ssm_in, ssm_in, compact, arena, stream);
+        Tensor flat = compact.view({vd * vh, tokens});
+        Tensor y    = alloc_bf16(arena, vd * vh, tokens);
+        ops::gated_rmsnorm_groups(flat, g.o_norm, gate, c.text.rms_norm_eps, vd, y, stream);
+        project_into(g.wo, y, mixer, arena, stream, fast);
+        return;
+    }
     Tensor qc = alloc_bf16(arena, q_w, tokens);
     Tensor kc = alloc_bf16(arena, k_w, tokens);
     Tensor vc = recording
@@ -254,17 +278,12 @@ void gdp_attention_batched(const Config& c, const GdpParameters& g, const Tensor
     const std::uint64_t* krec_ptrs = recording ? (d_gdp_ptrs + 5 * stride_slot + layer_off) : nullptr;
     const std::uint64_t* vrec_ptrs = recording ? (d_gdp_ptrs + 6 * stride_slot + layer_off) : nullptr;
 
-    Tensor qc = alloc_bf16(arena, q_w, tokens);
-    Tensor kc = alloc_bf16(arena, k_w, tokens);
     const bool direct_rec = recording && (lanes == 1);
     Tensor vc = direct_rec
                     ? Tensor(replays[0]->v_out_rec +
                                  static_cast<std::int64_t>(gdp_idx) * replays[0]->window_stride * v_w,
                              DType::BF16, {v_w, tokens})
                     : alloc_bf16(arena, v_w, tokens);
-    ops::gdp_conv1d_silu_batched_lanes(lanes, tokens_per_lane, q, g.q_conv1d, qc_ptrs, qrec_ptrs, qc, stream);
-    ops::gdp_conv1d_silu_batched_lanes(lanes, tokens_per_lane, k, g.k_conv1d, kc_ptrs, krec_ptrs, kc, stream);
-    ops::gdp_conv1d_silu_batched_lanes(lanes, tokens_per_lane, v, g.v_conv1d, vc_ptrs, vrec_ptrs, vc, stream);
 
     Tensor q_norm = arena.alloc(DType::FP32, {kd, heads, tokens});
     Tensor k_norm =
@@ -294,8 +313,26 @@ void gdp_attention_batched(const Config& c, const GdpParameters& g, const Tensor
     scfg.decay_lower_bound     = gc.decay_lower_bound;
     scfg.has_decay_lower_bound = gc.decay_lower_bound_set;
     scfg.q_scale               = 1.0F / std::sqrt(static_cast<float>(kd));
-    ops::gdp_prepare_native(scfg, qc.view({kd, heads, tokens}), kc.view({kd, heads * h, tokens}), a,
-                            beta_logits, g.a_log, g.dt_bias, q_norm, k_norm, decay, beta, stream);
+
+    if (fast.gdn_conv_fused && kd == 128 && (v_w & 3) == 0) {
+        ops::gdp_conv_prepare_batched_lanes(scfg, lanes, tokens_per_lane, q, k, v, g.q_conv1d,
+                                            g.k_conv1d, g.v_conv1d, qc_ptrs, kc_ptrs, vc_ptrs,
+                                            qrec_ptrs, krec_ptrs, vrec_ptrs, a, beta_logits,
+                                            g.a_log, g.dt_bias, q_norm, k_norm, vc, decay, beta,
+                                            stream);
+    } else {
+        Tensor qc = alloc_bf16(arena, q_w, tokens);
+        Tensor kc = alloc_bf16(arena, k_w, tokens);
+        ops::gdp_conv1d_silu_batched_lanes(lanes, tokens_per_lane, q, g.q_conv1d, qc_ptrs,
+                                           qrec_ptrs, qc, stream);
+        ops::gdp_conv1d_silu_batched_lanes(lanes, tokens_per_lane, k, g.k_conv1d, kc_ptrs,
+                                           krec_ptrs, kc, stream);
+        ops::gdp_conv1d_silu_batched_lanes(lanes, tokens_per_lane, v, g.v_conv1d, vc_ptrs,
+                                           vrec_ptrs, vc, stream);
+        ops::gdp_prepare_native(scfg, qc.view({kd, heads, tokens}),
+                                kc.view({kd, heads * h, tokens}), a, beta_logits, g.a_log,
+                                g.dt_bias, q_norm, k_norm, decay, beta, stream);
+    }
 
     if (recording && !direct_rec) {
         for (std::int32_t b = 0; b < lanes; ++b) {
@@ -370,14 +407,33 @@ void dsa_attention_params(const Config& c, const DsaParameters& dsa, const Index
         iw = project(ix_p.weights_proj, x, tokens, arena, stream, fast);
     }
     Tensor ik_raw = project(ix_p.wk, x, tokens, arena, stream, fast);
-    Tensor ik = alloc_bf16(arena, id, tokens);
-    ops::layer_norm(ik_raw, ix_p.k_norm, ix_p.k_norm_bias, ix.norm_eps, ik, stream);
+    Tensor ik;
     if (state != nullptr && state->k_cache.data != nullptr) {
         const std::int32_t cap = state->k_cache.ne[1];
         if (position + tokens > cap) { throw std::invalid_argument("nemochonk forward: DSA cache overflow"); }
-        append_dsa_cache(k, state->k_cache, state->k_scales, position, tokens, stream, "DSA k cache");
-        append_dsa_cache(v, state->v_cache, state->v_scales, position, tokens, stream, "DSA v cache");
-        append_dsa_cache(ik, state->ik_cache, state->ik_scales, position, tokens, stream, "indexer cache");
+        if (fast.qsa_prepare_fused) {
+            Tensor k_dst  = state->k_cache.slice(1, position, tokens);
+            Tensor v_dst  = state->v_cache.slice(1, position, tokens);
+            Tensor ik_dst = state->ik_cache.slice(1, position, tokens);
+            const bool fp8_kv = (state->k_cache.dtype == DType::FP8_E4M3FN);
+            const bool fp8_ik = (state->ik_cache.dtype == DType::FP8_E4M3FN);
+            Tensor ks_dst  = fp8_kv ? state->k_scales.slice(0, position, tokens) : Tensor{};
+            Tensor vs_dst  = fp8_kv ? state->v_scales.slice(0, position, tokens) : Tensor{};
+            Tensor iks_dst = fp8_ik ? state->ik_scales.slice(0, position, tokens) : Tensor{};
+            ops::dsa_append_kvi_fused(k, v, ik_raw, &ix_p.k_norm, &ix_p.k_norm_bias, ix.norm_eps,
+                                      k_dst, v_dst, ik_dst, fp8_kv ? &ks_dst : nullptr,
+                                      fp8_kv ? &vs_dst : nullptr, fp8_ik ? &iks_dst : nullptr,
+                                      stream);
+        } else {
+            ik = alloc_bf16(arena, id, tokens);
+            ops::layer_norm(ik_raw, ix_p.k_norm, ix_p.k_norm_bias, ix.norm_eps, ik, stream);
+            append_dsa_cache(k, state->k_cache, state->k_scales, position, tokens, stream, "DSA k cache");
+            append_dsa_cache(v, state->v_cache, state->v_scales, position, tokens, stream, "DSA v cache");
+            append_dsa_cache(ik, state->ik_cache, state->ik_scales, position, tokens, stream, "indexer cache");
+        }
+    } else {
+        ik = alloc_bf16(arena, id, tokens);
+        ops::layer_norm(ik_raw, ix_p.k_norm, ix_p.k_norm_bias, ix.norm_eps, ik, stream);
     }
 
     const float attn_scale = 1.0F / std::sqrt(static_cast<float>(kd));
@@ -739,7 +795,8 @@ void dsa_batch_cache_and_attend(const Config& c, std::int32_t lanes, std::int32_
                                 LayerDecodeState* const* layer_states,
                                 const std::int32_t* positions, const DsaRec& rec,
                                 float* d_scores, std::int32_t* d_lens, std::int32_t* d_idx,
-                                WorkspaceArena& dsa_arena, cudaStream_t stream) {
+                                WorkspaceArena& dsa_arena, cudaStream_t stream,
+                                bool qsa_prepare_fused = false) {
     const auto& ac = c.text.attention;
     const auto& ix = c.text.indexer;
     const std::int32_t qh = static_cast<std::int32_t>(ac.heads);
@@ -749,6 +806,29 @@ void dsa_batch_cache_and_attend(const Config& c, std::int32_t lanes, std::int32_
     const float attn_scale = 1.0F / std::sqrt(static_cast<float>(kd));
     const float wts_scale  = 1.0F / (std::sqrt(static_cast<float>(id)) * std::sqrt(static_cast<float>(ih)));
 
+    if (qsa_prepare_fused && lanes > 0 && lanes <= ops::DsaBatchCacheTargets::kMaxLanes) {
+        ops::DsaBatchCacheTargets targets;
+        const bool fp8_kv        = (layer_states[0]->k_cache.dtype == DType::FP8_E4M3FN);
+        const bool fp8_ik        = (layer_states[0]->ik_cache.dtype == DType::FP8_E4M3FN);
+        const std::size_t kv_row = static_cast<std::size_t>(kd) * (fp8_kv ? 1U : 2U);
+        const std::size_t ik_row = static_cast<std::size_t>(id) * (fp8_ik ? 1U : 2U);
+        for (std::int32_t b = 0; b < lanes; ++b) {
+            LayerDecodeState& ls   = *layer_states[b];
+            const std::int32_t pos = positions[b];
+            if (pos < 0 || pos + tokens_per_lane > ls.k_cache.ne[1]) {
+                throw std::invalid_argument("nemochonk decode: DSA cache overflow");
+            }
+            targets.k_dst[b]  = static_cast<std::uint8_t*>(ls.k_cache.data) + static_cast<std::size_t>(pos) * kv_row;
+            targets.v_dst[b]  = static_cast<std::uint8_t*>(ls.v_cache.data) + static_cast<std::size_t>(pos) * kv_row;
+            targets.ik_dst[b] = static_cast<std::uint8_t*>(ls.ik_cache.data) + static_cast<std::size_t>(pos) * ik_row;
+            targets.ks_dst[b]  = fp8_kv ? (static_cast<float*>(ls.k_scales.data) + pos) : nullptr;
+            targets.vs_dst[b]  = fp8_kv ? (static_cast<float*>(ls.v_scales.data) + pos) : nullptr;
+            targets.iks_dst[b] = fp8_ik ? (static_cast<float*>(ls.ik_scales.data) + pos) : nullptr;
+        }
+        ops::dsa_batch_append_kvi(lanes, tokens_per_lane, rec.k, rec.v, rec.ik, targets, fp8_kv,
+                                  fp8_ik, stream);
+    }
+
     for (std::int32_t b = 0; b < lanes; ++b) {
         LayerDecodeState& ls     = *layer_states[b];
         const std::int32_t pos   = positions[b];
@@ -757,12 +837,14 @@ void dsa_batch_cache_and_attend(const Config& c, std::int32_t lanes, std::int32_
             throw std::invalid_argument("nemochonk decode: DSA cache overflow");
         }
         const std::int32_t off = b * tokens_per_lane;
-        Tensor k_b  = rec.k.slice(1, off, tokens_per_lane);
-        Tensor v_b  = rec.v.slice(1, off, tokens_per_lane);
-        Tensor ik_b = rec.ik.slice(1, off, tokens_per_lane);
-        append_dsa_cache(k_b, ls.k_cache, ls.k_scales, pos, tokens_per_lane, stream, "decode k");
-        append_dsa_cache(v_b, ls.v_cache, ls.v_scales, pos, tokens_per_lane, stream, "decode v");
-        append_dsa_cache(ik_b, ls.ik_cache, ls.ik_scales, pos, tokens_per_lane, stream, "decode ik");
+        if (!qsa_prepare_fused) {
+            Tensor k_b  = rec.k.slice(1, off, tokens_per_lane);
+            Tensor v_b  = rec.v.slice(1, off, tokens_per_lane);
+            Tensor ik_b = rec.ik.slice(1, off, tokens_per_lane);
+            append_dsa_cache(k_b, ls.k_cache, ls.k_scales, pos, tokens_per_lane, stream, "decode k");
+            append_dsa_cache(v_b, ls.v_cache, ls.v_scales, pos, tokens_per_lane, stream, "decode v");
+            append_dsa_cache(ik_b, ls.ik_cache, ls.ik_scales, pos, tokens_per_lane, stream, "decode ik");
+        }
 
         const std::int32_t n = pos + tokens_per_lane;
         Tensor q3   = rec.q.slice(1, off, tokens_per_lane).view({kd, qh, tokens_per_lane});
@@ -978,7 +1060,8 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
                 lstates[b] = &states[b]->layers[static_cast<std::size_t>(rec.layer)];
             }
             dsa_batch_cache_and_attend(c, lanes, tokens_per_lane, lstates.data(), positions.data(),
-                                       rec, g.d_scores, g.d_lens, g.d_idx, *g.dsa_arena, stream);
+                                       rec, g.d_scores, g.d_lens, g.d_idx, *g.dsa_arena, stream,
+                                       fast.qsa_prepare_fused);
         }
         if (cudaGraphLaunch(g.segments[dsa_count], stream) != cudaSuccess) {
             throw std::runtime_error("nemochonk batch graph: final segment launch failed");
@@ -1252,7 +1335,8 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
             dsa_batch_cache_and_attend(c, lanes, tokens_per_lane, lstates.data(), positions.data(),
                                        rec, static_cast<float*>(d_scores_t.data),
                                        static_cast<std::int32_t*>(d_lens_t.data),
-                                       static_cast<std::int32_t*>(d_idx_t.data), arena, stream);
+                                       static_cast<std::int32_t*>(d_idx_t.data), arena, stream,
+                                       fast.qsa_prepare_fused);
             project_into(lp.dsa.wo, attn, mixer, arena, stream, fast);
         }
         if (lp.has_ffn) {
@@ -1360,7 +1444,8 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
             throw std::runtime_error("nemochonk mtp graph: pre segment launch failed");
         }
         dsa_batch_cache_and_attend(c, lanes, 1, mtp_states.data(), positions.data(), g.dsa_record,
-                                   g.d_scores, g.d_lens, g.d_idx, *g.dsa_arena, stream);
+                                   g.d_scores, g.d_lens, g.d_idx, *g.dsa_arena, stream,
+                                   fast.qsa_prepare_fused);
         if (cudaGraphLaunch(g.seg_post, stream) != cudaSuccess) {
             throw std::runtime_error("nemochonk mtp graph: post segment launch failed");
         }
@@ -1556,7 +1641,8 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
     dsa_batch_cache_and_attend(c, lanes, 1, mtp_states.data(), positions.data(), rec,
                                static_cast<float*>(d_sc.data),
                                static_cast<std::int32_t*>(d_ln.data),
-                               static_cast<std::int32_t*>(d_ix.data), arena, stream);
+                               static_cast<std::int32_t*>(d_ix.data), arena, stream,
+                               fast.qsa_prepare_fused);
     Tensor attn_out = alloc_bf16(arena, h, lanes);
     project_into(ml.attention.wo, attn, attn_out, arena, stream, fast);
     ops::residual_add(x, attn_out, stream);
@@ -1640,15 +1726,28 @@ void mtp_append_history(const Parameters& p, const Config& c, const Tensor& next
     Tensor k = project(ml.attention.wk, attn_in, tokens, arena, stream, fast);
     Tensor v = project(ml.attention.wv, attn_in, tokens, arena, stream, fast);
     Tensor ik_raw = project(ml.indexer.wk, attn_in, tokens, arena, stream, fast);
-    Tensor ik = alloc_bf16(arena, id, tokens);
-    ops::layer_norm(ik_raw, ml.indexer.k_norm, ml.indexer.k_norm_bias, ix.norm_eps, ik, stream);
-
-    append_dsa_cache(k, state.mtp.k_cache, state.mtp.k_scales, start_pos, tokens, stream,
-                     "mtp k cache");
-    append_dsa_cache(v, state.mtp.v_cache, state.mtp.v_scales, start_pos, tokens, stream,
-                     "mtp v cache");
-    append_dsa_cache(ik, state.mtp.ik_cache, state.mtp.ik_scales, start_pos, tokens, stream,
-                     "mtp ik cache");
+    if (fast.qsa_prepare_fused) {
+        Tensor k_dst  = state.mtp.k_cache.slice(1, start_pos, tokens);
+        Tensor v_dst  = state.mtp.v_cache.slice(1, start_pos, tokens);
+        Tensor ik_dst = state.mtp.ik_cache.slice(1, start_pos, tokens);
+        const bool fp8_kv = (state.mtp.k_cache.dtype == DType::FP8_E4M3FN);
+        const bool fp8_ik = (state.mtp.ik_cache.dtype == DType::FP8_E4M3FN);
+        Tensor ks_dst  = fp8_kv ? state.mtp.k_scales.slice(0, start_pos, tokens) : Tensor{};
+        Tensor vs_dst  = fp8_kv ? state.mtp.v_scales.slice(0, start_pos, tokens) : Tensor{};
+        Tensor iks_dst = fp8_ik ? state.mtp.ik_scales.slice(0, start_pos, tokens) : Tensor{};
+        ops::dsa_append_kvi_fused(k, v, ik_raw, &ml.indexer.k_norm, &ml.indexer.k_norm_bias,
+                                  ix.norm_eps, k_dst, v_dst, ik_dst, fp8_kv ? &ks_dst : nullptr,
+                                  fp8_kv ? &vs_dst : nullptr, fp8_ik ? &iks_dst : nullptr, stream);
+    } else {
+        Tensor ik = alloc_bf16(arena, id, tokens);
+        ops::layer_norm(ik_raw, ml.indexer.k_norm, ml.indexer.k_norm_bias, ix.norm_eps, ik, stream);
+        append_dsa_cache(k, state.mtp.k_cache, state.mtp.k_scales, start_pos, tokens, stream,
+                         "mtp k cache");
+        append_dsa_cache(v, state.mtp.v_cache, state.mtp.v_scales, start_pos, tokens, stream,
+                         "mtp v cache");
+        append_dsa_cache(ik, state.mtp.ik_cache, state.mtp.ik_scales, start_pos, tokens, stream,
+                         "mtp ik cache");
+    }
 }
 
 void decode_forward(const Parameters& p, const Config& c, std::int32_t token, Tensor& hidden,

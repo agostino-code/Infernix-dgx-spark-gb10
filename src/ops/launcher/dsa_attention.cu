@@ -51,6 +51,69 @@ void dsa_quantize_fp8_rows_launch(const Tensor& src_bf16, Tensor& dst_fp8, Tenso
     CUDA_CHECK(cudaGetLastError());
 }
 
+void dsa_append_kvi_fused_launch(const Tensor& k_bf16, const Tensor& v_bf16,
+                                 const Tensor& ik_in_bf16, const Tensor* ik_norm_w,
+                                 const Tensor* ik_norm_b, float norm_eps, Tensor& k_dst,
+                                 Tensor& v_dst, Tensor& ik_dst, Tensor* ks_dst, Tensor* vs_dst,
+                                 Tensor* iks_dst, cudaStream_t stream) {
+    const std::int32_t kd   = k_bf16.ne[0];
+    const std::int32_t id   = ik_in_bf16.ne[0];
+    const std::int32_t rows = k_bf16.ne[1];
+    if (rows <= 0) return;
+    const bool fp8_kv = (k_dst.dtype == DType::FP8_E4M3FN);
+    const bool fp8_ik = (ik_dst.dtype == DType::FP8_E4M3FN);
+    const dim3 grid(static_cast<unsigned>((rows + 7) / 8), 3U);
+    auto launch = [&](auto fn) {
+        fn<<<grid, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(k_bf16.data),
+            static_cast<const __nv_bfloat16*>(v_bf16.data),
+            static_cast<const __nv_bfloat16*>(ik_in_bf16.data),
+            ik_norm_w != nullptr ? static_cast<const __nv_bfloat16*>(ik_norm_w->data) : nullptr,
+            ik_norm_b != nullptr ? static_cast<const __nv_bfloat16*>(ik_norm_b->data) : nullptr,
+            norm_eps, k_dst.data, v_dst.data, ik_dst.data,
+            ks_dst != nullptr ? static_cast<float*>(ks_dst->data) : nullptr,
+            vs_dst != nullptr ? static_cast<float*>(vs_dst->data) : nullptr,
+            iks_dst != nullptr ? static_cast<float*>(iks_dst->data) : nullptr, kd, id, rows);
+    };
+    if (fp8_kv && fp8_ik) {
+        launch(dsa_append_kvi_fused_kernel<true, true>);
+    } else if (fp8_kv) {
+        launch(dsa_append_kvi_fused_kernel<true, false>);
+    } else if (fp8_ik) {
+        launch(dsa_append_kvi_fused_kernel<false, true>);
+    } else {
+        launch(dsa_append_kvi_fused_kernel<false, false>);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void dsa_batch_append_kvi_launch(std::int32_t lanes, std::int32_t tokens_per_lane,
+                                 const Tensor& k_bf16, const Tensor& v_bf16, const Tensor& ik_bf16,
+                                 const DsaBatchCacheTargets& targets, bool fp8_kv, bool fp8_ik,
+                                 cudaStream_t stream) {
+    const std::int32_t kd    = k_bf16.ne[0];
+    const std::int32_t id    = ik_bf16.ne[0];
+    const std::int32_t total = lanes * tokens_per_lane;
+    if (total <= 0) return;
+    const dim3 grid(static_cast<unsigned>((total + 7) / 8), 3U);
+    auto launch = [&](auto fn) {
+        fn<<<grid, 256, 0, stream>>>(static_cast<const __nv_bfloat16*>(k_bf16.data),
+                                     static_cast<const __nv_bfloat16*>(v_bf16.data),
+                                     static_cast<const __nv_bfloat16*>(ik_bf16.data), targets,
+                                     lanes, tokens_per_lane, kd, id);
+    };
+    if (fp8_kv && fp8_ik) {
+        launch(dsa_batch_append_kvi_kernel<true, true>);
+    } else if (fp8_kv) {
+        launch(dsa_batch_append_kvi_kernel<true, false>);
+    } else if (fp8_ik) {
+        launch(dsa_batch_append_kvi_kernel<false, true>);
+    } else {
+        launch(dsa_batch_append_kvi_kernel<false, false>);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void dsa_attention_launch(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor* idx,
                           std::int32_t start_position, Tensor& out, float scale,
                           cudaStream_t stream, WorkspaceArena* workspace,

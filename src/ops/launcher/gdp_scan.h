@@ -20,6 +20,31 @@ void gdp_prefill_fused_native_launch(const GdpScanConfig& cfg, const Tensor& qc,
                                      const Tensor& ssm_in, Tensor& ssm_out, Tensor& out,
                                      WorkspaceArena& workspace, cudaStream_t stream);
 
+void gdp_prefill_fused_conv_native_launch(const GdpScanConfig& cfg, const Tensor& q_raw,
+                                          const Tensor& k_raw, const Tensor& v_raw,
+                                          const Tensor& q_conv_w, const Tensor& k_conv_w,
+                                          const Tensor& v_conv_w, Tensor& q_state, Tensor& k_state,
+                                          Tensor& v_state, const Tensor& a,
+                                          const Tensor& beta_logits, const Tensor& a_log,
+                                          const Tensor& dt_bias, const Tensor& ssm_in,
+                                          Tensor& ssm_out, Tensor& out, WorkspaceArena& workspace,
+                                          cudaStream_t stream);
+
+void gdp_conv_prepare_batched_lanes_launch(const GdpScanConfig& cfg, std::int32_t lanes,
+                                           std::int32_t tokens_per_lane, const Tensor& q_raw,
+                                           const Tensor& k_raw, const Tensor& v_raw,
+                                           const Tensor& q_conv_w, const Tensor& k_conv_w,
+                                           const Tensor& v_conv_w, const std::uint64_t* qc_ptrs,
+                                           const std::uint64_t* kc_ptrs,
+                                           const std::uint64_t* vc_ptrs,
+                                           const std::uint64_t* qrec_ptrs,
+                                           const std::uint64_t* krec_ptrs,
+                                           const std::uint64_t* vrec_ptrs, const Tensor& a,
+                                           const Tensor& beta_logits, const Tensor& a_log,
+                                           const Tensor& dt_bias, Tensor& q_norm, Tensor& k_norm,
+                                           Tensor& vc, Tensor& decay, Tensor& beta,
+                                           cudaStream_t stream);
+
 void gdp_scan_batched_lanes_launch(const GdpScanConfig& cfg, std::int32_t lanes,
                                    std::int32_t tokens_per_lane, const Tensor& q_norm,
                                    const Tensor& k_norm, const Tensor& v, const Tensor& decay,

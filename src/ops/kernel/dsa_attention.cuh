@@ -2,6 +2,7 @@
 
 // infernix::ops - NemoChonk DSA sparse MQA attention kernel (K and V are separate tensors).
 
+#include "infernix/ops/dsa_attention.h"
 #include "ops/linear/fp8/fp8_a16_codec.cuh"
 
 #include <cuda_bf16.h>
@@ -34,7 +35,241 @@ __device__ __forceinline__ float warp_max(float v) {
     return v;
 }
 
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFU, v, off);
+    }
+    return v;
+}
+
+template <bool kFp8>
+__device__ __forceinline__ void copy_or_quant_row_warp(const __nv_bfloat16* __restrict__ row_in,
+                                                       void* __restrict__ row_out_raw,
+                                                       float* __restrict__ scale_out,
+                                                       std::int32_t d, std::int32_t lane) {
+    const std::int32_t n8 = d >> 3;
+    const uint4* src4     = reinterpret_cast<const uint4*>(row_in);
+    if constexpr (!kFp8) {
+        uint4* dst4 = reinterpret_cast<uint4*>(row_out_raw);
+        for (std::int32_t i = lane; i < n8; i += 32) { dst4[i] = src4[i]; }
+    } else {
+        float amax = 0.0F;
+        for (std::int32_t i = lane; i < n8; i += 32) {
+            const uint4 raw          = src4[i];
+            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const float2 f = __bfloat1622float2(b2[p]);
+                amax           = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+            }
+        }
+        amax              = warp_max(amax);
+        const float scale = fmaxf(amax * (1.0F / 448.0F), 1.0e-12F);
+        const float inv   = 1.0F / scale;
+        if (lane == 0) { *scale_out = scale; }
+        uint2* dst2 = reinterpret_cast<uint2*>(row_out_raw);
+        for (std::int32_t i = lane; i < n8; i += 32) {
+            const uint4 raw          = src4[i];
+            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+            std::uint16_t p[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __bfloat1622float2(b2[j]);
+                p[j] = __nv_cvt_float2_to_fp8x2(make_float2(f.x * inv, f.y * inv),
+                                                __NV_SATFINITE, __NV_E4M3);
+            }
+            dst2[i] = make_uint2(static_cast<std::uint32_t>(p[0]) |
+                                     (static_cast<std::uint32_t>(p[1]) << 16),
+                                 static_cast<std::uint32_t>(p[2]) |
+                                     (static_cast<std::uint32_t>(p[3]) << 16));
+        }
+    }
+}
+
+template <bool kFp8>
+__device__ __forceinline__ void layernorm_and_write_row_warp(
+    const __nv_bfloat16* __restrict__ row_in, const __nv_bfloat16* __restrict__ w,
+    const __nv_bfloat16* __restrict__ b, float eps, void* __restrict__ row_out_raw,
+    float* __restrict__ scale_out, std::int32_t d, std::int32_t lane) {
+    // Fast register-resident path for NemoChonk indexer head_dim == 128 (4 elements per lane).
+    if (d == 128) {
+        const uint2 raw          = *reinterpret_cast<const uint2*>(row_in + lane * 4);
+        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+        const float2 fx0         = __bfloat1622float2(x2[0]);
+        const float2 fx1         = __bfloat1622float2(x2[1]);
+        const float mean         = warp_sum(fx0.x + fx0.y + fx1.x + fx1.y) * (1.0F / 128.0F);
+        const float d0           = fx0.x - mean;
+        const float d1           = fx0.y - mean;
+        const float d2           = fx1.x - mean;
+        const float d3           = fx1.y - mean;
+        const float var          = warp_sum(d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3) * (1.0F / 128.0F);
+        const float inv_std      = rsqrtf(var + eps);
+
+        const uint2 wr           = *reinterpret_cast<const uint2*>(w + lane * 4);
+        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wr);
+        const float2 fw0         = __bfloat1622float2(w2[0]);
+        const float2 fw1         = __bfloat1622float2(w2[1]);
+        float2 fb0               = make_float2(0.0F, 0.0F);
+        float2 fb1               = make_float2(0.0F, 0.0F);
+        if (b != nullptr) {
+            const uint2 br           = *reinterpret_cast<const uint2*>(b + lane * 4);
+            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&br);
+            fb0                      = __bfloat1622float2(b2[0]);
+            fb1                      = __bfloat1622float2(b2[1]);
+        }
+        // Match BF16 LayerNorm semantic boundary before FP8 quantization.
+        const __nv_bfloat162 y0b =
+            __floats2bfloat162_rn(fmaf(d0 * inv_std, fw0.x, fb0.x), fmaf(d1 * inv_std, fw0.y, fb0.y));
+        const __nv_bfloat162 y1b =
+            __floats2bfloat162_rn(fmaf(d2 * inv_std, fw1.x, fb1.x), fmaf(d3 * inv_std, fw1.y, fb1.y));
+        if constexpr (!kFp8) {
+            *reinterpret_cast<uint2*>(static_cast<__nv_bfloat16*>(row_out_raw) + lane * 4) =
+                make_uint2(*reinterpret_cast<const unsigned*>(&y0b),
+                           *reinterpret_cast<const unsigned*>(&y1b));
+        } else {
+            const float2 y0   = __bfloat1622float2(y0b);
+            const float2 y1   = __bfloat1622float2(y1b);
+            float amax        = fmaxf(fmaxf(fabsf(y0.x), fabsf(y0.y)), fmaxf(fabsf(y1.x), fabsf(y1.y)));
+            amax              = warp_max(amax);
+            const float scale = fmaxf(amax * (1.0F / 448.0F), 1.0e-12F);
+            const float inv   = 1.0F / scale;
+            if (lane == 0) { *scale_out = scale; }
+            const std::uint16_t p0 =
+                __nv_cvt_float2_to_fp8x2(make_float2(y0.x * inv, y0.y * inv), __NV_SATFINITE, __NV_E4M3);
+            const std::uint16_t p1 =
+                __nv_cvt_float2_to_fp8x2(make_float2(y1.x * inv, y1.y * inv), __NV_SATFINITE, __NV_E4M3);
+            *reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(row_out_raw) + lane * 4) =
+                static_cast<std::uint32_t>(p0) | (static_cast<std::uint32_t>(p1) << 16);
+        }
+        return;
+    }
+
+    // General D != 128 path (two-pass over row_in).
+    float sum = 0.0F;
+    for (std::int32_t i = lane; i < d; i += 32) { sum += __bfloat162float(row_in[i]); }
+    const float mean = warp_sum(sum) / static_cast<float>(d);
+    float sq = 0.0F;
+    for (std::int32_t i = lane; i < d; i += 32) {
+        const float df = __bfloat162float(row_in[i]) - mean;
+        sq += df * df;
+    }
+    const float inv_std = rsqrtf(warp_sum(sq) / static_cast<float>(d) + eps);
+    if constexpr (!kFp8) {
+        auto* dst = static_cast<__nv_bfloat16*>(row_out_raw);
+        for (std::int32_t i = lane; i < d; i += 32) {
+            const float df = __bfloat162float(row_in[i]) - mean;
+            const float bv = b != nullptr ? __bfloat162float(b[i]) : 0.0F;
+            dst[i]         = __float2bfloat16_rn(fmaf(df * inv_std, __bfloat162float(w[i]), bv));
+        }
+    } else {
+        float amax = 0.0F;
+        for (std::int32_t i = lane; i < d; i += 32) {
+            const float df = __bfloat162float(row_in[i]) - mean;
+            const float bv = b != nullptr ? __bfloat162float(b[i]) : 0.0F;
+            const float yv = __bfloat162float(
+                __float2bfloat16_rn(fmaf(df * inv_std, __bfloat162float(w[i]), bv)));
+            amax = fmaxf(amax, fabsf(yv));
+        }
+        amax              = warp_max(amax);
+        const float scale = fmaxf(amax * (1.0F / 448.0F), 1.0e-12F);
+        const float inv   = 1.0F / scale;
+        if (lane == 0) { *scale_out = scale; }
+        auto* dst = static_cast<std::uint8_t*>(row_out_raw);
+        for (std::int32_t i = lane; i < d; i += 32) {
+            const float df = __bfloat162float(row_in[i]) - mean;
+            const float bv = b != nullptr ? __bfloat162float(b[i]) : 0.0F;
+            const float yv = __bfloat162float(
+                __float2bfloat16_rn(fmaf(df * inv_std, __bfloat162float(w[i]), bv)));
+            dst[i] = __nv_cvt_float_to_fp8(yv * inv, __NV_SATFINITE, __NV_E4M3);
+        }
+    }
+}
+
 } // namespace dsa_fp8_detail
+
+// Fused prefill/MTP single-launch K/V/IK append (with optional fused LayerNorm on IK).
+template <bool kFp8Kv, bool kFp8Ik>
+__global__ void __launch_bounds__(256)
+    dsa_append_kvi_fused_kernel(const __nv_bfloat16* __restrict__ k_src,
+                                const __nv_bfloat16* __restrict__ v_src,
+                                const __nv_bfloat16* __restrict__ ik_src,
+                                const __nv_bfloat16* __restrict__ ik_w,
+                                const __nv_bfloat16* __restrict__ ik_b, float eps,
+                                void* __restrict__ k_dst, void* __restrict__ v_dst,
+                                void* __restrict__ ik_dst, float* __restrict__ ks_dst,
+                                float* __restrict__ vs_dst, float* __restrict__ iks_dst,
+                                std::int32_t kd, std::int32_t id, std::int32_t rows) {
+    const std::int32_t warp  = static_cast<std::int32_t>(threadIdx.x >> 5);
+    const std::int32_t lane  = static_cast<std::int32_t>(threadIdx.x & 31);
+    const std::int32_t r     = static_cast<std::int32_t>(blockIdx.x) * 8 + warp;
+    const std::int32_t which = static_cast<std::int32_t>(blockIdx.y);
+    if (r >= rows) return;
+
+    if (which == 0) {
+        const std::size_t row_bytes = static_cast<std::size_t>(kd) * (kFp8Kv ? 1U : 2U);
+        dsa_fp8_detail::copy_or_quant_row_warp<kFp8Kv>(
+            k_src + static_cast<std::int64_t>(r) * kd,
+            static_cast<std::uint8_t*>(k_dst) + static_cast<std::size_t>(r) * row_bytes,
+            kFp8Kv ? (ks_dst + r) : nullptr, kd, lane);
+    } else if (which == 1) {
+        const std::size_t row_bytes = static_cast<std::size_t>(kd) * (kFp8Kv ? 1U : 2U);
+        dsa_fp8_detail::copy_or_quant_row_warp<kFp8Kv>(
+            v_src + static_cast<std::int64_t>(r) * kd,
+            static_cast<std::uint8_t*>(v_dst) + static_cast<std::size_t>(r) * row_bytes,
+            kFp8Kv ? (vs_dst + r) : nullptr, kd, lane);
+    } else {
+        const std::size_t row_bytes = static_cast<std::size_t>(id) * (kFp8Ik ? 1U : 2U);
+        void* dst_row = static_cast<std::uint8_t*>(ik_dst) + static_cast<std::size_t>(r) * row_bytes;
+        if (ik_w != nullptr) {
+            dsa_fp8_detail::layernorm_and_write_row_warp<kFp8Ik>(
+                ik_src + static_cast<std::int64_t>(r) * id, ik_w, ik_b, eps, dst_row,
+                kFp8Ik ? (iks_dst + r) : nullptr, id, lane);
+        } else {
+            dsa_fp8_detail::copy_or_quant_row_warp<kFp8Ik>(
+                ik_src + static_cast<std::int64_t>(r) * id, dst_row,
+                kFp8Ik ? (iks_dst + r) : nullptr, id, lane);
+        }
+    }
+}
+
+// Fused multi-lane batched decode K/V/IK append (1 launch across all B <= 8 lanes per DSA layer).
+template <bool kFp8Kv, bool kFp8Ik>
+__global__ void __launch_bounds__(256)
+    dsa_batch_append_kvi_kernel(const __nv_bfloat16* __restrict__ k_src,
+                                const __nv_bfloat16* __restrict__ v_src,
+                                const __nv_bfloat16* __restrict__ ik_src,
+                                DsaBatchCacheTargets targets, std::int32_t lanes,
+                                std::int32_t tokens_per_lane, std::int32_t kd, std::int32_t id) {
+    const std::int32_t warp  = static_cast<std::int32_t>(threadIdx.x >> 5);
+    const std::int32_t lane  = static_cast<std::int32_t>(threadIdx.x & 31);
+    const std::int32_t r     = static_cast<std::int32_t>(blockIdx.x) * 8 + warp;
+    const std::int32_t which = static_cast<std::int32_t>(blockIdx.y);
+    const std::int32_t total = lanes * tokens_per_lane;
+    if (r >= total) return;
+    const std::int32_t b  = r / tokens_per_lane;
+    const std::int32_t lt = r - b * tokens_per_lane;
+
+    if (which == 0) {
+        const std::size_t row_bytes = static_cast<std::size_t>(kd) * (kFp8Kv ? 1U : 2U);
+        dsa_fp8_detail::copy_or_quant_row_warp<kFp8Kv>(
+            k_src + static_cast<std::int64_t>(r) * kd,
+            static_cast<std::uint8_t*>(targets.k_dst[b]) + static_cast<std::size_t>(lt) * row_bytes,
+            kFp8Kv ? (targets.ks_dst[b] + lt) : nullptr, kd, lane);
+    } else if (which == 1) {
+        const std::size_t row_bytes = static_cast<std::size_t>(kd) * (kFp8Kv ? 1U : 2U);
+        dsa_fp8_detail::copy_or_quant_row_warp<kFp8Kv>(
+            v_src + static_cast<std::int64_t>(r) * kd,
+            static_cast<std::uint8_t*>(targets.v_dst[b]) + static_cast<std::size_t>(lt) * row_bytes,
+            kFp8Kv ? (targets.vs_dst[b] + lt) : nullptr, kd, lane);
+    } else {
+        const std::size_t row_bytes = static_cast<std::size_t>(id) * (kFp8Ik ? 1U : 2U);
+        dsa_fp8_detail::copy_or_quant_row_warp<kFp8Ik>(
+            ik_src + static_cast<std::int64_t>(r) * id,
+            static_cast<std::uint8_t*>(targets.ik_dst[b]) + static_cast<std::size_t>(lt) * row_bytes,
+            kFp8Ik ? (targets.iks_dst[b] + lt) : nullptr, id, lane);
+    }
+}
 
 // Row-wise BF16 [D, rows] -> FP8 E4M3FN [D, rows] + FP32 scales [rows].
 // 8 warps/block (1 warp per row); coalesced uint4 BF16 reads and uint2 FP8 writes.

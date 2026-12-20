@@ -488,6 +488,218 @@ __global__ void __launch_bounds__(256)
     }
 }
 
+namespace gdp_conv_detail {
+
+__device__ __forceinline__ uint2 silu_conv4_bf16x4(uint2 s0, uint2 s1, uint2 s2, uint2 xt,
+                                                   uint2 w0, uint2 w1, uint2 w2, uint2 w3) {
+    const auto* s0b = reinterpret_cast<const __nv_bfloat162*>(&s0);
+    const auto* s1b = reinterpret_cast<const __nv_bfloat162*>(&s1);
+    const auto* s2b = reinterpret_cast<const __nv_bfloat162*>(&s2);
+    const auto* xtb = reinterpret_cast<const __nv_bfloat162*>(&xt);
+    const auto* w0b = reinterpret_cast<const __nv_bfloat162*>(&w0);
+    const auto* w1b = reinterpret_cast<const __nv_bfloat162*>(&w1);
+    const auto* w2b = reinterpret_cast<const __nv_bfloat162*>(&w2);
+    const auto* w3b = reinterpret_cast<const __nv_bfloat162*>(&w3);
+
+    const float2 f_s0_0 = __bfloat1622float2(s0b[0]), f_s0_1 = __bfloat1622float2(s0b[1]);
+    const float2 f_s1_0 = __bfloat1622float2(s1b[0]), f_s1_1 = __bfloat1622float2(s1b[1]);
+    const float2 f_s2_0 = __bfloat1622float2(s2b[0]), f_s2_1 = __bfloat1622float2(s2b[1]);
+    const float2 f_xt_0 = __bfloat1622float2(xtb[0]), f_xt_1 = __bfloat1622float2(xtb[1]);
+    const float2 f_w0_0 = __bfloat1622float2(w0b[0]), f_w0_1 = __bfloat1622float2(w0b[1]);
+    const float2 f_w1_0 = __bfloat1622float2(w1b[0]), f_w1_1 = __bfloat1622float2(w1b[1]);
+    const float2 f_w2_0 = __bfloat1622float2(w2b[0]), f_w2_1 = __bfloat1622float2(w2b[1]);
+    const float2 f_w3_0 = __bfloat1622float2(w3b[0]), f_w3_1 = __bfloat1622float2(w3b[1]);
+
+    const float a0 = fmaf(f_w3_0.x, f_xt_0.x, fmaf(f_w2_0.x, f_s2_0.x, fmaf(f_w1_0.x, f_s1_0.x, f_w0_0.x * f_s0_0.x)));
+    const float a1 = fmaf(f_w3_0.y, f_xt_0.y, fmaf(f_w2_0.y, f_s2_0.y, fmaf(f_w1_0.y, f_s1_0.y, f_w0_0.y * f_s0_0.y)));
+    const float a2 = fmaf(f_w3_1.x, f_xt_1.x, fmaf(f_w2_1.x, f_s2_1.x, fmaf(f_w1_1.x, f_s1_1.x, f_w0_1.x * f_s0_1.x)));
+    const float a3 = fmaf(f_w3_1.y, f_xt_1.y, fmaf(f_w2_1.y, f_s2_1.y, fmaf(f_w1_1.y, f_s1_1.y, f_w0_1.y * f_s0_1.y)));
+
+    const __nv_bfloat162 p0 = __floats2bfloat162_rn(a0 / (1.0F + expf(-a0)), a1 / (1.0F + expf(-a1)));
+    const __nv_bfloat162 p1 = __floats2bfloat162_rn(a2 / (1.0F + expf(-a2)), a3 / (1.0F + expf(-a3)));
+    return make_uint2(*reinterpret_cast<const unsigned*>(&p0),
+                      *reinterpret_cast<const unsigned*>(&p1));
+}
+
+__device__ __forceinline__ uint2 load_conv4_bf16x4(const __nv_bfloat16* __restrict__ raw,
+                                                   const __nv_bfloat16* __restrict__ state,
+                                                   const __nv_bfloat16* __restrict__ weight,
+                                                   std::int64_t width, std::int32_t tok_abs,
+                                                   std::int64_t ch) {
+    const auto load_x = [&](std::int32_t t_in) -> uint2 {
+        const __nv_bfloat16* ptr =
+            (t_in >= 0) ? (raw + static_cast<std::int64_t>(t_in) * width + ch)
+                        : (state + static_cast<std::int64_t>(t_in + 3) * width + ch);
+        return *reinterpret_cast<const uint2*>(ptr);
+    };
+    const uint2 s0 = load_x(tok_abs - 3);
+    const uint2 s1 = load_x(tok_abs - 2);
+    const uint2 s2 = load_x(tok_abs - 1);
+    const uint2 xt = load_x(tok_abs);
+    const uint2 w0 = *reinterpret_cast<const uint2*>(weight + ch);
+    const uint2 w1 = *reinterpret_cast<const uint2*>(weight + width + ch);
+    const uint2 w2 = *reinterpret_cast<const uint2*>(weight + 2 * width + ch);
+    const uint2 w3 = *reinterpret_cast<const uint2*>(weight + 3 * width + ch);
+    return silu_conv4_bf16x4(s0, s1, s2, xt, w0, w1, w2, w3);
+}
+
+} // namespace gdp_conv_detail
+
+// Fused batched multi-lane 4-tap depthwise conv1d + SiLU + GDP prepare (Q/K L2-norm, V conv out,
+// decay, beta) in a single launch. Eliminates intermediate qc/kc DRAM writes and reads.
+// Grid: dim3(ceil((heads*(1+h_steps) + ceil(v_w/128)) / 8), lanes), Block: 256 (8 warps).
+__global__ void __launch_bounds__(256)
+    gdp_conv_prepare_batched_lanes_kernel(
+        const __nv_bfloat16* __restrict__ q_raw, const __nv_bfloat16* __restrict__ k_raw,
+        const __nv_bfloat16* __restrict__ v_raw, const __nv_bfloat16* __restrict__ q_conv_w,
+        const __nv_bfloat16* __restrict__ k_conv_w, const __nv_bfloat16* __restrict__ v_conv_w,
+        const std::uint64_t* __restrict__ qc_ptrs, const std::uint64_t* __restrict__ kc_ptrs,
+        const std::uint64_t* __restrict__ vc_ptrs, const std::uint64_t* __restrict__ qrec_ptrs,
+        const std::uint64_t* __restrict__ krec_ptrs, const std::uint64_t* __restrict__ vrec_ptrs,
+        const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ beta_logits,
+        const __nv_bfloat16* __restrict__ a_log, const __nv_bfloat16* __restrict__ dt_bias,
+        float* __restrict__ q_norm, float* __restrict__ k_norm, __nv_bfloat16* __restrict__ vc,
+        float* __restrict__ decay, float* __restrict__ beta, std::int32_t heads,
+        std::int32_t h_steps, std::int32_t v_w, std::int32_t tokens_per_lane, float lower_bound,
+        bool has_lower_bound) {
+    const std::int32_t warp   = static_cast<std::int32_t>(threadIdx.x >> 5);
+    const std::int32_t lane   = static_cast<std::int32_t>(threadIdx.x & 31);
+    const std::int32_t w_idx  = static_cast<std::int32_t>(blockIdx.x) * 8 + warp;
+    const std::int32_t b      = static_cast<std::int32_t>(blockIdx.y);
+    const std::int64_t tok0   = static_cast<std::int64_t>(b) * tokens_per_lane;
+    const std::int32_t n_qk   = heads * (1 + h_steps);
+    const std::int32_t v_vecs = (v_w + 127) >> 7;
+    if (w_idx >= n_qk + v_vecs) return;
+
+    if (w_idx < n_qk) {
+        const bool is_q          = (w_idx < heads);
+        const std::int32_t vec   = is_q ? w_idx : (w_idx - heads);
+        const std::int64_t W     = static_cast<std::int64_t>(is_q ? heads : (heads * h_steps)) * 128;
+        const std::int64_t ch    = static_cast<std::int64_t>(vec) * 128 + lane * 4;
+        const __nv_bfloat16* raw = is_q ? q_raw : k_raw;
+        const __nv_bfloat16* cw  = is_q ? q_conv_w : k_conv_w;
+        __nv_bfloat16* st        = reinterpret_cast<__nv_bfloat16*>(is_q ? qc_ptrs[b] : kc_ptrs[b]);
+        const std::uint64_t* rps = is_q ? qrec_ptrs : krec_ptrs;
+        __nv_bfloat16* rec       = rps != nullptr ? reinterpret_cast<__nv_bfloat16*>(rps[b]) : nullptr;
+        float* dst_norm          = is_q ? q_norm : k_norm;
+
+        const uint2 w0 = *reinterpret_cast<const uint2*>(cw + ch);
+        const uint2 w1 = *reinterpret_cast<const uint2*>(cw + W + ch);
+        const uint2 w2 = *reinterpret_cast<const uint2*>(cw + 2 * W + ch);
+        const uint2 w3 = *reinterpret_cast<const uint2*>(cw + 3 * W + ch);
+        uint2 s0       = *reinterpret_cast<const uint2*>(st + ch);
+        uint2 s1       = *reinterpret_cast<const uint2*>(st + W + ch);
+        uint2 s2       = *reinterpret_cast<const uint2*>(st + 2 * W + ch);
+
+        for (std::int32_t t = 0; t < tokens_per_lane; ++t) {
+            const std::int64_t row = (tok0 + t) * W + ch;
+            const uint2 xt         = *reinterpret_cast<const uint2*>(raw + row);
+            if (rec != nullptr) {
+                *reinterpret_cast<uint2*>(rec + static_cast<std::int64_t>(t) * W + ch) = xt;
+            }
+            const uint2 y_raw = gdp_conv_detail::silu_conv4_bf16x4(s0, s1, s2, xt, w0, w1, w2, w3);
+            const auto* yb    = reinterpret_cast<const __nv_bfloat162*>(&y_raw);
+            const float2 p0   = __bfloat1622float2(yb[0]);
+            const float2 p1   = __bfloat1622float2(yb[1]);
+            const float ss =
+                gdp_scan_detail::warp_sum(p0.x * p0.x + p0.y * p0.y + p1.x * p1.x + p1.y * p1.y);
+            const float inv = rsqrtf(ss + gdp_scan_detail::kL2Eps);
+            *reinterpret_cast<float4*>(dst_norm + row) =
+                make_float4(p0.x * inv, p0.y * inv, p1.x * inv, p1.y * inv);
+            s0 = s1;
+            s1 = s2;
+            s2 = xt;
+        }
+        if (rec == nullptr) {
+            *reinterpret_cast<uint2*>(st + ch)         = s0;
+            *reinterpret_cast<uint2*>(st + W + ch)     = s1;
+            *reinterpret_cast<uint2*>(st + 2 * W + ch) = s2;
+        }
+        // Piggyback decay and beta on the first two warps of each lane.
+        if (w_idx == 0) {
+            for (std::int32_t i = lane; i < heads; i += 32) {
+                const float neg_exp_a = -expf(__bfloat162float(a_log[i]));
+                const float dtb       = __bfloat162float(dt_bias[i]);
+                for (std::int32_t t = 0; t < tokens_per_lane; ++t) {
+                    const std::int64_t idx = (tok0 + t) * heads + i;
+                    const float x          = __bfloat162float(a[idx]) + dtb;
+                    float g                = neg_exp_a * gdp_scan_detail::softplusf(x);
+                    if (has_lower_bound && g < lower_bound) { g = lower_bound; }
+                    decay[idx] = expf(g);
+                }
+            }
+        } else if (w_idx == 1) {
+            const std::int32_t n_beta = heads * h_steps;
+            for (std::int32_t i = lane; i < n_beta; i += 32) {
+                for (std::int32_t t = 0; t < tokens_per_lane; ++t) {
+                    const std::int64_t idx = (tok0 + t) * n_beta + i;
+                    const float x          = __bfloat162float(beta_logits[idx]);
+                    beta[idx]              = 1.0F / (1.0F + expf(-x));
+                }
+            }
+        }
+        return;
+    }
+
+    // V conv1d + SiLU -> vc.
+    const std::int64_t W  = static_cast<std::int64_t>(v_w);
+    const std::int64_t ch = static_cast<std::int64_t>(w_idx - n_qk) * 128 + lane * 4;
+    if (ch >= W) return;
+    __nv_bfloat16* st  = reinterpret_cast<__nv_bfloat16*>(vc_ptrs[b]);
+    __nv_bfloat16* rec = vrec_ptrs != nullptr ? reinterpret_cast<__nv_bfloat16*>(vrec_ptrs[b]) : nullptr;
+    const uint2 w0     = *reinterpret_cast<const uint2*>(v_conv_w + ch);
+    const uint2 w1     = *reinterpret_cast<const uint2*>(v_conv_w + W + ch);
+    const uint2 w2     = *reinterpret_cast<const uint2*>(v_conv_w + 2 * W + ch);
+    const uint2 w3     = *reinterpret_cast<const uint2*>(v_conv_w + 3 * W + ch);
+    uint2 s0           = *reinterpret_cast<const uint2*>(st + ch);
+    uint2 s1           = *reinterpret_cast<const uint2*>(st + W + ch);
+    uint2 s2           = *reinterpret_cast<const uint2*>(st + 2 * W + ch);
+    for (std::int32_t t = 0; t < tokens_per_lane; ++t) {
+        const std::int64_t row = (tok0 + t) * W + ch;
+        const uint2 xt         = *reinterpret_cast<const uint2*>(v_raw + row);
+        if (rec != nullptr) {
+            *reinterpret_cast<uint2*>(rec + static_cast<std::int64_t>(t) * W + ch) = xt;
+        }
+        *reinterpret_cast<uint2*>(vc + row) =
+            gdp_conv_detail::silu_conv4_bf16x4(s0, s1, s2, xt, w0, w1, w2, w3);
+        s0 = s1;
+        s1 = s2;
+        s2 = xt;
+    }
+    if (rec == nullptr) {
+        *reinterpret_cast<uint2*>(st + ch)         = s0;
+        *reinterpret_cast<uint2*>(st + W + ch)     = s1;
+        *reinterpret_cast<uint2*>(st + 2 * W + ch) = s2;
+    }
+}
+
+// Update q_state, k_state, v_state ([W, 3] BF16) from the last 3 tokens of q/k/v in one launch.
+__global__ void __launch_bounds__(256)
+    gdp_conv_state_tail_kernel(const __nv_bfloat16* __restrict__ q_raw,
+                               const __nv_bfloat16* __restrict__ k_raw,
+                               const __nv_bfloat16* __restrict__ v_raw,
+                               __nv_bfloat16* __restrict__ q_state,
+                               __nv_bfloat16* __restrict__ k_state,
+                               __nv_bfloat16* __restrict__ v_state, std::int32_t q_w,
+                               std::int32_t k_w, std::int32_t v_w, std::int32_t tokens) {
+    const std::int32_t which = static_cast<std::int32_t>(blockIdx.y);
+    const std::int64_t W     = which == 0 ? q_w : (which == 1 ? k_w : v_w);
+    const std::int64_t c     = static_cast<std::int64_t>(blockIdx.x) * 256 + threadIdx.x;
+    if (c >= W) return;
+    const __nv_bfloat16* raw = which == 0 ? q_raw : (which == 1 ? k_raw : v_raw);
+    __nv_bfloat16* st        = which == 0 ? q_state : (which == 1 ? k_state : v_state);
+    __nv_bfloat16 s[3];
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        const std::int32_t t = tokens - 3 + i;
+        s[i] = t >= 0 ? raw[static_cast<std::int64_t>(t) * W + c]
+                      : st[static_cast<std::int64_t>(3 + t) * W + c];
+    }
+    st[c]         = s[0];
+    st[W + c]     = s[1];
+    st[2 * W + c] = s[2];
+}
+
 // ============================================================================
 // 2-Stage WY-48 Tensor-Core GDP Prefill (K=128, V=64, H=3, chunk=16 tokens = 48 steps).
 // Stage 1 (gdp_wy48_prep_kernel): 100% parallel across (chunks, heads) — computes T_inv, U_v, W_k, QK.
@@ -604,7 +816,7 @@ __device__ __forceinline__ void mma_16x8_k16_tf32_wy(const float* A_base, int a_
 
 } // namespace gdp_wy48_detail
 
-template <bool kFusedBf16>
+template <bool kFusedBf16, bool kFusedConv = false>
 __global__ void __launch_bounds__(gdp_wy48_detail::kThreads, 2)
     gdp_wy48_prep_kernel(const void* __restrict__ q_in,
                          const void* __restrict__ k_in,
@@ -615,7 +827,14 @@ __global__ void __launch_bounds__(gdp_wy48_detail::kThreads, 2)
                          const __nv_bfloat16* __restrict__ dt_bias,
                          float lower_bound, bool has_lower_bound,
                          gdp_wy48_detail::Wy48ChunkEntry* __restrict__ ws_all,
-                         std::int32_t heads, std::int32_t tokens, std::int32_t num_chunks) {
+                         std::int32_t heads, std::int32_t tokens, std::int32_t num_chunks,
+                         const __nv_bfloat16* __restrict__ q_conv_w = nullptr,
+                         const __nv_bfloat16* __restrict__ k_conv_w = nullptr,
+                         const __nv_bfloat16* __restrict__ v_conv_w = nullptr,
+                         const __nv_bfloat16* __restrict__ q_state = nullptr,
+                         const __nv_bfloat16* __restrict__ k_state = nullptr,
+                         const __nv_bfloat16* __restrict__ v_state = nullptr,
+                         std::int32_t tok_offset = 0) {
     using namespace gdp_wy48_detail;
     extern __shared__ unsigned char smem_raw[];
     auto& sm = *reinterpret_cast<Wy48PrepShared*>(smem_raw);
@@ -649,7 +868,15 @@ __global__ void __launch_bounds__(gdp_wy48_detail::kThreads, 2)
             uint2 out_raw;
             if constexpr (kFusedBf16) {
                 const auto* qc = static_cast<const __nv_bfloat16*>(q_in);
-                const uint2 raw = *reinterpret_cast<const uint2*>(qc + q_base + lane * 4);
+                uint2 raw;
+                if constexpr (kFusedConv) {
+                    const std::int64_t q_w = static_cast<std::int64_t>(heads) * kQkDim;
+                    const std::int64_t ch  = static_cast<std::int64_t>(h) * kQkDim + lane * 4;
+                    raw = gdp_conv_detail::load_conv4_bf16x4(qc, q_state, q_conv_w, q_w,
+                                                             tok_offset + tok, ch);
+                } else {
+                    raw = *reinterpret_cast<const uint2*>(qc + q_base + lane * 4);
+                }
                 const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&raw);
                 const float2 fp0 = __bfloat1622float2(pairs[0]);
                 const float2 fp1 = __bfloat1622float2(pairs[1]);
@@ -700,7 +927,17 @@ __global__ void __launch_bounds__(gdp_wy48_detail::kThreads, 2)
             uint2 out_raw;
             if constexpr (kFusedBf16) {
                 const auto* kc = static_cast<const __nv_bfloat16*>(k_in);
-                const uint2 raw = *reinterpret_cast<const uint2*>(kc + kv_slot * kQkDim + lane * 4);
+                uint2 raw;
+                if constexpr (kFusedConv) {
+                    const std::int64_t k_w =
+                        static_cast<std::int64_t>(heads) * kHouseholders * kQkDim;
+                    const std::int64_t ch =
+                        (static_cast<std::int64_t>(h) * kHouseholders + j) * kQkDim + lane * 4;
+                    raw = gdp_conv_detail::load_conv4_bf16x4(kc, k_state, k_conv_w, k_w,
+                                                             tok_offset + tok, ch);
+                } else {
+                    raw = *reinterpret_cast<const uint2*>(kc + kv_slot * kQkDim + lane * 4);
+                }
                 const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&raw);
                 const float2 fp0 = __bfloat1622float2(pairs[0]);
                 const float2 fp1 = __bfloat1622float2(pairs[1]);
@@ -860,7 +1097,20 @@ __global__ void __launch_bounds__(gdp_wy48_detail::kThreads, 2)
             const int j   = r % kHouseholders;
             const std::int64_t kv_slot =
                 (static_cast<std::int64_t>(tok) * heads + h) * kHouseholders + j;
-            const uint4 raw        = *reinterpret_cast<const uint4*>(v + kv_slot * kValueDim + c8);
+            uint4 raw;
+            if constexpr (kFusedConv) {
+                const std::int64_t v_w =
+                    static_cast<std::int64_t>(heads) * kHouseholders * kValueDim;
+                const std::int64_t ch =
+                    (static_cast<std::int64_t>(h) * kHouseholders + j) * kValueDim + c8;
+                const uint2 r0 = gdp_conv_detail::load_conv4_bf16x4(v, v_state, v_conv_w, v_w,
+                                                                    tok_offset + tok, ch);
+                const uint2 r1 = gdp_conv_detail::load_conv4_bf16x4(v, v_state, v_conv_w, v_w,
+                                                                    tok_offset + tok, ch + 4);
+                raw = make_uint4(r0.x, r0.y, r1.x, r1.y);
+            } else {
+                raw = *reinterpret_cast<const uint4*>(v + kv_slot * kValueDim + c8);
+            }
             const float bv         = sm.beta[r];
             const unsigned ws4[4]  = {raw.x, raw.y, raw.z, raw.w};
             unsigned out4[4];

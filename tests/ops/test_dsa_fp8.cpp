@@ -492,6 +492,125 @@ void check_indexer_pool_and_hier(int heads, int d, int n, int T, int start_pos, 
     cudaFree(d_kc); cudaFree(d_cidx); cudaFree(d_fsc); cudaFree(d_ib); cudaFree(d_out);
 }
 
+void check_qsa_prepare_fused() {
+    constexpr int kKd = 256, kId = 128, kRows = 29;
+    std::mt19937 rng(808);
+    std::normal_distribution<float> nd(0.0F, 1.2F);
+    auto mk = [&](std::size_t n) {
+        std::vector<__nv_bfloat16> v(n);
+        for (auto& x : v) x = to_bf16(nd(rng));
+        return v;
+    };
+    auto h_k   = mk(static_cast<std::size_t>(kKd) * kRows);
+    auto h_v   = mk(static_cast<std::size_t>(kKd) * kRows);
+    auto h_ik  = mk(static_cast<std::size_t>(kId) * kRows);
+    auto h_lnw = mk(kId);
+    auto h_lnb = mk(kId);
+
+    auto* d_k   = dev_alloc<__nv_bfloat16>(h_k.size()); dev_up(d_k, h_k);
+    auto* d_v   = dev_alloc<__nv_bfloat16>(h_v.size()); dev_up(d_v, h_v);
+    auto* d_ik  = dev_alloc<__nv_bfloat16>(h_ik.size()); dev_up(d_ik, h_ik);
+    auto* d_lnw = dev_alloc<__nv_bfloat16>(kId); dev_up(d_lnw, h_lnw);
+    auto* d_lnb = dev_alloc<__nv_bfloat16>(kId); dev_up(d_lnb, h_lnb);
+
+    auto* d_k8   = dev_alloc<std::uint8_t>(h_k.size());
+    auto* d_v8   = dev_alloc<std::uint8_t>(h_v.size());
+    auto* d_ik8  = dev_alloc<std::uint8_t>(h_ik.size());
+    auto* d_ks   = dev_alloc<float>(kRows);
+    auto* d_vs   = dev_alloc<float>(kRows);
+    auto* d_iks  = dev_alloc<float>(kRows);
+
+    Tensor tk(d_k, DType::BF16, {kKd, kRows}), tv(d_v, DType::BF16, {kKd, kRows});
+    Tensor tik(d_ik, DType::BF16, {kId, kRows});
+    Tensor tlnw(d_lnw, DType::BF16, {kId}), tlnb(d_lnb, DType::BF16, {kId});
+    Tensor tk8(d_k8, DType::FP8_E4M3FN, {kKd, kRows}), tv8(d_v8, DType::FP8_E4M3FN, {kKd, kRows});
+    Tensor tik8(d_ik8, DType::FP8_E4M3FN, {kId, kRows});
+    Tensor tks(d_ks, DType::FP32, {kRows}), tvs(d_vs, DType::FP32, {kRows});
+    Tensor tiks(d_iks, DType::FP32, {kRows});
+
+    infernix::ops::dsa_append_kvi_fused(tk, tv, tik, &tlnw, &tlnb, 1.0e-6F, tk8, tv8, tik8, &tks,
+                                        &tvs, &tiks);
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        std::fprintf(stderr, "CUDA sync failed (dsa_append_kvi_fused)\n");
+        std::exit(1);
+    }
+    // Check fused LayerNorm + FP8 quantize against FP64 LayerNorm oracle.
+    auto g_ik8 = dev_down(d_ik8, h_ik.size());
+    auto g_iks = dev_down(d_iks, kRows);
+    double se = 0.0, sr = 0.0;
+    for (int r = 0; r < kRows; ++r) {
+        double mean = 0.0;
+        for (int i = 0; i < kId; ++i) mean += from_bf16(h_ik[static_cast<std::size_t>(r) * kId + i]);
+        mean /= kId;
+        double var = 0.0;
+        for (int i = 0; i < kId; ++i) {
+            const double d = from_bf16(h_ik[static_cast<std::size_t>(r) * kId + i]) - mean;
+            var += d * d;
+        }
+        const double inv = 1.0 / std::sqrt(var / kId + 1.0e-6);
+        for (int i = 0; i < kId; ++i) {
+            const double ref =
+                (from_bf16(h_ik[static_cast<std::size_t>(r) * kId + i]) - mean) * inv *
+                    from_bf16(h_lnw[i]) +
+                from_bf16(h_lnb[i]);
+            const double got = static_cast<double>(from_fp8(g_ik8[static_cast<std::size_t>(r) * kId + i])) *
+                               static_cast<double>(g_iks[r]);
+            se += (got - ref) * (got - ref);
+            sr += ref * ref;
+        }
+    }
+    const double rel_rms = std::sqrt(se / std::max(sr, 1e-30));
+
+    // Also test batched multi-lane dsa_batch_append_kvi (4 lanes x 3 tokens = 12 rows).
+    constexpr int kLanes = 4, kTpl = 3, kTot = kLanes * kTpl;
+    infernix::ops::DsaBatchCacheTargets tgts;
+    std::vector<std::uint8_t*> bk(kLanes), bv(kLanes), bik(kLanes);
+    std::vector<float*> bks(kLanes), bvs(kLanes), biks(kLanes);
+    for (int b = 0; b < kLanes; ++b) {
+        bk[b]   = dev_alloc<std::uint8_t>(kKd * kTpl);
+        bv[b]   = dev_alloc<std::uint8_t>(kKd * kTpl);
+        bik[b]  = dev_alloc<std::uint8_t>(kId * kTpl);
+        bks[b]  = dev_alloc<float>(kTpl);
+        bvs[b]  = dev_alloc<float>(kTpl);
+        biks[b] = dev_alloc<float>(kTpl);
+        tgts.k_dst[b]   = bk[b];
+        tgts.v_dst[b]   = bv[b];
+        tgts.ik_dst[b]  = bik[b];
+        tgts.ks_dst[b]  = bks[b];
+        tgts.vs_dst[b]  = bvs[b];
+        tgts.iks_dst[b] = biks[b];
+    }
+    Tensor tk12(d_k, DType::BF16, {kKd, kTot}), tv12(d_v, DType::BF16, {kKd, kTot});
+    Tensor tik12(d_ik, DType::BF16, {kId, kTot});
+    infernix::ops::dsa_batch_append_kvi(kLanes, kTpl, tk12, tv12, tik12, tgts, true, true);
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        std::fprintf(stderr, "CUDA sync failed (dsa_batch_append_kvi)\n");
+        std::exit(1);
+    }
+    auto ref_k8 = dev_down(d_k8, h_k.size());
+    auto ref_ks = dev_down(d_ks, kRows);
+    for (int b = 0; b < kLanes; ++b) {
+        auto gk = dev_down(bk[b], kKd * kTpl);
+        auto gs = dev_down(bks[b], kTpl);
+        if (std::memcmp(gk.data(), ref_k8.data() + static_cast<std::size_t>(b * kTpl) * kKd,
+                        kKd * kTpl) != 0 ||
+            std::memcmp(gs.data(), ref_ks.data() + b * kTpl, kTpl * sizeof(float)) != 0) {
+            std::fprintf(stderr, "FAIL: dsa_batch_append_kvi mismatch lane %d\n", b);
+            std::exit(1);
+        }
+        cudaFree(bk[b]); cudaFree(bv[b]); cudaFree(bik[b]);
+        cudaFree(bks[b]); cudaFree(bvs[b]); cudaFree(biks[b]);
+    }
+    std::printf("qsa_prepare_fused: ik_ln_fp8 rel_rms=%.3e (batch exact)\n", rel_rms);
+    if (!std::isfinite(rel_rms) || rel_rms > 4.0e-2) {
+        std::fprintf(stderr, "FAIL: qsa_prepare_fused rel_rms=%.3e\n", rel_rms);
+        std::exit(1);
+    }
+    cudaFree(d_k); cudaFree(d_v); cudaFree(d_ik); cudaFree(d_lnw); cudaFree(d_lnb);
+    cudaFree(d_k8); cudaFree(d_v8); cudaFree(d_ik8);
+    cudaFree(d_ks); cudaFree(d_vs); cudaFree(d_iks);
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(dsa_fp8) {
@@ -507,6 +626,7 @@ INFERNIX_OP_TEST(dsa_fp8) {
     check_indexer_fp8(4, 64, 129, 5);
     check_indexer_pool_and_hier(4, 128, 512, 35, 259, 64);
     check_indexer_pool_and_hier(4, 128, 256, 20, 44, 64);
+    check_qsa_prepare_fused();
     check_dsa_attn_fp8(256, 16, 256, 4, 256, false);
     check_dsa_attn_fp8(256, 16, 513, 4, 128, true);
     check_dsa_attn_fp8(256, 16, 513, 16, 128, true);

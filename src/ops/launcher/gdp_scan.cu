@@ -1,6 +1,7 @@
 #include "ops/launcher/gdp_scan.h"
 
 #include "core/device.h"
+#include "infernix/ops/causal_conv1d_silu.h"
 #include "ops/kernel/gdp_scan.cuh"
 
 #include <algorithm>
@@ -393,6 +394,167 @@ void gdp_prefill_fused_native_launch(const GdpScanConfig& cfg, const Tensor& qc,
     if (narrow_state) {
         narrow_state_from_fp32(s_out_ptr, ssm_out, state_elems, stream);
     }
+}
+
+void gdp_prefill_fused_conv_native_launch(const GdpScanConfig& cfg, const Tensor& q_raw,
+                                          const Tensor& k_raw, const Tensor& v_raw,
+                                          const Tensor& q_conv_w, const Tensor& k_conv_w,
+                                          const Tensor& v_conv_w, Tensor& q_state, Tensor& k_state,
+                                          Tensor& v_state, const Tensor& a,
+                                          const Tensor& beta_logits, const Tensor& a_log,
+                                          const Tensor& dt_bias, const Tensor& ssm_in,
+                                          Tensor& ssm_out, Tensor& out, WorkspaceArena& workspace,
+                                          cudaStream_t stream) {
+    const std::int32_t tokens = a.ne[1];
+    if (tokens <= 0) return;
+
+    const int wy_mode = gdp_wy48_mode();
+    const bool use_wy48 =
+        (wy_mode >= 0) && ((wy_mode == 1 && tokens >= 16) || tokens >= 128) &&
+        cfg.key_dim == gdp_wy48_detail::kQkDim &&
+        cfg.value_dim == gdp_wy48_detail::kValueDim &&
+        cfg.householder == gdp_wy48_detail::kHouseholders;
+
+    if (!use_wy48) {
+        auto scope = workspace.scope();
+        Tensor qc = workspace.alloc(DType::BF16, {q_raw.ne[0], tokens});
+        Tensor kc = workspace.alloc(DType::BF16, {k_raw.ne[0], tokens});
+        Tensor vc = workspace.alloc(DType::BF16, {v_raw.ne[0], tokens});
+        ops::causal_conv1d_silu(q_raw, q_conv_w, q_state, qc, stream);
+        ops::causal_conv1d_silu(k_raw, k_conv_w, k_state, kc, stream);
+        ops::causal_conv1d_silu(v_raw, v_conv_w, v_state, vc, stream);
+        gdp_prefill_fused_native_launch(
+            cfg, qc.view({cfg.key_dim, cfg.heads, tokens}),
+            kc.view({cfg.key_dim, cfg.heads * cfg.householder, tokens}),
+            vc.view({cfg.value_dim, cfg.heads * cfg.householder, tokens}), a, beta_logits, a_log,
+            dt_bias, ssm_in, ssm_out, out, workspace, stream);
+        return;
+    }
+
+    constexpr std::size_t kPrepSmem = sizeof(gdp_wy48_detail::Wy48PrepShared);
+    constexpr std::size_t kScanSmem = sizeof(gdp_wy48_detail::Wy48ScanShared);
+    static const bool configured = [] {
+        CUDA_CHECK(cudaFuncSetAttribute(gdp_wy48_prep_kernel<true, true>,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        static_cast<int>(kPrepSmem)));
+        CUDA_CHECK(cudaFuncSetAttribute(gdp_wy48_scan_kernel,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        static_cast<int>(kScanSmem)));
+        return true;
+    }();
+    (void)configured;
+
+    constexpr std::int32_t kSubTokens = 256;
+    const auto* q_base   = static_cast<const __nv_bfloat16*>(q_raw.data);
+    const auto* k_base   = static_cast<const __nv_bfloat16*>(k_raw.data);
+    const auto* v_base   = static_cast<const __nv_bfloat16*>(v_raw.data);
+    const auto* qw_ptr   = static_cast<const __nv_bfloat16*>(q_conv_w.data);
+    const auto* kw_ptr   = static_cast<const __nv_bfloat16*>(k_conv_w.data);
+    const auto* vw_ptr   = static_cast<const __nv_bfloat16*>(v_conv_w.data);
+    auto* qs_ptr         = static_cast<__nv_bfloat16*>(q_state.data);
+    auto* ks_ptr         = static_cast<__nv_bfloat16*>(k_state.data);
+    auto* vs_ptr         = static_cast<__nv_bfloat16*>(v_state.data);
+    const auto* a_base   = static_cast<const __nv_bfloat16*>(a.data);
+    const auto* bl_base  = static_cast<const __nv_bfloat16*>(beta_logits.data);
+    const auto* alog_ptr = static_cast<const __nv_bfloat16*>(a_log.data);
+    const auto* dtb_ptr  = static_cast<const __nv_bfloat16*>(dt_bias.data);
+
+    const bool narrow_state = (ssm_in.dtype != DType::FP32);
+    const std::int64_t state_elems =
+        static_cast<std::int64_t>(cfg.heads) * gdp_wy48_detail::kValueDim * gdp_wy48_detail::kQkDim;
+    auto state_scope = workspace.scope();
+    Tensor state_f32;
+    if (narrow_state) {
+        state_f32 = workspace.alloc(DType::FP32,
+                                    {gdp_wy48_detail::kQkDim, gdp_wy48_detail::kValueDim, cfg.heads});
+        widen_state_to_fp32(ssm_in, static_cast<float*>(state_f32.data), state_elems, stream);
+    }
+    const float* s_in_ptr =
+        narrow_state ? static_cast<const float*>(state_f32.data) : static_cast<const float*>(ssm_in.data);
+    float* s_out_ptr =
+        narrow_state ? static_cast<float*>(state_f32.data) : static_cast<float*>(ssm_out.data);
+    auto* out_ptr                = static_cast<__nv_bfloat16*>(out.data);
+    const std::int64_t kh_stride = static_cast<std::int64_t>(cfg.heads) * cfg.householder;
+
+    for (std::int32_t off = 0; off < tokens; off += kSubTokens) {
+        const std::int32_t sub        = std::min(kSubTokens, tokens - off);
+        const std::int32_t num_chunks = (sub + gdp_wy48_detail::kChunkTokens - 1) /
+                                        gdp_wy48_detail::kChunkTokens;
+        auto scope = workspace.scope();
+        const std::int64_t ws_bytes =
+            static_cast<std::int64_t>(cfg.heads) * num_chunks *
+            static_cast<std::int64_t>(sizeof(gdp_wy48_detail::Wy48ChunkEntry));
+        Tensor ws_buf    = workspace.alloc(DType::U8, {static_cast<std::int32_t>(ws_bytes)});
+        auto* ws_entries = static_cast<gdp_wy48_detail::Wy48ChunkEntry*>(ws_buf.data);
+
+        gdp_wy48_prep_kernel<true, true><<<dim3(static_cast<unsigned>(num_chunks),
+                                                static_cast<unsigned>(cfg.heads)),
+                                           gdp_wy48_detail::kThreads, kPrepSmem, stream>>>(
+            q_base, k_base, v_base,
+            a_base + static_cast<std::int64_t>(off) * cfg.heads,
+            bl_base + static_cast<std::int64_t>(off) * kh_stride,
+            alog_ptr, dtb_ptr, cfg.decay_lower_bound, cfg.has_decay_lower_bound,
+            ws_entries, cfg.heads, sub, num_chunks,
+            qw_ptr, kw_ptr, vw_ptr, qs_ptr, ks_ptr, vs_ptr, off);
+        CUDA_CHECK(cudaGetLastError());
+
+        const float* cur_s_in  = (off == 0) ? s_in_ptr : s_out_ptr;
+        __nv_bfloat16* cur_out =
+            out_ptr + static_cast<std::int64_t>(off) * cfg.heads * gdp_wy48_detail::kValueDim;
+        gdp_wy48_scan_kernel<<<dim3(static_cast<unsigned>(cfg.heads), 4U),
+                               gdp_wy48_detail::kThreads, kScanSmem, stream>>>(
+            ws_entries, cur_s_in, s_out_ptr, cur_out, cfg.heads, sub, num_chunks, cfg.q_scale);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    if (narrow_state) {
+        narrow_state_from_fp32(s_out_ptr, ssm_out, state_elems, stream);
+    }
+    // Update q/k/v conv states with the final 3 raw tokens after all chunks have read initial states.
+    const std::int32_t q_w   = q_raw.ne[0];
+    const std::int32_t k_w   = k_raw.ne[0];
+    const std::int32_t v_w   = v_raw.ne[0];
+    const std::int32_t max_w = std::max({q_w, k_w, v_w});
+    const dim3 tail_grid(static_cast<unsigned>((max_w + 255) / 256), 3U);
+    gdp_conv_state_tail_kernel<<<tail_grid, 256, 0, stream>>>(
+        q_base, k_base, v_base, qs_ptr, ks_ptr, vs_ptr, q_w, k_w, v_w, tokens);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gdp_conv_prepare_batched_lanes_launch(const GdpScanConfig& cfg, std::int32_t lanes,
+                                           std::int32_t tokens_per_lane, const Tensor& q_raw,
+                                           const Tensor& k_raw, const Tensor& v_raw,
+                                           const Tensor& q_conv_w, const Tensor& k_conv_w,
+                                           const Tensor& v_conv_w, const std::uint64_t* qc_ptrs,
+                                           const std::uint64_t* kc_ptrs,
+                                           const std::uint64_t* vc_ptrs,
+                                           const std::uint64_t* qrec_ptrs,
+                                           const std::uint64_t* krec_ptrs,
+                                           const std::uint64_t* vrec_ptrs, const Tensor& a,
+                                           const Tensor& beta_logits, const Tensor& a_log,
+                                           const Tensor& dt_bias, Tensor& q_norm, Tensor& k_norm,
+                                           Tensor& vc, Tensor& decay, Tensor& beta,
+                                           cudaStream_t stream) {
+    const std::int32_t v_w = v_raw.ne[0];
+    const std::int32_t total_warps =
+        cfg.heads * (1 + cfg.householder) + ((v_w + 127) >> 7);
+    const dim3 grid(static_cast<unsigned>((total_warps + 7) / 8), static_cast<unsigned>(lanes));
+    gdp_conv_prepare_batched_lanes_kernel<<<grid, 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(q_raw.data),
+        static_cast<const __nv_bfloat16*>(k_raw.data),
+        static_cast<const __nv_bfloat16*>(v_raw.data),
+        static_cast<const __nv_bfloat16*>(q_conv_w.data),
+        static_cast<const __nv_bfloat16*>(k_conv_w.data),
+        static_cast<const __nv_bfloat16*>(v_conv_w.data),
+        qc_ptrs, kc_ptrs, vc_ptrs, qrec_ptrs, krec_ptrs, vrec_ptrs,
+        static_cast<const __nv_bfloat16*>(a.data),
+        static_cast<const __nv_bfloat16*>(beta_logits.data),
+        static_cast<const __nv_bfloat16*>(a_log.data),
+        static_cast<const __nv_bfloat16*>(dt_bias.data),
+        static_cast<float*>(q_norm.data), static_cast<float*>(k_norm.data),
+        static_cast<__nv_bfloat16*>(vc.data), static_cast<float*>(decay.data),
+        static_cast<float*>(beta.data), cfg.heads, cfg.householder, v_w, tokens_per_lane,
+        cfg.decay_lower_bound, cfg.has_decay_lower_bound);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void gdp_scan_batched_lanes_launch(const GdpScanConfig& cfg, std::int32_t lanes,

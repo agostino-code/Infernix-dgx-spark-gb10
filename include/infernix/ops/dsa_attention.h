@@ -43,6 +43,35 @@ void dsa_attention_maybe_sparse(const Tensor& q, const Tensor& k, const Tensor& 
 void dsa_quantize_fp8_rows(const Tensor& src_bf16, Tensor& dst_fp8, Tensor& dst_scales,
                            cudaStream_t stream = nullptr);
 
+/**
+ * Fused single-launch K/V/IK cache append for prefill & MTP: copies or FP8-quantizes k_bf16 and
+ * v_bf16 into k_dst/v_dst, and optionally applies LayerNorm (when ik_norm_w != nullptr) before
+ * copying or FP8-quantizing ik_in_bf16 into ik_dst — eliminating intermediate BF16 IK DRAM traffic.
+ */
+void dsa_append_kvi_fused(const Tensor& k_bf16, const Tensor& v_bf16, const Tensor& ik_in_bf16,
+                          const Tensor* ik_norm_w, const Tensor* ik_norm_b, float norm_eps,
+                          Tensor& k_dst, Tensor& v_dst, Tensor& ik_dst, Tensor* ks_dst,
+                          Tensor* vs_dst, Tensor* iks_dst, cudaStream_t stream = nullptr);
+
+struct DsaBatchCacheTargets {
+    static constexpr std::int32_t kMaxLanes = 8;
+    void* k_dst[kMaxLanes]{};
+    void* v_dst[kMaxLanes]{};
+    void* ik_dst[kMaxLanes]{};
+    float* ks_dst[kMaxLanes]{};
+    float* vs_dst[kMaxLanes]{};
+    float* iks_dst[kMaxLanes]{};
+};
+
+/**
+ * Fused multi-lane K/V/IK cache append for batched decode (lanes <= 8): appends all B lanes'
+ * K, V, and IK rows (BF16 or FP8 E4M3FN + scales) in ONE single kernel launch per DSA layer.
+ */
+void dsa_batch_append_kvi(std::int32_t lanes, std::int32_t tokens_per_lane, const Tensor& k_bf16,
+                          const Tensor& v_bf16, const Tensor& ik_bf16,
+                          const DsaBatchCacheTargets& targets, bool fp8_kv, bool fp8_ik,
+                          cudaStream_t stream = nullptr);
+
 /** Fill contiguous I32 `lens[i] = start_value + i` on device (avoids host-stack async memcpy). */
 void fill_causal_lens(Tensor& lens, std::int32_t start_value, cudaStream_t stream = nullptr);
 

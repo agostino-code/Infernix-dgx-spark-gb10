@@ -78,6 +78,52 @@ void dsa_quantize_fp8_rows(const Tensor& src_bf16, Tensor& dst_fp8, Tensor& dst_
     detail::dsa_quantize_fp8_rows_launch(src_bf16, dst_fp8, dst_scales, stream);
 }
 
+void dsa_append_kvi_fused(const Tensor& k_bf16, const Tensor& v_bf16, const Tensor& ik_in_bf16,
+                          const Tensor* ik_norm_w, const Tensor* ik_norm_b, float norm_eps,
+                          Tensor& k_dst, Tensor& v_dst, Tensor& ik_dst, Tensor* ks_dst,
+                          Tensor* vs_dst, Tensor* iks_dst, cudaStream_t stream) {
+    if (k_bf16.data == nullptr || v_bf16.data == nullptr || ik_in_bf16.data == nullptr ||
+        k_bf16.dtype != DType::BF16 || v_bf16.dtype != DType::BF16 ||
+        ik_in_bf16.dtype != DType::BF16 || !k_bf16.is_contiguous() || !v_bf16.is_contiguous() ||
+        !ik_in_bf16.is_contiguous()) {
+        throw std::invalid_argument("dsa_append_kvi_fused: source tensors must be contiguous BF16");
+    }
+    const std::int32_t kd = k_bf16.ne[0], id = ik_in_bf16.ne[0], rows = k_bf16.ne[1];
+    if (kd <= 0 || (kd & 7) != 0 || id <= 0 || (id & 7) != 0 || rows <= 0 ||
+        v_bf16.ne[0] != kd || v_bf16.ne[1] != rows || ik_in_bf16.ne[1] != rows ||
+        k_dst.ne[0] != kd || k_dst.ne[1] != rows || v_dst.ne[0] != kd || v_dst.ne[1] != rows ||
+        ik_dst.ne[0] != id || ik_dst.ne[1] != rows || k_dst.dtype != v_dst.dtype) {
+        throw std::invalid_argument("dsa_append_kvi_fused: shape or dtype mismatch");
+    }
+    const bool fp8_kv = (k_dst.dtype == DType::FP8_E4M3FN);
+    const bool fp8_ik = (ik_dst.dtype == DType::FP8_E4M3FN);
+    if (fp8_kv && (ks_dst == nullptr || vs_dst == nullptr || ks_dst->ne[0] != rows ||
+                   vs_dst->ne[0] != rows)) {
+        throw std::invalid_argument("dsa_append_kvi_fused: FP8 kv requires ks/vs scales");
+    }
+    if (fp8_ik && (iks_dst == nullptr || iks_dst->ne[0] != rows)) {
+        throw std::invalid_argument("dsa_append_kvi_fused: FP8 ik requires iks scales");
+    }
+    detail::dsa_append_kvi_fused_launch(k_bf16, v_bf16, ik_in_bf16, ik_norm_w, ik_norm_b, norm_eps,
+                                        k_dst, v_dst, ik_dst, ks_dst, vs_dst, iks_dst, stream);
+}
+
+void dsa_batch_append_kvi(std::int32_t lanes, std::int32_t tokens_per_lane, const Tensor& k_bf16,
+                          const Tensor& v_bf16, const Tensor& ik_bf16,
+                          const DsaBatchCacheTargets& targets, bool fp8_kv, bool fp8_ik,
+                          cudaStream_t stream) {
+    if (lanes <= 0 || lanes > DsaBatchCacheTargets::kMaxLanes || tokens_per_lane <= 0 ||
+        k_bf16.data == nullptr || v_bf16.data == nullptr || ik_bf16.data == nullptr ||
+        k_bf16.dtype != DType::BF16 || v_bf16.dtype != DType::BF16 ||
+        ik_bf16.dtype != DType::BF16 || k_bf16.ne[1] != lanes * tokens_per_lane ||
+        v_bf16.ne[0] != k_bf16.ne[0] || v_bf16.ne[1] != k_bf16.ne[1] ||
+        ik_bf16.ne[1] != k_bf16.ne[1] || (k_bf16.ne[0] & 7) != 0 || (ik_bf16.ne[0] & 7) != 0) {
+        throw std::invalid_argument("dsa_batch_append_kvi: invalid arguments");
+    }
+    detail::dsa_batch_append_kvi_launch(lanes, tokens_per_lane, k_bf16, v_bf16, ik_bf16, targets,
+                                        fp8_kv, fp8_ik, stream);
+}
+
 void dsa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& idx,
                    Tensor& out, float scale, cudaStream_t stream) {
     dsa_attention_maybe_sparse(q, k, v, &idx, 0, out, scale, stream);

@@ -50,6 +50,34 @@ void gdp_prefill_fused_native(const GdpScanConfig& cfg, const Tensor& qc, const 
                               Tensor& ssm_out, Tensor& out, WorkspaceArena& workspace,
                               cudaStream_t stream = nullptr);
 
+// Fused Conv1D + SiLU + WY-48 Tensor Core prefill: reads raw pre-conv q/k/v and 4-tap conv
+// weights/states directly inside WY-48 prep (eliminating qc/kc/vc DRAM materialization) and
+// updates q_state/k_state/v_state in place with the final 3 tokens.
+void gdp_prefill_fused_conv_native(const GdpScanConfig& cfg, const Tensor& q_raw,
+                                   const Tensor& k_raw, const Tensor& v_raw,
+                                   const Tensor& q_conv_w, const Tensor& k_conv_w,
+                                   const Tensor& v_conv_w, Tensor& q_state, Tensor& k_state,
+                                   Tensor& v_state, const Tensor& a, const Tensor& beta_logits,
+                                   const Tensor& a_log, const Tensor& dt_bias, const Tensor& ssm_in,
+                                   Tensor& ssm_out, Tensor& out, WorkspaceArena& workspace,
+                                   cudaStream_t stream = nullptr);
+
+// Fused batched multi-lane 4-tap depthwise conv1d + SiLU + GDP prepare (L2-norm q/k, decay, beta,
+// and v conv output) in a single launch per GDP layer. Eliminates intermediate qc/kc DRAM traffic
+// and replaces 4 launches with 1.
+void gdp_conv_prepare_batched_lanes(const GdpScanConfig& cfg, std::int32_t lanes,
+                                    std::int32_t tokens_per_lane, const Tensor& q_raw,
+                                    const Tensor& k_raw, const Tensor& v_raw,
+                                    const Tensor& q_conv_w, const Tensor& k_conv_w,
+                                    const Tensor& v_conv_w, const std::uint64_t* qc_ptrs,
+                                    const std::uint64_t* kc_ptrs, const std::uint64_t* vc_ptrs,
+                                    const std::uint64_t* qrec_ptrs, const std::uint64_t* krec_ptrs,
+                                    const std::uint64_t* vrec_ptrs, const Tensor& a,
+                                    const Tensor& beta_logits, const Tensor& a_log,
+                                    const Tensor& dt_bias, Tensor& q_norm, Tensor& k_norm,
+                                    Tensor& vc, Tensor& decay, Tensor& beta,
+                                    cudaStream_t stream = nullptr);
+
 // Batched multi-lane GDP recurrence over `lanes` independent sequences, each of `tokens_per_lane`
 // contiguous tokens packed along the token axis (`T_total = lanes * tokens_per_lane`).
 // `ssm_in_ptrs` and `ssm_out_ptrs` are device U64[lanes] arrays of FP32 [K=128, V=64, heads]

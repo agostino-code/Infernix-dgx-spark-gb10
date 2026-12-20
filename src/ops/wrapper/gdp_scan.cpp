@@ -50,6 +50,50 @@ void gdp_prefill_fused_native(const GdpScanConfig& cfg, const Tensor& qc, const 
                                             ssm_out, out, workspace, stream);
 }
 
+void gdp_prefill_fused_conv_native(const GdpScanConfig& cfg, const Tensor& q_raw,
+                                   const Tensor& k_raw, const Tensor& v_raw,
+                                   const Tensor& q_conv_w, const Tensor& k_conv_w,
+                                   const Tensor& v_conv_w, Tensor& q_state, Tensor& k_state,
+                                   Tensor& v_state, const Tensor& a, const Tensor& beta_logits,
+                                   const Tensor& a_log, const Tensor& dt_bias, const Tensor& ssm_in,
+                                   Tensor& ssm_out, Tensor& out, WorkspaceArena& workspace,
+                                   cudaStream_t stream) {
+    if (cfg.key_dim != 128 || cfg.heads <= 0 || cfg.value_dim <= 0 || cfg.householder < 1 ||
+        cfg.householder > 4) {
+        throw std::invalid_argument("gdp_prefill_fused_conv_native: invalid config");
+    }
+    if (ssm_in.dtype != ssm_out.dtype ||
+        (ssm_in.dtype != DType::FP32 && ssm_in.dtype != DType::FP16 && ssm_in.dtype != DType::BF16)) {
+        throw std::invalid_argument("gdp_prefill_fused_conv_native: invalid ssm dtype");
+    }
+    detail::gdp_prefill_fused_conv_native_launch(cfg, q_raw, k_raw, v_raw, q_conv_w, k_conv_w,
+                                                 v_conv_w, q_state, k_state, v_state, a,
+                                                 beta_logits, a_log, dt_bias, ssm_in, ssm_out, out,
+                                                 workspace, stream);
+}
+
+void gdp_conv_prepare_batched_lanes(const GdpScanConfig& cfg, std::int32_t lanes,
+                                    std::int32_t tokens_per_lane, const Tensor& q_raw,
+                                    const Tensor& k_raw, const Tensor& v_raw,
+                                    const Tensor& q_conv_w, const Tensor& k_conv_w,
+                                    const Tensor& v_conv_w, const std::uint64_t* qc_ptrs,
+                                    const std::uint64_t* kc_ptrs, const std::uint64_t* vc_ptrs,
+                                    const std::uint64_t* qrec_ptrs, const std::uint64_t* krec_ptrs,
+                                    const std::uint64_t* vrec_ptrs, const Tensor& a,
+                                    const Tensor& beta_logits, const Tensor& a_log,
+                                    const Tensor& dt_bias, Tensor& q_norm, Tensor& k_norm,
+                                    Tensor& vc, Tensor& decay, Tensor& beta, cudaStream_t stream) {
+    if (cfg.key_dim != 128 || cfg.heads <= 0 || cfg.value_dim <= 0 || cfg.householder < 1 ||
+        cfg.householder > 4 || lanes <= 0 || tokens_per_lane <= 0) {
+        throw std::invalid_argument("gdp_conv_prepare_batched_lanes: invalid arguments");
+    }
+    detail::gdp_conv_prepare_batched_lanes_launch(cfg, lanes, tokens_per_lane, q_raw, k_raw, v_raw,
+                                                  q_conv_w, k_conv_w, v_conv_w, qc_ptrs, kc_ptrs,
+                                                  vc_ptrs, qrec_ptrs, krec_ptrs, vrec_ptrs, a,
+                                                  beta_logits, a_log, dt_bias, q_norm, k_norm, vc,
+                                                  decay, beta, stream);
+}
+
 void gdp_scan_batched_lanes(const GdpScanConfig& cfg, std::int32_t lanes,
                             std::int32_t tokens_per_lane, const Tensor& q_norm,
                             const Tensor& k_norm, const Tensor& v, const Tensor& decay,
