@@ -1,20 +1,87 @@
-// NemoChonk decode: the one-token step lives beside the prefill forward (forward.cpp); this
-// translation unit owns the per-sequence state layout the Program allocates.
+// NemoChonk decode: the one-token and batched decode forwards live in forward.cpp; this
+// translation unit owns the per-sequence state layout, side stream, and graph destructors.
 
 #include "models/nemochonk/execution/decode.h"
 
+#include <cstdlib>
 #include <stdexcept>
+#include <string>
 
 namespace infernix::models::nemochonk::execution {
+
+MoeSideStream::~MoeSideStream() noexcept {
+    arena.reset();
+    if (ev_moe_done != nullptr) { (void)cudaEventDestroy(ev_moe_done); }
+    if (ev_shortcut_ready != nullptr) { (void)cudaEventDestroy(ev_shortcut_ready); }
+    if (stream != nullptr) { (void)cudaStreamDestroy(stream); }
+}
+
+void MoeSideStream::init(std::size_t arena_bytes) {
+    // On GB10's shared 246 GB/s LPDDR5X bus, single-stream decode is ~8.5% faster (avoids L2
+    // thrashing and 112 CUDA Graph fork/join event barriers per round). Keep side stream opt-in
+    // via INFERNIX_MOE_SIDE_STREAM=1.
+    const char* env = std::getenv("INFERNIX_MOE_SIDE_STREAM");
+    if (env == nullptr || env[0] != '1') {
+        enabled = false;
+        return;
+    }
+    if (stream != nullptr) {
+        enabled = true;
+        return;
+    }
+    if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ev_shortcut_ready, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ev_moe_done, cudaEventDisableTiming) != cudaSuccess) {
+        if (ev_moe_done != nullptr) { (void)cudaEventDestroy(ev_moe_done); ev_moe_done = nullptr; }
+        if (ev_shortcut_ready != nullptr) { (void)cudaEventDestroy(ev_shortcut_ready); ev_shortcut_ready = nullptr; }
+        if (stream != nullptr) { (void)cudaStreamDestroy(stream); stream = nullptr; }
+        throw std::runtime_error("nemochonk: failed to initialize MoE side stream");
+    }
+    arena   = std::make_unique<DeviceArena>(arena_bytes);
+    enabled = true;
+}
 
 DecodeGraph::~DecodeGraph() noexcept {
     for (cudaGraphExec_t exec : segments) {
         if (exec != nullptr) { (void)cudaGraphExecDestroy(exec); }
     }
+    dsa_arena.reset();
     if (d_idx != nullptr) { (void)cudaFree(d_idx); }
     if (d_lens != nullptr) { (void)cudaFree(d_lens); }
     if (d_scores != nullptr) { (void)cudaFree(d_scores); }
     if (d_token != nullptr) { (void)cudaFree(d_token); }
+}
+
+void BatchDecodeGraph::reset_segments() noexcept {
+    for (cudaGraphExec_t exec : segments) {
+        if (exec != nullptr) { (void)cudaGraphExecDestroy(exec); }
+    }
+    segments.clear();
+    dsa_records.clear();
+}
+
+BatchDecodeGraph::~BatchDecodeGraph() noexcept {
+    reset_segments();
+    dsa_arena.reset();
+    graph_arena.reset();
+    if (d_idx != nullptr) { (void)cudaFree(d_idx); }
+    if (d_lens != nullptr) { (void)cudaFree(d_lens); }
+    if (d_scores != nullptr) { (void)cudaFree(d_scores); }
+    if (d_gdp_ptrs != nullptr) { (void)cudaFree(d_gdp_ptrs); }
+}
+
+void MtpStepGraph::reset_segments() noexcept {
+    if (seg_pre != nullptr) { (void)cudaGraphExecDestroy(seg_pre); seg_pre = nullptr; }
+    if (seg_post != nullptr) { (void)cudaGraphExecDestroy(seg_post); seg_post = nullptr; }
+}
+
+MtpStepGraph::~MtpStepGraph() noexcept {
+    reset_segments();
+    dsa_arena.reset();
+    graph_arena.reset();
+    if (d_idx != nullptr) { (void)cudaFree(d_idx); }
+    if (d_lens != nullptr) { (void)cudaFree(d_lens); }
+    if (d_scores != nullptr) { (void)cudaFree(d_scores); }
 }
 
 namespace {

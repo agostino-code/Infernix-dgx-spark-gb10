@@ -76,11 +76,11 @@ void nvfp4_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPo
         if (workspace == nullptr)
             throw std::invalid_argument("nvfp4 A4 pair linear requires caller workspace");
         auto scope = workspace->scope();
-        const bool k_tma_ok = weight.k == 512 || weight.k == 2048 || weight.k == 2560 ||
+        const bool k_tma_ok = weight.k == 512 || weight.k == 768 || weight.k == 1536 ||
+                              weight.k == 2048 || weight.k == 2560 || weight.k == 3072 ||
                               weight.k == 4096 || weight.k == 5120 || weight.k == 6144 ||
-                              weight.k == 17408;
-        if (nvfp4_single_term_prefill_enabled() && x.ne[1] >= 256 && k_tma_ok &&
-            weight.input_scale_divisor > 0.0F && std::isfinite(weight.input_scale_divisor)) {
+                              weight.k == 12288 || weight.k == 17408;
+        if (nvfp4_single_term_prefill_enabled() && x.ne[1] >= 256 && k_tma_ok) {
             const bool narrow = nvfp4_a4_prefer_narrow_token_tile(weight.n, weight.k, x.ne[1]);
             const Nvfp4ScaleLayout layout =
                 narrow ? Nvfp4ScaleLayout::Tiled128 : Nvfp4ScaleLayout::Tiled256;

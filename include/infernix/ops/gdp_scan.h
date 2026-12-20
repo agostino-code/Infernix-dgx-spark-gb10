@@ -3,6 +3,7 @@
 // infernix::ops - Native V=64 Gated DeltaProduct (GDP) preparation, scan, and multi-layer
 // speculative kept-prefix replay (NemoChonk).
 
+#include "core/arena.h"
 #include "core/tensor.h"
 
 #include <cuda_runtime.h>
@@ -33,10 +34,41 @@ void gdp_prepare_native(const GdpScanConfig& cfg, const Tensor& qc, const Tensor
 // Run native V=64 Gated DeltaProduct recurrence over T tokens.
 // `ssm_in` and `ssm_out` are FP32 [K=128, V=64, heads] (may alias for in-place update).
 // `v` is BF16 [V=64, heads*H, T]. `out` is BF16 [V=64, heads, T] (may be null to update state only).
+// When `workspace` is non-null and `T >= 128` (or `INFERNIX_GDP_WY48=1`), uses 2-stage WY-48
+// Tensor Core chunked prefill on GB10.
 void gdp_scan_native(const GdpScanConfig& cfg, const Tensor& q_norm, const Tensor& k_norm,
                      const Tensor& v, const Tensor& decay, const Tensor& beta,
                      const Tensor& ssm_in, Tensor& ssm_out, Tensor* out,
-                     cudaStream_t stream = nullptr);
+                     cudaStream_t stream = nullptr, WorkspaceArena* workspace = nullptr);
+
+// Fused BF16-input WY-48 Tensor Core prefill: reads post-conv BF16 qc/kc/v and raw BF16
+// a/beta_logits/a_log/dt_bias directly (skipping FP32 q_norm/k_norm materialization in DRAM).
+// Falls back to prepare + scan if WY-48 is disabled or unsupported for the given config/length.
+void gdp_prefill_fused_native(const GdpScanConfig& cfg, const Tensor& qc, const Tensor& kc,
+                              const Tensor& v, const Tensor& a, const Tensor& beta_logits,
+                              const Tensor& a_log, const Tensor& dt_bias, const Tensor& ssm_in,
+                              Tensor& ssm_out, Tensor& out, WorkspaceArena& workspace,
+                              cudaStream_t stream = nullptr);
+
+// Batched multi-lane GDP recurrence over `lanes` independent sequences, each of `tokens_per_lane`
+// contiguous tokens packed along the token axis (`T_total = lanes * tokens_per_lane`).
+// `ssm_in_ptrs` and `ssm_out_ptrs` are device U64[lanes] arrays of FP32 [K=128, V=64, heads]
+// pointers (when `ssm_out_ptrs == nullptr`, live states are NOT overwritten — used during verify).
+void gdp_scan_batched_lanes(const GdpScanConfig& cfg, std::int32_t lanes,
+                            std::int32_t tokens_per_lane, const Tensor& q_norm,
+                            const Tensor& k_norm, const Tensor& v, const Tensor& decay,
+                            const Tensor& beta, const std::uint64_t* ssm_in_ptrs,
+                            const std::uint64_t* ssm_out_ptrs, Tensor& out,
+                            cudaStream_t stream = nullptr);
+
+// Batched multi-lane 4-tap depthwise causal conv1d + SiLU across `lanes` sequences (`T_total =
+// lanes * tokens_per_lane`). When `rec_ptrs != nullptr`, copies pre-conv inputs to `rec_ptrs[b]`
+// and leaves `state_ptrs[b]` untouched; otherwise updates `state_ptrs[b]` in-place.
+void gdp_conv1d_silu_batched_lanes(std::int32_t lanes, std::int32_t tokens_per_lane,
+                                   const Tensor& x, const Tensor& weight,
+                                   const std::uint64_t* state_ptrs,
+                                   const std::uint64_t* rec_ptrs, Tensor& out,
+                                   cudaStream_t stream = nullptr);
 
 // Replay the kept prefix (`kept` tokens out of a `window_stride`-token record) across `layers`
 // independent GDP layers in ONE kernel launch, updating each layer's live FP32 [K=128, V=64, heads]

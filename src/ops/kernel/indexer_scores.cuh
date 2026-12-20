@@ -90,4 +90,104 @@ __global__ void __launch_bounds__(kThreads)
     out[static_cast<std::int64_t>(d) + static_cast<std::int64_t>(n) * t] = acc;
 }
 
+// Native BF16 Tensor-Core (mma.sync.aligned.m16n8k16) indexer scores kernel for head_dim == 128,
+// heads <= 4 (NemoChonk exact geometry). Each 256-thread CTA scores 64 keys across 8 warps.
+__global__ void __launch_bounds__(256, 4)
+    indexer_scores_tc_d128_kernel(const __nv_bfloat16* __restrict__ q,
+                                  const __nv_bfloat16* __restrict__ k,
+                                  const __nv_bfloat16* __restrict__ wts, float wts_scale,
+                                  float* __restrict__ out, std::int32_t heads, std::int32_t n,
+                                  std::int32_t columns) {
+    const std::int32_t tok_base = static_cast<std::int32_t>(blockIdx.x) * 64;
+    const std::int32_t t        = static_cast<std::int32_t>(blockIdx.y);
+    if (tok_base >= n || t >= columns) return;
+
+    __shared__ alignas(16) __nv_bfloat16 s_q[4 * 136];
+    __shared__ alignas(16) __nv_bfloat16 s_k[64 * 136];
+    __shared__ float s_w[4];
+
+    const std::int32_t tid  = static_cast<std::int32_t>(threadIdx.x);
+    const std::int32_t warp = tid >> 5;
+    const std::int32_t lane = tid & 31;
+    const std::int32_t tile_valid = min(64, n - tok_base);
+
+    // Load Q[heads, 128] and wts[heads]
+    if (warp < 4) {
+        if (warp < heads) {
+            const uint4* q_src = reinterpret_cast<const uint4*>(
+                q + (static_cast<std::int64_t>(t) * heads + warp) * 128);
+            uint4* q_dst = reinterpret_cast<uint4*>(&s_q[warp * 136]);
+            if (lane < 16) { q_dst[lane] = q_src[lane]; }
+            if (lane == 0) {
+                s_w[warp] = __bfloat162float(
+                    __float2bfloat16_rn(__bfloat162float(wts[warp + heads * t]) * wts_scale));
+            }
+        } else {
+            uint4* q_dst = reinterpret_cast<uint4*>(&s_q[warp * 136]);
+            if (lane < 16) { q_dst[lane] = make_uint4(0U, 0U, 0U, 0U); }
+            if (lane == 0) { s_w[warp] = 0.0F; }
+        }
+    }
+
+    // Load 64 keys K[tok_base..tok_base+63, 128] using coalesced uint4 loads (32 BF16/thread)
+    const std::int32_t k_i   = tid >> 2;
+    const std::int32_t k_seg = (tid & 3) * 32;
+    uint4* k_dst = reinterpret_cast<uint4*>(&s_k[k_i * 136 + k_seg]);
+    if (k_i < tile_valid) {
+        const uint4* k_src = reinterpret_cast<const uint4*>(
+            k + static_cast<std::int64_t>(tok_base + k_i) * 128 + k_seg);
+#pragma unroll
+        for (int blk = 0; blk < 4; ++blk) { k_dst[blk] = k_src[blk]; }
+    } else {
+        const uint4 zero = make_uint4(0U, 0U, 0U, 0U);
+#pragma unroll
+        for (int blk = 0; blk < 4; ++blk) { k_dst[blk] = zero; }
+    }
+    __syncthreads();
+
+    const int g        = lane >> 2;
+    const int t4       = lane & 3;
+    const int a_row    = (lane & 15) < 4 ? (lane & 15) : 0;
+    const int a_col    = (lane >> 4) * 8;
+    const int b_row    = lane & 7;
+    const int b_col    = ((lane >> 3) & 1) * 8;
+
+    float s0 = 0.0F, s1 = 0.0F, s2 = 0.0F, s3 = 0.0F;
+#pragma unroll
+    for (int ks = 0; ks < 128; ks += 16) {
+        unsigned a0, a1, a2, a3, b0, b1;
+        const unsigned a_addr =
+            static_cast<unsigned>(__cvta_generic_to_shared(&s_q[a_row * 136 + ks + a_col]));
+        const unsigned b_addr =
+            static_cast<unsigned>(__cvta_generic_to_shared(&s_k[(warp * 8 + b_row) * 136 + ks + b_col]));
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+                     : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3)
+                     : "r"(a_addr));
+        asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];"
+                     : "=r"(b0), "=r"(b1)
+                     : "r"(b_addr));
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+            : "+f"(s0), "+f"(s1), "+f"(s2), "+f"(s3)
+            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    }
+
+    if (g < 4) {
+        float v0 = s_w[g] * fmaxf(s0, 0.0F);
+        float v1 = s_w[g] * fmaxf(s1, 0.0F);
+        v0 += __shfl_xor_sync(0x0000FFFFU, v0, 8);
+        v0 += __shfl_xor_sync(0x0000FFFFU, v0, 4);
+        v1 += __shfl_xor_sync(0x0000FFFFU, v1, 8);
+        v1 += __shfl_xor_sync(0x0000FFFFU, v1, 4);
+        if (g == 0) {
+            const std::int32_t k0 = warp * 8 + 2 * t4;
+            const std::int32_t k1 = k0 + 1;
+            const std::int64_t row_off = static_cast<std::int64_t>(n) * t + tok_base;
+            if (k0 < tile_valid) { out[row_off + k0] = v0; }
+            if (k1 < tile_valid) { out[row_off + k1] = v1; }
+        }
+    }
+}
+
 }  // namespace infernix::ops

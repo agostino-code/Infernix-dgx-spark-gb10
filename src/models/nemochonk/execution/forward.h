@@ -1,20 +1,20 @@
 #pragma once
 
-// NemoChonk prefill forward of one sequence from position 0: the embedding repeated into the
-// S wide-residual streams, 40 blocks of [wide read + (GDP linear attention | DSA sparse MQA with
-// the indexer) + wide write, wide read + (dense clamped-ReLU2 FFN | latent shortcut MoE) + wide
-// write], the final readout + RMSNorm and the output head.
+// NemoChonk prefill, batched decode/verify, and MTP draft forwards.
 
 #include "core/arena.h"
 #include "core/device.h"
 #include "models/nemochonk/execution/parameters.h"
 
 #include <cuda_runtime.h>
+#include <cstdint>
 
 namespace infernix::models::nemochonk::execution {
 
-// One sequence's decode state (defined in decode.h); null for a stateless prefill.
 struct SequenceState;
+struct MoeSideStream;
+struct BatchDecodeGraph;
+struct MtpStepGraph;
 
 // Recorded per-layer GDP window for single-launch multi-layer replay after MTP verify.
 // All pointers are caller-owned device buffers; `window_stride` is the max verify tokens (<= 8).
@@ -41,37 +41,42 @@ struct GdpReplayRecord {
     std::uint64_t* d_vc_ptrs   = nullptr; // [gdp_layers]
 };
 
-// `ids` I32 [T] beginning at position 0 for a stateless call, or at `state.position` otherwise.
-// Writes the final hidden state BF16 [H, T] (after the final RMSNorm) into `hidden` and, when
-// `logits` is non-null, the vocab logits (FP32 when the config records head_dtype float32, else
-// BF16) [V, T] into `logits`. A stateful call advances `state.position` and can continue a prefill
-// from an earlier chunk.
 void prefill_forward(const Parameters& p, const Config& c, const Tensor& ids, Tensor& hidden,
                      Tensor* logits, WorkspaceArena& arena, DeviceExecutionView execution,
-                     SequenceState* state = nullptr);
+                     SequenceState* state = nullptr, MoeSideStream* moe_side = nullptr);
 
-// Verifies `T` tokens (`ids` I32 [T]) starting at `state.position`: writes final hidden BF16
-// [H, T] and (when non-null) vocab logits [V, T], then advances `state.position` by T.
-// When `replay` is non-null, the live GDP conv/SSM states are left unchanged and the window's
-// inputs are recorded into `*replay` so `commit_gdp_replay` can advance them by `accepted` tokens
-// in a single multi-layer launch.
 void verify_forward(const Parameters& p, const Config& c, const Tensor& ids, Tensor& hidden,
                     Tensor* logits, WorkspaceArena& arena, DeviceExecutionView execution,
                     SequenceState& state, GdpReplayRecord* replay = nullptr);
 
+// Batched multi-lane decode/verify forward across `lanes` sequences (each `tokens_per_lane`
+// contiguous tokens, `lanes * tokens_per_lane <= 8`): shares all 40 layers' dense & MoE weights,
+// supports dual-stream shortcut MoE overlap, draft expert pruning, screened-head greedy argmax,
+// and segmented CUDA Graph capture/replay across the 8 DSA layers.
+void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lanes,
+                         std::int32_t tokens_per_lane, const Tensor& ids, Tensor& hidden,
+                         Tensor* logits, Tensor* screened_out, WorkspaceArena& arena,
+                         DeviceExecutionView execution, SequenceState* const* states,
+                         GdpReplayRecord* const* replays = nullptr,
+                         bool allow_draft_prune = false, std::uint32_t base_token_mask = 0xFFU,
+                         MoeSideStream* moe_side = nullptr, BatchDecodeGraph* graph = nullptr);
+
 // Commit `kept` verified tokens from `*replay` onto all GDP layers' live states in one batch.
 void commit_gdp_replay(const GdpReplayRecord& replay, std::int32_t kept, cudaStream_t stream);
 
-// One MTP (Multi-Token Prediction) draft step at `state.mtp_position`: consumes `token` and
-// `prev_hidden` BF16 [H, 1], writes `out_hidden` BF16 [H, 1] and (when non-null) vocab logits
-// [V, 1], then advances `state.mtp_position` by 1.
+// Single-lane MTP draft step (legacy caller compatibility).
 void mtp_step(const Parameters& p, const Config& c, const Tensor& token, const Tensor& prev_hidden,
               Tensor& out_hidden, Tensor* logits, WorkspaceArena& arena,
               DeviceExecutionView execution, SequenceState& state);
 
-// Populate `state.mtp.{k_cache, v_cache, ik_cache}` for positions `[start_pos, start_pos + T)`
-// from `next_tokens` (I32 [T]) and `prev_hiddens` (BF16 [H, T]) without running attention, MoE,
-// or the output head. Used to seed MTP KV during prefill and refresh accepted verify positions.
+// Batched multi-lane MTP draft step across `lanes` sequences (`lanes <= 4`), sharing MTP weights,
+// supporting dual-stream MoE, screened-head argmax, and 2-segment CUDA Graph capture/replay.
+void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, const Tensor& tokens,
+                    const Tensor& prev_hiddens, Tensor& out_hiddens, Tensor* logits,
+                    Tensor* screened_out, WorkspaceArena& arena, DeviceExecutionView execution,
+                    SequenceState* const* states, MoeSideStream* moe_side = nullptr,
+                    MtpStepGraph* graph = nullptr);
+
 void mtp_append_history(const Parameters& p, const Config& c, const Tensor& next_tokens,
                         const Tensor& prev_hiddens, WorkspaceArena& arena,
                         DeviceExecutionView execution, SequenceState& state,

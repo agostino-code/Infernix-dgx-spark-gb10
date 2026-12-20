@@ -1,16 +1,21 @@
 // Independent FP64 oracle test for native V=64, K=128 Gated DeltaProduct (gdp_scan).
+#include "core/arena.h"
 #include "core/device.h"
 #include "core/tensor.h"
 #include "infernix/ops/gdp_scan.h"
 #include "ops/op_family.h"
+#include "ops/op_tester.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <iostream>
 #include <random>
 #include <vector>
 
@@ -248,14 +253,385 @@ void run_case(int tokens, int kept, bool has_lb) {
     cudaFree(d_ptrs);
 }
 
+void run_wy48_fused_case(int tokens, bool has_lb) {
+    constexpr int kHeads = 24;
+    constexpr int kK     = 128;
+    constexpr int kV     = 64;
+    constexpr int kH     = 3;
+    const float q_scale  = 1.0F / std::sqrt(static_cast<float>(kK));
+    const float lb       = -4.0F;
+
+    GdpScanConfig cfg;
+    cfg.heads                 = kHeads;
+    cfg.key_dim               = kK;
+    cfg.value_dim             = kV;
+    cfg.householder           = kH;
+    cfg.decay_lower_bound     = lb;
+    cfg.has_decay_lower_bound = has_lb;
+    cfg.q_scale               = q_scale;
+
+    std::mt19937 rng(1001 + tokens * 7 + (has_lb ? 1 : 0));
+    std::normal_distribution<float> nd(0.0F, 0.30F);
+
+    std::vector<__nv_bfloat16> h_q(static_cast<std::size_t>(kK) * kHeads * tokens);
+    std::vector<__nv_bfloat16> h_k(static_cast<std::size_t>(kK) * kHeads * kH * tokens);
+    std::vector<__nv_bfloat16> h_v(static_cast<std::size_t>(kV) * kHeads * kH * tokens);
+    std::vector<__nv_bfloat16> h_a(static_cast<std::size_t>(kHeads) * tokens);
+    std::vector<__nv_bfloat16> h_b(static_cast<std::size_t>(kHeads) * kH * tokens);
+    std::vector<__nv_bfloat16> h_alog(kHeads), h_dt(kHeads);
+    std::vector<float> h_s0(static_cast<std::size_t>(kK) * kV * kHeads);
+
+    for (auto& x : h_q) x = to_bf16(nd(rng));
+    for (auto& x : h_k) x = to_bf16(nd(rng));
+    for (auto& x : h_v) x = to_bf16(nd(rng));
+    for (auto& x : h_a) x = to_bf16(nd(rng));
+    for (auto& x : h_b) x = to_bf16(nd(rng));
+    for (auto& x : h_alog) x = to_bf16(-1.5F + 0.2F * nd(rng));
+    for (auto& x : h_dt) x = to_bf16(0.5F * nd(rng));
+    for (auto& x : h_s0) x = nd(rng) * 0.2F;
+
+    auto* d_q       = dev_alloc<__nv_bfloat16>(h_q.size());
+    auto* d_k       = dev_alloc<__nv_bfloat16>(h_k.size());
+    auto* d_v       = dev_alloc<__nv_bfloat16>(h_v.size());
+    auto* d_a       = dev_alloc<__nv_bfloat16>(h_a.size());
+    auto* d_b       = dev_alloc<__nv_bfloat16>(h_b.size());
+    auto* d_alog    = dev_alloc<__nv_bfloat16>(h_alog.size());
+    auto* d_dt      = dev_alloc<__nv_bfloat16>(h_dt.size());
+    auto* d_s0      = dev_alloc<float>(h_s0.size());
+    auto* d_s_ref   = dev_alloc<float>(h_s0.size());
+    auto* d_s_fused = dev_alloc<float>(h_s0.size());
+    auto* d_qn      = dev_alloc<float>(h_q.size());
+    auto* d_kn      = dev_alloc<float>(h_k.size());
+    auto* d_decay   = dev_alloc<float>(h_a.size());
+    auto* d_beta    = dev_alloc<float>(h_b.size());
+    auto* d_o_ref   = dev_alloc<__nv_bfloat16>(static_cast<std::size_t>(kV) * kHeads * tokens);
+    auto* d_o_fused = dev_alloc<__nv_bfloat16>(static_cast<std::size_t>(kV) * kHeads * tokens);
+
+    dev_upload(d_q, h_q);
+    dev_upload(d_k, h_k);
+    dev_upload(d_v, h_v);
+    dev_upload(d_a, h_a);
+    dev_upload(d_b, h_b);
+    dev_upload(d_alog, h_alog);
+    dev_upload(d_dt, h_dt);
+    dev_upload(d_s0, h_s0);
+
+    Tensor qc(d_q, DType::BF16, {kK, kHeads, tokens});
+    Tensor kc(d_k, DType::BF16, {kK, kHeads * kH, tokens});
+    Tensor vc(d_v, DType::BF16, {kV, kHeads * kH, tokens});
+    Tensor ta(d_a, DType::BF16, {kHeads, tokens});
+    Tensor tb(d_b, DType::BF16, {kHeads * kH, tokens});
+    Tensor talog(d_alog, DType::BF16, {kHeads});
+    Tensor tdt(d_dt, DType::BF16, {kHeads});
+    Tensor tqn(d_qn, DType::FP32, {kK, kHeads, tokens});
+    Tensor tkn(d_kn, DType::FP32, {kK, kHeads * kH, tokens});
+    Tensor tdecay(d_decay, DType::FP32, {kHeads, tokens});
+    Tensor tbeta(d_beta, DType::FP32, {kHeads * kH, tokens});
+    Tensor ts0(d_s0, DType::FP32, {kK, kV, kHeads});
+    Tensor ts_ref(d_s_ref, DType::FP32, {kK, kV, kHeads});
+    Tensor ts_fused(d_s_fused, DType::FP32, {kK, kV, kHeads});
+    Tensor to_ref(d_o_ref, DType::BF16, {kV, kHeads, tokens});
+    Tensor to_fused(d_o_fused, DType::BF16, {kV, kHeads, tokens});
+
+    infernix::DeviceArena arena(64ULL << 20);
+    // Exact FP32 reference (workspace = nullptr) vs fused BF16 WY-48 Tensor Core prefill.
+    infernix::ops::gdp_prepare_native(cfg, qc, kc, ta, tb, talog, tdt, tqn, tkn, tdecay, tbeta);
+    infernix::ops::gdp_scan_native(cfg, tqn, tkn, vc, tdecay, tbeta, ts0, ts_ref, &to_ref, nullptr,
+                                   nullptr);
+    infernix::ops::gdp_prefill_fused_native(cfg, qc, kc, vc, ta, tb, talog, tdt, ts0, ts_fused,
+                                            to_fused, arena, nullptr);
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        std::fprintf(stderr, "CUDA sync failed (wy48_fused)\n");
+        std::exit(1);
+    }
+
+    auto o_ref   = dev_download(d_o_ref, static_cast<std::size_t>(kV) * kHeads * tokens);
+    auto o_fused = dev_download(d_o_fused, static_cast<std::size_t>(kV) * kHeads * tokens);
+    auto s_ref   = dev_download(d_s_ref, h_s0.size());
+    auto s_fused = dev_download(d_s_fused, h_s0.size());
+
+    double max_o = 0.0, sq_err = 0.0, sq_ref = 0.0, max_s = 0.0;
+    for (std::size_t i = 0; i < o_ref.size(); ++i) {
+        const double r = static_cast<double>(from_bf16(o_ref[i]));
+        const double g = static_cast<double>(from_bf16(o_fused[i]));
+        const double d = g - r;
+        max_o = std::max(max_o, std::abs(d));
+        sq_err += d * d;
+        sq_ref += r * r;
+    }
+    for (std::size_t i = 0; i < s_ref.size(); ++i) {
+        max_s = std::max(max_s, std::abs(static_cast<double>(s_fused[i]) - static_cast<double>(s_ref[i])));
+    }
+    const double rel_rms = std::sqrt(sq_err / std::max(sq_ref, 1e-30));
+    std::printf("wy48_fused T=%d lb=%d  rel_rms=%.3e  max_out_err=%.3e  max_s_err=%.3e\n", tokens,
+                has_lb ? 1 : 0, rel_rms, max_o, max_s);
+    if (rel_rms > 1.5e-2 || max_o > 3.0e-2 || max_s > 3.0e-2 || !std::isfinite(rel_rms)) {
+        std::fprintf(stderr, "FAIL: wy48_fused\n");
+        std::exit(1);
+    }
+
+    cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_a); cudaFree(d_b);
+    cudaFree(d_alog); cudaFree(d_dt); cudaFree(d_s0); cudaFree(d_s_ref); cudaFree(d_s_fused);
+    cudaFree(d_qn); cudaFree(d_kn); cudaFree(d_decay); cudaFree(d_beta);
+    cudaFree(d_o_ref); cudaFree(d_o_fused);
+}
+
+void run_batched_lanes_case(int lanes, int tokens_per_lane) {
+    constexpr int kHeads = 24;
+    constexpr int kK     = 128;
+    constexpr int kV     = 64;
+    constexpr int kH     = 3;
+    constexpr int kWidth = 3072; // q_width
+    constexpr int kTaps  = 4;
+    const int total_toks = lanes * tokens_per_lane;
+    const float q_scale  = 1.0F / std::sqrt(static_cast<float>(kK));
+
+    // 1. Batched 4-tap depthwise causal conv1d + SiLU (both verify recording mode and live update).
+    {
+        std::mt19937 rng(707 + lanes * 19 + tokens_per_lane);
+        std::normal_distribution<float> nd(0.0F, 0.4F);
+        std::vector<__nv_bfloat16> h_x(static_cast<std::size_t>(kWidth) * total_toks);
+        std::vector<__nv_bfloat16> h_w(static_cast<std::size_t>(kWidth) * kTaps);
+        for (auto& v : h_x) v = to_bf16(nd(rng));
+        for (auto& v : h_w) v = to_bf16(nd(rng));
+
+        std::vector<std::vector<__nv_bfloat16>> h_st0(lanes, std::vector<__nv_bfloat16>(kWidth * 3));
+        std::vector<__nv_bfloat16*> d_st_live(lanes), d_st_ver(lanes), d_rec(lanes);
+        std::vector<std::uint64_t> h_ptrs_live(lanes), h_ptrs_ver(lanes), h_ptrs_rec(lanes);
+        for (int b = 0; b < lanes; ++b) {
+            for (auto& v : h_st0[b]) v = to_bf16(nd(rng));
+            d_st_live[b] = dev_alloc<__nv_bfloat16>(kWidth * 3);
+            d_st_ver[b]  = dev_alloc<__nv_bfloat16>(kWidth * 3);
+            d_rec[b]     = dev_alloc<__nv_bfloat16>(static_cast<std::size_t>(kWidth) * tokens_per_lane);
+            dev_upload(d_st_live[b], h_st0[b]);
+            dev_upload(d_st_ver[b], h_st0[b]);
+            h_ptrs_live[b] = reinterpret_cast<std::uint64_t>(d_st_live[b]);
+            h_ptrs_ver[b]  = reinterpret_cast<std::uint64_t>(d_st_ver[b]);
+            h_ptrs_rec[b]  = reinterpret_cast<std::uint64_t>(d_rec[b]);
+        }
+        auto* d_x         = dev_alloc<__nv_bfloat16>(h_x.size());
+        auto* d_w         = dev_alloc<__nv_bfloat16>(h_w.size());
+        auto* d_out_live  = dev_alloc<__nv_bfloat16>(h_x.size());
+        auto* d_out_ver   = dev_alloc<__nv_bfloat16>(h_x.size());
+        auto* d_plive     = dev_alloc<std::uint64_t>(lanes);
+        auto* d_pver      = dev_alloc<std::uint64_t>(lanes);
+        auto* d_prec      = dev_alloc<std::uint64_t>(lanes);
+        dev_upload(d_x, h_x);
+        dev_upload(d_w, h_w);
+        dev_upload(d_plive, h_ptrs_live);
+        dev_upload(d_pver, h_ptrs_ver);
+        dev_upload(d_prec, h_ptrs_rec);
+
+        Tensor tx(d_x, DType::BF16, {kWidth, total_toks});
+        Tensor tw(d_w, DType::BF16, {kWidth, kTaps});
+        Tensor to_live(d_out_live, DType::BF16, {kWidth, total_toks});
+        Tensor to_ver(d_out_ver, DType::BF16, {kWidth, total_toks});
+
+        infernix::ops::gdp_conv1d_silu_batched_lanes(lanes, tokens_per_lane, tx, tw, d_plive, nullptr,
+                                                     to_live, nullptr);
+        infernix::ops::gdp_conv1d_silu_batched_lanes(lanes, tokens_per_lane, tx, tw, d_pver, d_prec,
+                                                     to_ver, nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            std::fprintf(stderr, "CUDA sync failed (conv1d batched)\n");
+            std::exit(1);
+        }
+
+        auto g_live = dev_download(d_out_live, h_x.size());
+        auto g_ver  = dev_download(d_out_ver, h_x.size());
+        double max_conv_err = 0.0;
+        for (int b = 0; b < lanes; ++b) {
+            auto st_ver_after  = dev_download(d_st_ver[b], kWidth * 3);
+            auto st_live_after = dev_download(d_st_live[b], kWidth * 3);
+            auto rec_got       = dev_download(d_rec[b], static_cast<std::size_t>(kWidth) * tokens_per_lane);
+            if (std::memcmp(st_ver_after.data(), h_st0[b].data(), kWidth * 3 * 2) != 0) {
+                std::fprintf(stderr, "FAIL: conv1d verify mutated live state (lane %d)\n", b);
+                std::exit(1);
+            }
+            for (int c = 0; c < kWidth; ++c) {
+                double s0 = from_bf16(h_st0[b][0 * kWidth + c]);
+                double s1 = from_bf16(h_st0[b][1 * kWidth + c]);
+                double s2 = from_bf16(h_st0[b][2 * kWidth + c]);
+                double w0 = from_bf16(h_w[0 * kWidth + c]);
+                double w1 = from_bf16(h_w[1 * kWidth + c]);
+                double w2 = from_bf16(h_w[2 * kWidth + c]);
+                double w3 = from_bf16(h_w[3 * kWidth + c]);
+                for (int t = 0; t < tokens_per_lane; ++t) {
+                    const std::size_t idx =
+                        static_cast<std::size_t>(b * tokens_per_lane + t) * kWidth + c;
+                    if (std::memcmp(&rec_got[static_cast<std::size_t>(t) * kWidth + c], &h_x[idx], 2) != 0 ||
+                        std::memcmp(&g_live[idx], &g_ver[idx], 2) != 0) {
+                        std::fprintf(stderr, "FAIL: conv1d record or live/verify mismatch\n");
+                        std::exit(1);
+                    }
+                    const double xv = from_bf16(h_x[idx]);
+                    const double acc = s0 * w0 + s1 * w1 + s2 * w2 + xv * w3;
+                    const double ref = acc / (1.0 + std::exp(-acc));
+                    max_conv_err = std::max(max_conv_err, std::abs(static_cast<double>(from_bf16(g_live[idx])) - ref));
+                    s0 = s1; s1 = s2; s2 = xv;
+                }
+                const double e0 = std::abs(static_cast<double>(from_bf16(st_live_after[0 * kWidth + c])) - s0);
+                const double e1 = std::abs(static_cast<double>(from_bf16(st_live_after[1 * kWidth + c])) - s1);
+                const double e2 = std::abs(static_cast<double>(from_bf16(st_live_after[2 * kWidth + c])) - s2);
+                if (e0 > 0.0 || e1 > 0.0 || e2 > 0.0) {
+                    std::fprintf(stderr, "FAIL: conv1d live state shift mismatch\n");
+                    std::exit(1);
+                }
+            }
+        }
+        std::printf("conv1d_batched B=%d T=%d  max_err=%.3e\n", lanes, tokens_per_lane, max_conv_err);
+        if (max_conv_err > 1.0e-2) {
+            std::fprintf(stderr, "FAIL: conv1d_batched accuracy\n");
+            std::exit(1);
+        }
+        for (int b = 0; b < lanes; ++b) {
+            cudaFree(d_st_live[b]); cudaFree(d_st_ver[b]); cudaFree(d_rec[b]);
+        }
+        cudaFree(d_x); cudaFree(d_w); cudaFree(d_out_live); cudaFree(d_out_ver);
+        cudaFree(d_plive); cudaFree(d_pver); cudaFree(d_prec);
+    }
+
+    // 2. Batched multi-lane GDP scan (live update vs verify ssm_out=nullptr).
+    {
+        GdpScanConfig cfg;
+        cfg.heads = kHeads; cfg.key_dim = kK; cfg.value_dim = kV; cfg.householder = kH;
+        cfg.q_scale = q_scale;
+
+        std::mt19937 rng(808 + lanes * 13 + tokens_per_lane);
+        std::normal_distribution<float> nd(0.0F, 0.3F);
+
+        std::vector<__nv_bfloat16> h_q(static_cast<std::size_t>(kK) * kHeads * total_toks);
+        std::vector<__nv_bfloat16> h_k(static_cast<std::size_t>(kK) * kHeads * kH * total_toks);
+        std::vector<__nv_bfloat16> h_v(static_cast<std::size_t>(kV) * kHeads * kH * total_toks);
+        std::vector<__nv_bfloat16> h_a(static_cast<std::size_t>(kHeads) * total_toks);
+        std::vector<__nv_bfloat16> h_b(static_cast<std::size_t>(kHeads) * kH * total_toks);
+        std::vector<__nv_bfloat16> h_alog(kHeads), h_dt(kHeads);
+        for (auto& x : h_q) x = to_bf16(nd(rng));
+        for (auto& x : h_k) x = to_bf16(nd(rng));
+        for (auto& x : h_v) x = to_bf16(nd(rng));
+        for (auto& x : h_a) x = to_bf16(nd(rng));
+        for (auto& x : h_b) x = to_bf16(nd(rng));
+        for (auto& x : h_alog) x = to_bf16(-1.5F + 0.2F * nd(rng));
+        for (auto& x : h_dt) x = to_bf16(0.5F * nd(rng));
+
+        const std::size_t s_elems = static_cast<std::size_t>(kK) * kV * kHeads;
+        std::vector<std::vector<float>> h_s0(lanes, std::vector<float>(s_elems));
+        std::vector<float*> d_s_live(lanes), d_s_ver(lanes), d_s_ref(lanes);
+        std::vector<std::uint64_t> h_plive(lanes), h_pver(lanes);
+        for (int b = 0; b < lanes; ++b) {
+            for (auto& x : h_s0[b]) x = nd(rng) * 0.2F;
+            d_s_live[b] = dev_alloc<float>(s_elems);
+            d_s_ver[b]  = dev_alloc<float>(s_elems);
+            d_s_ref[b]  = dev_alloc<float>(s_elems);
+            dev_upload(d_s_live[b], h_s0[b]);
+            dev_upload(d_s_ver[b], h_s0[b]);
+            dev_upload(d_s_ref[b], h_s0[b]);
+            h_plive[b] = reinterpret_cast<std::uint64_t>(d_s_live[b]);
+            h_pver[b]  = reinterpret_cast<std::uint64_t>(d_s_ver[b]);
+        }
+
+        auto* d_q       = dev_alloc<__nv_bfloat16>(h_q.size());
+        auto* d_k       = dev_alloc<__nv_bfloat16>(h_k.size());
+        auto* d_v       = dev_alloc<__nv_bfloat16>(h_v.size());
+        auto* d_a       = dev_alloc<__nv_bfloat16>(h_a.size());
+        auto* d_b       = dev_alloc<__nv_bfloat16>(h_b.size());
+        auto* d_alog    = dev_alloc<__nv_bfloat16>(h_alog.size());
+        auto* d_dt      = dev_alloc<__nv_bfloat16>(h_dt.size());
+        auto* d_qn      = dev_alloc<float>(h_q.size());
+        auto* d_kn      = dev_alloc<float>(h_k.size());
+        auto* d_decay   = dev_alloc<float>(h_a.size());
+        auto* d_beta    = dev_alloc<float>(h_b.size());
+        auto* d_o_live  = dev_alloc<__nv_bfloat16>(static_cast<std::size_t>(kV) * kHeads * total_toks);
+        auto* d_o_ver   = dev_alloc<__nv_bfloat16>(static_cast<std::size_t>(kV) * kHeads * total_toks);
+        auto* d_o_ref   = dev_alloc<__nv_bfloat16>(static_cast<std::size_t>(kV) * kHeads * total_toks);
+        auto* d_plive_g = dev_alloc<std::uint64_t>(lanes);
+        auto* d_pver_g  = dev_alloc<std::uint64_t>(lanes);
+        dev_upload(d_q, h_q); dev_upload(d_k, h_k); dev_upload(d_v, h_v);
+        dev_upload(d_a, h_a); dev_upload(d_b, h_b); dev_upload(d_alog, h_alog); dev_upload(d_dt, h_dt);
+        dev_upload(d_plive_g, h_plive); dev_upload(d_pver_g, h_pver);
+
+        Tensor qc(d_q, DType::BF16, {kK, kHeads, total_toks});
+        Tensor kc(d_k, DType::BF16, {kK, kHeads * kH, total_toks});
+        Tensor vc(d_v, DType::BF16, {kV, kHeads * kH, total_toks});
+        Tensor ta(d_a, DType::BF16, {kHeads, total_toks});
+        Tensor tb(d_b, DType::BF16, {kHeads * kH, total_toks});
+        Tensor talog(d_alog, DType::BF16, {kHeads});
+        Tensor tdt(d_dt, DType::BF16, {kHeads});
+        Tensor tqn(d_qn, DType::FP32, {kK, kHeads, total_toks});
+        Tensor tkn(d_kn, DType::FP32, {kK, kHeads * kH, total_toks});
+        Tensor tdecay(d_decay, DType::FP32, {kHeads, total_toks});
+        Tensor tbeta(d_beta, DType::FP32, {kHeads * kH, total_toks});
+        Tensor to_live(d_o_live, DType::BF16, {kV, kHeads, total_toks});
+        Tensor to_ver(d_o_ver, DType::BF16, {kV, kHeads, total_toks});
+
+        infernix::ops::gdp_prepare_native(cfg, qc, kc, ta, tb, talog, tdt, tqn, tkn, tdecay, tbeta);
+        infernix::ops::gdp_scan_batched_lanes(cfg, lanes, tokens_per_lane, tqn, tkn, vc, tdecay,
+                                              tbeta, d_plive_g, d_plive_g, to_live);
+        infernix::ops::gdp_scan_batched_lanes(cfg, lanes, tokens_per_lane, tqn, tkn, vc, tdecay,
+                                              tbeta, d_pver_g, nullptr, to_ver);
+        // Compare against per-lane gdp_scan_native (already verified against FP64 oracle).
+        for (int b = 0; b < lanes; ++b) {
+            const std::size_t t0 = static_cast<std::size_t>(b) * tokens_per_lane;
+            Tensor q_b(d_qn + t0 * kHeads * kK, DType::FP32, {kK, kHeads, tokens_per_lane});
+            Tensor k_b(d_kn + t0 * kHeads * kH * kK, DType::FP32, {kK, kHeads * kH, tokens_per_lane});
+            Tensor v_b(d_v + t0 * kHeads * kH * kV, DType::BF16, {kV, kHeads * kH, tokens_per_lane});
+            Tensor dec_b(d_decay + t0 * kHeads, DType::FP32, {kHeads, tokens_per_lane});
+            Tensor bet_b(d_beta + t0 * kHeads * kH, DType::FP32, {kHeads * kH, tokens_per_lane});
+            Tensor s_b(d_s_ref[b], DType::FP32, {kK, kV, kHeads});
+            Tensor o_b(d_o_ref + t0 * kHeads * kV, DType::BF16, {kV, kHeads, tokens_per_lane});
+            infernix::ops::gdp_scan_native(cfg, q_b, k_b, v_b, dec_b, bet_b, s_b, s_b, &o_b);
+        }
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            std::fprintf(stderr, "CUDA sync failed (gdp_scan batched)\n");
+            std::exit(1);
+        }
+
+        const std::size_t o_elems = static_cast<std::size_t>(kV) * kHeads * total_toks;
+        auto go_live = dev_download(d_o_live, o_elems);
+        auto go_ver  = dev_download(d_o_ver, o_elems);
+        auto go_ref  = dev_download(d_o_ref, o_elems);
+        if (std::memcmp(go_live.data(), go_ref.data(), o_elems * 2) != 0 ||
+            std::memcmp(go_ver.data(), go_ref.data(), o_elems * 2) != 0) {
+            std::fprintf(stderr, "FAIL: gdp_scan_batched_lanes output mismatch vs single-lane\n");
+            std::exit(1);
+        }
+        for (int b = 0; b < lanes; ++b) {
+            auto gs_live = dev_download(d_s_live[b], s_elems);
+            auto gs_ver  = dev_download(d_s_ver[b], s_elems);
+            auto gs_ref  = dev_download(d_s_ref[b], s_elems);
+            if (std::memcmp(gs_live.data(), gs_ref.data(), s_elems * 4) != 0) {
+                std::fprintf(stderr, "FAIL: gdp_scan_batched_lanes live state mismatch (lane %d)\n", b);
+                std::exit(1);
+            }
+            if (std::memcmp(gs_ver.data(), h_s0[b].data(), s_elems * 4) != 0) {
+                std::fprintf(stderr, "FAIL: gdp_scan_batched_lanes verify mutated state (lane %d)\n", b);
+                std::exit(1);
+            }
+            cudaFree(d_s_live[b]); cudaFree(d_s_ver[b]); cudaFree(d_s_ref[b]);
+        }
+        std::printf("gdp_scan_batched_lanes B=%d T=%d: bit-exact match + verify state preserved\n",
+                    lanes, tokens_per_lane);
+        cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_a); cudaFree(d_b);
+        cudaFree(d_alog); cudaFree(d_dt); cudaFree(d_qn); cudaFree(d_kn); cudaFree(d_decay);
+        cudaFree(d_beta); cudaFree(d_o_live); cudaFree(d_o_ver); cudaFree(d_o_ref);
+        cudaFree(d_plive_g); cudaFree(d_pver_g);
+    }
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(gdp_scan) {
+    if (infernix::test::cuda_unavailable()) {
+        std::cout << "SKIP: no usable CUDA device\n";
+        return 77;
+    }
     run_case(1, 1, false);
     run_case(5, 3, false);
     run_case(8, 5, true);
     run_case(16, 7, false);
     run_case(64, 7, false);
+    run_wy48_fused_case(128, false);
+    run_wy48_fused_case(300, true);
+    run_batched_lanes_case(3, 4);
     std::printf("PASS: test_gdp_scan\n");
     return 0;
 }

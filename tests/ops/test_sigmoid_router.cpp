@@ -81,7 +81,8 @@ struct Device {
     Device& operator=(const Device&) = delete;
 };
 
-void run_case(std::uint32_t& state, int T, bool zeros, const std::string& tag) {
+void run_case(std::uint32_t& state, int T, bool zeros, const std::string& tag,
+              bool unaligned_x = false) {
     std::vector<std::uint16_t> x(static_cast<std::size_t>(kK) * T),
         gate(static_cast<std::size_t>(kK) * kN);
     std::vector<float> bias(kN);
@@ -89,15 +90,17 @@ void run_case(std::uint32_t& state, int T, bool zeros, const std::string& tag) {
     for (auto& v : gate) v = to_bf16(zeros ? 0.0F : uniform(state) * 0.05F);
     for (auto& v : bias) v = zeros ? 0.0F : uniform(state) * 0.05F;
     try {
-        Device d_x(x.size() * 2), d_g(gate.size() * 2), d_b(bias.size() * 4),
+        const std::size_t x_off = unaligned_x ? 2 : 0;
+        Device d_x(x.size() * 2 + x_off), d_g(gate.size() * 2), d_b(bias.size() * 4),
             d_i(static_cast<std::size_t>(kTopk) * T * 4), d_w(static_cast<std::size_t>(kTopk) * T * 4);
-        if (cudaMemcpy(d_x.p, x.data(), x.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess ||
+        void* d_x_ptr = static_cast<std::uint8_t*>(d_x.p) + x_off;
+        if (cudaMemcpy(d_x_ptr, x.data(), x.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(d_g.p, gate.data(), gate.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(d_b.p, bias.data(), bias.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
             check(false, tag + ": cudaMemcpy");
             return;
         }
-        const infernix::Tensor X(d_x.p, infernix::DType::BF16, {kK, T});
+        const infernix::Tensor X(d_x_ptr, infernix::DType::BF16, {kK, T});
         const infernix::Tensor G(d_g.p, infernix::DType::BF16, {kK, kN});
         const infernix::Tensor B(d_b.p, infernix::DType::FP32, {kN, 1});
         infernix::Tensor I(d_i.p, infernix::DType::I32, {kTopk, T});
@@ -175,6 +178,8 @@ INFERNIX_OP_TEST(sigmoid_router) {
     std::uint32_t state = 0x7654321U;
     for (int T : {1, 4, 15, 16, 17, 100, 2048}) run_case(state, T, false, "T=" + std::to_string(T));
     run_case(state, 32, true, "T=32 zero weights");
+    run_case(state, 4, false, "T=4 unaligned", true);
+    run_case(state, 16, false, "T=16 unaligned", true);
     if (failures == 0) {
         std::printf("sigmoid_router: PASS\n");
         return 0;

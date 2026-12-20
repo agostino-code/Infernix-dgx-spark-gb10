@@ -31,11 +31,20 @@ void launch_nvfp4_a4_tma_linear(const Nvfp4A4Operands& p, __nv_bfloat16* output,
     case 512:
         launch<512, 64, 3>(p, output, stream);
         return;
+    case 768:
+        launch<768, 64, 3>(p, output, stream);
+        return;
+    case 1536:
+        launch<1536, 64, 3>(p, output, stream);
+        return;
     case 2048:
         launch<2048, 64, 3>(p, output, stream);
         return;
     case 2560:
         launch<2560, 64, 3>(p, output, stream);
+        return;
+    case 3072:
+        launch<3072, 64, 3>(p, output, stream);
         return;
     case 4096:
         launch<4096, 64, 3>(p, output, stream);
@@ -45,6 +54,9 @@ void launch_nvfp4_a4_tma_linear(const Nvfp4A4Operands& p, __nv_bfloat16* output,
         return;
     case 6144:
         launch<6144, 64, 3>(p, output, stream);
+        return;
+    case 12288:
+        launch<12288, 64, 3>(p, output, stream);
         return;
     case 17408:
         launch<17408, 64, 3>(p, output, stream);
@@ -65,11 +77,20 @@ void launch_nvfp4_a4_tma_linear_narrow(const Nvfp4A4Operands& p, __nv_bfloat16* 
     case 512:
         launch<512, 128, 4>(p, output, stream);
         return;
+    case 768:
+        launch<768, 128, 4>(p, output, stream);
+        return;
+    case 1536:
+        launch<1536, 128, 4>(p, output, stream);
+        return;
     case 2048:
         launch<2048, 128, 4>(p, output, stream);
         return;
     case 2560:
         launch<2560, 128, 4>(p, output, stream);
+        return;
+    case 3072:
+        launch<3072, 128, 4>(p, output, stream);
         return;
     case 4096:
         launch<4096, 128, 4>(p, output, stream);
@@ -79,6 +100,9 @@ void launch_nvfp4_a4_tma_linear_narrow(const Nvfp4A4Operands& p, __nv_bfloat16* 
         return;
     case 6144:
         launch<6144, 128, 4>(p, output, stream);
+        return;
+    case 12288:
+        launch<12288, 128, 4>(p, output, stream);
         return;
     case 17408:
         launch<17408, 128, 4>(p, output, stream);

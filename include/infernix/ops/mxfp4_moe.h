@@ -37,7 +37,9 @@ void mxfp4_moe_token(const Tensor& x, const Tensor& idx, const Tensor& wt, const
 void mxfp4_moe_batch(const Tensor& x, const Tensor& idx, const Tensor& wt, const Tensor& table,
                      std::int32_t experts, std::int32_t topk, std::int32_t latent,
                      std::int32_t inter, float clamp_scale, Tensor& act, Tensor& part, Tensor& acc,
-                     cudaStream_t stream = nullptr, WorkspaceArena* workspace = nullptr);
+                     cudaStream_t stream = nullptr, WorkspaceArena* workspace = nullptr,
+                     bool allow_draft_prune = false, std::uint32_t base_token_mask = 1U,
+                     float route_scale = 3.16F);
 
 /**
  * GPU-grouped prefill latent shortcut MoE over packed MXFP4 weights using BF16 Tensor Core

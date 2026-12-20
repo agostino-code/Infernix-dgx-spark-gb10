@@ -12,7 +12,26 @@ void gdp_prepare_native_launch(const GdpScanConfig& cfg, const Tensor& qc, const
 void gdp_scan_native_launch(const GdpScanConfig& cfg, const Tensor& q_norm, const Tensor& k_norm,
                             const Tensor& v, const Tensor& decay, const Tensor& beta,
                             const Tensor& ssm_in, Tensor& ssm_out, Tensor* out,
-                            cudaStream_t stream);
+                            cudaStream_t stream, WorkspaceArena* workspace);
+
+void gdp_prefill_fused_native_launch(const GdpScanConfig& cfg, const Tensor& qc, const Tensor& kc,
+                                     const Tensor& v, const Tensor& a, const Tensor& beta_logits,
+                                     const Tensor& a_log, const Tensor& dt_bias,
+                                     const Tensor& ssm_in, Tensor& ssm_out, Tensor& out,
+                                     WorkspaceArena& workspace, cudaStream_t stream);
+
+void gdp_scan_batched_lanes_launch(const GdpScanConfig& cfg, std::int32_t lanes,
+                                   std::int32_t tokens_per_lane, const Tensor& q_norm,
+                                   const Tensor& k_norm, const Tensor& v, const Tensor& decay,
+                                   const Tensor& beta, const std::uint64_t* ssm_in_ptrs,
+                                   const std::uint64_t* ssm_out_ptrs, Tensor& out,
+                                   cudaStream_t stream);
+
+void gdp_conv1d_silu_batched_lanes_launch(std::int32_t lanes, std::int32_t tokens_per_lane,
+                                          const Tensor& x, const Tensor& weight,
+                                          const std::uint64_t* state_ptrs,
+                                          const std::uint64_t* rec_ptrs, Tensor& out,
+                                          cudaStream_t stream);
 
 void gdp_commit_multilayer_launch(const GdpScanConfig& cfg, std::int32_t layers,
                                   std::int32_t kept, std::int32_t window_stride,

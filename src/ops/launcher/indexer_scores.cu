@@ -15,7 +15,20 @@ void indexer_scores_launch(const Tensor& q, const Tensor& k, const Tensor& wts, 
     (void)multiprocessor_count;
     const std::int32_t n = k.ne[1];
     const std::int32_t columns = q.ne[2];
-    if ((head_dim & 7) == 0 && static_cast<std::int64_t>(heads) * head_dim <= 8192) {
+    const bool aligned16 = ((reinterpret_cast<std::uintptr_t>(q.data) & 15U) == 0) &&
+                           ((reinterpret_cast<std::uintptr_t>(k.data) & 15U) == 0);
+    if (aligned16 && head_dim == 128 && heads > 0 && heads <= 4) {
+        const pdl::LaunchConfig cfg{dim3(static_cast<std::uint32_t>((n + 63) / 64),
+                                         static_cast<std::uint32_t>(columns)),
+                                    dim3(256), 0, stream};
+        CUDA_CHECK(pdl::launch_consumer(cfg, indexer_scores_tc_d128_kernel,
+                                        static_cast<const __nv_bfloat16*>(q.data),
+                                        static_cast<const __nv_bfloat16*>(k.data),
+                                        static_cast<const __nv_bfloat16*>(wts.data), wts_scale,
+                                        static_cast<float*>(out.data), heads, n, columns));
+        return;
+    }
+    if (aligned16 && (head_dim & 7) == 0 && static_cast<std::int64_t>(heads) * head_dim <= 8192) {
         constexpr std::int32_t kBlock = 128;
         const std::size_t q_bytes =
             static_cast<std::size_t>(heads) * head_dim * sizeof(__nv_bfloat16);

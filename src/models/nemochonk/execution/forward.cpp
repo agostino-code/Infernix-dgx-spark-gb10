@@ -1,5 +1,6 @@
-// infernix::models::nemochonk - the prefill forward: wide-residual streams, GDP / DSA mixers,
-// dense clamped-ReLU2 FFN, latent shortcut MoE with MXFP4 experts, final readout and head.
+// infernix::models::nemochonk - prefill, batched multi-lane decode/verify, and MTP forwards:
+// wide-residual streams, WY-48/batched GDP & Flash-MQA DSA mixers, dense clamped-ReLU2 FFN,
+// dual-stream shortcut MXFP4 MoE, screened FP8 head, and segmented CUDA Graphs.
 
 #include "models/nemochonk/execution/forward.h"
 
@@ -21,10 +22,12 @@
 #include "infernix/ops/mxfp4_moe.h"
 #include "infernix/ops/residual_add.h"
 #include "infernix/ops/rmsnorm.h"
+#include "infernix/ops/screened_head.h"
 #include "infernix/ops/sigmoid_router.h"
 #include "infernix/ops/wide_residual.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -44,7 +47,9 @@ Tensor alloc_bf16(WorkspaceArena& arena, std::int32_t d0, std::int32_t d1, std::
 
 void project_into(const LinearParameters& w, const Tensor& x, Tensor& out, WorkspaceArena& arena,
                   cudaStream_t stream) {
-    ops::linear(x, w.weight, out, w.policy, arena, stream);
+    const ops::LinearRoutes routes =
+        (w.weight.qtype == QType::NVFP4) ? ops::LinearRoutes::Nvfp4A4Pair : ops::LinearRoutes::Exact;
+    ops::linear(x, w.weight, out, w.policy, arena, stream, routes);
 }
 
 Tensor project(const LinearParameters& w, const Tensor& x, std::int32_t tokens, WorkspaceArena& arena,
@@ -61,8 +66,15 @@ void zero(WorkspaceArena& arena, Tensor& t, cudaStream_t stream) {
     }
 }
 
-// GDP linear attention (reference `gdp.py` MastralGDPAttention.forward + gated delta rule).
-// Native V=64, K=128 path (zero padding eliminated, compact decay/beta, single-launch replay).
+void* state_key_of(const SequenceState& st) {
+    if (!st.layers.empty()) {
+        if (st.layers[0].ssm.data != nullptr) return st.layers[0].ssm.data;
+        if (st.layers[0].k_cache.data != nullptr) return st.layers[0].k_cache.data;
+    }
+    return st.mtp.k_cache.data;
+}
+
+// GDP linear attention (single-sequence prefill / legacy verify / legacy decode).
 void gdp_attention(const Config& c, const GdpParameters& g, const Tensor& x, Tensor& mixer,
                    WorkspaceArena& arena, DeviceExecutionView execution, LayerDecodeState* state,
                    GdpReplayRecord* replay = nullptr, std::int32_t gdp_idx = 0) {
@@ -134,23 +146,125 @@ void gdp_attention(const Config& c, const GdpParameters& g, const Tensor& x, Ten
     ops::causal_conv1d_silu(k, g.k_conv1d, k_state, kc, stream);
     ops::causal_conv1d_silu(v, g.v_conv1d, v_state, vc, stream);
 
+    ops::GdpScanConfig scfg;
+    scfg.heads                 = heads;
+    scfg.key_dim               = kd;
+    scfg.value_dim             = vd;
+    scfg.householder           = h;
+    scfg.decay_lower_bound     = gc.decay_lower_bound;
+    scfg.has_decay_lower_bound = gc.decay_lower_bound_set;
+    scfg.q_scale               = 1.0F / std::sqrt(static_cast<float>(kd));
+
+    Tensor ssm_in = state != nullptr && state->ssm.data != nullptr ? state->ssm
+                                                                   : arena.alloc(DType::FP32, {kd, vd, vh});
+    if (state == nullptr || state->ssm.data == nullptr) { zero(arena, ssm_in, stream); }
+    Tensor ssm_out = recording ? arena.alloc(DType::FP32, {kd, vd, vh}) : ssm_in;
+    Tensor compact = alloc_bf16(arena, vd, vh, tokens);
+
+    if (!recording && tokens >= 128) {
+        ops::gdp_prefill_fused_native(scfg, qc.view({kd, heads, tokens}),
+                                      kc.view({kd, heads * h, tokens}),
+                                      vc.view({vd, vh * h, tokens}), a, beta_logits, g.a_log,
+                                      g.dt_bias, ssm_in, ssm_out, compact, arena, stream);
+    } else {
+        Tensor q_norm = arena.alloc(DType::FP32, {kd, heads, tokens});
+        Tensor k_norm =
+            recording
+                ? Tensor(replay->k_norm_rec +
+                             static_cast<std::int64_t>(gdp_idx) * replay->window_stride * heads * h * kd,
+                         DType::FP32, {kd, heads * h, tokens})
+                : arena.alloc(DType::FP32, {kd, heads * h, tokens});
+        Tensor decay =
+            recording
+                ? Tensor(replay->decay_rec +
+                             static_cast<std::int64_t>(gdp_idx) * replay->window_stride * heads,
+                         DType::FP32, {heads, tokens})
+                : arena.alloc(DType::FP32, {heads, tokens});
+        Tensor beta =
+            recording
+                ? Tensor(replay->beta_rec +
+                             static_cast<std::int64_t>(gdp_idx) * replay->window_stride * heads * h,
+                         DType::FP32, {heads * h, tokens})
+                : arena.alloc(DType::FP32, {heads * h, tokens});
+        ops::gdp_prepare_native(scfg, qc.view({kd, heads, tokens}), kc.view({kd, heads * h, tokens}),
+                                a, beta_logits, g.a_log, g.dt_bias, q_norm, k_norm, decay, beta,
+                                stream);
+        ops::gdp_scan_native(scfg, q_norm, k_norm, vc.view({vd, vh * h, tokens}), decay, beta,
+                             ssm_in, ssm_out, &compact, stream, &arena);
+    }
+
+    Tensor flat = compact.view({vd * vh, tokens});
+    Tensor y = alloc_bf16(arena, vd * vh, tokens);
+    ops::gated_rmsnorm_groups(flat, g.o_norm, gate, c.text.rms_norm_eps, vd, y, stream);
+    project_into(g.wo, y, mixer, arena, stream);
+}
+
+// Batched multi-lane GDP linear attention (single-launch conv1d + scan across B lanes, zero temp
+// state copies on verify rollback, 100% CUDA-Graph capturable).
+void gdp_attention_batched(const Config& c, const GdpParameters& g, const Tensor& x, Tensor& mixer,
+                           WorkspaceArena& arena, cudaStream_t stream, std::int32_t lanes,
+                           std::int32_t tokens_per_lane, const std::uint64_t* d_gdp_ptrs,
+                           std::int32_t gdp_layers, std::int32_t gdp_idx,
+                           GdpReplayRecord* const* replays) {
+    const auto& gc            = c.text.gdp;
+    const std::int32_t tokens = lanes * tokens_per_lane;
+    const std::int32_t heads  = static_cast<std::int32_t>(gc.key_heads);
+    const std::int32_t kd     = static_cast<std::int32_t>(gc.key_head_dim);
+    const std::int32_t vh     = static_cast<std::int32_t>(gc.value_heads);
+    const std::int32_t vd     = static_cast<std::int32_t>(gc.value_head_dim);
+    const std::int32_t h      = static_cast<std::int32_t>(gc.householder);
+    const std::int32_t q_w    = heads * kd;
+    const std::int32_t k_w    = heads * h * kd;
+    const std::int32_t v_w    = vh * h * vd;
+    const bool recording      = (replays != nullptr);
+    auto scope                = arena.scope();
+
+    Tensor q           = project(g.wq, x, tokens, arena, stream);
+    Tensor k           = project(g.wk, x, tokens, arena, stream);
+    Tensor v           = project(g.wv, x, tokens, arena, stream);
+    Tensor gate        = project(g.wo_gate, x, tokens, arena, stream);
+    Tensor a           = project(g.w_decay, x, tokens, arena, stream);
+    Tensor beta_logits = project(g.w_beta, x, tokens, arena, stream);
+
+    const std::int64_t stride_slot = static_cast<std::int64_t>(gdp_layers) * BatchDecodeGraph::kMaxLanes;
+    const std::int64_t layer_off   = static_cast<std::int64_t>(gdp_idx) * BatchDecodeGraph::kMaxLanes;
+    const std::uint64_t* qc_ptrs   = d_gdp_ptrs + 0 * stride_slot + layer_off;
+    const std::uint64_t* kc_ptrs   = d_gdp_ptrs + 1 * stride_slot + layer_off;
+    const std::uint64_t* vc_ptrs   = d_gdp_ptrs + 2 * stride_slot + layer_off;
+    const std::uint64_t* ssm_ptrs  = d_gdp_ptrs + 3 * stride_slot + layer_off;
+    const std::uint64_t* qrec_ptrs = recording ? (d_gdp_ptrs + 4 * stride_slot + layer_off) : nullptr;
+    const std::uint64_t* krec_ptrs = recording ? (d_gdp_ptrs + 5 * stride_slot + layer_off) : nullptr;
+    const std::uint64_t* vrec_ptrs = recording ? (d_gdp_ptrs + 6 * stride_slot + layer_off) : nullptr;
+
+    Tensor qc = alloc_bf16(arena, q_w, tokens);
+    Tensor kc = alloc_bf16(arena, k_w, tokens);
+    const bool direct_rec = recording && (lanes == 1);
+    Tensor vc = direct_rec
+                    ? Tensor(replays[0]->v_out_rec +
+                                 static_cast<std::int64_t>(gdp_idx) * replays[0]->window_stride * v_w,
+                             DType::BF16, {v_w, tokens})
+                    : alloc_bf16(arena, v_w, tokens);
+    ops::gdp_conv1d_silu_batched_lanes(lanes, tokens_per_lane, q, g.q_conv1d, qc_ptrs, qrec_ptrs, qc, stream);
+    ops::gdp_conv1d_silu_batched_lanes(lanes, tokens_per_lane, k, g.k_conv1d, kc_ptrs, krec_ptrs, kc, stream);
+    ops::gdp_conv1d_silu_batched_lanes(lanes, tokens_per_lane, v, g.v_conv1d, vc_ptrs, vrec_ptrs, vc, stream);
+
     Tensor q_norm = arena.alloc(DType::FP32, {kd, heads, tokens});
     Tensor k_norm =
-        recording
-            ? Tensor(replay->k_norm_rec +
-                         static_cast<std::int64_t>(gdp_idx) * replay->window_stride * heads * h * kd,
+        direct_rec
+            ? Tensor(replays[0]->k_norm_rec +
+                         static_cast<std::int64_t>(gdp_idx) * replays[0]->window_stride * heads * h * kd,
                      DType::FP32, {kd, heads * h, tokens})
             : arena.alloc(DType::FP32, {kd, heads * h, tokens});
     Tensor decay =
-        recording
-            ? Tensor(replay->decay_rec +
-                         static_cast<std::int64_t>(gdp_idx) * replay->window_stride * heads,
+        direct_rec
+            ? Tensor(replays[0]->decay_rec +
+                         static_cast<std::int64_t>(gdp_idx) * replays[0]->window_stride * heads,
                      DType::FP32, {heads, tokens})
             : arena.alloc(DType::FP32, {heads, tokens});
     Tensor beta =
-        recording
-            ? Tensor(replay->beta_rec +
-                         static_cast<std::int64_t>(gdp_idx) * replay->window_stride * heads * h,
+        direct_rec
+            ? Tensor(replays[0]->beta_rec +
+                         static_cast<std::int64_t>(gdp_idx) * replays[0]->window_stride * heads * h,
                      DType::FP32, {heads * h, tokens})
             : arena.alloc(DType::FP32, {heads * h, tokens});
 
@@ -165,13 +279,36 @@ void gdp_attention(const Config& c, const GdpParameters& g, const Tensor& x, Ten
     ops::gdp_prepare_native(scfg, qc.view({kd, heads, tokens}), kc.view({kd, heads * h, tokens}), a,
                             beta_logits, g.a_log, g.dt_bias, q_norm, k_norm, decay, beta, stream);
 
-    Tensor ssm_in = state != nullptr && state->ssm.data != nullptr ? state->ssm
-                                                                   : arena.alloc(DType::FP32, {kd, vd, vh});
-    if (state == nullptr || state->ssm.data == nullptr) { zero(arena, ssm_in, stream); }
-    Tensor ssm_out = recording ? arena.alloc(DType::FP32, {kd, vd, vh}) : ssm_in;
+    if (recording && !direct_rec) {
+        for (std::int32_t b = 0; b < lanes; ++b) {
+            const auto& rep          = *replays[b];
+            const std::int64_t l_off = static_cast<std::int64_t>(gdp_idx) * rep.window_stride;
+            const std::int64_t t_off = static_cast<std::int64_t>(b) * tokens_per_lane;
+            const std::size_t v_bytes  = static_cast<std::size_t>(tokens_per_lane) * v_w * 2;
+            const std::size_t kn_bytes = static_cast<std::size_t>(tokens_per_lane) * heads * h * kd * 4;
+            const std::size_t d_bytes  = static_cast<std::size_t>(tokens_per_lane) * heads * 4;
+            const std::size_t bt_bytes = static_cast<std::size_t>(tokens_per_lane) * heads * h * 4;
+            if (cudaMemcpyAsync(rep.v_out_rec + l_off * v_w,
+                                static_cast<const std::uint16_t*>(vc.data) + t_off * v_w,
+                                v_bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
+                cudaMemcpyAsync(rep.k_norm_rec + l_off * heads * h * kd,
+                                static_cast<const float*>(k_norm.data) + t_off * heads * h * kd,
+                                kn_bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
+                cudaMemcpyAsync(rep.decay_rec + l_off * heads,
+                                static_cast<const float*>(decay.data) + t_off * heads,
+                                d_bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
+                cudaMemcpyAsync(rep.beta_rec + l_off * heads * h,
+                                static_cast<const float*>(beta.data) + t_off * heads * h,
+                                bt_bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+                throw std::runtime_error("nemochonk gdp batched: replay scatter copy failed");
+            }
+        }
+    }
+
     Tensor compact = alloc_bf16(arena, vd, vh, tokens);
-    ops::gdp_scan_native(scfg, q_norm, k_norm, vc.view({vd, vh * h, tokens}), decay, beta, ssm_in,
-                         ssm_out, &compact, stream);
+    ops::gdp_scan_batched_lanes(scfg, lanes, tokens_per_lane, q_norm, k_norm,
+                                vc.view({vd, vh * h, tokens}), decay, beta, ssm_ptrs,
+                                recording ? nullptr : ssm_ptrs, compact, stream);
 
     Tensor flat = compact.view({vd * vh, tokens});
     Tensor y = alloc_bf16(arena, vd * vh, tokens);
@@ -191,7 +328,6 @@ void dsa_attention_params(const Config& c, const DsaParameters& dsa, const Index
     const std::int32_t tokens = x.ne[1];
     const std::int32_t hidden = static_cast<std::int32_t>(t.hidden_size);
     const std::int32_t qh = static_cast<std::int32_t>(ac.heads);
-    const std::int32_t kh_dim = static_cast<std::int32_t>(ac.key_width());
     const std::int32_t kd = static_cast<std::int32_t>(ac.head_dim);
     const std::int32_t ih = static_cast<std::int32_t>(ix.heads);
     const std::int32_t id = static_cast<std::int32_t>(ix.head_dim);
@@ -204,8 +340,6 @@ void dsa_attention_params(const Config& c, const DsaParameters& dsa, const Index
 
     const std::int32_t n_total = position + tokens;
     const bool need_indexer = n_total > static_cast<std::int32_t>(ix.top_k);
-    // Indexer: always compute & cache `ik` so the cache is valid past top_k; skip query/scores/
-    // top-k when every causal key fits inside top_k.
     Tensor iq;
     Tensor iw;
     if (need_indexer) {
@@ -249,7 +383,7 @@ void dsa_attention_params(const Config& c, const DsaParameters& dsa, const Index
             need_indexer ? static_cast<std::int32_t>(std::max<std::int64_t>(1, kScoreCapFloats / n_est)) : 256;
         const std::int32_t chunk = std::clamp<std::int32_t>(max_len_for_scores, 1, 256);
         const std::int32_t len = std::min(chunk, tokens - begin);
-        const std::int32_t n = position + begin + len; // keys 0..n-1 (causal)
+        const std::int32_t n = position + begin + len;
         auto cscope = arena.scope();
         Tensor q_c = q.slice(1, begin, len);
         Tensor q3 = q_c.view({kd, qh, len});
@@ -299,27 +433,23 @@ void dense_ffn(const Config& c, const LayerParameters& lp, const Tensor& x, Tens
     project_into(lp.dense_w2, a, update, arena, stream);
 }
 
-// Latent shortcut MoE: router on the normed shortcut, MXFP4 experts on the down-projected
-// shortcut, latent norm + up projection, shared expert on the FFN input. `shortcut` is the
-// read+norm of the residual streams at the block entry (before the attention write), as the
-// reference's block_input shortcut read is.
-void moe_ffn_params(const Config& c, const MoeParameters& m, const Tensor& shortcut,
-                    const Tensor& ffn_in, Tensor& update, WorkspaceArena& arena,
-                    DeviceExecutionView execution) {
-    const cudaStream_t stream = execution.stream;
-    const auto& t = c.text;
-    const std::int32_t tokens = ffn_in.ne[1];
-    const std::int32_t hidden = static_cast<std::int32_t>(t.hidden_size);
-    const std::int32_t inter = static_cast<std::int32_t>(t.moe.intermediate);
+// Routed MoE branch only (runs either on main stream or forked onto MoeSideStream).
+void moe_routed_into(const Config& c, const MoeParameters& m, const Tensor& shortcut,
+                     Tensor& routed_out, WorkspaceArena& arena, cudaStream_t stream,
+                     bool allow_draft_prune = false, std::uint32_t base_token_mask = 0xFFU) {
+    const auto& t             = c.text;
+    const std::int32_t tokens = shortcut.ne[1];
+    const std::int32_t inter  = static_cast<std::int32_t>(t.moe.intermediate);
     const std::int32_t latent = static_cast<std::int32_t>(t.moe.latent);
     const std::int32_t experts = static_cast<std::int32_t>(t.moe.experts);
-    const std::int32_t top_k = static_cast<std::int32_t>(t.moe.top_k);
-    const float clamp = t.activation_tanh_clamp_scale;
-    auto scope = arena.scope();
+    const std::int32_t top_k  = static_cast<std::int32_t>(t.moe.top_k);
+    const float clamp         = t.activation_tanh_clamp_scale;
+    auto scope                = arena.scope();
 
     Tensor idx = arena.alloc(DType::I32, {top_k, tokens});
-    Tensor wt = arena.alloc(DType::FP32, {top_k, tokens});
-    ops::sigmoid_router(shortcut, m.gate, m.router_biases, idx, wt, experts, top_k, t.moe.routed_scale, arena, stream);
+    Tensor wt  = arena.alloc(DType::FP32, {top_k, tokens});
+    ops::sigmoid_router(shortcut, m.gate, m.router_biases, idx, wt, experts, top_k,
+                        t.moe.routed_scale, arena, stream);
     Tensor routed_in = project(m.routed_down_proj, shortcut, tokens, arena, stream);
     if (routed_in.ne[0] != latent) {
         throw std::invalid_argument("nemochonk forward: routed_down_proj width differs from the latent size");
@@ -327,11 +457,11 @@ void moe_ffn_params(const Config& c, const MoeParameters& m, const Tensor& short
 
     Tensor acc = arena.alloc(DType::FP32, {latent, tokens});
     if (tokens <= 8) {
-        // Device-dispatched MXFP4 MoE for decode (T=1) and expert-deduplicated verify (T<=8).
         Tensor act  = alloc_bf16(arena, inter, top_k * tokens);
         Tensor part = alloc_bf16(arena, latent, top_k * tokens);
         ops::mxfp4_moe_batch(routed_in, idx, wt, m.expert_table, experts, top_k, latent, inter,
-                             clamp, act, part, acc, stream, &arena);
+                             clamp, act, part, acc, stream, &arena, allow_draft_prune,
+                             base_token_mask, t.moe.routed_scale);
     } else {
         ops::mxfp4_moe_prefill(routed_in, idx, wt, m.expert_table, experts, top_k, latent, inter,
                                clamp, arena, acc, stream);
@@ -340,12 +470,50 @@ void moe_ffn_params(const Config& c, const MoeParameters& m, const Tensor& short
     ops::cast_fp32_to_bf16(acc, routed, stream);
     Tensor normed = alloc_bf16(arena, latent, tokens);
     ops::rmsnorm(routed, m.routed_norm, t.rms_norm_eps, false, normed, stream);
-    Tensor routed_out = alloc_bf16(arena, hidden, tokens);
     project_into(m.routed_up_proj, normed, routed_out, arena, stream);
-    Tensor shared_h = project(m.shared_w1, ffn_in, tokens, arena, stream);
-    Tensor shared_a = alloc_bf16(arena, shared_h.ne[0], tokens);
-    ops::clamped_relu2(shared_h, shared_a, clamp, stream);
+}
+
+void moe_shared_into(const Config& c, const MoeParameters& m, const Tensor& ffn_in, Tensor& update,
+                     WorkspaceArena& arena, cudaStream_t stream) {
+    const std::int32_t tokens = ffn_in.ne[1];
+    auto scope                = arena.scope();
+    Tensor shared_h           = project(m.shared_w1, ffn_in, tokens, arena, stream);
+    Tensor shared_a           = alloc_bf16(arena, shared_h.ne[0], tokens);
+    ops::clamped_relu2(shared_h, shared_a, c.text.activation_tanh_clamp_scale, stream);
     project_into(m.shared_w2, shared_a, update, arena, stream);
+}
+
+void moe_fork_side(const Config& c, const MoeParameters& m, const Tensor& shortcut,
+                   Tensor& routed_out, cudaStream_t main_stream, MoeSideStream& side,
+                   bool allow_draft_prune, std::uint32_t base_token_mask) {
+    if (cudaEventRecord(side.ev_shortcut_ready, main_stream) != cudaSuccess ||
+        cudaStreamWaitEvent(side.stream, side.ev_shortcut_ready, 0) != cudaSuccess) {
+        throw std::runtime_error("nemochonk: MoE side-stream fork failed");
+    }
+    moe_routed_into(c, m, shortcut, routed_out, *side.arena, side.stream, allow_draft_prune,
+                    base_token_mask);
+    if (cudaEventRecord(side.ev_moe_done, side.stream) != cudaSuccess) {
+        throw std::runtime_error("nemochonk: MoE side-stream done record failed");
+    }
+}
+
+void moe_join_side(cudaStream_t main_stream, MoeSideStream& side) {
+    if (cudaStreamWaitEvent(main_stream, side.ev_moe_done, 0) != cudaSuccess) {
+        throw std::runtime_error("nemochonk: MoE side-stream join failed");
+    }
+}
+
+void moe_ffn_params(const Config& c, const MoeParameters& m, const Tensor& shortcut,
+                    const Tensor& ffn_in, Tensor& update, WorkspaceArena& arena,
+                    DeviceExecutionView execution, bool allow_draft_prune = false,
+                    std::uint32_t base_token_mask = 0xFFU) {
+    const cudaStream_t stream = execution.stream;
+    const std::int32_t tokens = ffn_in.ne[1];
+    const std::int32_t hidden = static_cast<std::int32_t>(c.text.hidden_size);
+    auto scope                = arena.scope();
+    Tensor routed_out         = alloc_bf16(arena, hidden, tokens);
+    moe_routed_into(c, m, shortcut, routed_out, arena, stream, allow_draft_prune, base_token_mask);
+    moe_shared_into(c, m, ffn_in, update, arena, stream);
     ops::residual_add(routed_out, update, stream);
 }
 
@@ -357,7 +525,7 @@ void moe_ffn(const Config& c, const LayerParameters& lp, const Tensor& shortcut,
 void run_trunk_forward(const Parameters& p, const Config& c, const Tensor& ids, Tensor& hidden,
                        Tensor* logits, WorkspaceArena& arena, DeviceExecutionView execution,
                        SequenceState* state, std::int32_t start_position,
-                       GdpReplayRecord* replay = nullptr) {
+                       GdpReplayRecord* replay = nullptr, MoeSideStream* moe_side = nullptr) {
     const auto& t = c.text;
     const cudaStream_t stream = execution.stream;
     const std::int32_t tokens = ids.ne[0];
@@ -394,6 +562,8 @@ void run_trunk_forward(const Parameters& p, const Config& c, const Tensor& ids, 
     Tensor ffn_in = alloc_bf16(arena, hidden_size, tokens);
     Tensor update = alloc_bf16(arena, hidden_size, tokens);
 
+    const bool use_side = (moe_side != nullptr && moe_side->enabled && moe_side->stream != nullptr &&
+                           moe_side->arena != nullptr && tokens <= 2048);
     std::int32_t gdp_idx = 0;
     for (std::int32_t layer = 0; layer < layers; ++layer) {
         auto lscope = arena.scope();
@@ -401,10 +571,15 @@ void run_trunk_forward(const Parameters& p, const Config& c, const Tensor& ids, 
         ops::wide_residual_read(*in, lp.attention_connection.read, lp.attention_norm, t.rms_norm_eps,
                                 streams_count, attn_in, stream);
         Tensor shortcut;
+        Tensor routed_out;
         if (lp.is_moe) {
             shortcut = alloc_bf16(arena, hidden_size, tokens);
             ops::wide_residual_read(*in, lp.moe.shortcut_reader, lp.moe.shortcut_norm, t.rms_norm_eps,
                                     streams_count, shortcut, stream);
+            if (use_side && lp.has_ffn) {
+                routed_out = alloc_bf16(arena, hidden_size, tokens);
+                moe_fork_side(c, lp.moe, shortcut, routed_out, stream, *moe_side, false, 0xFFU);
+            }
         }
         LayerDecodeState* layer_state = state != nullptr ? &state->layers[static_cast<std::size_t>(layer)] : nullptr;
         if (lp.is_gdp) {
@@ -419,7 +594,13 @@ void run_trunk_forward(const Parameters& p, const Config& c, const Tensor& ids, 
                                           streams_count, *out, ffn_in, stream);
             std::swap(in, out);
             if (lp.is_moe) {
-                moe_ffn(c, lp, shortcut, ffn_in, update, arena, execution);
+                if (use_side) {
+                    moe_shared_into(c, lp.moe, ffn_in, update, arena, stream);
+                    moe_join_side(stream, *moe_side);
+                    ops::residual_add(routed_out, update, stream);
+                } else {
+                    moe_ffn(c, lp, shortcut, ffn_in, update, arena, execution);
+                }
             } else {
                 dense_ffn(c, lp, ffn_in, update, arena, stream);
             }
@@ -441,16 +622,217 @@ void run_trunk_forward(const Parameters& p, const Config& c, const Tensor& ids, 
     if (state != nullptr) { state->position = start_position + tokens; }
 }
 
+void begin_segment(cudaStream_t stream) {
+    const cudaError_t err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+    if (err != cudaSuccess) {
+        throw std::runtime_error(std::string("nemochonk graph: begin capture failed: ") +
+                                 cudaGetErrorString(err));
+    }
+}
+
+cudaGraphExec_t end_segment(cudaStream_t stream) {
+    cudaGraph_t raw = nullptr;
+    const cudaError_t end_err = cudaStreamEndCapture(stream, &raw);
+    if (end_err != cudaSuccess || raw == nullptr) {
+        throw std::runtime_error(std::string("nemochonk graph: end capture failed: ") +
+                                 cudaGetErrorString(end_err));
+    }
+    cudaGraphExec_t exec = nullptr;
+    const cudaError_t inst_err = cudaGraphInstantiate(&exec, raw, nullptr, nullptr, 0);
+    (void)cudaGraphDestroy(raw);
+    if (inst_err != cudaSuccess || exec == nullptr) {
+        throw std::runtime_error(std::string("nemochonk graph: instantiate failed: ") +
+                                 cudaGetErrorString(inst_err));
+    }
+    return exec;
+}
+
+// Position-dependent middle of a batched DSA layer (works for lanes=1..8, tokens_per_lane=1..8,
+// and always enables split-K Flash-MQA via `dsa_arena`).
+template <class DsaRec>
+void dsa_batch_cache_and_attend(const Config& c, std::int32_t lanes, std::int32_t tokens_per_lane,
+                                LayerDecodeState* const* layer_states,
+                                const std::int32_t* positions, const DsaRec& rec,
+                                float* d_scores, std::int32_t* d_lens, std::int32_t* d_idx,
+                                WorkspaceArena& dsa_arena, cudaStream_t stream) {
+    const auto& ac = c.text.attention;
+    const auto& ix = c.text.indexer;
+    const std::int32_t qh = static_cast<std::int32_t>(ac.heads);
+    const std::int32_t kd = static_cast<std::int32_t>(ac.head_dim);
+    const std::int32_t ih = static_cast<std::int32_t>(ix.heads);
+    const std::int32_t id = static_cast<std::int32_t>(ix.head_dim);
+    const float attn_scale = 1.0F / std::sqrt(static_cast<float>(kd));
+    const float wts_scale  = 1.0F / (std::sqrt(static_cast<float>(id)) * std::sqrt(static_cast<float>(ih)));
+
+    for (std::int32_t b = 0; b < lanes; ++b) {
+        LayerDecodeState& ls     = *layer_states[b];
+        const std::int32_t pos   = positions[b];
+        const std::int32_t cap   = ls.k_cache.ne[1];
+        if (pos < 0 || pos + tokens_per_lane > cap) {
+            throw std::invalid_argument("nemochonk decode: DSA cache overflow");
+        }
+        const std::int32_t off   = b * tokens_per_lane;
+        const std::size_t kv_row = static_cast<std::size_t>(ls.k_cache.ne[0]) * 2;
+        const std::size_t ik_row = static_cast<std::size_t>(id) * 2;
+        Tensor k_b = rec.k.slice(1, off, tokens_per_lane);
+        Tensor v_b = rec.v.slice(1, off, tokens_per_lane);
+        Tensor ik_b = rec.ik.slice(1, off, tokens_per_lane);
+        if (cudaMemcpyAsync(static_cast<std::uint8_t*>(ls.k_cache.data) +
+                                static_cast<std::size_t>(pos) * kv_row,
+                            k_b.data, kv_row * static_cast<std::size_t>(tokens_per_lane),
+                            cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
+            cudaMemcpyAsync(static_cast<std::uint8_t*>(ls.v_cache.data) +
+                                static_cast<std::size_t>(pos) * kv_row,
+                            v_b.data, kv_row * static_cast<std::size_t>(tokens_per_lane),
+                            cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
+            cudaMemcpyAsync(static_cast<std::uint8_t*>(ls.ik_cache.data) +
+                                static_cast<std::size_t>(pos) * ik_row,
+                            ik_b.data, ik_row * static_cast<std::size_t>(tokens_per_lane),
+                            cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+            throw std::runtime_error("nemochonk decode: DSA cache copy failed");
+        }
+
+        const std::int32_t n = pos + tokens_per_lane;
+        Tensor q3   = rec.q.slice(1, off, tokens_per_lane).view({kd, qh, tokens_per_lane});
+        Tensor out3 = rec.attn.slice(1, off, tokens_per_lane).view({kd, qh, tokens_per_lane});
+        Tensor k_c  = ls.k_cache.slice(1, 0, n);
+        Tensor v_c  = ls.v_cache.slice(1, 0, n);
+        if (n <= static_cast<std::int32_t>(ix.top_k)) {
+            ops::dsa_attention_maybe_sparse(q3, k_c, v_c, nullptr, pos, out3, attn_scale, stream,
+                                            &dsa_arena);
+        } else {
+            Tensor lens(d_lens, DType::I32, {tokens_per_lane});
+            ops::fill_causal_lens(lens, pos + 1, stream);
+            Tensor iq3  = rec.iq.slice(1, off, tokens_per_lane).view({id, ih, tokens_per_lane});
+            Tensor iw_b = rec.iw.slice(1, off, tokens_per_lane);
+            Tensor ik_c = ls.ik_cache.slice(1, 0, n);
+            Tensor scores(d_scores, DType::FP32, {n, tokens_per_lane});
+            ops::indexer_scores(iq3, ik_c, iw_b, scores, ih, id, wts_scale, stream);
+            const std::int32_t k_eff = std::min<std::int32_t>(static_cast<std::int32_t>(ix.top_k), n);
+            Tensor idx(d_idx, DType::I32, {k_eff, tokens_per_lane});
+            ops::indexer_topk(scores, lens, nullptr, idx, k_eff, 0, stream);
+            ops::dsa_attention_maybe_sparse(q3, k_c, v_c, &idx, pos, out3, attn_scale, stream,
+                                            &dsa_arena);
+        }
+    }
+}
+
+void build_gdp_ptr_table(const Config& c, std::int32_t lanes, SequenceState* const* states,
+                         GdpReplayRecord* const* replays, std::int32_t gdp_layers,
+                         std::uint64_t* d_gdp_ptrs, cudaStream_t stream) {
+    if (gdp_layers <= 0) return;
+    const std::size_t stride_slot =
+        static_cast<std::size_t>(gdp_layers) * BatchDecodeGraph::kMaxLanes;
+    std::vector<std::uint64_t> h_ptrs(7 * stride_slot, 0ULL);
+    const auto& gc        = c.text.gdp;
+    const std::int64_t qw = static_cast<std::int64_t>(gc.key_width());
+    const std::int64_t kw = static_cast<std::int64_t>(gc.k_width());
+    const std::int64_t vw = static_cast<std::int64_t>(gc.v_width());
+
+    std::int32_t g = 0;
+    for (std::uint32_t layer = 0; layer < c.text.num_hidden_layers; ++layer) {
+        if (c.text.layer_types[layer] != MixerKind::Gdp) continue;
+        const std::size_t row_off = static_cast<std::size_t>(g) * BatchDecodeGraph::kMaxLanes;
+        for (std::int32_t b = 0; b < lanes; ++b) {
+            const auto& ls = states[b]->layers[layer];
+            h_ptrs[0 * stride_slot + row_off + b] = reinterpret_cast<std::uint64_t>(ls.q_conv.data);
+            h_ptrs[1 * stride_slot + row_off + b] = reinterpret_cast<std::uint64_t>(ls.k_conv.data);
+            h_ptrs[2 * stride_slot + row_off + b] = reinterpret_cast<std::uint64_t>(ls.v_conv.data);
+            h_ptrs[3 * stride_slot + row_off + b] = reinterpret_cast<std::uint64_t>(ls.ssm.data);
+            if (replays != nullptr) {
+                const auto& rep          = *replays[b];
+                const std::int64_t l_off = static_cast<std::int64_t>(g) * rep.window_stride;
+                h_ptrs[4 * stride_slot + row_off + b] =
+                    reinterpret_cast<std::uint64_t>(rep.q_in_rec + l_off * qw);
+                h_ptrs[5 * stride_slot + row_off + b] =
+                    reinterpret_cast<std::uint64_t>(rep.k_in_rec + l_off * kw);
+                h_ptrs[6 * stride_slot + row_off + b] =
+                    reinterpret_cast<std::uint64_t>(rep.v_in_rec + l_off * vw);
+            }
+        }
+        ++g;
+    }
+    if (cudaMemcpyAsync(d_gdp_ptrs, h_ptrs.data(), h_ptrs.size() * sizeof(std::uint64_t),
+                        cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        throw std::runtime_error("nemochonk batch: GDP pointer table upload failed");
+    }
+}
+
+void ensure_batch_graph_scratch(BatchDecodeGraph& g, const Config& c, std::int32_t capacity,
+                                std::int32_t tokens_per_lane, std::int32_t gdp_layers) {
+    if (!g.graph_arena) { g.graph_arena = std::make_unique<DeviceArena>(32ULL << 20); }
+    if (!g.dsa_arena) { g.dsa_arena = std::make_unique<DeviceArena>(8ULL << 20); }
+    if (g.d_gdp_ptrs == nullptr || g.gdp_layers < gdp_layers) {
+        if (g.d_gdp_ptrs != nullptr) { cudaFree(g.d_gdp_ptrs); g.d_gdp_ptrs = nullptr; }
+        if (gdp_layers > 0) {
+            const std::size_t bytes =
+                7ULL * static_cast<std::size_t>(gdp_layers) * BatchDecodeGraph::kMaxLanes * 8ULL;
+            if (cudaMalloc(&g.d_gdp_ptrs, bytes) != cudaSuccess) {
+                throw std::runtime_error("nemochonk batch graph: d_gdp_ptrs alloc failed");
+            }
+        }
+        g.gdp_layers = gdp_layers;
+    }
+    const std::int32_t need_scores = capacity * std::max<std::int32_t>(tokens_per_lane, 1);
+    if (g.d_scores == nullptr || g.scores_cap < need_scores) {
+        if (g.d_scores != nullptr) { cudaFree(g.d_scores); g.d_scores = nullptr; }
+        if (cudaMalloc(&g.d_scores, static_cast<std::size_t>(need_scores) * sizeof(float)) != cudaSuccess) {
+            throw std::runtime_error("nemochonk batch graph: d_scores alloc failed");
+        }
+        g.scores_cap = need_scores;
+    }
+    if (g.d_lens == nullptr) {
+        if (cudaMalloc(&g.d_lens, 8 * sizeof(std::int32_t)) != cudaSuccess) {
+            throw std::runtime_error("nemochonk batch graph: d_lens alloc failed");
+        }
+    }
+    const std::int32_t need_idx =
+        static_cast<std::int32_t>(c.text.indexer.top_k) * std::max<std::int32_t>(tokens_per_lane, 1);
+    if (g.d_idx == nullptr || g.idx_cap < need_idx) {
+        if (g.d_idx != nullptr) { cudaFree(g.d_idx); g.d_idx = nullptr; }
+        if (cudaMalloc(&g.d_idx, static_cast<std::size_t>(need_idx) * sizeof(std::int32_t)) != cudaSuccess) {
+            throw std::runtime_error("nemochonk batch graph: d_idx alloc failed");
+        }
+        g.idx_cap = need_idx;
+    }
+}
+
+void ensure_mtp_graph_scratch(MtpStepGraph& g, const Config& c, std::int32_t capacity) {
+    if (!g.graph_arena) { g.graph_arena = std::make_unique<DeviceArena>(16ULL << 20); }
+    if (!g.dsa_arena) { g.dsa_arena = std::make_unique<DeviceArena>(4ULL << 20); }
+    if (g.d_scores == nullptr || g.scores_cap < capacity) {
+        if (g.d_scores != nullptr) { cudaFree(g.d_scores); g.d_scores = nullptr; }
+        if (cudaMalloc(&g.d_scores, static_cast<std::size_t>(capacity) * sizeof(float)) != cudaSuccess) {
+            throw std::runtime_error("nemochonk mtp graph: d_scores alloc failed");
+        }
+        g.scores_cap = capacity;
+    }
+    if (g.d_lens == nullptr) {
+        if (cudaMalloc(&g.d_lens, 8 * sizeof(std::int32_t)) != cudaSuccess) {
+            throw std::runtime_error("nemochonk mtp graph: d_lens alloc failed");
+        }
+    }
+    const std::int32_t need_idx = static_cast<std::int32_t>(c.text.indexer.top_k);
+    if (g.d_idx == nullptr || g.idx_cap < need_idx) {
+        if (g.d_idx != nullptr) { cudaFree(g.d_idx); g.d_idx = nullptr; }
+        if (cudaMalloc(&g.d_idx, static_cast<std::size_t>(need_idx) * sizeof(std::int32_t)) != cudaSuccess) {
+            throw std::runtime_error("nemochonk mtp graph: d_idx alloc failed");
+        }
+        g.idx_cap = need_idx;
+    }
+}
+
 } // namespace
 
 void prefill_forward(const Parameters& p, const Config& c, const Tensor& ids, Tensor& hidden,
                      Tensor* logits, WorkspaceArena& arena, DeviceExecutionView execution,
-                     SequenceState* state) {
+                     SequenceState* state, MoeSideStream* moe_side) {
     const std::int32_t start_position = state != nullptr ? state->position : 0;
     if (state != nullptr && (start_position < 0 || start_position + ids.ne[0] > state->capacity)) {
         throw std::invalid_argument("nemochonk prefill: sequence exceeds state capacity");
     }
-    run_trunk_forward(p, c, ids, hidden, logits, arena, execution, state, start_position);
+    run_trunk_forward(p, c, ids, hidden, logits, arena, execution, state, start_position, nullptr,
+                      moe_side);
 }
 
 void verify_forward(const Parameters& p, const Config& c, const Tensor& ids, Tensor& hidden,
@@ -460,6 +842,377 @@ void verify_forward(const Parameters& p, const Config& c, const Tensor& ids, Ten
         throw std::invalid_argument("nemochonk verify: sequence exceeds state capacity");
     }
     run_trunk_forward(p, c, ids, hidden, logits, arena, execution, &state, state.position, replay);
+}
+
+void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lanes,
+                         std::int32_t tokens_per_lane, const Tensor& ids, Tensor& hidden,
+                         Tensor* logits, Tensor* screened_out, WorkspaceArena& arena,
+                         DeviceExecutionView execution, SequenceState* const* states,
+                         GdpReplayRecord* const* replays, bool allow_draft_prune,
+                         std::uint32_t base_token_mask, MoeSideStream* moe_side,
+                         BatchDecodeGraph* graph) {
+    const auto& t                    = c.text;
+    const cudaStream_t stream        = execution.stream;
+    const std::int32_t tokens        = lanes * tokens_per_lane;
+    const std::int32_t hidden_size   = static_cast<std::int32_t>(t.hidden_size);
+    const std::int32_t streams_count = static_cast<std::int32_t>(t.residual.streams);
+    const std::int32_t layers        = static_cast<std::int32_t>(t.num_hidden_layers);
+    const std::int32_t vocab         = static_cast<std::int32_t>(t.vocab_size);
+    if (lanes <= 0 || lanes > BatchDecodeGraph::kMaxLanes || tokens_per_lane <= 0 || tokens > 8) {
+        throw std::invalid_argument("nemochonk batch_trunk_forward: invalid batch geometry");
+    }
+    if (ids.ne[0] != tokens || hidden.ne[0] != hidden_size || hidden.ne[1] != tokens) {
+        throw std::invalid_argument("nemochonk batch_trunk_forward: ids/hidden shape mismatch");
+    }
+
+    std::int32_t gdp_layers = 0;
+    for (std::uint32_t l = 0; l < t.num_hidden_layers; ++l) {
+        if (t.layer_types[l] == MixerKind::Gdp) ++gdp_layers;
+    }
+
+    std::array<std::int32_t, BatchDecodeGraph::kMaxLanes> positions{};
+    std::int32_t max_cap = 0;
+    for (std::int32_t b = 0; b < lanes; ++b) {
+        positions[b] = states[b]->position;
+        max_cap      = std::max(max_cap, states[b]->capacity);
+        if (states[b]->position < 0 || states[b]->position + tokens_per_lane > states[b]->capacity) {
+            throw std::invalid_argument("nemochonk batch_trunk_forward: position exceeds capacity");
+        }
+    }
+
+    const bool recording = (replays != nullptr);
+    const bool use_side  = (moe_side != nullptr && moe_side->enabled && moe_side->stream != nullptr &&
+                            moe_side->arena != nullptr);
+    const bool do_screen = (screened_out != nullptr && p.output_head_screen.has_value());
+
+    const auto replay_graph = [&](BatchDecodeGraph& g) {
+        const std::size_t dsa_count = g.dsa_records.size();
+        for (std::size_t s = 0; s < dsa_count; ++s) {
+            if (cudaGraphLaunch(g.segments[s], stream) != cudaSuccess) {
+                throw std::runtime_error("nemochonk batch graph: segment launch failed");
+            }
+            const auto& rec = g.dsa_records[s];
+            std::array<LayerDecodeState*, BatchDecodeGraph::kMaxLanes> lstates{};
+            for (std::int32_t b = 0; b < lanes; ++b) {
+                lstates[b] = &states[b]->layers[static_cast<std::size_t>(rec.layer)];
+            }
+            dsa_batch_cache_and_attend(c, lanes, tokens_per_lane, lstates.data(), positions.data(),
+                                       rec, g.d_scores, g.d_lens, g.d_idx, *g.dsa_arena, stream);
+        }
+        if (cudaGraphLaunch(g.segments[dsa_count], stream) != cudaSuccess) {
+            throw std::runtime_error("nemochonk batch graph: final segment launch failed");
+        }
+        for (std::int32_t b = 0; b < lanes; ++b) { states[b]->position += tokens_per_lane; }
+    };
+
+    if (graph != nullptr) {
+        void* logits_ptr   = logits != nullptr ? logits->data : nullptr;
+        void* screened_ptr = do_screen ? screened_out->data : nullptr;
+        bool match = !graph->segments.empty() && graph->params == &p && graph->lanes == lanes &&
+                     graph->tokens_per_lane == tokens_per_lane && graph->recording == recording &&
+                     graph->allow_draft_prune == allow_draft_prune &&
+                     graph->base_token_mask == base_token_mask &&
+                     graph->use_moe_side == use_side && graph->ids_ptr == ids.data &&
+                     graph->hidden_ptr == hidden.data && graph->logits_ptr == logits_ptr &&
+                     graph->screened_ptr == screened_ptr;
+        if (match) {
+            for (std::int32_t b = 0; b < lanes; ++b) {
+                if (graph->state_keys[b] != state_key_of(*states[b]) ||
+                    graph->replay_keys[b] != (recording ? static_cast<void*>(replays[b]) : nullptr)) {
+                    match = false;
+                    break;
+                }
+            }
+        }
+        if (match) {
+            replay_graph(*graph);
+            return;
+        }
+
+        graph->reset_segments();
+        ensure_batch_graph_scratch(*graph, c, max_cap, tokens_per_lane, gdp_layers);
+        build_gdp_ptr_table(c, lanes, states, replays, gdp_layers, graph->d_gdp_ptrs, stream);
+
+        graph->params            = &p;
+        graph->lanes             = lanes;
+        graph->tokens_per_lane   = tokens_per_lane;
+        graph->recording         = recording;
+        graph->allow_draft_prune = allow_draft_prune;
+        graph->base_token_mask   = base_token_mask;
+        graph->use_moe_side      = use_side;
+        graph->ids_ptr           = ids.data;
+        graph->hidden_ptr        = hidden.data;
+        graph->logits_ptr        = logits_ptr;
+        graph->screened_ptr      = screened_ptr;
+        for (std::int32_t b = 0; b < lanes; ++b) {
+            graph->state_keys[b]  = state_key_of(*states[b]);
+            graph->replay_keys[b] = recording ? static_cast<void*>(replays[b]) : nullptr;
+        }
+
+        WorkspaceArena& ga = *graph->graph_arena;
+        auto gscope        = ga.scope();
+        begin_segment(stream);
+        bool capturing = true;
+        try {
+            Tensor emb = alloc_bf16(ga, hidden_size, tokens);
+            ops::embedding(ids, p.token_embedding, emb, stream);
+            Tensor streams_a = alloc_bf16(ga, hidden_size, streams_count, tokens);
+            Tensor streams_b = alloc_bf16(ga, hidden_size, streams_count, tokens);
+            for (std::int32_t s = 0; s < streams_count; ++s) {
+                if (cudaMemcpy2DAsync(static_cast<std::uint8_t*>(streams_a.data) +
+                                          static_cast<std::size_t>(s) * hidden_size * 2,
+                                      static_cast<std::size_t>(hidden_size * streams_count) * 2,
+                                      emb.data, static_cast<std::size_t>(hidden_size) * 2,
+                                      static_cast<std::size_t>(hidden_size) * 2,
+                                      static_cast<std::size_t>(tokens), cudaMemcpyDeviceToDevice,
+                                      stream) != cudaSuccess) {
+                    throw std::runtime_error("nemochonk batch graph: stream copy failed");
+                }
+            }
+            Tensor* in     = &streams_a;
+            Tensor* out    = &streams_b;
+            Tensor attn_in = alloc_bf16(ga, hidden_size, tokens);
+            Tensor mixer   = alloc_bf16(ga, hidden_size, tokens);
+            Tensor ffn_in  = alloc_bf16(ga, hidden_size, tokens);
+            Tensor update  = alloc_bf16(ga, hidden_size, tokens);
+            std::int32_t gdp_idx = 0;
+
+            for (std::int32_t layer = 0; layer < layers; ++layer) {
+                auto lscope    = ga.scope();
+                const auto& lp = p.layers[static_cast<std::size_t>(layer)];
+                ops::wide_residual_read(*in, lp.attention_connection.read, lp.attention_norm,
+                                        t.rms_norm_eps, streams_count, attn_in, stream);
+                Tensor shortcut;
+                Tensor routed_out;
+                if (lp.is_moe) {
+                    shortcut = alloc_bf16(ga, hidden_size, tokens);
+                    ops::wide_residual_read(*in, lp.moe.shortcut_reader, lp.moe.shortcut_norm,
+                                            t.rms_norm_eps, streams_count, shortcut, stream);
+                    routed_out = alloc_bf16(ga, hidden_size, tokens);
+                }
+
+                bool side_forked = false;
+                if (lp.is_gdp) {
+                    if (lp.is_moe && lp.has_ffn && use_side) {
+                        moe_fork_side(c, lp.moe, shortcut, routed_out, stream, *moe_side,
+                                      allow_draft_prune, base_token_mask);
+                        side_forked = true;
+                    }
+                    gdp_attention_batched(c, lp.gdp, attn_in, mixer, ga, stream, lanes,
+                                          tokens_per_lane, graph->d_gdp_ptrs, gdp_layers, gdp_idx++,
+                                          replays);
+                } else {
+                    const auto& ac       = t.attention;
+                    const auto& ix       = t.indexer;
+                    const std::int32_t qh = static_cast<std::int32_t>(ac.heads);
+                    const std::int32_t kd = static_cast<std::int32_t>(ac.head_dim);
+                    const std::int32_t id = static_cast<std::int32_t>(ix.head_dim);
+                    Tensor q              = project(lp.dsa.wq, attn_in, tokens, ga, stream);
+                    Tensor k              = project(lp.dsa.wk, attn_in, tokens, ga, stream);
+                    Tensor v              = project(lp.dsa.wv, attn_in, tokens, ga, stream);
+                    Tensor qn             = alloc_bf16(ga, hidden_size, tokens);
+                    ops::layer_norm(attn_in, lp.indexer.q_input_norm, lp.indexer.q_input_norm_bias,
+                                    ix.norm_eps, qn, stream);
+                    Tensor iq     = project(lp.indexer.wq_b, qn, tokens, ga, stream);
+                    Tensor ik_raw = project(lp.indexer.wk, attn_in, tokens, ga, stream);
+                    Tensor iw     = project(lp.indexer.weights_proj, attn_in, tokens, ga, stream);
+                    Tensor ik     = alloc_bf16(ga, id, tokens);
+                    ops::layer_norm(ik_raw, lp.indexer.k_norm, lp.indexer.k_norm_bias, ix.norm_eps,
+                                    ik, stream);
+                    Tensor attn = alloc_bf16(ga, qh * kd, tokens);
+                    graph->segments.push_back(end_segment(stream));
+                    capturing = false;
+                    graph->dsa_records.push_back(
+                        BatchDecodeGraph::DsaRecord{layer, q, k, v, iq, ik, iw, attn});
+                    begin_segment(stream);
+                    capturing = true;
+                    if (lp.is_moe && lp.has_ffn && use_side) {
+                        moe_fork_side(c, lp.moe, shortcut, routed_out, stream, *moe_side,
+                                      allow_draft_prune, base_token_mask);
+                        side_forked = true;
+                    }
+                    project_into(lp.dsa.wo, attn, mixer, ga, stream);
+                }
+
+                if (lp.has_ffn) {
+                    ops::wide_residual_write_read(*in, mixer, lp.attention_connection.write,
+                                                  lp.attention_connection.retention,
+                                                  t.residual.max_forget, lp.ffn_connection.read,
+                                                  lp.ffn_norm, t.rms_norm_eps, streams_count, *out,
+                                                  ffn_in, stream);
+                    std::swap(in, out);
+                    if (lp.is_moe) {
+                        if (side_forked) {
+                            moe_shared_into(c, lp.moe, ffn_in, update, ga, stream);
+                            moe_join_side(stream, *moe_side);
+                            ops::residual_add(routed_out, update, stream);
+                        } else {
+                            moe_routed_into(c, lp.moe, shortcut, routed_out, ga, stream,
+                                            allow_draft_prune, base_token_mask);
+                            moe_shared_into(c, lp.moe, ffn_in, update, ga, stream);
+                            ops::residual_add(routed_out, update, stream);
+                        }
+                    } else {
+                        dense_ffn(c, lp, ffn_in, update, ga, stream);
+                    }
+                    ops::wide_residual_write(*in, update, lp.ffn_connection.write,
+                                             lp.ffn_connection.retention, t.residual.max_forget,
+                                             streams_count, *out, stream);
+                    std::swap(in, out);
+                } else {
+                    ops::wide_residual_write(*in, mixer, lp.attention_connection.write,
+                                             lp.attention_connection.retention,
+                                             t.residual.max_forget, streams_count, *out, stream);
+                    std::swap(in, out);
+                }
+            }
+
+            ops::wide_residual_read(*in, p.wide_residual_readout, p.final_norm, t.rms_norm_eps,
+                                    streams_count, hidden, stream);
+            if (logits != nullptr) { project_into(p.output_head, hidden, *logits, ga, stream); }
+            if (do_screen) {
+                ops::screened_head_argmax_fp8(hidden, p.output_head.weight, *p.output_head_screen,
+                                              vocab, ops::ScreenedHeadPolicy{}, *screened_out, ga,
+                                              stream);
+            }
+            graph->segments.push_back(end_segment(stream));
+            capturing = false;
+        } catch (...) {
+            if (capturing) {
+                cudaGraph_t discarded = nullptr;
+                (void)cudaStreamEndCapture(stream, &discarded);
+                if (discarded != nullptr) { (void)cudaGraphDestroy(discarded); }
+            }
+            graph->reset_segments();
+            throw;
+        }
+
+        replay_graph(*graph);
+        return;
+    }
+
+    // Eager batched fallback (used when CUDA Graphs are disabled).
+    auto scope = arena.scope();
+    Tensor gdp_ptrs_t =
+        arena.alloc(DType::I64, {std::max<std::int32_t>(1, 7 * gdp_layers * BatchDecodeGraph::kMaxLanes)});
+    auto* d_gdp_ptrs = static_cast<std::uint64_t*>(gdp_ptrs_t.data);
+    build_gdp_ptr_table(c, lanes, states, replays, gdp_layers, d_gdp_ptrs, stream);
+    Tensor d_scores_t = arena.alloc(DType::FP32, {max_cap, tokens_per_lane});
+    Tensor d_lens_t   = arena.alloc(DType::I32, {tokens_per_lane});
+    Tensor d_idx_t    = arena.alloc(DType::I32, {static_cast<std::int32_t>(t.indexer.top_k), tokens_per_lane});
+
+    Tensor emb = alloc_bf16(arena, hidden_size, tokens);
+    ops::embedding(ids, p.token_embedding, emb, stream);
+    Tensor streams_a = alloc_bf16(arena, hidden_size, streams_count, tokens);
+    Tensor streams_b = alloc_bf16(arena, hidden_size, streams_count, tokens);
+    for (std::int32_t s = 0; s < streams_count; ++s) {
+        if (cudaMemcpy2DAsync(static_cast<std::uint8_t*>(streams_a.data) +
+                                  static_cast<std::size_t>(s) * hidden_size * 2,
+                              static_cast<std::size_t>(hidden_size * streams_count) * 2, emb.data,
+                              static_cast<std::size_t>(hidden_size) * 2,
+                              static_cast<std::size_t>(hidden_size) * 2,
+                              static_cast<std::size_t>(tokens), cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+            throw std::runtime_error("nemochonk batch eager: stream copy failed");
+        }
+    }
+    Tensor* in     = &streams_a;
+    Tensor* out    = &streams_b;
+    Tensor attn_in = alloc_bf16(arena, hidden_size, tokens);
+    Tensor mixer   = alloc_bf16(arena, hidden_size, tokens);
+    Tensor ffn_in  = alloc_bf16(arena, hidden_size, tokens);
+    Tensor update  = alloc_bf16(arena, hidden_size, tokens);
+    std::int32_t gdp_idx = 0;
+
+    for (std::int32_t layer = 0; layer < layers; ++layer) {
+        auto lscope    = arena.scope();
+        const auto& lp = p.layers[static_cast<std::size_t>(layer)];
+        ops::wide_residual_read(*in, lp.attention_connection.read, lp.attention_norm, t.rms_norm_eps,
+                                streams_count, attn_in, stream);
+        Tensor shortcut;
+        Tensor routed_out;
+        bool side_forked = false;
+        if (lp.is_moe) {
+            shortcut = alloc_bf16(arena, hidden_size, tokens);
+            ops::wide_residual_read(*in, lp.moe.shortcut_reader, lp.moe.shortcut_norm, t.rms_norm_eps,
+                                    streams_count, shortcut, stream);
+            routed_out = alloc_bf16(arena, hidden_size, tokens);
+            if (lp.has_ffn && use_side) {
+                moe_fork_side(c, lp.moe, shortcut, routed_out, stream, *moe_side,
+                              allow_draft_prune, base_token_mask);
+                side_forked = true;
+            }
+        }
+        if (lp.is_gdp) {
+            gdp_attention_batched(c, lp.gdp, attn_in, mixer, arena, stream, lanes, tokens_per_lane,
+                                  d_gdp_ptrs, gdp_layers, gdp_idx++, replays);
+        } else {
+            const auto& ac        = t.attention;
+            const auto& ix        = t.indexer;
+            const std::int32_t qh = static_cast<std::int32_t>(ac.heads);
+            const std::int32_t kd = static_cast<std::int32_t>(ac.head_dim);
+            const std::int32_t id = static_cast<std::int32_t>(ix.head_dim);
+            Tensor q              = project(lp.dsa.wq, attn_in, tokens, arena, stream);
+            Tensor k              = project(lp.dsa.wk, attn_in, tokens, arena, stream);
+            Tensor v              = project(lp.dsa.wv, attn_in, tokens, arena, stream);
+            Tensor qn             = alloc_bf16(arena, hidden_size, tokens);
+            ops::layer_norm(attn_in, lp.indexer.q_input_norm, lp.indexer.q_input_norm_bias,
+                            ix.norm_eps, qn, stream);
+            Tensor iq     = project(lp.indexer.wq_b, qn, tokens, arena, stream);
+            Tensor ik_raw = project(lp.indexer.wk, attn_in, tokens, arena, stream);
+            Tensor iw     = project(lp.indexer.weights_proj, attn_in, tokens, arena, stream);
+            Tensor ik     = alloc_bf16(arena, id, tokens);
+            ops::layer_norm(ik_raw, lp.indexer.k_norm, lp.indexer.k_norm_bias, ix.norm_eps, ik, stream);
+            Tensor attn   = alloc_bf16(arena, qh * kd, tokens);
+            BatchDecodeGraph::DsaRecord rec{layer, q, k, v, iq, ik, iw, attn};
+            std::array<LayerDecodeState*, BatchDecodeGraph::kMaxLanes> lstates{};
+            for (std::int32_t b = 0; b < lanes; ++b) {
+                lstates[b] = &states[b]->layers[static_cast<std::size_t>(layer)];
+            }
+            dsa_batch_cache_and_attend(c, lanes, tokens_per_lane, lstates.data(), positions.data(),
+                                       rec, static_cast<float*>(d_scores_t.data),
+                                       static_cast<std::int32_t*>(d_lens_t.data),
+                                       static_cast<std::int32_t*>(d_idx_t.data), arena, stream);
+            project_into(lp.dsa.wo, attn, mixer, arena, stream);
+        }
+        if (lp.has_ffn) {
+            ops::wide_residual_write_read(*in, mixer, lp.attention_connection.write,
+                                          lp.attention_connection.retention, t.residual.max_forget,
+                                          lp.ffn_connection.read, lp.ffn_norm, t.rms_norm_eps,
+                                          streams_count, *out, ffn_in, stream);
+            std::swap(in, out);
+            if (lp.is_moe) {
+                if (side_forked) {
+                    moe_shared_into(c, lp.moe, ffn_in, update, arena, stream);
+                    moe_join_side(stream, *moe_side);
+                    ops::residual_add(routed_out, update, stream);
+                } else {
+                    moe_routed_into(c, lp.moe, shortcut, routed_out, arena, stream,
+                                    allow_draft_prune, base_token_mask);
+                    moe_shared_into(c, lp.moe, ffn_in, update, arena, stream);
+                    ops::residual_add(routed_out, update, stream);
+                }
+            } else {
+                dense_ffn(c, lp, ffn_in, update, arena, stream);
+            }
+            ops::wide_residual_write(*in, update, lp.ffn_connection.write, lp.ffn_connection.retention,
+                                     t.residual.max_forget, streams_count, *out, stream);
+            std::swap(in, out);
+        } else {
+            ops::wide_residual_write(*in, mixer, lp.attention_connection.write,
+                                     lp.attention_connection.retention, t.residual.max_forget,
+                                     streams_count, *out, stream);
+            std::swap(in, out);
+        }
+    }
+
+    ops::wide_residual_read(*in, p.wide_residual_readout, p.final_norm, t.rms_norm_eps, streams_count,
+                            hidden, stream);
+    if (logits != nullptr) { project_into(p.output_head, hidden, *logits, arena, stream); }
+    if (do_screen) {
+        ops::screened_head_argmax_fp8(hidden, p.output_head.weight, *p.output_head_screen, vocab,
+                                      ops::ScreenedHeadPolicy{}, *screened_out, arena, stream);
+    }
+    for (std::int32_t b = 0; b < lanes; ++b) { states[b]->position += tokens_per_lane; }
 }
 
 void commit_gdp_replay(const GdpReplayRecord& replay, std::int32_t kept, cudaStream_t stream) {
@@ -484,66 +1237,274 @@ void commit_gdp_replay(const GdpReplayRecord& replay, std::int32_t kept, cudaStr
                                replay.beta_rec, replay.d_ssm_ptrs, stream);
 }
 
-void mtp_step(const Parameters& p, const Config& c, const Tensor& token, const Tensor& prev_hidden,
-              Tensor& out_hidden, Tensor* logits, WorkspaceArena& arena,
-              DeviceExecutionView execution, SequenceState& state) {
+void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, const Tensor& tokens,
+                    const Tensor& prev_hiddens, Tensor& out_hiddens, Tensor* logits,
+                    Tensor* screened_out, WorkspaceArena& arena, DeviceExecutionView execution,
+                    SequenceState* const* states, MoeSideStream* moe_side, MtpStepGraph* graph) {
     if (!p.mtp.has_value() || p.mtp->layers.empty()) {
         throw std::invalid_argument("nemochonk mtp: MTP parameters are not loaded");
     }
     const auto& t             = c.text;
     const auto& mtp           = *p.mtp;
     const auto& ml            = mtp.layers[0];
+    const auto& ac            = t.attention;
+    const auto& ix            = t.indexer;
     const cudaStream_t stream = execution.stream;
     const std::int32_t h      = static_cast<std::int32_t>(t.hidden_size);
-    if (state.mtp_position < 0 || state.mtp_position >= state.capacity) {
-        throw std::invalid_argument("nemochonk mtp: position outside state capacity");
+    const std::int32_t qh     = static_cast<std::int32_t>(ac.heads);
+    const std::int32_t kd     = static_cast<std::int32_t>(ac.head_dim);
+    const std::int32_t id     = static_cast<std::int32_t>(ix.head_dim);
+    const std::int32_t vocab  = static_cast<std::int32_t>(t.vocab_size);
+    if (lanes <= 0 || lanes > MtpStepGraph::kMaxLanes) {
+        throw std::invalid_argument("nemochonk mtp_step_batch: invalid lanes");
     }
-    if (prev_hidden.ne[0] != h || prev_hidden.ne[1] != 1 || out_hidden.ne[0] != h ||
-        out_hidden.ne[1] != 1) {
-        throw std::invalid_argument("nemochonk mtp: hidden must be BF16 [H, 1]");
+    std::array<std::int32_t, MtpStepGraph::kMaxLanes> positions{};
+    std::array<LayerDecodeState*, MtpStepGraph::kMaxLanes> mtp_states{};
+    std::int32_t max_cap = 0;
+    for (std::int32_t b = 0; b < lanes; ++b) {
+        positions[b]  = states[b]->mtp_position;
+        mtp_states[b] = &states[b]->mtp;
+        max_cap       = std::max(max_cap, states[b]->capacity);
+        if (positions[b] < 0 || positions[b] >= states[b]->capacity) {
+            throw std::invalid_argument("nemochonk mtp_step_batch: position outside capacity");
+        }
     }
-    auto scope = arena.scope();
-    if (token.dtype != DType::I32 || token.ne[0] != 1 || token.ne[1] != 1 ||
-        token.ne[2] != 1 || token.ne[3] != 1 || token.data == nullptr) {
-        throw std::invalid_argument("nemochonk mtp: token must be I32 [1]");
-    }
-    Tensor emb = alloc_bf16(arena, h, 1);
-    ops::embedding(token, p.token_embedding, emb, stream);
+    const bool use_side  = (moe_side != nullptr && moe_side->enabled && moe_side->stream != nullptr &&
+                            moe_side->arena != nullptr);
+    const bool do_screen = (screened_out != nullptr && p.output_head_screen.has_value());
 
-    // Concat [norm_e(emb), norm_h(prev_hidden)] -> mtp_linear -> x [H, 1].
-    Tensor cat_in = alloc_bf16(arena, 2 * h, 1);
-    Tensor emb_norm = Tensor(cat_in.data, DType::BF16, {h, 1});
-    Tensor hid_norm = Tensor(static_cast<std::uint8_t*>(cat_in.data) + static_cast<std::size_t>(h) * 2,
-                             DType::BF16, {h, 1});
-    ops::rmsnorm(emb, mtp.embedding_norm, t.rms_norm_eps, false, emb_norm, stream);
-    ops::rmsnorm(prev_hidden, mtp.hidden_norm, t.rms_norm_eps, false, hid_norm, stream);
+    const auto replay_mtp = [&](MtpStepGraph& g) {
+        if (cudaGraphLaunch(g.seg_pre, stream) != cudaSuccess) {
+            throw std::runtime_error("nemochonk mtp graph: pre segment launch failed");
+        }
+        dsa_batch_cache_and_attend(c, lanes, 1, mtp_states.data(), positions.data(), g.dsa_record,
+                                   g.d_scores, g.d_lens, g.d_idx, *g.dsa_arena, stream);
+        if (cudaGraphLaunch(g.seg_post, stream) != cudaSuccess) {
+            throw std::runtime_error("nemochonk mtp graph: post segment launch failed");
+        }
+        for (std::int32_t b = 0; b < lanes; ++b) { states[b]->mtp_position += 1; }
+    };
 
-    Tensor x = alloc_bf16(arena, h, 1);
+    if (graph != nullptr) {
+        void* logits_ptr   = logits != nullptr ? logits->data : nullptr;
+        void* screened_ptr = do_screen ? screened_out->data : nullptr;
+        bool match = graph->seg_pre != nullptr && graph->seg_post != nullptr &&
+                     graph->params == &p && graph->lanes == lanes &&
+                     graph->use_moe_side == use_side && graph->tokens_ptr == tokens.data &&
+                     graph->prev_h_ptr == prev_hiddens.data &&
+                     graph->out_h_ptr == out_hiddens.data && graph->logits_ptr == logits_ptr &&
+                     graph->screened_ptr == screened_ptr;
+        if (match) {
+            for (std::int32_t b = 0; b < lanes; ++b) {
+                if (graph->state_keys[b] != states[b]->mtp.k_cache.data) {
+                    match = false;
+                    break;
+                }
+            }
+        }
+        if (match) {
+            replay_mtp(*graph);
+            return;
+        }
+
+        graph->reset_segments();
+        ensure_mtp_graph_scratch(*graph, c, max_cap);
+        graph->params       = &p;
+        graph->lanes        = lanes;
+        graph->use_moe_side = use_side;
+        graph->tokens_ptr   = tokens.data;
+        graph->prev_h_ptr   = prev_hiddens.data;
+        graph->out_h_ptr    = out_hiddens.data;
+        graph->logits_ptr   = logits_ptr;
+        graph->screened_ptr = screened_ptr;
+        for (std::int32_t b = 0; b < lanes; ++b) { graph->state_keys[b] = states[b]->mtp.k_cache.data; }
+
+        WorkspaceArena& ga = *graph->graph_arena;
+        auto gscope        = ga.scope();
+        begin_segment(stream);
+        bool capturing = true;
+        try {
+            Tensor emb    = alloc_bf16(ga, h, lanes);
+            ops::embedding(tokens, p.token_embedding, emb, stream);
+            Tensor cat_in = alloc_bf16(ga, 2 * h, lanes);
+            if (lanes == 1) {
+                Tensor emb_norm(cat_in.data, DType::BF16, {h, 1});
+                Tensor hid_norm(static_cast<std::uint8_t*>(cat_in.data) + static_cast<std::size_t>(h) * 2,
+                                DType::BF16, {h, 1});
+                ops::rmsnorm(emb, mtp.embedding_norm, t.rms_norm_eps, false, emb_norm, stream);
+                ops::rmsnorm(prev_hiddens, mtp.hidden_norm, t.rms_norm_eps, false, hid_norm, stream);
+            } else {
+                Tensor emb_norm = alloc_bf16(ga, h, lanes);
+                Tensor hid_norm = alloc_bf16(ga, h, lanes);
+                ops::rmsnorm(emb, mtp.embedding_norm, t.rms_norm_eps, false, emb_norm, stream);
+                ops::rmsnorm(prev_hiddens, mtp.hidden_norm, t.rms_norm_eps, false, hid_norm, stream);
+                const std::size_t row_bytes = static_cast<std::size_t>(h) * 2;
+                const std::size_t pitch     = row_bytes * 2;
+                if (cudaMemcpy2DAsync(cat_in.data, pitch, emb_norm.data, row_bytes, row_bytes,
+                                      static_cast<std::size_t>(lanes), cudaMemcpyDeviceToDevice,
+                                      stream) != cudaSuccess ||
+                    cudaMemcpy2DAsync(static_cast<std::uint8_t*>(cat_in.data) + row_bytes, pitch,
+                                      hid_norm.data, row_bytes, row_bytes,
+                                      static_cast<std::size_t>(lanes), cudaMemcpyDeviceToDevice,
+                                      stream) != cudaSuccess) {
+                    throw std::runtime_error("nemochonk mtp graph: concat copy failed");
+                }
+            }
+            Tensor x        = alloc_bf16(ga, h, lanes);
+            project_into(mtp.input_projection, cat_in, x, ga, stream);
+            Tensor attn_in  = alloc_bf16(ga, h, lanes);
+            ops::rmsnorm(x, ml.attention_norm, t.rms_norm_eps, false, attn_in, stream);
+            Tensor shortcut = alloc_bf16(ga, h, lanes);
+            ops::rmsnorm(x, ml.moe.shortcut_norm, t.rms_norm_eps, false, shortcut, stream);
+
+            Tensor q      = project(ml.attention.wq, attn_in, lanes, ga, stream);
+            Tensor k      = project(ml.attention.wk, attn_in, lanes, ga, stream);
+            Tensor v      = project(ml.attention.wv, attn_in, lanes, ga, stream);
+            Tensor qn     = alloc_bf16(ga, h, lanes);
+            ops::layer_norm(attn_in, ml.indexer.q_input_norm, ml.indexer.q_input_norm_bias,
+                            ix.norm_eps, qn, stream);
+            Tensor iq     = project(ml.indexer.wq_b, qn, lanes, ga, stream);
+            Tensor ik_raw = project(ml.indexer.wk, attn_in, lanes, ga, stream);
+            Tensor iw     = project(ml.indexer.weights_proj, attn_in, lanes, ga, stream);
+            Tensor ik     = alloc_bf16(ga, id, lanes);
+            ops::layer_norm(ik_raw, ml.indexer.k_norm, ml.indexer.k_norm_bias, ix.norm_eps, ik, stream);
+            Tensor attn   = alloc_bf16(ga, qh * kd, lanes);
+
+            graph->seg_pre    = end_segment(stream);
+            capturing         = false;
+            graph->dsa_record = DecodeGraph::DsaRecord{0, q, k, v, iq, ik, iw, attn};
+
+            begin_segment(stream);
+            capturing         = true;
+            Tensor routed_out = alloc_bf16(ga, h, lanes);
+            if (use_side) {
+                moe_fork_side(c, ml.moe, shortcut, routed_out, stream, *moe_side, false, 0xFFU);
+            }
+            Tensor attn_out = alloc_bf16(ga, h, lanes);
+            project_into(ml.attention.wo, attn, attn_out, ga, stream);
+            ops::residual_add(x, attn_out, stream);
+            Tensor ffn_in  = alloc_bf16(ga, h, lanes);
+            ops::rmsnorm(attn_out, ml.ffn_norm, t.rms_norm_eps, false, ffn_in, stream);
+            Tensor ffn_out = alloc_bf16(ga, h, lanes);
+            if (use_side) {
+                moe_shared_into(c, ml.moe, ffn_in, ffn_out, ga, stream);
+                moe_join_side(stream, *moe_side);
+                ops::residual_add(routed_out, ffn_out, stream);
+            } else {
+                moe_routed_into(c, ml.moe, shortcut, routed_out, ga, stream, false, 0xFFU);
+                moe_shared_into(c, ml.moe, ffn_in, ffn_out, ga, stream);
+                ops::residual_add(routed_out, ffn_out, stream);
+            }
+            ops::residual_add(attn_out, ffn_out, stream);
+            ops::rmsnorm(ffn_out, mtp.final_norm, t.rms_norm_eps, false, out_hiddens, stream);
+            if (logits != nullptr) { project_into(p.output_head, out_hiddens, *logits, ga, stream); }
+            if (do_screen) {
+                ops::screened_head_argmax_fp8(out_hiddens, p.output_head.weight,
+                                              *p.output_head_screen, vocab,
+                                              ops::ScreenedHeadPolicy{}, *screened_out, ga, stream);
+            }
+            graph->seg_post = end_segment(stream);
+            capturing       = false;
+        } catch (...) {
+            if (capturing) {
+                cudaGraph_t discarded = nullptr;
+                (void)cudaStreamEndCapture(stream, &discarded);
+                if (discarded != nullptr) { (void)cudaGraphDestroy(discarded); }
+            }
+            graph->reset_segments();
+            throw;
+        }
+        replay_mtp(*graph);
+        return;
+    }
+
+    // Eager fallback.
+    auto scope    = arena.scope();
+    Tensor emb    = alloc_bf16(arena, h, lanes);
+    ops::embedding(tokens, p.token_embedding, emb, stream);
+    Tensor cat_in = alloc_bf16(arena, 2 * h, lanes);
+    if (lanes == 1) {
+        Tensor emb_norm(cat_in.data, DType::BF16, {h, 1});
+        Tensor hid_norm(static_cast<std::uint8_t*>(cat_in.data) + static_cast<std::size_t>(h) * 2,
+                        DType::BF16, {h, 1});
+        ops::rmsnorm(emb, mtp.embedding_norm, t.rms_norm_eps, false, emb_norm, stream);
+        ops::rmsnorm(prev_hiddens, mtp.hidden_norm, t.rms_norm_eps, false, hid_norm, stream);
+    } else {
+        Tensor emb_norm = alloc_bf16(arena, h, lanes);
+        Tensor hid_norm = alloc_bf16(arena, h, lanes);
+        ops::rmsnorm(emb, mtp.embedding_norm, t.rms_norm_eps, false, emb_norm, stream);
+        ops::rmsnorm(prev_hiddens, mtp.hidden_norm, t.rms_norm_eps, false, hid_norm, stream);
+        const std::size_t row_bytes = static_cast<std::size_t>(h) * 2;
+        const std::size_t pitch     = row_bytes * 2;
+        if (cudaMemcpy2DAsync(cat_in.data, pitch, emb_norm.data, row_bytes, row_bytes,
+                              static_cast<std::size_t>(lanes), cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
+            cudaMemcpy2DAsync(static_cast<std::uint8_t*>(cat_in.data) + row_bytes, pitch,
+                              hid_norm.data, row_bytes, row_bytes,
+                              static_cast<std::size_t>(lanes), cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+            throw std::runtime_error("nemochonk mtp_step_batch: concat copy failed");
+        }
+    }
+    Tensor x          = alloc_bf16(arena, h, lanes);
     project_into(mtp.input_projection, cat_in, x, arena, stream);
-
-    // Single-stream DSA + MoE decoder block (reference mtp.py MistralLarge5MTPDecoderLayer).
-    Tensor attn_in = alloc_bf16(arena, h, 1);
+    Tensor attn_in    = alloc_bf16(arena, h, lanes);
     ops::rmsnorm(x, ml.attention_norm, t.rms_norm_eps, false, attn_in, stream);
-    Tensor shortcut = alloc_bf16(arena, h, 1);
+    Tensor shortcut   = alloc_bf16(arena, h, lanes);
     ops::rmsnorm(x, ml.moe.shortcut_norm, t.rms_norm_eps, false, shortcut, stream);
+    Tensor routed_out = alloc_bf16(arena, h, lanes);
+    if (use_side) {
+        moe_fork_side(c, ml.moe, shortcut, routed_out, stream, *moe_side, false, 0xFFU);
+    }
 
-    Tensor attn_out = alloc_bf16(arena, h, 1);
-    dsa_attention_params(c, ml.attention, ml.indexer, attn_in, attn_out, arena, execution,
-                         &state.mtp, state.mtp_position);
-
-    // residual = x + attn_out
+    Tensor q      = project(ml.attention.wq, attn_in, lanes, arena, stream);
+    Tensor k      = project(ml.attention.wk, attn_in, lanes, arena, stream);
+    Tensor v      = project(ml.attention.wv, attn_in, lanes, arena, stream);
+    Tensor qn     = alloc_bf16(arena, h, lanes);
+    ops::layer_norm(attn_in, ml.indexer.q_input_norm, ml.indexer.q_input_norm_bias, ix.norm_eps, qn, stream);
+    Tensor iq     = project(ml.indexer.wq_b, qn, lanes, arena, stream);
+    Tensor ik_raw = project(ml.indexer.wk, attn_in, lanes, arena, stream);
+    Tensor iw     = project(ml.indexer.weights_proj, attn_in, lanes, arena, stream);
+    Tensor ik     = alloc_bf16(arena, id, lanes);
+    ops::layer_norm(ik_raw, ml.indexer.k_norm, ml.indexer.k_norm_bias, ix.norm_eps, ik, stream);
+    Tensor attn   = alloc_bf16(arena, qh * kd, lanes);
+    Tensor d_sc   = arena.alloc(DType::FP32, {max_cap, 1});
+    Tensor d_ln   = arena.alloc(DType::I32, {1});
+    Tensor d_ix   = arena.alloc(DType::I32, {static_cast<std::int32_t>(ix.top_k), 1});
+    DecodeGraph::DsaRecord rec{0, q, k, v, iq, ik, iw, attn};
+    dsa_batch_cache_and_attend(c, lanes, 1, mtp_states.data(), positions.data(), rec,
+                               static_cast<float*>(d_sc.data),
+                               static_cast<std::int32_t*>(d_ln.data),
+                               static_cast<std::int32_t*>(d_ix.data), arena, stream);
+    Tensor attn_out = alloc_bf16(arena, h, lanes);
+    project_into(ml.attention.wo, attn, attn_out, arena, stream);
     ops::residual_add(x, attn_out, stream);
-
-    Tensor ffn_in = alloc_bf16(arena, h, 1);
+    Tensor ffn_in  = alloc_bf16(arena, h, lanes);
     ops::rmsnorm(attn_out, ml.ffn_norm, t.rms_norm_eps, false, ffn_in, stream);
-
-    Tensor ffn_out = alloc_bf16(arena, h, 1);
-    moe_ffn_params(c, ml.moe, shortcut, ffn_in, ffn_out, arena, execution);
-
+    Tensor ffn_out = alloc_bf16(arena, h, lanes);
+    if (use_side) {
+        moe_shared_into(c, ml.moe, ffn_in, ffn_out, arena, stream);
+        moe_join_side(stream, *moe_side);
+        ops::residual_add(routed_out, ffn_out, stream);
+    } else {
+        moe_routed_into(c, ml.moe, shortcut, routed_out, arena, stream, false, 0xFFU);
+        moe_shared_into(c, ml.moe, ffn_in, ffn_out, arena, stream);
+        ops::residual_add(routed_out, ffn_out, stream);
+    }
     ops::residual_add(attn_out, ffn_out, stream);
-    ops::rmsnorm(ffn_out, mtp.final_norm, t.rms_norm_eps, false, out_hidden, stream);
-    if (logits != nullptr) { project_into(p.output_head, out_hidden, *logits, arena, stream); }
-    state.mtp_position += 1;
+    ops::rmsnorm(ffn_out, mtp.final_norm, t.rms_norm_eps, false, out_hiddens, stream);
+    if (logits != nullptr) { project_into(p.output_head, out_hiddens, *logits, arena, stream); }
+    if (do_screen) {
+        ops::screened_head_argmax_fp8(out_hiddens, p.output_head.weight, *p.output_head_screen,
+                                      vocab, ops::ScreenedHeadPolicy{}, *screened_out, arena, stream);
+    }
+    for (std::int32_t b = 0; b < lanes; ++b) { states[b]->mtp_position += 1; }
+}
+
+void mtp_step(const Parameters& p, const Config& c, const Tensor& token, const Tensor& prev_hidden,
+              Tensor& out_hidden, Tensor* logits, WorkspaceArena& arena,
+              DeviceExecutionView execution, SequenceState& state) {
+    SequenceState* st_ptr = &state;
+    mtp_step_batch(p, c, 1, token, prev_hidden, out_hidden, logits, nullptr, arena, execution,
+                   &st_ptr, nullptr, nullptr);
 }
 
 void mtp_append_history(const Parameters& p, const Config& c, const Tensor& next_tokens,
@@ -577,7 +1538,6 @@ void mtp_append_history(const Parameters& p, const Config& c, const Tensor& next
     ops::rmsnorm(emb, mtp.embedding_norm, t.rms_norm_eps, false, emb_norm, stream);
     ops::rmsnorm(prev_hiddens, mtp.hidden_norm, t.rms_norm_eps, false, hid_norm, stream);
 
-    // Pack [emb_norm[:, i]; hid_norm[:, i]] into [2H, T] for input_projection.
     Tensor cat_in = alloc_bf16(arena, 2 * h, tokens);
     const std::size_t row_bytes = static_cast<std::size_t>(h) * 2;
     const std::size_t pitch     = row_bytes * 2;
@@ -618,89 +1578,14 @@ void mtp_append_history(const Parameters& p, const Config& c, const Tensor& next
     }
 }
 
-// Position-dependent middle of a single-token DSA layer: cache appends, indexer scores/top-k, and
-// sparse MQA attention. Executed eagerly between the captured position-independent graph segments.
-void dsa_decode_cache_and_attend(const Config& c, LayerDecodeState& layer_state,
-                                 const DecodeGraph::DsaRecord& rec, std::int32_t position,
-                                 float* d_scores, std::int32_t* d_lens, std::int32_t* d_idx,
-                                 cudaStream_t stream) {
-    const auto& ac = c.text.attention;
-    const auto& ix = c.text.indexer;
-    const std::int32_t qh = static_cast<std::int32_t>(ac.heads);
-    const std::int32_t kd = static_cast<std::int32_t>(ac.head_dim);
-    const std::int32_t ih = static_cast<std::int32_t>(ix.heads);
-    const std::int32_t id = static_cast<std::int32_t>(ix.head_dim);
-    const std::int32_t cap = layer_state.k_cache.ne[1];
-    if (position + 1 > cap) { throw std::invalid_argument("nemochonk decode: DSA cache overflow"); }
-    const std::size_t row = static_cast<std::size_t>(layer_state.k_cache.ne[0]) * 2;
-    if (cudaMemcpyAsync(static_cast<std::uint8_t*>(layer_state.k_cache.data) +
-                            static_cast<std::size_t>(position) * row,
-                        rec.k.data, row, cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
-        cudaMemcpyAsync(static_cast<std::uint8_t*>(layer_state.v_cache.data) +
-                            static_cast<std::size_t>(position) * row,
-                        rec.v.data, row, cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
-        cudaMemcpyAsync(static_cast<std::uint8_t*>(layer_state.ik_cache.data) +
-                            static_cast<std::size_t>(position) * layer_state.ik_cache.ne[0] * 2,
-                        rec.ik.data, static_cast<std::size_t>(id) * 2, cudaMemcpyDeviceToDevice,
-                        stream) != cudaSuccess) {
-        throw std::runtime_error("nemochonk decode: DSA cache copy failed");
-    }
-    const std::int32_t n = position + 1;
-    const float attn_scale = 1.0F / std::sqrt(static_cast<float>(kd));
-    const float wts_scale = 1.0F / (std::sqrt(static_cast<float>(id)) * std::sqrt(static_cast<float>(ih)));
-    Tensor q3(rec.q.data, DType::BF16, {kd, qh, 1});
-    Tensor out3(rec.attn.data, DType::BF16, {kd, qh, 1});
-    Tensor k_c = layer_state.k_cache.slice(1, 0, n);
-    Tensor v_c = layer_state.v_cache.slice(1, 0, n);
-    if (n <= static_cast<std::int32_t>(ix.top_k)) {
-        ops::dsa_attention_maybe_sparse(q3, k_c, v_c, nullptr, position, out3, attn_scale, stream);
-    } else {
-        Tensor lens(d_lens, DType::I32, {1});
-        ops::fill_causal_lens(lens, n, stream);
-        Tensor iq3(rec.iq.data, DType::BF16, {id, ih, 1});
-        Tensor ik_c = layer_state.ik_cache.slice(1, 0, n);
-        Tensor scores(d_scores, DType::FP32, {n, 1});
-        ops::indexer_scores(iq3, ik_c, rec.iw, scores, ih, id, wts_scale, stream);
-        const std::int32_t k_eff = std::min<std::int32_t>(static_cast<std::int32_t>(ix.top_k), n);
-        Tensor idx(d_idx, DType::I32, {k_eff, 1});
-        ops::indexer_topk(scores, lens, nullptr, idx, k_eff, 0, stream);
-        ops::dsa_attention_maybe_sparse(q3, k_c, v_c, &idx, position, out3, attn_scale, stream);
-    }
-}
-
-void begin_segment(cudaStream_t stream) {
-    const cudaError_t err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
-    if (err != cudaSuccess) {
-        throw std::runtime_error(std::string("nemochonk decode graph: begin capture failed: ") +
-                                 cudaGetErrorString(err));
-    }
-}
-
-cudaGraphExec_t end_segment(cudaStream_t stream) {
-    cudaGraph_t raw = nullptr;
-    const cudaError_t end_err = cudaStreamEndCapture(stream, &raw);
-    if (end_err != cudaSuccess || raw == nullptr) {
-        throw std::runtime_error(std::string("nemochonk decode graph: end capture failed: ") +
-                                 cudaGetErrorString(end_err));
-    }
-    cudaGraphExec_t exec = nullptr;
-    const cudaError_t inst_err = cudaGraphInstantiate(&exec, raw, nullptr, nullptr, 0);
-    (void)cudaGraphDestroy(raw);
-    if (inst_err != cudaSuccess || exec == nullptr) {
-        throw std::runtime_error(std::string("nemochonk decode graph: instantiate failed: ") +
-                                 cudaGetErrorString(inst_err));
-    }
-    return exec;
-}
-
 void decode_forward(const Parameters& p, const Config& c, std::int32_t token, Tensor& hidden,
                     Tensor* logits, WorkspaceArena& arena, DeviceExecutionView execution,
                     SequenceState& state, DecodeGraph* graph) {
-    const auto& t = c.text;
-    const cudaStream_t stream = execution.stream;
-    const std::int32_t hidden_size = static_cast<std::int32_t>(t.hidden_size);
+    const auto& t                    = c.text;
+    const cudaStream_t stream        = execution.stream;
+    const std::int32_t hidden_size   = static_cast<std::int32_t>(t.hidden_size);
     const std::int32_t streams_count = static_cast<std::int32_t>(t.residual.streams);
-    const std::int32_t layers = static_cast<std::int32_t>(t.num_hidden_layers);
+    const std::int32_t layers        = static_cast<std::int32_t>(t.num_hidden_layers);
     if (state.position < 0 || state.position >= state.capacity) {
         throw std::invalid_argument("nemochonk decode: position outside the state capacity");
     }
@@ -712,16 +1597,12 @@ void decode_forward(const Parameters& p, const Config& c, std::int32_t token, Te
         throw std::invalid_argument("nemochonk decode: hidden must be contiguous BF16 [H, 1]");
     }
     if (graph != nullptr) {
-        void* state_key = state.layers.empty() ? nullptr
-                                               : (state.layers[0].ssm.data != nullptr
-                                                      ? state.layers[0].ssm.data
-                                                      : state.layers[0].k_cache.data);
+        void* state_key  = state_key_of(state);
         void* logits_ptr = logits != nullptr ? logits->data : nullptr;
         const bool match = !graph->segments.empty() && graph->params == &p &&
                            graph->state_base == state_key && graph->hidden == hidden.data &&
                            graph->logits == logits_ptr;
         if (match) {
-            // Replay captured segments around the eager position-dependent DSA steps.
             const std::int32_t host_token = token;
             if (cudaMemcpyAsync(graph->d_token, &host_token, sizeof(std::int32_t),
                                 cudaMemcpyHostToDevice, stream) != cudaSuccess) {
@@ -732,10 +1613,11 @@ void decode_forward(const Parameters& p, const Config& c, std::int32_t token, Te
                 if (cudaGraphLaunch(graph->segments[s], stream) != cudaSuccess) {
                     throw std::runtime_error("nemochonk decode graph: segment launch failed");
                 }
-                const auto& rec = graph->dsa_records[s];
-                dsa_decode_cache_and_attend(c, state.layers[static_cast<std::size_t>(rec.layer)],
-                                            rec, state.position, graph->d_scores, graph->d_lens,
-                                            graph->d_idx, stream);
+                const auto& rec        = graph->dsa_records[s];
+                LayerDecodeState* lptr = &state.layers[static_cast<std::size_t>(rec.layer)];
+                const std::int32_t pos = state.position;
+                dsa_batch_cache_and_attend(c, 1, 1, &lptr, &pos, rec, graph->d_scores,
+                                           graph->d_lens, graph->d_idx, *graph->dsa_arena, stream);
             }
             if (cudaGraphLaunch(graph->segments[dsa_count], stream) != cudaSuccess) {
                 throw std::runtime_error("nemochonk decode graph: final segment launch failed");
@@ -743,12 +1625,12 @@ void decode_forward(const Parameters& p, const Config& c, std::int32_t token, Te
             state.position += 1;
             return;
         }
-        // First call (or pointer change): (re)initialize fixed scratch buffers and capture.
         for (cudaGraphExec_t exec : graph->segments) {
             if (exec != nullptr) { (void)cudaGraphExecDestroy(exec); }
         }
         graph->segments.clear();
         graph->dsa_records.clear();
+        if (!graph->dsa_arena) { graph->dsa_arena = std::make_unique<DeviceArena>(4ULL << 20); }
         if (graph->d_token == nullptr) {
             if (cudaMalloc(&graph->d_token, sizeof(std::int32_t)) != cudaSuccess ||
                 cudaMalloc(&graph->d_scores,
@@ -760,10 +1642,10 @@ void decode_forward(const Parameters& p, const Config& c, std::int32_t token, Te
                 throw std::runtime_error("nemochonk decode graph: scratch allocation failed");
             }
         }
-        graph->params = &p;
+        graph->params     = &p;
         graph->state_base = state_key;
-        graph->hidden = hidden.data;
-        graph->logits = logits_ptr;
+        graph->hidden     = hidden.data;
+        graph->logits     = logits_ptr;
 
         const std::int32_t host_token = token;
         if (cudaMemcpyAsync(graph->d_token, &host_token, sizeof(std::int32_t),
@@ -789,15 +1671,15 @@ void decode_forward(const Parameters& p, const Config& c, std::int32_t token, Te
                     throw std::runtime_error("nemochonk decode: the stream copy failed");
                 }
             }
-            Tensor* in = &streams_a;
-            Tensor* out = &streams_b;
+            Tensor* in     = &streams_a;
+            Tensor* out    = &streams_b;
             Tensor attn_in = alloc_bf16(arena, hidden_size, 1);
-            Tensor mixer = alloc_bf16(arena, hidden_size, 1);
-            Tensor ffn_in = alloc_bf16(arena, hidden_size, 1);
-            Tensor update = alloc_bf16(arena, hidden_size, 1);
+            Tensor mixer   = alloc_bf16(arena, hidden_size, 1);
+            Tensor ffn_in  = alloc_bf16(arena, hidden_size, 1);
+            Tensor update  = alloc_bf16(arena, hidden_size, 1);
             for (std::int32_t layer = 0; layer < layers; ++layer) {
-                auto lscope = arena.scope();
-                const auto& lp = p.layers[static_cast<std::size_t>(layer)];
+                auto lscope       = arena.scope();
+                const auto& lp    = p.layers[static_cast<std::size_t>(layer)];
                 auto* layer_state = &state.layers[static_cast<std::size_t>(layer)];
                 ops::wide_residual_read(*in, lp.attention_connection.read, lp.attention_norm,
                                         t.rms_norm_eps, streams_count, attn_in, stream);
@@ -810,28 +1692,27 @@ void decode_forward(const Parameters& p, const Config& c, std::int32_t token, Te
                 if (lp.is_gdp) {
                     gdp_attention(c, lp.gdp, attn_in, mixer, arena, execution, layer_state);
                 } else {
-                    const auto& ac = t.attention;
-                    const auto& ix = t.indexer;
+                    const auto& ac        = t.attention;
+                    const auto& ix        = t.indexer;
                     const std::int32_t qh = static_cast<std::int32_t>(ac.heads);
                     const std::int32_t kd = static_cast<std::int32_t>(ac.head_dim);
                     const std::int32_t id = static_cast<std::int32_t>(ix.head_dim);
-                    Tensor q = project(lp.dsa.wq, attn_in, 1, arena, stream);
-                    Tensor k = project(lp.dsa.wk, attn_in, 1, arena, stream);
-                    Tensor v = project(lp.dsa.wv, attn_in, 1, arena, stream);
-                    Tensor qn = alloc_bf16(arena, hidden_size, 1);
+                    Tensor q              = project(lp.dsa.wq, attn_in, 1, arena, stream);
+                    Tensor k              = project(lp.dsa.wk, attn_in, 1, arena, stream);
+                    Tensor v              = project(lp.dsa.wv, attn_in, 1, arena, stream);
+                    Tensor qn             = alloc_bf16(arena, hidden_size, 1);
                     ops::layer_norm(attn_in, lp.indexer.q_input_norm, lp.indexer.q_input_norm_bias,
                                     ix.norm_eps, qn, stream);
-                    Tensor iq = project(lp.indexer.wq_b, qn, 1, arena, stream);
+                    Tensor iq     = project(lp.indexer.wq_b, qn, 1, arena, stream);
                     Tensor ik_raw = project(lp.indexer.wk, attn_in, 1, arena, stream);
-                    Tensor iw = project(lp.indexer.weights_proj, attn_in, 1, arena, stream);
-                    Tensor ik = alloc_bf16(arena, id, 1);
+                    Tensor iw     = project(lp.indexer.weights_proj, attn_in, 1, arena, stream);
+                    Tensor ik     = alloc_bf16(arena, id, 1);
                     ops::layer_norm(ik_raw, lp.indexer.k_norm, lp.indexer.k_norm_bias, ix.norm_eps,
                                     ik, stream);
                     Tensor attn = alloc_bf16(arena, qh * kd, 1);
                     graph->segments.push_back(end_segment(stream));
                     capturing = false;
-                    DecodeGraph::DsaRecord rec{layer, q, k, v, iq, ik, iw, attn};
-                    graph->dsa_records.push_back(rec);
+                    graph->dsa_records.push_back(DecodeGraph::DsaRecord{layer, q, k, v, iq, ik, iw, attn});
                     begin_segment(stream);
                     capturing = true;
                     project_into(lp.dsa.wo, attn, mixer, arena, stream);
@@ -872,16 +1753,16 @@ void decode_forward(const Parameters& p, const Config& c, std::int32_t token, Te
             graph->dsa_records.clear();
             throw;
         }
-        // Capture does not execute kernels, so replay once now to compute this token.
         const std::size_t dsa_count = graph->dsa_records.size();
         for (std::size_t s = 0; s < dsa_count; ++s) {
             if (cudaGraphLaunch(graph->segments[s], stream) != cudaSuccess) {
                 throw std::runtime_error("nemochonk decode graph: initial segment launch failed");
             }
-            const auto& rec = graph->dsa_records[s];
-            dsa_decode_cache_and_attend(c, state.layers[static_cast<std::size_t>(rec.layer)], rec,
-                                        state.position, graph->d_scores, graph->d_lens,
-                                        graph->d_idx, stream);
+            const auto& rec        = graph->dsa_records[s];
+            LayerDecodeState* lptr = &state.layers[static_cast<std::size_t>(rec.layer)];
+            const std::int32_t pos = state.position;
+            dsa_batch_cache_and_attend(c, 1, 1, &lptr, &pos, rec, graph->d_scores, graph->d_lens,
+                                       graph->d_idx, *graph->dsa_arena, stream);
         }
         if (cudaGraphLaunch(graph->segments[dsa_count], stream) != cudaSuccess) {
             throw std::runtime_error("nemochonk decode graph: initial final segment launch failed");
@@ -889,72 +1770,13 @@ void decode_forward(const Parameters& p, const Config& c, std::int32_t token, Te
         state.position += 1;
         return;
     }
-    auto scope = arena.scope();
+    auto scope              = arena.scope();
     std::int32_t host_token = token;
-    Tensor ids = arena.alloc(DType::I32, {1});
+    Tensor ids              = arena.alloc(DType::I32, {1});
     if (cudaMemcpyAsync(ids.data, &host_token, 4, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
         throw std::runtime_error("nemochonk decode: the token upload failed");
     }
-    Tensor emb = alloc_bf16(arena, hidden_size, 1);
-    ops::embedding(ids, p.token_embedding, emb, stream);
-    Tensor streams_a = alloc_bf16(arena, hidden_size, streams_count, 1);
-    Tensor streams_b = alloc_bf16(arena, hidden_size, streams_count, 1);
-    for (std::int32_t s = 0; s < streams_count; ++s) {
-        if (cudaMemcpy2DAsync(static_cast<std::uint8_t*>(streams_a.data) +
-                                  static_cast<std::size_t>(s) * hidden_size * 2,
-                              static_cast<std::size_t>(hidden_size * streams_count) * 2, emb.data,
-                              static_cast<std::size_t>(hidden_size) * 2, static_cast<std::size_t>(hidden_size) * 2,
-                              1, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
-            throw std::runtime_error("nemochonk decode: the stream copy failed");
-        }
-    }
-    Tensor* in = &streams_a;
-    Tensor* out = &streams_b;
-    Tensor attn_in = alloc_bf16(arena, hidden_size, 1);
-    Tensor mixer = alloc_bf16(arena, hidden_size, 1);
-    Tensor ffn_in = alloc_bf16(arena, hidden_size, 1);
-    Tensor update = alloc_bf16(arena, hidden_size, 1);
-    for (std::int32_t layer = 0; layer < layers; ++layer) {
-        auto lscope = arena.scope();
-        const auto& lp = p.layers[static_cast<std::size_t>(layer)];
-        auto* layer_state = &state.layers[static_cast<std::size_t>(layer)];
-        ops::wide_residual_read(*in, lp.attention_connection.read, lp.attention_norm, t.rms_norm_eps,
-                                streams_count, attn_in, stream);
-        Tensor shortcut;
-        if (lp.is_moe) {
-            shortcut = alloc_bf16(arena, hidden_size, 1);
-            ops::wide_residual_read(*in, lp.moe.shortcut_reader, lp.moe.shortcut_norm, t.rms_norm_eps,
-                                    streams_count, shortcut, stream);
-        }
-        if (lp.is_gdp) {
-            gdp_attention(c, lp.gdp, attn_in, mixer, arena, execution, layer_state);
-        } else {
-            dsa_attention(c, lp, attn_in, mixer, arena, execution, layer_state, state.position);
-        }
-        if (lp.has_ffn) {
-            ops::wide_residual_write_read(*in, mixer, lp.attention_connection.write,
-                                          lp.attention_connection.retention, t.residual.max_forget,
-                                          lp.ffn_connection.read, lp.ffn_norm, t.rms_norm_eps,
-                                          streams_count, *out, ffn_in, stream);
-            std::swap(in, out);
-            if (lp.is_moe) {
-                moe_ffn(c, lp, shortcut, ffn_in, update, arena, execution);
-            } else {
-                dense_ffn(c, lp, ffn_in, update, arena, stream);
-            }
-            ops::wide_residual_write(*in, update, lp.ffn_connection.write, lp.ffn_connection.retention,
-                                     t.residual.max_forget, streams_count, *out, stream);
-            std::swap(in, out);
-        } else {
-            ops::wide_residual_write(*in, mixer, lp.attention_connection.write, lp.attention_connection.retention,
-                                     t.residual.max_forget, streams_count, *out, stream);
-            std::swap(in, out);
-        }
-    }
-    ops::wide_residual_read(*in, p.wide_residual_readout, p.final_norm, t.rms_norm_eps, streams_count,
-                            hidden, stream);
-    if (logits != nullptr) { project_into(p.output_head, hidden, *logits, arena, stream); }
-    state.position += 1;
+    run_trunk_forward(p, c, ids, hidden, logits, arena, execution, &state, state.position, nullptr);
 }
 
 } // namespace infernix::models::nemochonk::execution

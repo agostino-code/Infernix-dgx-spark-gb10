@@ -94,11 +94,15 @@ void launch_residual_exact_rht16(const Tensor& x, const Weight& weight, Nvfp4A4W
         constexpr int kRowScaleThreads =
             ActivationGeometry::kGroupsPerRow <= 64
                 ? 64
-                : (ActivationGeometry::kGroupsPerRow == 128
-                       ? 128
-                       : (ActivationGeometry::kGroupsPerRow <= 160
-                              ? 160
-                              : (ActivationGeometry::kGroupsPerRow == 384 ? 384 : 256)));
+                : (ActivationGeometry::kGroupsPerRow == 96
+                       ? 96
+                       : (ActivationGeometry::kGroupsPerRow == 128
+                              ? 128
+                              : (ActivationGeometry::kGroupsPerRow <= 160
+                                     ? 160
+                                     : (ActivationGeometry::kGroupsPerRow == 192
+                                            ? 192
+                                            : (ActivationGeometry::kGroupsPerRow == 384 ? 384 : 256)))));
         CUDA_CHECK(pdl::launch_with(
             dep, {dim3(written_tokens), dim3(kRowScaleThreads), 0, stream},
             nvfp4_a4_row_scaled_residual_quantize_kernel<ActivationGeometry, kRowScaleThreads, Terms,
@@ -247,12 +251,20 @@ void launch_nvfp4_a4_quantize(const Tensor& x, const Weight& weight, Nvfp4A4Work
         launch_quantize_exact<Nvfp4Activation512Geometry>(x, weight, workspace, layout, stream,
                                                           reciprocal_quotient);
         return;
+    case Nvfp4Activation1536Geometry::kInputRows:
+        launch_quantize_exact<Nvfp4Activation1536Geometry>(x, weight, workspace, layout, stream,
+                                                           reciprocal_quotient);
+        return;
     case Nvfp4Activation2048Geometry::kInputRows:
         launch_quantize_exact<Nvfp4Activation2048Geometry>(x, weight, workspace, layout, stream,
                                                            reciprocal_quotient);
         return;
     case Nvfp4Activation2560Geometry::kInputRows:
         launch_quantize_exact<Nvfp4Activation2560Geometry>(x, weight, workspace, layout, stream,
+                                                           reciprocal_quotient);
+        return;
+    case Nvfp4Activation3072Geometry::kInputRows:
+        launch_quantize_exact<Nvfp4Activation3072Geometry>(x, weight, workspace, layout, stream,
                                                            reciprocal_quotient);
         return;
     case Nvfp4Activation4096Geometry::kInputRows:
@@ -266,6 +278,10 @@ void launch_nvfp4_a4_quantize(const Tensor& x, const Weight& weight, Nvfp4A4Work
     case Nvfp4Activation6144Geometry::kInputRows:
         launch_quantize_exact<Nvfp4Activation6144Geometry>(x, weight, workspace, layout, stream,
                                                            reciprocal_quotient);
+        return;
+    case Nvfp4Activation12288Geometry::kInputRows:
+        launch_quantize_exact<Nvfp4Activation12288Geometry>(x, weight, workspace, layout, stream,
+                                                            reciprocal_quotient);
         return;
     case Nvfp4Activation17408Geometry::kInputRows:
         launch_quantize_exact<Nvfp4Activation17408Geometry>(x, weight, workspace, layout, stream,

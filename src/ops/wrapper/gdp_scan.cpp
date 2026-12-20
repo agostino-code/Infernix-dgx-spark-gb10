@@ -19,13 +19,52 @@ void gdp_prepare_native(const GdpScanConfig& cfg, const Tensor& qc, const Tensor
 
 void gdp_scan_native(const GdpScanConfig& cfg, const Tensor& q_norm, const Tensor& k_norm,
                      const Tensor& v, const Tensor& decay, const Tensor& beta,
-                     const Tensor& ssm_in, Tensor& ssm_out, Tensor* out, cudaStream_t stream) {
+                     const Tensor& ssm_in, Tensor& ssm_out, Tensor* out, cudaStream_t stream,
+                     WorkspaceArena* workspace) {
     if (cfg.key_dim != 128 || cfg.heads <= 0 || cfg.value_dim <= 0 || cfg.householder < 1 ||
         cfg.householder > 4) {
         throw std::invalid_argument("gdp_scan_native: invalid config");
     }
     detail::gdp_scan_native_launch(cfg, q_norm, k_norm, v, decay, beta, ssm_in, ssm_out, out,
-                                   stream);
+                                   stream, workspace);
+}
+
+void gdp_prefill_fused_native(const GdpScanConfig& cfg, const Tensor& qc, const Tensor& kc,
+                              const Tensor& v, const Tensor& a, const Tensor& beta_logits,
+                              const Tensor& a_log, const Tensor& dt_bias, const Tensor& ssm_in,
+                              Tensor& ssm_out, Tensor& out, WorkspaceArena& workspace,
+                              cudaStream_t stream) {
+    if (cfg.key_dim != 128 || cfg.heads <= 0 || cfg.value_dim <= 0 || cfg.householder < 1 ||
+        cfg.householder > 4) {
+        throw std::invalid_argument("gdp_prefill_fused_native: invalid config");
+    }
+    detail::gdp_prefill_fused_native_launch(cfg, qc, kc, v, a, beta_logits, a_log, dt_bias, ssm_in,
+                                            ssm_out, out, workspace, stream);
+}
+
+void gdp_scan_batched_lanes(const GdpScanConfig& cfg, std::int32_t lanes,
+                            std::int32_t tokens_per_lane, const Tensor& q_norm,
+                            const Tensor& k_norm, const Tensor& v, const Tensor& decay,
+                            const Tensor& beta, const std::uint64_t* ssm_in_ptrs,
+                            const std::uint64_t* ssm_out_ptrs, Tensor& out, cudaStream_t stream) {
+    if (cfg.key_dim != 128 || cfg.heads <= 0 || cfg.value_dim <= 0 || cfg.householder < 1 ||
+        cfg.householder > 4 || lanes <= 0 || tokens_per_lane <= 0) {
+        throw std::invalid_argument("gdp_scan_batched_lanes: invalid arguments");
+    }
+    detail::gdp_scan_batched_lanes_launch(cfg, lanes, tokens_per_lane, q_norm, k_norm, v, decay,
+                                          beta, ssm_in_ptrs, ssm_out_ptrs, out, stream);
+}
+
+void gdp_conv1d_silu_batched_lanes(std::int32_t lanes, std::int32_t tokens_per_lane,
+                                   const Tensor& x, const Tensor& weight,
+                                   const std::uint64_t* state_ptrs,
+                                   const std::uint64_t* rec_ptrs, Tensor& out,
+                                   cudaStream_t stream) {
+    if (lanes <= 0 || tokens_per_lane <= 0 || x.ne[0] <= 0 || x.ne[1] != lanes * tokens_per_lane) {
+        throw std::invalid_argument("gdp_conv1d_silu_batched_lanes: invalid arguments");
+    }
+    detail::gdp_conv1d_silu_batched_lanes_launch(lanes, tokens_per_lane, x, weight, state_ptrs,
+                                                 rec_ptrs, out, stream);
 }
 
 void gdp_commit_multilayer(const GdpScanConfig& cfg, std::int32_t layers, std::int32_t kept,

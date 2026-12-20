@@ -1,44 +1,57 @@
 #pragma once
 
-// NemoChonk per-sequence decode state and the one-token decode step. The state holds the DSA KV
-// caches (k/v [256, capacity] and the indexer key cache [128, capacity] per DSA layer) and the GDP
-// conv/SSM states ([width, 3] and [128, 128, 24] FP32 per GDP layer). The caller allocates and
-// zero-initializes the tensors; a prefill with `state` seeds them at columns 0..T-1 and position T.
+// NemoChonk per-sequence decode state, dual-stream MoE overlap state, and segmented CUDA Graph
+// structures for single- and multi-lane decode/verify/MTP execution.
 
 #include "core/arena.h"
 #include "core/device.h"
 #include "models/nemochonk/execution/parameters.h"
 
+#include <array>
+#include <cstdint>
 #include <cuda_runtime.h>
+#include <memory>
 #include <vector>
 
 namespace infernix::models::nemochonk::execution {
 
 struct LayerDecodeState {
-    Tensor k_cache, v_cache; // DSA layers: [256, capacity] BF16
-    Tensor ik_cache;         // DSA layers: [128, capacity] BF16
+    Tensor k_cache, v_cache;       // DSA layers: [256, capacity] BF16
+    Tensor ik_cache;               // DSA layers: [128, capacity] BF16
     Tensor q_conv, k_conv, v_conv; // GDP layers: [width, 3] BF16
     Tensor ssm;                    // GDP layers: [128, value_head_dim (64), value_heads] FP32
 };
 
 struct SequenceState {
-    std::int32_t position = 0; // tokens already processed
-    std::int32_t capacity = 0; // cache columns (max position + 1)
+    std::int32_t position = 0;            // tokens already processed
+    std::int32_t capacity = 0;            // cache columns (max position + 1)
     std::vector<LayerDecodeState> layers; // one per text block
     LayerDecodeState mtp;                 // the MTP layer's DSA caches
     std::int32_t mtp_position = 0;
 };
 
-// The state's byte size for a sequence of at most `capacity` positions, and the view of an
-// already allocated device buffer of that size (the caller zeroes it once for a fresh sequence;
-// every tensor is 256-byte aligned). The MTP caches are not part of the layout: the trunk
-// execution does not run the MTP layer yet.
 [[nodiscard]] std::size_t sequence_state_bytes(const TextConfig& t, std::int32_t capacity);
 [[nodiscard]] SequenceState sequence_state_view(const TextConfig& t, std::int32_t capacity,
                                                 std::uint8_t* base);
 
-// Captured position-independent CUDA Graph segments of one lane's decode_forward (between the DSA
-// layers' cache copy + indexer + attention steps). Owned by ProgramImpl and freed on destruction.
+// Optional non-blocking side stream + private workspace for overlapping shortcut-routed MoE
+// with GDP/DSA + shared FFN (100% CUDA-Graph capturable via fork/join events).
+struct MoeSideStream {
+    cudaStream_t stream           = nullptr;
+    cudaEvent_t ev_shortcut_ready = nullptr;
+    cudaEvent_t ev_moe_done       = nullptr;
+    std::unique_ptr<DeviceArena> arena;
+    bool enabled                  = false;
+
+    MoeSideStream() = default;
+    ~MoeSideStream() noexcept;
+    MoeSideStream(const MoeSideStream&)            = delete;
+    MoeSideStream& operator=(const MoeSideStream&) = delete;
+
+    void init(std::size_t arena_bytes = 16ULL << 20);
+};
+
+// Captured position-independent CUDA Graph segments of one lane's legacy decode_forward.
 struct DecodeGraph {
     struct DsaRecord {
         std::int32_t layer = 0;
@@ -53,6 +66,7 @@ struct DecodeGraph {
     float* d_scores        = nullptr; // [capacity] FP32
     std::int32_t* d_lens   = nullptr; // [1] I32
     std::int32_t* d_idx    = nullptr; // [top_k] I32
+    std::unique_ptr<DeviceArena> dsa_arena;
     std::vector<cudaGraphExec_t> segments;
     std::vector<DsaRecord> dsa_records;
 
@@ -62,10 +76,88 @@ struct DecodeGraph {
     DecodeGraph& operator=(const DecodeGraph&) = delete;
 };
 
-// One decode token at `position = state.position`: writes hidden BF16 [H, 1] and, when `logits`
-// is non-null, the vocab logits ([V, 1]; FP32 when the config records head_dtype float32), then
-// advances state.position. When `graph` is non-null, captures/replays the position-independent
-// segments between the DSA cache/indexer/attention steps.
+// Captured segmented CUDA Graph for batched multi-lane decode/verify (B * T_per_lane <= 8),
+// owning private graph workspace + GDP pointer tables + split-K DSA scratch so multiple cached
+// graphs never collide.
+struct BatchDecodeGraph {
+    static constexpr std::int32_t kMaxLanes = 8;
+
+    struct DsaRecord {
+        std::int32_t layer = 0;
+        Tensor q, k, v, iq, ik, iw, attn;
+    };
+
+    const void* params            = nullptr;
+    std::int32_t lanes            = 0;
+    std::int32_t tokens_per_lane  = 0;
+    bool recording                = false;
+    bool allow_draft_prune        = false;
+    std::uint32_t base_token_mask = 0;
+    bool use_moe_side             = false;
+    void* ids_ptr                 = nullptr;
+    void* hidden_ptr              = nullptr;
+    void* logits_ptr              = nullptr;
+    void* screened_ptr            = nullptr;
+    std::array<void*, kMaxLanes> state_keys{};
+    std::array<void*, kMaxLanes> replay_keys{};
+
+    std::unique_ptr<DeviceArena> graph_arena;
+    std::unique_ptr<DeviceArena> dsa_arena;
+    std::uint64_t* d_gdp_ptrs = nullptr; // [7 * gdp_layers * kMaxLanes] U64
+    std::int32_t gdp_layers   = 0;
+    float* d_scores           = nullptr; // [capacity * tokens_per_lane] FP32
+    std::int32_t scores_cap   = 0;
+    std::int32_t* d_lens      = nullptr; // [8] I32
+    std::int32_t* d_idx       = nullptr; // [top_k * 8] I32
+    std::int32_t idx_cap      = 0;
+    std::uint64_t lru_tick    = 0;
+
+    std::vector<cudaGraphExec_t> segments;
+    std::vector<DsaRecord> dsa_records;
+
+    BatchDecodeGraph() = default;
+    ~BatchDecodeGraph() noexcept;
+    BatchDecodeGraph(const BatchDecodeGraph&)            = delete;
+    BatchDecodeGraph& operator=(const BatchDecodeGraph&) = delete;
+
+    void reset_segments() noexcept;
+};
+
+// Captured 2-segment CUDA Graph for batched multi-lane MTP draft steps (B <= 4).
+struct MtpStepGraph {
+    static constexpr std::int32_t kMaxLanes = 8;
+
+    const void* params   = nullptr;
+    std::int32_t lanes   = 0;
+    bool use_moe_side    = false;
+    void* tokens_ptr     = nullptr;
+    void* prev_h_ptr     = nullptr;
+    void* out_h_ptr      = nullptr;
+    void* logits_ptr     = nullptr;
+    void* screened_ptr   = nullptr;
+    std::array<void*, kMaxLanes> state_keys{};
+
+    std::unique_ptr<DeviceArena> graph_arena;
+    std::unique_ptr<DeviceArena> dsa_arena;
+    float* d_scores         = nullptr;
+    std::int32_t scores_cap = 0;
+    std::int32_t* d_lens    = nullptr;
+    std::int32_t* d_idx     = nullptr;
+    std::int32_t idx_cap    = 0;
+    std::uint64_t lru_tick  = 0;
+
+    DecodeGraph::DsaRecord dsa_record{};
+    cudaGraphExec_t seg_pre  = nullptr;
+    cudaGraphExec_t seg_post = nullptr;
+
+    MtpStepGraph() = default;
+    ~MtpStepGraph() noexcept;
+    MtpStepGraph(const MtpStepGraph&)            = delete;
+    MtpStepGraph& operator=(const MtpStepGraph&) = delete;
+
+    void reset_segments() noexcept;
+};
+
 void decode_forward(const Parameters& p, const Config& c, std::int32_t token, Tensor& hidden,
                     Tensor* logits, WorkspaceArena& arena, DeviceExecutionView execution,
                     SequenceState& state, DecodeGraph* graph = nullptr);

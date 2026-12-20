@@ -29,7 +29,7 @@ EngineOptions normalize_nemochonk_options(EngineOptions options) {
            "only MTP speculative drafting is supported");
     refuse(options.lossless || options.reference, "the lossless route is not supported yet");
     refuse(options.enable_vision, "vision inputs are not supported yet");
-    if (options.prefill_chunk == 0) { options.prefill_chunk = 256; }
+    if (options.prefill_chunk == 0) { options.prefill_chunk = 4096; }
     if (options.max_concurrency == 0) { options.max_concurrency = 1; }
     return options;
 }
