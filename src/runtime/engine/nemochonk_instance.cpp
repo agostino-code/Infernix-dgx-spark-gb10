@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "core/startup.h"
 #include "models/nemochonk/load.h"
+#include "models/nemochonk/program/fast_paths.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/engine_plan.h"
 
@@ -89,6 +90,9 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
     }
     auto model = models::nemochonk::materialize_model(std::move(plan), device, &options.startup_observer);
     auto instance = std::make_unique<NemoChonkInstance>(std::move(model), options);
+    const models::nemochonk::FastPathSelection fast =
+        models::nemochonk::select_fast_paths(instance->parameters, instance->model->config().text, options);
+    program_options.fast_paths = fast.forward();
     instance->program = std::make_unique<models::nemochonk::Program>(instance->parameters, device, program_options);
     // The state capacity resolution (the Program's own fixed buffers; no paged pool).
     KvCapacityResolution& resolution = instance->kv_capacity_resolution;
@@ -117,7 +121,9 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
     summary.device_object_count = stats.device_object_count;
     summary.host_object_count = stats.host_object_count;
     summary.weight_formats = {"mxfp4_e2m1_g32_e8m0", "bf16", "fp32"};
-    summary.request_invariant = true;
+    for (const FastPath path : fast.paths) { summary.fast_paths.emplace_back(fast_path_name(path)); }
+    summary.fast_paths_disabled = !options.fast_paths;
+    summary.request_invariant   = fast.request_invariant();
     ModelMetadata metadata;
     metadata.model_id = instance->model->info().name;
     metadata.vocab_size = text.vocab_size;

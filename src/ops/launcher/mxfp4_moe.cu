@@ -20,12 +20,13 @@ float parse_draft_prune_env() {
     return (v > 0.0F && v < 1.0F) ? v : 0.0F;
 }
 
-bool use_prefill_moe_a4() {
-    static const bool enabled = [] {
+int prefill_moe_a4_env_override() {
+    static const int mode = [] {
         const char* s = std::getenv("INFERNIX_PREFILL_MOE_A4");
-        return s != nullptr && s[0] == '1';
+        if (s == nullptr || s[0] == '\0') return -1;
+        return s[0] == '1' ? 1 : 0;
     }();
-    return enabled;
+    return mode;
 }
 
 } // namespace
@@ -149,14 +150,17 @@ void mxfp4_moe_batch_launch(const Tensor& x, const Tensor& idx, const Tensor& wt
 void mxfp4_moe_prefill_launch(const Tensor& x, const Tensor& idx, const Tensor& wt,
                               const Tensor& table, std::int32_t experts, std::int32_t topk,
                               std::int32_t latent, std::int32_t inter, float clamp_scale,
-                              WorkspaceArena& arena, Tensor& acc, cudaStream_t stream) {
+                              WorkspaceArena& arena, Tensor& acc, cudaStream_t stream,
+                              bool allow_a4) {
     const std::int32_t tokens        = x.ne[1];
     const auto* x_base               = static_cast<const __nv_bfloat16*>(x.data);
     const auto* idx_base             = static_cast<const std::int32_t*>(idx.data);
     const auto* wt_base              = static_cast<const float*>(wt.data);
     const auto* tbl                  = static_cast<const std::uint64_t*>(table.data);
     auto* acc_base                   = static_cast<float*>(acc.data);
-    const bool use_a4 = use_prefill_moe_a4() && (latent % 64 == 0) && (inter % 64 == 0);
+    const int env_a4 = prefill_moe_a4_env_override();
+    const bool want_a4 = (env_a4 >= 0) ? (env_a4 == 1) : allow_a4;
+    const bool use_a4 = want_a4 && (latent % 64 == 0) && (inter % 64 == 0);
     // A4 OMMA uses 4x smaller act storage (MXFP4) so 4096-token chunks fit cleanly and halve
     // total expert weight reads across 8K/16K long-context prefills; BF16 path stays at 2048.
     const std::int32_t kMaxChunk = use_a4 ? 4096 : 2048;

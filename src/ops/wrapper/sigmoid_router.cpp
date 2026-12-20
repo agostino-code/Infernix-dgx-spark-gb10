@@ -10,7 +10,7 @@ namespace infernix::ops {
 
 void sigmoid_router(const Tensor& x, const Tensor& gate, const Tensor& bias, Tensor& idx,
                     Tensor& wt, std::int32_t experts, std::int32_t topk, float route_scale,
-                    WorkspaceArena& workspace, cudaStream_t stream) {
+                    WorkspaceArena& workspace, cudaStream_t stream, bool allow_mma) {
     if (x.data == nullptr || x.dtype != DType::BF16 || !x.is_contiguous() || x.ne[0] <= 0 ||
         x.ne[1] <= 0 || gate.data == nullptr || gate.dtype != DType::BF16 || !gate.is_contiguous()) {
         throw std::invalid_argument("sigmoid_router: x [K, T] and gate [K, E] must be contiguous BF16");
@@ -32,7 +32,8 @@ void sigmoid_router(const Tensor& x, const Tensor& gate, const Tensor& bias, Ten
     }
     auto scope = workspace.scope();
     Tensor scores = workspace.alloc(DType::FP32, {experts, x.ne[1]});
-    detail::sigmoid_router_launch(x, gate, bias, scores, idx, wt, k, experts, topk, route_scale, stream);
+    detail::sigmoid_router_launch(x, gate, bias, scores, idx, wt, k, experts, topk, route_scale,
+                                  stream, allow_mma);
 }
 
 } // namespace infernix::ops

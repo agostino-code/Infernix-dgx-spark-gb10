@@ -52,6 +52,6 @@ void mxfp4_moe_batch(const Tensor& x, const Tensor& idx, const Tensor& wt, const
 void mxfp4_moe_prefill(const Tensor& x, const Tensor& idx, const Tensor& wt, const Tensor& table,
                        std::int32_t experts, std::int32_t topk, std::int32_t latent,
                        std::int32_t inter, float clamp_scale, WorkspaceArena& arena, Tensor& acc,
-                       cudaStream_t stream = nullptr);
+                       cudaStream_t stream = nullptr, bool allow_a4 = false);
 
 } // namespace infernix::ops

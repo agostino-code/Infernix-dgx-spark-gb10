@@ -674,8 +674,8 @@ public:
     }
 
     bool is_lane_greedy_screened(const Lane& lane) const {
-        return params.output_head_screen.has_value() && lane.options &&
-               lane.options->sampling.temperature == 0.0F &&
+        return options.fast_paths.screened_lm_head && params.output_head_screen.has_value() &&
+               lane.options && lane.options->sampling.temperature == 0.0F &&
                lane.options->sampling.presence_penalty == 0.0F &&
                lane.options->sampling.frequency_penalty == 0.0F;
     }
@@ -1138,20 +1138,22 @@ public:
                                            cudaMemcpyHostToDevice, stream),
                            "the prompt ids chunk copy");
                 execution::prefill_forward(params, config, ids_part, hidden_part, nullptr, *arena,
-                                           execution, &st, &moe_side);
+                                           execution, &st, &moe_side, options.fast_paths);
                 if (mtp_draft_tokens > 0 && params.mtp.has_value()) {
                     if (have_carry) {
                         Tensor first_id = ids_part.slice(0, 0, 1);
                         execution::mtp_append_history(params, config, first_id, carry_h, *arena,
                                                       execution, st,
-                                                      static_cast<std::int32_t>(begin - 1));
+                                                      static_cast<std::int32_t>(begin - 1),
+                                                      options.fast_paths);
                     }
                     if (count > 1) {
                         Tensor next_ids = ids_part.slice(0, 1, static_cast<std::int32_t>(count - 1));
                         Tensor prev_h = hidden_part.slice(1, 0, static_cast<std::int32_t>(count - 1));
                         execution::mtp_append_history(params, config, next_ids, prev_h, *arena,
                                                       execution, st,
-                                                      static_cast<std::int32_t>(begin));
+                                                      static_cast<std::int32_t>(begin),
+                                                      options.fast_paths);
                     }
                     if (begin + count < n) {
                         check_cuda(cudaMemcpyAsync(carry_h.data,
@@ -1240,6 +1242,7 @@ public:
         if (rows == 0 || rows > 4 || mtp_draft_tokens == 0 || !params.mtp.has_value()) {
             return false;
         }
+        if (rows > 1 && !options.fast_paths.batched_decode) { return false; }
         std::array<std::uint32_t, kMaximumConcurrency> lane_ids{};
         std::array<execution::SequenceState*, kMaximumConcurrency> st_ptrs{};
         std::array<execution::GdpReplayRecord*, kMaximumConcurrency> rep_ptrs{};
@@ -1298,7 +1301,8 @@ public:
                                    cudaMemcpyHostToDevice, stream),
                    "the MTP initial tokens upload");
 
-        const bool use_screened = params.output_head_screen.has_value();
+        const bool use_screened =
+            options.fast_paths.screened_lm_head && params.output_head_screen.has_value();
         for (std::uint32_t d = 0; d < K; ++d) {
             nvtx::ScopedRange draft_range(nvtx::Name::DecodeMtpDraft, nvtx::Category::Mtp, d);
             std::uint8_t* in_h  = (d & 1U) == 0U ? d_mtp_h_a : d_mtp_h_b;
@@ -1315,12 +1319,12 @@ public:
                         : nullptr;
                 execution::mtp_step_batch(params, config, B, tok_in, prev_t, next_t, nullptr,
                                           &tok_out, *arena, execution, st_ptrs.data(), &moe_side,
-                                          mg);
+                                          mg, options.fast_paths);
             } else {
                 Tensor lg_b(logits, logit_dtype(), {vocab, B});
                 execution::mtp_step_batch(params, config, B, tok_in, prev_t, next_t, &lg_b,
                                           nullptr, *arena, execution, st_ptrs.data(), &moe_side,
-                                          nullptr);
+                                          nullptr, options.fast_paths);
                 ops::argmax(lg_b, tok_out, vocab, stream);
             }
         }
@@ -1361,14 +1365,14 @@ public:
                 execution::batch_trunk_forward(params, config, B, T_per, ids_t, hid_t, nullptr,
                                                &argmax_t, *arena, execution, st_ptrs.data(),
                                                rep_ptrs.data(), /*allow_draft_prune=*/true,
-                                               base_mask, &moe_side, bg);
+                                               base_mask, &moe_side, bg, options.fast_paths);
             } else {
                 auto scope  = arena->scope();
                 Tensor lg_t = arena->alloc(logit_dtype(), {vocab, T_tot});
                 execution::batch_trunk_forward(params, config, B, T_per, ids_t, hid_t, &lg_t,
                                                nullptr, *arena, execution, st_ptrs.data(),
                                                rep_ptrs.data(), /*allow_draft_prune=*/true,
-                                               base_mask, &moe_side, nullptr);
+                                               base_mask, &moe_side, nullptr, options.fast_paths);
                 ops::argmax(lg_t, argmax_t, vocab, stream);
             }
         }
@@ -1416,7 +1420,7 @@ public:
                            "the MTP refresh ids copy");
                 Tensor refresh_h = hid_t.slice(1, base, refresh_count);
                 execution::mtp_append_history(params, config, refresh_ids, refresh_h, *arena,
-                                              execution, st, start_pos[b]);
+                                              execution, st, start_pos[b], options.fast_paths);
             }
             check_cuda(cudaMemcpyAsync(last_hiddens + static_cast<std::size_t>(idx) * H * 2,
                                        d_batch_hidden +
@@ -1448,14 +1452,15 @@ public:
 
     // Batched plain decode for rows in [1, 8]: shares all 40 layers' weights across all active
     // lanes in ONE batched forward (with screened head when all lanes are greedy, and CUDA Graphs).
-    void run_plain_decode_batch(std::span<const SequenceHandle> sequences) {
+    void run_plain_decode_batch(std::span<const SequenceHandle> sequences, std::size_t out_offset = 0) {
         const std::int32_t B = static_cast<std::int32_t>(sequences.size());
         std::array<std::uint32_t, kMaximumConcurrency> lane_ids{};
         std::array<execution::SequenceState*, kMaximumConcurrency> st_ptrs{};
         std::array<execution::GdpReplayRecord*, kMaximumConcurrency> null_reps{};
         std::array<std::int32_t, kMaximumConcurrency> start_pos{};
         std::array<TokenId, kMaximumConcurrency> h_ids{};
-        bool all_greedy_screened = params.output_head_screen.has_value();
+        bool all_greedy_screened =
+            options.fast_paths.screened_lm_head && params.output_head_screen.has_value();
 
         for (std::int32_t b = 0; b < B; ++b) {
             Lane& lane              = lane_for(sequences[b]);
@@ -1485,7 +1490,7 @@ public:
                     : nullptr;
             execution::batch_trunk_forward(params, config, B, 1, ids_t, hid_t, nullptr, &argmax_t,
                                            *arena, execution, st_ptrs.data(), nullptr, false,
-                                           0xFFU, &moe_side, bg);
+                                           0xFFU, &moe_side, bg, options.fast_paths);
             std::array<TokenId, kMaximumConcurrency> h_out{};
             check_cuda(cudaMemcpyAsync(h_out.data(), d_batch_argmax,
                                        static_cast<std::size_t>(B) * sizeof(TokenId),
@@ -1502,13 +1507,13 @@ public:
                                                cudaMemcpyDeviceToDevice, stream),
                                "the plain batch last_hidden copy");
                 }
-                lane.pos         = st_ptrs[b]->position;
-                lane.round_start = start_pos[b];
-                lane.round_count = 1;
-                lane.pending     = h_out[b];
-                batch_tokens[b]  = h_out[b];
-                batch_counts[b]  = 1;
-                batch_rows[b]    = sequences[b];
+                lane.pos                        = st_ptrs[b]->position;
+                lane.round_start                = start_pos[b];
+                lane.round_count                = 1;
+                lane.pending                    = h_out[b];
+                batch_tokens[out_offset + b]    = h_out[b];
+                batch_counts[out_offset + b]    = 1;
+                batch_rows[out_offset + b]      = sequences[b];
             }
         } else {
             Tensor batch_logits(logits, logit_dtype(), {vocab, B});
@@ -1519,7 +1524,7 @@ public:
                     : nullptr;
             execution::batch_trunk_forward(params, config, B, 1, ids_t, hid_t, &batch_logits,
                                            nullptr, *arena, execution, st_ptrs.data(), nullptr,
-                                           false, 0xFFU, &moe_side, bg);
+                                           false, 0xFFU, &moe_side, bg, options.fast_paths);
             for (std::int32_t b = 0; b < B; ++b) {
                 const std::uint32_t idx = lane_ids[b];
                 Lane& lane              = lanes[idx];
@@ -1534,11 +1539,11 @@ public:
                 Tensor lg_col(logits + static_cast<std::size_t>(b) * vocab * head_bytes,
                               logit_dtype(), {vocab, 1});
                 sample_lane_from(idx, lg_col);
-                lane.round_start = start_pos[b];
-                lane.round_count = 1;
-                batch_tokens[b]  = lane.pending;
-                batch_counts[b]  = 1;
-                batch_rows[b]    = sequences[b];
+                lane.round_start             = start_pos[b];
+                lane.round_count             = 1;
+                batch_tokens[out_offset + b] = lane.pending;
+                batch_counts[out_offset + b] = 1;
+                batch_rows[out_offset + b]   = sequences[b];
             }
         }
     }
@@ -1550,7 +1555,13 @@ public:
         batch_stride = 1;
         const auto active_seq = sequences.first(rows);
         if (!run_mtp_greedy_batch(active_seq)) {
-            run_plain_decode_batch(active_seq);
+            if (rows > 1 && !options.fast_paths.batched_decode) {
+                for (std::size_t i = 0; i < rows; ++i) {
+                    run_plain_decode_batch(active_seq.subspan(i, 1), i);
+                }
+            } else {
+                run_plain_decode_batch(active_seq);
+            }
         }
         const std::uint64_t decode_elapsed = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - decode_start).count());

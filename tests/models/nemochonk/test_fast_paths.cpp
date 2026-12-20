@@ -1,0 +1,106 @@
+#include "models/nemochonk/program/fast_paths.h"
+
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+
+using namespace infernix;
+using namespace infernix::models::nemochonk;
+
+int failures = 0;
+
+void check(bool cond, const char* msg) {
+    if (!cond) {
+        std::cerr << "FAIL: " << msg << '\n';
+        ++failures;
+    }
+}
+
+void check_throws(auto&& fn, const char* msg) {
+    try {
+        fn();
+        std::cerr << "FAIL: expected exception: " << msg << '\n';
+        ++failures;
+    } catch (const std::invalid_argument&) {}
+}
+
+} // namespace
+
+int main() {
+    const FastPathConfiguration nvfp4_screen{
+        .nvfp4_dense = true, .has_screened_head = true, .fp8_kv_config = true, .fp8_indexer_config = true};
+    const FastPathConfiguration bf16_no_screen{
+        .nvfp4_dense = false, .has_screened_head = false, .fp8_kv_config = false, .fp8_indexer_config = false};
+
+    // 1. --reproducible (fast_paths=false): empty selection, request-invariant, exact forward flags.
+    {
+        EngineOptions opts;
+        opts.fast_paths = false;
+        const auto sel = select_fast_paths(nvfp4_screen, opts);
+        check(sel.paths.empty(), "reproducible selects no fast paths");
+        check(sel.request_invariant(), "reproducible is request_invariant");
+        const auto fwd = sel.forward();
+        check(fwd.dense_routes == ops::LinearRoutes::Exact, "reproducible dense exact");
+        check(fwd.prefill_routes == ops::LinearRoutes::Exact, "reproducible prefill exact");
+        check(!fwd.router_mma && !fwd.screened_lm_head && !fwd.expert_a4_prefill && !fwd.batched_decode,
+              "reproducible forward flags all false");
+    }
+
+    // 2. Default fast_paths=true on NVFP4 + screened head selects all qualified paths.
+    {
+        EngineOptions opts;
+        opts.fast_paths = true;
+        const auto sel = select_fast_paths(nvfp4_screen, opts);
+        check(sel.selected(FastPath::Nvfp4A4Pair), "default selects Nvfp4A4Pair");
+        check(sel.selected(FastPath::RouterMma), "default selects RouterMma");
+        check(sel.selected(FastPath::ScreenedLmHead), "default selects ScreenedLmHead");
+        check(sel.selected(FastPath::BatchedDecode), "default selects BatchedDecode");
+        check(sel.selected(FastPath::ExpertA4Residual), "default selects ExpertA4Residual");
+        check(!sel.request_invariant(), "default fast paths are not request_invariant");
+        const auto fwd = sel.forward();
+        check(ops::has_route(fwd.prefill_routes, ops::LinearRoutes::Nvfp4A4Pair), "prefill Nvfp4A4Pair");
+        check(fwd.router_mma && fwd.screened_lm_head && fwd.expert_a4_prefill && fwd.batched_decode,
+              "default forward flags set");
+    }
+
+    // 3. BF16 artifact without screen skips Nvfp4A4Pair and ScreenedLmHead.
+    {
+        EngineOptions opts;
+        opts.fast_paths = true;
+        const auto sel = select_fast_paths(bf16_no_screen, opts);
+        check(!sel.selected(FastPath::Nvfp4A4Pair), "bf16 skips Nvfp4A4Pair");
+        check(!sel.selected(FastPath::ScreenedLmHead), "no screen skips ScreenedLmHead");
+        check(sel.selected(FastPath::RouterMma), "bf16 selects RouterMma");
+        check(sel.selected(FastPath::BatchedDecode), "bf16 selects BatchedDecode");
+        check(sel.selected(FastPath::ExpertA4Residual), "bf16 selects ExpertA4Residual");
+    }
+
+    // 4. Explicit candidate on --reproducible enables only that candidate; inapplicable throws.
+    {
+        EngineOptions opts;
+        opts.fast_paths = false;
+        opts.fast_path_candidates = {FastPath::RouterMma};
+        const auto sel = select_fast_paths(nvfp4_screen, opts);
+        check(sel.paths.size() == 1 && sel.selected(FastPath::RouterMma), "single candidate selected");
+    }
+    {
+        EngineOptions opts;
+        opts.fast_paths = false;
+        opts.fast_path_candidates = {FastPath::Q8SlicedK};
+        check_throws([&] { (void)select_fast_paths(nvfp4_screen, opts); }, "inapplicable Q8SlicedK");
+    }
+    {
+        EngineOptions opts;
+        opts.fast_paths = false;
+        opts.fast_path_candidates = {FastPath::Nvfp4A4Pair};
+        check_throws([&] { (void)select_fast_paths(bf16_no_screen, opts); }, "Nvfp4A4Pair on bf16");
+    }
+
+    if (failures == 0) {
+        std::cout << "PASS: test_nemochonk_fast_paths\n";
+        return 0;
+    }
+    std::cerr << "FAIL: test_nemochonk_fast_paths (" << failures << " failure(s))\n";
+    return 1;
+}

@@ -37,11 +37,12 @@ void launch_vec_toks(const Tensor& x, const Tensor& gate, const Tensor& scores, 
 
 void sigmoid_router_launch(const Tensor& x, const Tensor& gate, const Tensor& bias, const Tensor& scores,
                            Tensor& idx, Tensor& wt, std::int32_t k, std::int32_t experts,
-                           std::int32_t topk, float route_scale, cudaStream_t stream) {
+                           std::int32_t topk, float route_scale, cudaStream_t stream,
+                           bool allow_mma) {
     const std::int32_t tokens = x.ne[1];
     const bool aligned16 = (reinterpret_cast<std::uintptr_t>(x.data) % 16 == 0) &&
                            (reinterpret_cast<std::uintptr_t>(gate.data) % 16 == 0);
-    if (aligned16 && tokens >= 16 && (k & 31) == 0) {
+    if (allow_mma && aligned16 && tokens >= 16 && (k & 31) == 0) {
         const pdl::LaunchConfig scores_cfg{
             dim3(static_cast<std::uint32_t>((experts + 127) / 128),
                  static_cast<std::uint32_t>((tokens + 63) / 64)),

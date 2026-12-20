@@ -9,6 +9,7 @@
 #include "core/startup.h"
 #include "infernix/types.h"
 #include "models/nemochonk/execution/decode.h"
+#include "models/nemochonk/execution/fast_path_flags.h"
 #include "models/nemochonk/execution/parameters.h"
 #include "models/nemochonk/frontend/frontend.h"
 #include "models/nemochonk/ngram.h"
@@ -281,6 +282,7 @@ struct ProgramOptions {
     std::uint32_t prefill_chunk = 256;
     bool use_cuda_graph         = false;
     std::uint32_t mtp_draft_tokens = 0;
+    execution::ForwardFastPaths fast_paths;
     DiagnosticObserver diagnostics;
 };
 

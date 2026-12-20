@@ -23,6 +23,7 @@ namespace infernix::ops {
  */
 void sigmoid_router(const Tensor& x, const Tensor& gate, const Tensor& bias, Tensor& idx,
                     Tensor& wt, std::int32_t experts, std::int32_t topk, float route_scale,
-                    WorkspaceArena& workspace, cudaStream_t stream = nullptr);
+                    WorkspaceArena& workspace, cudaStream_t stream = nullptr,
+                    bool allow_mma = true);
 
 } // namespace infernix::ops

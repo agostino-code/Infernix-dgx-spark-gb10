@@ -1,3 +1,8 @@
+# NemoChonk fast-path selection and reproducible-route contract.
+infernix_add_test(infernix_nemochonk_fast_paths_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fast_paths.cpp"
+  LIBRARIES infernix_engine infernix_model_loading)
+
 # The NemoChonk prefill forward on the real artifact (finite outputs; the last column's argmax).
 infernix_add_test(infernix_nemochonk_forward_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_forward_real.cpp"

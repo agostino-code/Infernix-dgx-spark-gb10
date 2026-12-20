@@ -4,6 +4,7 @@
 
 #include "core/arena.h"
 #include "core/device.h"
+#include "models/nemochonk/execution/fast_path_flags.h"
 #include "models/nemochonk/execution/parameters.h"
 
 #include <cuda_runtime.h>
@@ -43,11 +44,13 @@ struct GdpReplayRecord {
 
 void prefill_forward(const Parameters& p, const Config& c, const Tensor& ids, Tensor& hidden,
                      Tensor* logits, WorkspaceArena& arena, DeviceExecutionView execution,
-                     SequenceState* state = nullptr, MoeSideStream* moe_side = nullptr);
+                     SequenceState* state = nullptr, MoeSideStream* moe_side = nullptr,
+                     const ForwardFastPaths& fast = {});
 
 void verify_forward(const Parameters& p, const Config& c, const Tensor& ids, Tensor& hidden,
                     Tensor* logits, WorkspaceArena& arena, DeviceExecutionView execution,
-                    SequenceState& state, GdpReplayRecord* replay = nullptr);
+                    SequenceState& state, GdpReplayRecord* replay = nullptr,
+                    const ForwardFastPaths& fast = {});
 
 // Batched multi-lane decode/verify forward across `lanes` sequences (each `tokens_per_lane`
 // contiguous tokens, `lanes * tokens_per_lane <= 8`): shares all 40 layers' dense & MoE weights,
@@ -59,7 +62,8 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
                          DeviceExecutionView execution, SequenceState* const* states,
                          GdpReplayRecord* const* replays = nullptr,
                          bool allow_draft_prune = false, std::uint32_t base_token_mask = 0xFFU,
-                         MoeSideStream* moe_side = nullptr, BatchDecodeGraph* graph = nullptr);
+                         MoeSideStream* moe_side = nullptr, BatchDecodeGraph* graph = nullptr,
+                         const ForwardFastPaths& fast = {});
 
 // Commit `kept` verified tokens from `*replay` onto all GDP layers' live states in one batch.
 void commit_gdp_replay(const GdpReplayRecord& replay, std::int32_t kept, cudaStream_t stream);
@@ -67,7 +71,8 @@ void commit_gdp_replay(const GdpReplayRecord& replay, std::int32_t kept, cudaStr
 // Single-lane MTP draft step (legacy caller compatibility).
 void mtp_step(const Parameters& p, const Config& c, const Tensor& token, const Tensor& prev_hidden,
               Tensor& out_hidden, Tensor* logits, WorkspaceArena& arena,
-              DeviceExecutionView execution, SequenceState& state);
+              DeviceExecutionView execution, SequenceState& state,
+              const ForwardFastPaths& fast = {});
 
 // Batched multi-lane MTP draft step across `lanes` sequences (`lanes <= 4`), sharing MTP weights,
 // supporting dual-stream MoE, screened-head argmax, and 2-segment CUDA Graph capture/replay.
@@ -75,11 +80,11 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
                     const Tensor& prev_hiddens, Tensor& out_hiddens, Tensor* logits,
                     Tensor* screened_out, WorkspaceArena& arena, DeviceExecutionView execution,
                     SequenceState* const* states, MoeSideStream* moe_side = nullptr,
-                    MtpStepGraph* graph = nullptr);
+                    MtpStepGraph* graph = nullptr, const ForwardFastPaths& fast = {});
 
 void mtp_append_history(const Parameters& p, const Config& c, const Tensor& next_tokens,
                         const Tensor& prev_hiddens, WorkspaceArena& arena,
                         DeviceExecutionView execution, SequenceState& state,
-                        std::int32_t start_pos);
+                        std::int32_t start_pos, const ForwardFastPaths& fast = {});
 
 } // namespace infernix::models::nemochonk::execution
