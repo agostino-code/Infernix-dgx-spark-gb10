@@ -70,6 +70,7 @@ int main() {
         options.max_context = 64;
         options.max_concurrency = 2;
         options.prefill_chunk = 8;
+        options.mtp_draft_tokens = 3;
         Program program(parameters, device, options);
         const ProgramDevicePlan device_plan = program.device_plan();
         std::printf("nemochonk program: device plan state %.1f MiB, workspace %.1f MiB, io %.1f MiB\n",

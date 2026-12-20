@@ -109,6 +109,23 @@ int main() {
                   "the reasoning deltas differ");
             check(session.reasoning_tokens() > 0, "the reasoning tokens are not counted");
         }
+        // Raw exact-token requests can disable the model's default stops, including EOS. Explicit
+        // stop IDs still stop because stop_token() is checked independently of this flag.
+        {
+            auto settings = settings_for();
+            settings.policy.include_model_defaults = false;
+            settings.policy.token_ids.clear();
+            settings.output.raw                     = true;
+            settings.output.preserve_special_tokens = true;
+            OutputSession session(std::move(settings));
+            std::vector<TokenId> tokens{ids.eos};
+            append(tokens, encode_text(tokenizer, "after"));
+            const runtime::OutputDecision decision = session.preview_model(
+                tokens, static_cast<std::uint32_t>(tokens.size()), FinishReason::OutputLimit);
+            check(decision.finish_reason == FinishReason::OutputLimit &&
+                      decision.accepted_tokens == tokens.size(),
+                  "EOS bypassed the caller's disabled model-default stop policy");
+        }
         // No EOS: the output budget ends the turn and flushes the held text.
         {
             OutputSession session(settings_for());

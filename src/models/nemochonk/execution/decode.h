@@ -18,7 +18,7 @@ struct LayerDecodeState {
     Tensor k_cache, v_cache; // DSA layers: [256, capacity] BF16
     Tensor ik_cache;         // DSA layers: [128, capacity] BF16
     Tensor q_conv, k_conv, v_conv; // GDP layers: [width, 3] BF16
-    Tensor ssm;                    // GDP layers: [128, 128, value_heads] FP32
+    Tensor ssm;                    // GDP layers: [128, value_head_dim (64), value_heads] FP32
 };
 
 struct SequenceState {
@@ -37,11 +37,37 @@ struct SequenceState {
 [[nodiscard]] SequenceState sequence_state_view(const TextConfig& t, std::int32_t capacity,
                                                 std::uint8_t* base);
 
+// Captured position-independent CUDA Graph segments of one lane's decode_forward (between the DSA
+// layers' cache copy + indexer + attention steps). Owned by ProgramImpl and freed on destruction.
+struct DecodeGraph {
+    struct DsaRecord {
+        std::int32_t layer = 0;
+        Tensor q, k, v, iq, ik, iw, attn;
+    };
+
+    const void* params = nullptr;
+    void* state_base   = nullptr;
+    void* hidden       = nullptr;
+    void* logits       = nullptr;
+    std::int32_t* d_token  = nullptr;
+    float* d_scores        = nullptr; // [capacity] FP32
+    std::int32_t* d_lens   = nullptr; // [1] I32
+    std::int32_t* d_idx    = nullptr; // [top_k] I32
+    std::vector<cudaGraphExec_t> segments;
+    std::vector<DsaRecord> dsa_records;
+
+    DecodeGraph() = default;
+    ~DecodeGraph() noexcept;
+    DecodeGraph(const DecodeGraph&)            = delete;
+    DecodeGraph& operator=(const DecodeGraph&) = delete;
+};
+
 // One decode token at `position = state.position`: writes hidden BF16 [H, 1] and, when `logits`
 // is non-null, the vocab logits ([V, 1]; FP32 when the config records head_dtype float32), then
-// advances state.position.
+// advances state.position. When `graph` is non-null, captures/replays the position-independent
+// segments between the DSA cache/indexer/attention steps.
 void decode_forward(const Parameters& p, const Config& c, std::int32_t token, Tensor& hidden,
                     Tensor* logits, WorkspaceArena& arena, DeviceExecutionView execution,
-                    SequenceState& state);
+                    SequenceState& state, DecodeGraph* graph = nullptr);
 
 } // namespace infernix::models::nemochonk::execution

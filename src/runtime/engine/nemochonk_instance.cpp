@@ -23,9 +23,10 @@ bool artifact_is_nemochonk(const artifact::Reader& reader) { return models::nemo
 
 EngineOptions normalize_nemochonk_options(EngineOptions options) {
     refuse(options.purpose == EnginePurpose::CausalScoring, "causal scoring is not supported yet");
-    refuse(options.speculative.backend != SpeculativeBackend::None ||
+    refuse((options.speculative.backend != SpeculativeBackend::None &&
+            options.speculative.backend != SpeculativeBackend::Mtp) ||
                options.speculative.backend_auto || !options.speculative.draft_model.empty(),
-           "speculative drafting is not supported yet");
+           "only MTP speculative drafting is supported");
     refuse(options.lossless || options.reference, "the lossless route is not supported yet");
     refuse(options.enable_vision, "vision inputs are not supported yet");
     if (options.prefill_chunk == 0) { options.prefill_chunk = 256; }
@@ -59,6 +60,11 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
     program_options.max_context = options.max_context;
     program_options.max_concurrency = concurrency;
     program_options.prefill_chunk = options.prefill_chunk;
+    program_options.use_cuda_graph = options.use_cuda_graph;
+    if (options.speculative.backend == SpeculativeBackend::Mtp) {
+        program_options.mtp_draft_tokens =
+            options.speculative.draft_tokens > 0 ? std::min<std::uint32_t>(options.speculative.draft_tokens, 7U) : 3U;
+    }
     const models::nemochonk::ProgramDevicePlan device_plan =
         models::nemochonk::Program::plan_device(program_options, plan.config());
     if (planned != nullptr) {

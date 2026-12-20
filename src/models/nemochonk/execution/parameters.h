@@ -54,6 +54,9 @@ struct MoeParameters {
     Tensor shortcut_norm;    // BF16 [hidden]
     Tensor shortcut_reader;  // BF16 [streams], invalid for the MTP layer
     std::vector<ExpertParameters> experts;
+    // I64 [experts * 4]: {w1 codes, w1 scales, w2 codes, w2 scales} device pointers per expert,
+    // the one-token slot-dispatch expert GEMV's table.
+    Tensor expert_table;
 };
 
 struct LayerParameters {
@@ -102,6 +105,7 @@ struct VisionParameters {
 struct Parameters {
     Weight token_embedding; // BF16 [hidden, vocab] feature-major view of the [vocab, hidden] table
     LinearParameters output_head;
+    std::optional<Weight> output_head_screen; // 2-bit q2_g64_fp16 screen for MTP draft argmax
     Tensor final_norm;
     Tensor wide_residual_readout; // BF16 [streams]
     std::vector<LayerParameters> layers;
@@ -109,10 +113,17 @@ struct Parameters {
     std::optional<VisionParameters> vision;
 
     explicit Parameters(const Model& model);
+    ~Parameters();
+    Parameters(const Parameters&)            = delete;
+    Parameters& operator=(const Parameters&) = delete;
+    Parameters(Parameters&&)                 = delete;
+    Parameters& operator=(Parameters&&)      = delete;
     [[nodiscard]] const Config& config() const noexcept { return *config_; }
 
 private:
     const Config* config_ = nullptr;
+    // Device buffers the constructor allocated for the expert pointer tables (freed in ~Parameters).
+    std::vector<void*> owned_buffers_;
 };
 
 } // namespace infernix::models::nemochonk::execution

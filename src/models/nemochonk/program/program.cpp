@@ -5,8 +5,11 @@
 
 #include "core/arena.h"
 #include "core/device.h"
+#include "core/nvtx.h"
+#include "infernix/ops/argmax.h"
 #include "infernix/ops/linear.h"
 #include "infernix/ops/sampling.h"
+#include "infernix/ops/screened_head.h"
 #include "models/nemochonk/execution/decode.h"
 #include "models/nemochonk/execution/forward.h"
 
@@ -74,7 +77,8 @@ namespace {
 // The forward's workspace for a prefill of `T` columns: the per-column allocations of the
 // prefill_forward (the arena peak is one layer's scope over the persistent outer buffers) plus a
 // margin for the fixed expert-dequant and chunk buffers.
-std::uint64_t forward_workspace_bytes(const Config& c, std::uint32_t T) {
+std::uint64_t forward_workspace_bytes(const Config& c, std::uint32_t T,
+                                      std::uint32_t max_context) {
     const TextConfig& t = c.text;
     const std::uint64_t h = t.hidden_size;
     const std::uint64_t columns = T;
@@ -98,24 +102,36 @@ std::uint64_t forward_workspace_bytes(const Config& c, std::uint32_t T) {
         4096;
 
     // DSA: the q/k/v and indexer projections, the attention output, the chunked score tile
-    // (FP32 [n, len] with n <= T, len <= 256) and the index tile ([top_k, len] I32).
+    // (capped at 64 MiB; dsa_attention_params shrinks the chunk width at long contexts) and the
+    // index tile ([top_k, len] I32).
     const std::uint64_t q_w = t.attention.query_width();
     const std::uint64_t kv  = t.attention.key_width();
+    const std::uint64_t score_bytes =
+        std::min<std::uint64_t>(64ULL << 20,
+                                4 * static_cast<std::uint64_t>(max_context) *
+                                    std::min<std::uint64_t>(columns, 256));
     const std::uint64_t dsa =
         columns * 2 * (2 * q_w + 2 * kv + h + t.indexer.heads * t.indexer.head_dim + 2 * t.indexer.head_dim +
                        t.indexer.heads) +
-        4 * columns * std::min<std::uint64_t>(columns, 256) + 4 * t.indexer.top_k * 256 + 4096;
+        score_bytes + 4 * t.indexer.top_k * 256 + 4096;
 
     // The dense FFN: its intermediate is four times the hidden size in this family (the config
     // does not carry it); ten byte-columns of [2 * 4H, T] cover the up projection and its input.
     const std::uint64_t dense = columns * 2 * (2 * 4 * h) + 1024;
 
-    // MoE: the shortcut, the latent routing path, the shared expert and the per-expert dequant
-    // weights (four [inter, latent] BF16 matrices, freed per expert scope) plus the router pairs.
+    // MoE: the shortcut, the latent routing path, the shared expert, the router pairs, and
+    // GPU-grouped prefill scratch (chunked internally at <= 2048 tokens).
+    const std::uint64_t moe_chunk = std::min<std::uint64_t>(columns, 2048ULL);
+    const std::uint64_t moe_prefill_scratch =
+        moe_chunk * static_cast<std::uint64_t>(t.moe.top_k) *
+            (2ULL * t.moe.intermediate + 2ULL * t.moe.latent + 8ULL) +
+        (8ULL << 20);
     const std::uint64_t moe =
         columns * (8 * h + 10 * t.moe.latent + 10 * t.moe.intermediate + 8 * t.moe.top_k) +
-        4 * t.moe.intermediate * t.moe.latent + (64ULL << 20);
-    return outer + std::max({gdp, dsa, dense, moe}) + (32ULL << 20);
+        moe_prefill_scratch;
+    // FP8 A8 activation quantization codes + scales + split-K partials scratch.
+    const std::uint64_t a8_scratch = columns * 12288ULL + (64ULL << 20);
+    return outer + std::max({gdp, dsa, dense, moe}) + a8_scratch + (32ULL << 20);
 }
 
 // The io layout's byte total: every section 16-byte aligned (the sampling configs and the ops'
@@ -158,8 +174,8 @@ public:
         max_context = options.max_context;
         concurrency = std::max<std::uint32_t>(1, std::min<std::uint32_t>(options.max_concurrency, kMaximumConcurrency));
         prefill_chunk = std::max<std::uint32_t>(1, options.prefill_chunk);
-        // The prefill processes the whole prompt in one call, so the forward workspace is sized for
-        // the largest prompt the Program admits (max_context), not a fixed chunk.
+        // State capacity follows the full request window; prompt activation/workspace storage
+        // follows the bounded prefill chunk. DSA still needs one max-context-by-256 score tile.
         state_bytes = execution::sequence_state_bytes(text, static_cast<std::int32_t>(max_context));
         lanes.resize(concurrency);
         h_configs.resize(concurrency);
@@ -171,7 +187,9 @@ public:
             states.push_back(execution::sequence_state_view(text, static_cast<std::int32_t>(max_context),
                                                            state_base + state_bytes * i));
         }
-        const std::uint64_t forward_bytes = forward_workspace_bytes(config, max_context);
+        const std::uint32_t workspace_columns = std::min(max_context, prefill_chunk);
+        const std::uint64_t forward_bytes =
+            forward_workspace_bytes(config, workspace_columns, max_context);
         const std::uint64_t sample_bytes = ops::sampling_workspace_capacity_bytes(
             vocab, 1, static_cast<std::int32_t>(concurrency));
         plan.state = state_bytes * concurrency;
@@ -206,19 +224,309 @@ public:
         align(0);
         sampled = reinterpret_cast<TokenId*>(cursor);
         cursor += concurrency * sizeof(TokenId);
+        decode_graphs.resize(concurrency);
+        if (options.use_cuda_graph) {
+            for (std::uint32_t i = 0; i < concurrency; ++i) {
+                decode_graphs[i] = std::make_unique<execution::DecodeGraph>();
+            }
+        }
+        mtp_draft_tokens = params.mtp.has_value() ? std::min<std::uint32_t>(options.mtp_draft_tokens, 7U) : 0U;
+        if (mtp_draft_tokens > 0) {
+            gdp_replay_records.resize(concurrency);
+            init_gdp_replay_records();
+            check_cuda(cudaMalloc(&last_hiddens, static_cast<std::size_t>(concurrency) * H * 2),
+                       "the last_hidden allocation");
+            check_cuda(cudaMalloc(&mtp_hiddens, static_cast<std::size_t>(concurrency) * H * 2),
+                       "the mtp_hidden allocation");
+            check_cuda(cudaMalloc(&d_argmax_out, static_cast<std::size_t>(concurrency) * 16 * sizeof(TokenId)),
+                       "the argmax output allocation");
+        }
         check_cuda(cudaMemsetAsync(io, 0, static_cast<std::size_t>(plan.io), stream), "the io zero");
     }
 
     ~ProgramImpl() {
+        for (auto& snap : prefix_cache) {
+            if (snap.gdp_buf != nullptr) cudaFree(snap.gdp_buf);
+            if (snap.kv_buf != nullptr) cudaFree(snap.kv_buf);
+            if (snap.last_hidden_buf != nullptr) cudaFree(snap.last_hidden_buf);
+        }
+        prefix_cache.clear();
+        if (d_argmax_out != nullptr) cudaFree(d_argmax_out);
+        if (mtp_hiddens != nullptr) cudaFree(mtp_hiddens);
+        if (last_hiddens != nullptr) cudaFree(last_hiddens);
+        for (void* p : gdp_replay_allocs) {
+            if (p != nullptr) cudaFree(p);
+        }
         if (io != nullptr) cudaFree(io);
         if (state_base != nullptr) cudaFree(state_base);
         arena.reset();
+    }
+
+    void init_gdp_replay_records() {
+        std::vector<std::uint32_t> gdp_layer_ids;
+        for (std::uint32_t l = 0; l < text.num_hidden_layers; ++l) {
+            if (text.layer_types[l] == MixerKind::Gdp) gdp_layer_ids.push_back(l);
+        }
+        if (gdp_layer_ids.empty()) return;
+        const auto& gc = text.gdp;
+        const std::int32_t gl = static_cast<std::int32_t>(gdp_layer_ids.size());
+        const std::int32_t ws = 8; // max verify window (K <= 7 -> T <= 8)
+        const std::int32_t heads = static_cast<std::int32_t>(gc.key_heads);
+        const std::int32_t kd    = static_cast<std::int32_t>(gc.key_head_dim);
+        const std::int32_t vd    = static_cast<std::int32_t>(gc.value_head_dim);
+        const std::int32_t hh    = static_cast<std::int32_t>(gc.householder);
+        const std::int32_t qw    = heads * kd;
+        const std::int32_t kw    = heads * hh * kd;
+        const std::int32_t vw    = static_cast<std::int32_t>(gc.value_heads) * hh * vd;
+
+        const auto alloc_dev = [&](std::size_t bytes, const char* what) -> void* {
+            void* ptr = nullptr;
+            check_cuda(cudaMalloc(&ptr, bytes), what);
+            gdp_replay_allocs.push_back(ptr);
+            return ptr;
+        };
+
+        for (std::uint32_t i = 0; i < concurrency; ++i) {
+            auto& rec         = gdp_replay_records[i];
+            rec.gdp_layers    = gl;
+            rec.window_stride = ws;
+            rec.q_width       = qw;
+            rec.k_width       = kw;
+            rec.v_width       = vw;
+            rec.heads         = heads;
+            rec.householder   = hh;
+            rec.key_dim       = kd;
+            rec.value_dim     = vd;
+            const std::size_t lt = static_cast<std::size_t>(gl) * ws;
+            rec.q_in_rec  = static_cast<std::uint16_t*>(alloc_dev(lt * qw * 2, "gdp q_in_rec"));
+            rec.k_in_rec  = static_cast<std::uint16_t*>(alloc_dev(lt * kw * 2, "gdp k_in_rec"));
+            rec.v_in_rec  = static_cast<std::uint16_t*>(alloc_dev(lt * vw * 2, "gdp v_in_rec"));
+            rec.k_norm_rec = static_cast<float*>(alloc_dev(lt * heads * hh * kd * 4, "gdp k_norm_rec"));
+            rec.v_out_rec = static_cast<std::uint16_t*>(alloc_dev(lt * vw * 2, "gdp v_out_rec"));
+            rec.decay_rec = static_cast<float*>(alloc_dev(lt * heads * 4, "gdp decay_rec"));
+            rec.beta_rec  = static_cast<float*>(alloc_dev(lt * heads * hh * 4, "gdp beta_rec"));
+            rec.d_ssm_ptrs = static_cast<std::uint64_t*>(alloc_dev(gl * 8, "gdp ssm_ptrs"));
+            rec.d_qc_ptrs  = static_cast<std::uint64_t*>(alloc_dev(gl * 8, "gdp qc_ptrs"));
+            rec.d_kc_ptrs  = static_cast<std::uint64_t*>(alloc_dev(gl * 8, "gdp kc_ptrs"));
+            rec.d_vc_ptrs  = static_cast<std::uint64_t*>(alloc_dev(gl * 8, "gdp vc_ptrs"));
+
+            std::vector<std::uint64_t> h_ssm(gl), h_qc(gl), h_kc(gl), h_vc(gl);
+            for (std::int32_t g = 0; g < gl; ++g) {
+                const auto& ls = states[i].layers[gdp_layer_ids[g]];
+                h_ssm[g] = reinterpret_cast<std::uint64_t>(ls.ssm.data);
+                h_qc[g]  = reinterpret_cast<std::uint64_t>(ls.q_conv.data);
+                h_kc[g]  = reinterpret_cast<std::uint64_t>(ls.k_conv.data);
+                h_vc[g]  = reinterpret_cast<std::uint64_t>(ls.v_conv.data);
+            }
+            check_cuda(cudaMemcpy(rec.d_ssm_ptrs, h_ssm.data(), gl * 8, cudaMemcpyHostToDevice),
+                       "gdp ssm_ptrs upload");
+            check_cuda(cudaMemcpy(rec.d_qc_ptrs, h_qc.data(), gl * 8, cudaMemcpyHostToDevice),
+                       "gdp qc_ptrs upload");
+            check_cuda(cudaMemcpy(rec.d_kc_ptrs, h_kc.data(), gl * 8, cudaMemcpyHostToDevice),
+                       "gdp kc_ptrs upload");
+            check_cuda(cudaMemcpy(rec.d_vc_ptrs, h_vc.data(), gl * 8, cudaMemcpyHostToDevice),
+                       "gdp vc_ptrs upload");
+        }
+    }
+
+    void zero_gdp_state(std::uint32_t lane_index) {
+        auto& st = states[lane_index];
+        for (std::uint32_t l = 0; l < text.num_hidden_layers; ++l) {
+            if (text.layer_types[l] != MixerKind::Gdp) continue;
+            auto& ls = st.layers[l];
+            for (Tensor* t : {&ls.q_conv, &ls.k_conv, &ls.v_conv, &ls.ssm}) {
+                check_cuda(cudaMemsetAsync(t->data, 0, t->bytes(), stream), "GDP state zero");
+            }
+        }
+        st.position = 0;
+        st.mtp_position = 0;
+    }
+
+    static constexpr std::size_t kMaxPrefixEntries  = 8;
+    static constexpr std::uint32_t kMaxCachedTokens = 32768;
+    static constexpr std::uint32_t kTapStep         = 2048;
+
+    struct PrefixSnapshot {
+        std::vector<TokenId> tokens;
+        bool is_endpoint             = false;
+        std::uint64_t lru_tick       = 0;
+        std::uint8_t* gdp_buf        = nullptr;
+        std::uint8_t* kv_buf         = nullptr;
+        std::uint8_t* last_hidden_buf = nullptr;
+    };
+
+    std::size_t gdp_snapshot_bytes() const {
+        std::size_t bytes = 0;
+        for (std::uint32_t l = 0; l < text.num_hidden_layers; ++l) {
+            if (text.layer_types[l] != MixerKind::Gdp) continue;
+            const auto& ls = states[0].layers[l];
+            bytes += ls.q_conv.bytes() + ls.k_conv.bytes() + ls.v_conv.bytes() + ls.ssm.bytes();
+        }
+        return bytes;
+    }
+
+    std::size_t kv_snapshot_bytes(std::uint32_t len) const {
+        const std::size_t kd = text.attention.head_dim;
+        const std::size_t id = text.indexer.head_dim;
+        std::size_t dsa_layers = 0;
+        for (std::uint32_t l = 0; l < text.num_hidden_layers; ++l) {
+            if (text.layer_types[l] != MixerKind::Gdp) ++dsa_layers;
+        }
+        const std::size_t per_layer = static_cast<std::size_t>(len) * (2 * kd * 2 + id * 2);
+        const std::size_t mtp_len   = len > 0 ? len - 1 : 0;
+        const std::size_t mtp_bytes =
+            (params.mtp.has_value() && states[0].mtp.k_cache.data != nullptr)
+                ? mtp_len * (2 * kd * 2 + id * 2)
+                : 0;
+        return dsa_layers * per_layer + mtp_bytes;
+    }
+
+    void free_snapshot(PrefixSnapshot& s) {
+        if (s.gdp_buf != nullptr) { cudaFree(s.gdp_buf); s.gdp_buf = nullptr; }
+        if (s.kv_buf != nullptr) { cudaFree(s.kv_buf); s.kv_buf = nullptr; }
+        if (s.last_hidden_buf != nullptr) { cudaFree(s.last_hidden_buf); s.last_hidden_buf = nullptr; }
+    }
+
+    void save_prefix_snapshot(std::uint32_t lane_index, const std::vector<TokenId>& toks,
+                              const std::uint8_t* last_h_ptr, bool is_endpoint) {
+        const std::uint32_t len = static_cast<std::uint32_t>(toks.size());
+        if (len == 0 || len > kMaxCachedTokens || last_h_ptr == nullptr) return;
+        // Reuse existing exact-match slot if present.
+        PrefixSnapshot* target = nullptr;
+        for (auto& s : prefix_cache) {
+            if (s.tokens == toks) {
+                target = &s;
+                break;
+            }
+        }
+        if (target == nullptr) {
+            if (prefix_cache.size() >= kMaxPrefixEntries) {
+                auto oldest = std::min_element(
+                    prefix_cache.begin(), prefix_cache.end(),
+                    [](const PrefixSnapshot& a, const PrefixSnapshot& b) {
+                        return a.lru_tick < b.lru_tick;
+                    });
+                free_snapshot(*oldest);
+                prefix_cache.erase(oldest);
+            }
+            prefix_cache.emplace_back();
+            target = &prefix_cache.back();
+        } else {
+            free_snapshot(*target);
+        }
+        target->tokens      = toks;
+        target->is_endpoint = is_endpoint;
+        target->lru_tick    = ++prefix_lru_clock;
+
+        const std::size_t gb = gdp_snapshot_bytes();
+        const std::size_t kb = kv_snapshot_bytes(len);
+        const std::size_t hb = static_cast<std::size_t>(H) * 2;
+        if (gb > 0) check_cuda(cudaMalloc(&target->gdp_buf, gb), "prefix gdp alloc");
+        if (kb > 0) check_cuda(cudaMalloc(&target->kv_buf, kb), "prefix kv alloc");
+        check_cuda(cudaMalloc(&target->last_hidden_buf, hb), "prefix hidden alloc");
+
+        auto& st = states[lane_index];
+        std::size_t goff = 0;
+        std::size_t koff = 0;
+        const std::size_t kd = text.attention.head_dim;
+        const std::size_t id = text.indexer.head_dim;
+        const std::size_t kv_bytes = static_cast<std::size_t>(len) * kd * 2;
+        const std::size_t ik_bytes = static_cast<std::size_t>(len) * id * 2;
+        for (std::uint32_t l = 0; l < text.num_hidden_layers; ++l) {
+            auto& ls = st.layers[l];
+            if (text.layer_types[l] == MixerKind::Gdp) {
+                for (const Tensor* t : {&ls.q_conv, &ls.k_conv, &ls.v_conv, &ls.ssm}) {
+                    const std::size_t b = t->bytes();
+                    check_cuda(cudaMemcpyAsync(target->gdp_buf + goff, t->data, b,
+                                               cudaMemcpyDeviceToDevice, stream),
+                               "prefix gdp save");
+                    goff += b;
+                }
+            } else {
+                check_cuda(cudaMemcpyAsync(target->kv_buf + koff, ls.k_cache.data, kv_bytes,
+                                           cudaMemcpyDeviceToDevice, stream), "prefix k save");
+                koff += kv_bytes;
+                check_cuda(cudaMemcpyAsync(target->kv_buf + koff, ls.v_cache.data, kv_bytes,
+                                           cudaMemcpyDeviceToDevice, stream), "prefix v save");
+                koff += kv_bytes;
+                check_cuda(cudaMemcpyAsync(target->kv_buf + koff, ls.ik_cache.data, ik_bytes,
+                                           cudaMemcpyDeviceToDevice, stream), "prefix ik save");
+                koff += ik_bytes;
+            }
+        }
+        if (params.mtp.has_value() && st.mtp.k_cache.data != nullptr && len > 1) {
+            const std::size_t mkv = static_cast<std::size_t>(len - 1) * kd * 2;
+            const std::size_t mik = static_cast<std::size_t>(len - 1) * id * 2;
+            check_cuda(cudaMemcpyAsync(target->kv_buf + koff, st.mtp.k_cache.data, mkv,
+                                       cudaMemcpyDeviceToDevice, stream), "prefix mtp k save");
+            koff += mkv;
+            check_cuda(cudaMemcpyAsync(target->kv_buf + koff, st.mtp.v_cache.data, mkv,
+                                       cudaMemcpyDeviceToDevice, stream), "prefix mtp v save");
+            koff += mkv;
+            check_cuda(cudaMemcpyAsync(target->kv_buf + koff, st.mtp.ik_cache.data, mik,
+                                       cudaMemcpyDeviceToDevice, stream), "prefix mtp ik save");
+        }
+        check_cuda(cudaMemcpyAsync(target->last_hidden_buf, last_h_ptr, hb,
+                                   cudaMemcpyDeviceToDevice, stream), "prefix hidden save");
+    }
+
+    void restore_prefix_snapshot(std::uint32_t lane_index, PrefixSnapshot& snap) {
+        const std::uint32_t len = static_cast<std::uint32_t>(snap.tokens.size());
+        snap.lru_tick           = ++prefix_lru_clock;
+        auto& st                = states[lane_index];
+        std::size_t goff = 0;
+        std::size_t koff = 0;
+        const std::size_t kd = text.attention.head_dim;
+        const std::size_t id = text.indexer.head_dim;
+        const std::size_t kv_bytes = static_cast<std::size_t>(len) * kd * 2;
+        const std::size_t ik_bytes = static_cast<std::size_t>(len) * id * 2;
+        for (std::uint32_t l = 0; l < text.num_hidden_layers; ++l) {
+            auto& ls = st.layers[l];
+            if (text.layer_types[l] == MixerKind::Gdp) {
+                for (Tensor* t : {&ls.q_conv, &ls.k_conv, &ls.v_conv, &ls.ssm}) {
+                    const std::size_t b = t->bytes();
+                    check_cuda(cudaMemcpyAsync(t->data, snap.gdp_buf + goff, b,
+                                               cudaMemcpyDeviceToDevice, stream),
+                               "prefix gdp restore");
+                    goff += b;
+                }
+            } else {
+                check_cuda(cudaMemcpyAsync(ls.k_cache.data, snap.kv_buf + koff, kv_bytes,
+                                           cudaMemcpyDeviceToDevice, stream), "prefix k restore");
+                koff += kv_bytes;
+                check_cuda(cudaMemcpyAsync(ls.v_cache.data, snap.kv_buf + koff, kv_bytes,
+                                           cudaMemcpyDeviceToDevice, stream), "prefix v restore");
+                koff += kv_bytes;
+                check_cuda(cudaMemcpyAsync(ls.ik_cache.data, snap.kv_buf + koff, ik_bytes,
+                                           cudaMemcpyDeviceToDevice, stream), "prefix ik restore");
+                koff += ik_bytes;
+            }
+        }
+        if (params.mtp.has_value() && st.mtp.k_cache.data != nullptr && len > 1) {
+            const std::size_t mkv = static_cast<std::size_t>(len - 1) * kd * 2;
+            const std::size_t mik = static_cast<std::size_t>(len - 1) * id * 2;
+            check_cuda(cudaMemcpyAsync(st.mtp.k_cache.data, snap.kv_buf + koff, mkv,
+                                       cudaMemcpyDeviceToDevice, stream), "prefix mtp k restore");
+            koff += mkv;
+            check_cuda(cudaMemcpyAsync(st.mtp.v_cache.data, snap.kv_buf + koff, mkv,
+                                       cudaMemcpyDeviceToDevice, stream), "prefix mtp v restore");
+            koff += mkv;
+            check_cuda(cudaMemcpyAsync(st.mtp.ik_cache.data, snap.kv_buf + koff, mik,
+                                       cudaMemcpyDeviceToDevice, stream), "prefix mtp ik restore");
+        }
+        st.position     = static_cast<std::int32_t>(len);
+        st.mtp_position = len > 0 ? static_cast<std::int32_t>(len - 1) : 0;
+        lanes[lane_index].saved_prefix_hidden = snap.last_hidden_buf;
     }
 
     struct Lane {
         bool bound = false;
         std::uint64_t epoch = 0;
         std::vector<TokenId> prompt;
+        std::vector<TokenId> history_tokens;
+        std::uint32_t reused_tokens = 0;
+        PrefixReusePath reuse_path  = PrefixReusePath::Root;
+        const std::uint8_t* saved_prefix_hidden = nullptr;
         std::uint32_t processed = 0;  // prompt tokens consumed (the whole prompt after the prefill)
         std::int32_t pos = 0;         // the next position the state will consume
         TokenId last = -1;            // the token the next decode consumes (the last accepted output)
@@ -228,6 +536,12 @@ public:
         std::optional<runtime::ResolvedExecutionOptions> options;
         std::int32_t round_start = 0;  // the position the open pending round consumed from
         std::uint32_t round_count = 0; // the tokens the open pending round produced
+        std::uint64_t speculative_rounds = 0;
+        std::uint64_t speculative_drafted = 0;
+        std::uint64_t speculative_accepted = 0;
+        std::uint64_t speculative_fallbacks = 0;
+        std::array<std::uint64_t, 7> speculative_accepted_at{};
+        std::array<std::uint64_t, 7> speculative_full_rounds_by_length{};
         std::uint64_t prefill_ns = 0;  // the prompt calls' wall time
         std::uint64_t decode_ns = 0;   // the decode rounds' wall time
         bool terminal = false;
@@ -241,10 +555,18 @@ public:
     ProgramDevicePlan plan;
     std::int32_t vocab = 0, H = 0, S = 0, W = 0;
     std::uint32_t head_bytes = 2;
-    std::uint32_t max_context = 0, concurrency = 1, prefill_chunk = 256;
+    std::uint32_t max_context = 0, concurrency = 1, prefill_chunk = 256, mtp_draft_tokens = 0;
+    std::vector<execution::GdpReplayRecord> gdp_replay_records;
+    std::vector<void*> gdp_replay_allocs;
+    std::vector<PrefixSnapshot> prefix_cache;
+    std::uint64_t prefix_lru_clock = 0;
+    std::uint8_t* last_hiddens = nullptr;
+    std::uint8_t* mtp_hiddens = nullptr;
+    TokenId* d_argmax_out = nullptr;
     std::size_t state_bytes = 0;
     std::uint8_t* state_base = nullptr;
     std::vector<execution::SequenceState> states;
+    std::vector<std::unique_ptr<execution::DecodeGraph>> decode_graphs;
     std::unique_ptr<DeviceArena> arena;
     void* io = nullptr;
     TokenId* ids = nullptr;
@@ -345,8 +667,158 @@ public:
         Tensor hidden_tensor(hidden + static_cast<std::size_t>(lane_index) * H * 2, DType::BF16, {H, 1});
         Tensor logits_out = logits_tensor(lane_index);
         execution::decode_forward(params, config, static_cast<std::int32_t>(lane.last), hidden_tensor,
-                                  &logits_out, *arena, execution, state_for(lane_index));
+                                  &logits_out, *arena, execution, state_for(lane_index),
+                                  decode_graphs[lane_index].get());
         lane.pos = state_for(lane_index).position;
+        if (last_hiddens != nullptr) {
+            check_cuda(cudaMemcpyAsync(last_hiddens + static_cast<std::size_t>(lane_index) * H * 2,
+                                       hidden_tensor.data, static_cast<std::size_t>(H) * 2,
+                                       cudaMemcpyDeviceToDevice, stream),
+                       "the last_hidden copy");
+        }
+    }
+
+    // One speculative MTP round for greedy decoding (temperature == 0): drafts K tokens with
+    // mtp_step, verifies [last, d_0, ..., d_{K-1}] in a single target verify_forward pass, and
+    // returns the verified accepted tokens (1 .. K+1). Exact greedy equivalence is preserved.
+    std::uint32_t run_mtp_greedy_round(std::uint32_t lane_index, TokenId* out_tokens) {
+        Lane& lane = lanes[lane_index];
+        auto& st   = state_for(lane_index);
+        const std::int32_t start_pos = st.position;
+        const std::uint32_t max_fit =
+            (start_pos + 1 < static_cast<std::int32_t>(max_context))
+                ? static_cast<std::uint32_t>(max_context - start_pos - 1)
+                : 0U;
+        // A speculative round publishes K + 1 verified tokens. Keep the final round inside the
+        // request's remaining output budget; otherwise OutputSession correctly rejects an
+        // overlong batch (and the benchmark cannot complete fixed-length decode workloads).
+        const std::uint32_t output_left =
+            lane.options && lane.options->requested_output_tokens > lane.generated
+                ? lane.options->requested_output_tokens - lane.generated
+                : 0U;
+        const std::uint32_t budget_fit = output_left > 0 ? output_left - 1 : 0;
+        const std::uint32_t K = std::min({mtp_draft_tokens, max_fit, budget_fit});
+        if (K == 0) {
+            prepare_logits(lane_index);
+            out_tokens[0] = lane.pending;
+            return 1;
+        }
+        nvtx::ScopedRange round_range(nvtx::Name::DecodeMtpRound, nvtx::Category::Mtp, K);
+        std::array<TokenId, 8> drafts{};
+        std::uint8_t* lh_ptr = last_hiddens + static_cast<std::size_t>(lane_index) * H * 2;
+        std::uint8_t* mh_ptr = mtp_hiddens + static_cast<std::size_t>(lane_index) * H * 2;
+        Tensor cur_h(lh_ptr, DType::BF16, {H, 1});
+        Tensor nxt_h(mh_ptr, DType::BF16, {H, 1});
+        Tensor lg = logits_tensor(lane_index);
+        TokenId* argmax_base = d_argmax_out + static_cast<std::size_t>(lane_index) * 16;
+        TokenId* verify_base = argmax_base + 8;
+        const std::int32_t initial_token = lane.last;
+        check_cuda(cudaMemcpyAsync(argmax_base, &initial_token, sizeof(initial_token),
+                                   cudaMemcpyHostToDevice, stream),
+                   "the initial MTP token copy");
+        // Sync MTP position to start_pos - 1: advance_prefill populated mtp[0 .. start_pos - 2],
+        // so draft d=0 (lane.last, hidden[start_pos - 1]) must write mtp[start_pos - 1] with no gap.
+        st.mtp_position = start_pos > 0 ? start_pos - 1 : 0;
+        const bool use_screened_draft = params.output_head_screen.has_value();
+        for (std::uint32_t d = 0; d < K; ++d) {
+            nvtx::ScopedRange draft_range(nvtx::Name::DecodeMtpDraft, nvtx::Category::Mtp, d);
+            Tensor token(argmax_base + d, DType::I32, {1});
+            Tensor next_token(argmax_base + d + 1, DType::I32, {1});
+            if (use_screened_draft) {
+                execution::mtp_step(params, config, token,
+                                    d == 0 ? cur_h : nxt_h, nxt_h, nullptr, *arena, execution, st);
+                ops::screened_head_argmax_fp8(nxt_h, params.output_head.weight,
+                                              *params.output_head_screen, vocab,
+                                              ops::ScreenedHeadPolicy{}, next_token, *arena,
+                                              stream);
+            } else {
+                execution::mtp_step(params, config, token,
+                                    d == 0 ? cur_h : nxt_h, nxt_h, &lg, *arena, execution, st);
+                ops::argmax(lg, next_token, vocab, stream);
+            }
+        }
+
+        const std::int32_t T = static_cast<std::int32_t>(K + 1);
+        execution::GdpReplayRecord* replay =
+            lane_index < gdp_replay_records.size() && gdp_replay_records[lane_index].gdp_layers > 0
+                ? &gdp_replay_records[lane_index]
+                : nullptr;
+
+        std::array<TokenId, 8> target_toks{};
+        std::uint32_t accepted = 1;
+        {
+            nvtx::ScopedRange target_range(nvtx::Name::DecodeMtpTarget, nvtx::Category::Mtp, T);
+            auto scope = arena->scope();
+            // Zero mid-round sync: argmax_base[0] holds lane.last and [1..K] hold the K drafts.
+            Tensor ids_t(argmax_base, DType::I32, {T});
+            Tensor hid_t = arena->alloc(DType::BF16, {H, T});
+            Tensor lg_t  = arena->alloc(logit_dtype(), {vocab, T});
+            execution::verify_forward(params, config, ids_t, hid_t, &lg_t, *arena, execution, st,
+                                      replay);
+            Tensor target_ids(verify_base, DType::I32, {T});
+            ops::argmax(lg_t, target_ids, vocab, stream);
+            std::array<TokenId, 16> both{};
+            check_cuda(cudaMemcpyAsync(both.data(), argmax_base, sizeof(both),
+                                       cudaMemcpyDeviceToHost, stream),
+                       "the MTP draft+target argmax copy");
+            check_cuda(cudaStreamSynchronize(stream), "the MTP draft+target argmax wait");
+            for (std::uint32_t d = 0; d < K; ++d) drafts[d] = both[1 + d];
+            for (std::uint32_t j = 0; j < static_cast<std::uint32_t>(T); ++j) target_toks[j] = both[8 + j];
+            for (std::uint32_t d = 0; d < K; ++d) {
+                if (target_toks[d] == drafts[d]) {
+                    accepted += 1;
+                } else {
+                    break;
+                }
+            }
+            for (std::uint32_t j = 0; j < accepted; ++j) {
+                out_tokens[j] = target_toks[j];
+            }
+            // Copy the last accepted target hidden state for the next MTP round.
+            const std::uint32_t h_col = accepted - 1;
+            if (accepted >= 2) {
+                // Position start_pos - 1 was already populated by draft d=0 with true (lane.last,
+                // prev_last_hidden). Positions start_pos .. start_pos + accepted - 2 were written
+                // with draft hiddens and must be refreshed with verified tokens + true target hiddens.
+                const std::int32_t refresh_count = static_cast<std::int32_t>(accepted - 1);
+                Tensor refresh_ids = arena->alloc(DType::I32, {refresh_count});
+                check_cuda(cudaMemcpyAsync(refresh_ids.data, out_tokens,
+                                           static_cast<std::size_t>(refresh_count) * sizeof(TokenId),
+                                           cudaMemcpyHostToDevice, stream),
+                           "the MTP refresh ids copy");
+                Tensor refresh_h = hid_t.slice(1, 0, refresh_count);
+                execution::mtp_append_history(params, config, refresh_ids, refresh_h, *arena,
+                                              execution, st, start_pos);
+            }
+            check_cuda(cudaMemcpyAsync(lh_ptr,
+                                       static_cast<const std::uint8_t*>(hid_t.data) +
+                                           static_cast<std::size_t>(h_col) * H * 2,
+                                       static_cast<std::size_t>(H) * 2,
+                                       cudaMemcpyDeviceToDevice, stream),
+                       "the accepted hidden copy");
+        }
+
+        if (replay != nullptr) {
+            // Single-launch multi-layer replay of the `accepted` verified tokens directly onto
+            // all 32 live GDP conv + SSM states (replaces the entire 40-layer rollback!).
+            nvtx::ScopedRange replay_range(nvtx::Name::DecodeEager, nvtx::Category::Decode, accepted);
+            execution::commit_gdp_replay(*replay, static_cast<std::int32_t>(accepted), stream);
+            st.position = start_pos + static_cast<std::int32_t>(accepted);
+        }
+        const std::uint32_t accepted_drafts = accepted - 1;
+        lane.speculative_rounds += 1;
+        lane.speculative_drafted += K;
+        lane.speculative_accepted += accepted_drafts;
+        lane.speculative_fallbacks += accepted < K + 1 ? 1U : 0U;
+        for (std::uint32_t d = 0; d < accepted_drafts; ++d) {
+            lane.speculative_accepted_at[d] += 1;
+        }
+        if (accepted == K + 1) {
+            lane.speculative_full_rounds_by_length[K - 1] += 1;
+        }
+        lane.pos = st.position;
+        lane.pending = out_tokens[accepted - 1];
+        return accepted;
     }
 
     // The lane's output logits for the next sample: decode the last token, then sample.
@@ -357,6 +829,11 @@ public:
 
     void increment_counts(std::uint32_t lane_index, TokenId token) {
         if (token < 0 || token >= vocab) return;
+        const auto& lane = lanes[lane_index];
+        if (lane.options && lane.options->sampling.presence_penalty == 0.0F &&
+            lane.options->sampling.frequency_penalty == 0.0F) {
+            return;
+        }
         std::int32_t c = 0;
         check_cuda(cudaMemcpyAsync(&c, counts + static_cast<std::size_t>(lane_index) * vocab + token, 4,
                                    cudaMemcpyDeviceToHost, stream),
@@ -389,14 +866,35 @@ public:
         return RequestBasePlan(std::move(base));
     }
 
-    std::vector<SourceCandidate> sources() {
+    std::vector<SourceCandidate> sources(const RequestBasePlan* base = nullptr) {
         SourceCandidate root;
         root.reused_tokens = 0;
         root.reuse_path = PrefixReusePath::Root;
+        if (base == nullptr) return {root};
+        const auto& req = base->impl_->tokens;
+        std::uint32_t best_len = 0;
+        bool best_endpoint     = false;
+        for (const auto& s : prefix_cache) {
+            const std::uint32_t slen = static_cast<std::uint32_t>(s.tokens.size());
+            if (slen == 0 || slen >= req.size() || slen <= best_len) continue;
+            if (std::equal(s.tokens.begin(), s.tokens.end(), req.begin())) {
+                best_len      = slen;
+                best_endpoint = s.is_endpoint;
+            }
+        }
+        if (best_len > 0) {
+            SourceCandidate hit;
+            hit.reused_tokens       = best_len;
+            hit.cached_block_tokens = best_len;
+            hit.reuse_path = best_endpoint ? PrefixReusePath::HybridEndpoint
+                                           : PrefixReusePath::HybridSnapshot;
+            return {hit, root};
+        }
         return {root};
     }
 
-    BindingReservation start_binding(const RequestBasePlan& base, runtime::LaneId lane_id, const SourceCandidate&) {
+    BindingReservation start_binding(const RequestBasePlan& base, runtime::LaneId lane_id,
+                                     const SourceCandidate& source) {
         if (binding) throw std::logic_error("nemochonk: a context transaction is already open");
         if (lane_id.value >= lanes.size() || lanes[lane_id.value].bound) {
             throw std::logic_error("nemochonk: the binding's lane is not free");
@@ -407,9 +905,27 @@ public:
         lane.bound = true;
         lane.epoch += 1;
         lane.prompt = b.tokens;
+        lane.history_tokens = b.tokens;
         lane.options = b.options;
         lane.seed = b.options.sampling.seed;
-        check_cuda(cudaMemsetAsync(state_base + state_bytes * lane_id.value, 0, state_bytes, stream), "the state zero");
+        lane.reused_tokens = source.reused_tokens;
+        lane.reuse_path    = source.reuse_path;
+        bool restored = false;
+        if (source.reused_tokens > 0) {
+            for (auto& s : prefix_cache) {
+                if (s.tokens.size() == source.reused_tokens &&
+                    std::equal(s.tokens.begin(), s.tokens.end(), b.tokens.begin())) {
+                    restore_prefix_snapshot(lane_id.value, s);
+                    restored = true;
+                    break;
+                }
+            }
+        }
+        if (!restored) {
+            lane.reused_tokens = 0;
+            lane.reuse_path    = PrefixReusePath::Root;
+            zero_gdp_state(lane_id.value);
+        }
         check_cuda(cudaMemsetAsync(counts + static_cast<std::size_t>(lane_id.value) * vocab, 0,
                                    static_cast<std::size_t>(vocab) * 4, stream),
                    "the counts zero");
@@ -459,9 +975,10 @@ public:
         Lane& lane = lane_for(sequence);
         const auto prefill_start = std::chrono::steady_clock::now();
         const auto n = static_cast<std::uint32_t>(lane.prompt.size());
+        const std::uint32_t reused = lane.reused_tokens;
         progress.summary.prompt_tokens = n;
-        progress.summary.reused_prompt_tokens = 0;
-        progress.summary.prefix_reuse_path = PrefixReusePath::Root;
+        progress.summary.reused_prompt_tokens = reused;
+        progress.summary.prefix_reuse_path = lane.reuse_path;
         if (lane.processed != 0) {
             throw std::logic_error("nemochonk prefill: the prompt was already prefilled");
         }
@@ -471,20 +988,85 @@ public:
         const std::uint32_t idx = lane_index_of(lane);
         {
             auto scope = arena->scope();
-            Tensor ids_tensor = arena->alloc(DType::I32, {static_cast<std::int32_t>(n)});
-            check_cuda(cudaMemcpyAsync(ids_tensor.data, lane.prompt.data(), std::size_t{n} * 4,
-                                       cudaMemcpyHostToDevice, stream),
-                       "the prompt ids copy");
-            Tensor hidden_tensor = arena->alloc(DType::BF16, {H, static_cast<std::int32_t>(n)});
-            execution::prefill_forward(params, config, ids_tensor, hidden_tensor, nullptr, *arena,
-                                       execution, &state_for(idx));
+            const std::uint32_t remaining = n > reused ? (n - reused) : 0;
+            const std::uint32_t chunk = std::min(std::max<std::uint32_t>(1, remaining), prefill_chunk);
+            Tensor ids_tensor = arena->alloc(DType::I32, {static_cast<std::int32_t>(chunk)});
+            Tensor hidden_tensor = arena->alloc(DType::BF16, {H, static_cast<std::int32_t>(chunk)});
+            Tensor carry_h;
+            if (mtp_draft_tokens > 0 && params.mtp.has_value()) {
+                carry_h = arena->alloc(DType::BF16, {H, 1});
+            }
+            bool have_carry = false;
+            if (reused > 0 && lane.saved_prefix_hidden != nullptr && carry_h.data != nullptr) {
+                check_cuda(cudaMemcpyAsync(carry_h.data, lane.saved_prefix_hidden,
+                                           static_cast<std::size_t>(H) * 2,
+                                           cudaMemcpyDeviceToDevice, stream),
+                           "the prefix carry hidden copy");
+                have_carry = true;
+            }
+            auto& st = state_for(idx);
+            std::uint32_t final_count = 0;
+            for (std::uint32_t begin = reused; begin < n; ) {
+                const std::uint32_t count = std::min(chunk, n - begin);
+                final_count = count;
+                Tensor ids_part = ids_tensor.slice(0, 0, static_cast<std::int32_t>(count));
+                Tensor hidden_part = hidden_tensor.slice(1, 0, static_cast<std::int32_t>(count));
+                check_cuda(cudaMemcpyAsync(ids_part.data, lane.prompt.data() + begin,
+                                           static_cast<std::size_t>(count) * sizeof(TokenId),
+                                           cudaMemcpyHostToDevice, stream),
+                           "the prompt ids chunk copy");
+                execution::prefill_forward(params, config, ids_part, hidden_part, nullptr, *arena,
+                                           execution, &st);
+                if (mtp_draft_tokens > 0 && params.mtp.has_value()) {
+                    if (have_carry) {
+                        Tensor first_id = ids_part.slice(0, 0, 1);
+                        execution::mtp_append_history(params, config, first_id, carry_h, *arena,
+                                                      execution, st,
+                                                      static_cast<std::int32_t>(begin - 1));
+                    }
+                    if (count > 1) {
+                        Tensor next_ids = ids_part.slice(0, 1, static_cast<std::int32_t>(count - 1));
+                        Tensor prev_h = hidden_part.slice(1, 0, static_cast<std::int32_t>(count - 1));
+                        execution::mtp_append_history(params, config, next_ids, prev_h, *arena,
+                                                      execution, st,
+                                                      static_cast<std::int32_t>(begin));
+                    }
+                    if (begin + count < n) {
+                        check_cuda(cudaMemcpyAsync(carry_h.data,
+                                                   static_cast<const std::uint8_t*>(hidden_part.data) +
+                                                       static_cast<std::size_t>(count - 1) * H * 2,
+                                                   static_cast<std::size_t>(H) * 2,
+                                                   cudaMemcpyDeviceToDevice, stream),
+                                   "the MTP carry hidden copy");
+                        have_carry = true;
+                    }
+                }
+                begin += count;
+                // Save prefix tap snapshot at prompt end (<= kMaxCachedTokens) or tap boundary.
+                if (begin <= kMaxCachedTokens &&
+                    (begin == n || (begin % kTapStep) == 0)) {
+                    std::vector<TokenId> prefix_toks(lane.prompt.begin(),
+                                                     lane.prompt.begin() + begin);
+                    const std::uint8_t* col_ptr =
+                        static_cast<const std::uint8_t*>(hidden_part.data) +
+                        static_cast<std::size_t>(count - 1) * H * 2;
+                    save_prefix_snapshot(idx, prefix_toks, col_ptr, false);
+                }
+            }
             lane.processed = n;
-            lane.pos = state_for(idx).position;
-            progress.processed_prompt_tokens = n;
-            // The last hidden column's logits (only the sampled column is projected).
-            project_head(static_cast<const std::uint8_t*>(hidden_tensor.data) +
-                             static_cast<std::size_t>(n - 1) * H * 2,
-                         idx);
+            lane.pos = st.position;
+            st.mtp_position = st.position > 0 ? st.position - 1 : 0;
+            progress.processed_prompt_tokens = remaining;
+            // The final hidden chunk's last column supplies the sampled logits.
+            const std::uint8_t* last_col = static_cast<const std::uint8_t*>(hidden_tensor.data) +
+                                           static_cast<std::size_t>(final_count - 1) * H * 2;
+            if (last_hiddens != nullptr) {
+                check_cuda(cudaMemcpyAsync(last_hiddens + static_cast<std::size_t>(idx) * H * 2,
+                                           last_col, static_cast<std::size_t>(H) * 2,
+                                           cudaMemcpyDeviceToDevice, stream),
+                           "the prefill last_hidden copy");
+            }
+            project_head(last_col, idx);
             sample_lane(idx);
         }
         progress.complete = true;
@@ -518,6 +1100,31 @@ public:
         const auto decode_start = std::chrono::steady_clock::now();
         batch_row_count = rows;
         batch_stride = 1;
+        if (rows == 1 && mtp_draft_tokens > 0 && params.mtp.has_value()) {
+            Lane& lane = lane_for(sequences[0]);
+            if (lane.options && lane.options->sampling.temperature == 0.0F) {
+                const std::uint32_t idx = static_cast<std::uint32_t>(ContractAccess::lane(sequences[0]));
+                const std::int32_t start = lane.pos;
+                const std::uint32_t produced = run_mtp_greedy_round(idx, batch_tokens.data());
+                lane.round_start = start;
+                lane.round_count = produced;
+                batch_counts[0] = static_cast<std::int32_t>(produced);
+                batch_rows[0] = sequences[0];
+                batch_stride = produced;
+                const std::uint64_t decode_elapsed = static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - decode_start).count());
+                lane.decode_ns += decode_elapsed;
+                lane.transaction = next_transaction;
+                pending_transaction = next_transaction++;
+                PendingBatch batch;
+                ContractAccess::set_pending(batch, this, pending_transaction,
+                                            std::span<const SequenceHandle>(batch_rows.data(), 1),
+                                            std::span<const TokenId>(batch_tokens.data(), produced),
+                                            std::span<const std::int32_t>(batch_counts.data(), 1),
+                                            batch_stride, runtime::ExecutionTiming{});
+                return batch;
+            }
+        }
         for (std::size_t i = 0; i < rows; ++i) {
             Lane& lane = lane_for(sequences[i]);
             const std::uint32_t idx = static_cast<std::uint32_t>(ContractAccess::lane(sequences[i]));
@@ -587,15 +1194,41 @@ public:
             if (d.accepted_tokens > 0) {
                 const std::uint32_t take =
                     std::min<std::uint32_t>(d.accepted_tokens, lane.round_count ? lane.round_count : 1);
-                for (std::uint32_t j = 0; j < take; ++j)
-                    increment_counts(idx, batch_tokens[i * batch_stride + j]);
+                for (std::uint32_t j = 0; j < take; ++j) {
+                    const TokenId tok = batch_tokens[i * batch_stride + j];
+                    increment_counts(idx, tok);
+                    lane.history_tokens.push_back(tok);
+                }
                 lane.generated += take;
                 lane.last = batch_tokens[i * batch_stride + take - 1];
                 lane.pos = lane.round_start + static_cast<std::int32_t>(take);
             }
+            if (d.terminal && lane.history_tokens.size() <= kMaxCachedTokens &&
+                last_hiddens != nullptr && lane.pos == static_cast<std::int32_t>(lane.history_tokens.size())) {
+                save_prefix_snapshot(idx, lane.history_tokens,
+                                     last_hiddens + static_cast<std::size_t>(idx) * H * 2,
+                                     true);
+            }
             row.timings.prefill_seconds = static_cast<double>(lane.prefill_ns) * 1e-9;
             row.timings.decode_seconds = static_cast<double>(lane.decode_ns) * 1e-9;
             row.timings.decode_share_seconds = static_cast<double>(lane.decode_ns) * 1e-9;
+            if (mtp_draft_tokens > 0 && lane.speculative_rounds > 0) {
+                row.speculative.backend = SpeculativeBackend::Mtp;
+                row.speculative.enabled = true;
+                row.speculative.draft_window = mtp_draft_tokens;
+                row.speculative.rounds = lane.speculative_rounds;
+                row.speculative.drafted_tokens = lane.speculative_drafted;
+                row.speculative.accepted_tokens = lane.speculative_accepted;
+                row.speculative.fallback_steps = lane.speculative_fallbacks;
+                row.speculative.accepted_per_position.assign(
+                    lane.speculative_accepted_at.begin(),
+                    lane.speculative_accepted_at.begin() + mtp_draft_tokens);
+                row.speculative.rounds_by_draft_length.assign(
+                    lane.speculative_full_rounds_by_length.begin(),
+                    lane.speculative_full_rounds_by_length.begin() + mtp_draft_tokens);
+                row.speculative_counters = {lane.speculative_rounds, lane.speculative_drafted,
+                                            lane.speculative_accepted, lane.speculative_fallbacks};
+            }
             if (d.terminal) {
                 row.disposition = runtime::CommitDisposition::Finishable;
             } else {
@@ -633,6 +1266,21 @@ public:
         try {
             Lane& lane = lane_for(sequence);
             lane_timings(lane, out.timings);
+            if (mtp_draft_tokens > 0 && lane.speculative_rounds > 0) {
+                out.speculative.backend = SpeculativeBackend::Mtp;
+                out.speculative.enabled = true;
+                out.speculative.draft_window = mtp_draft_tokens;
+                out.speculative.rounds = lane.speculative_rounds;
+                out.speculative.drafted_tokens = lane.speculative_drafted;
+                out.speculative.accepted_tokens = lane.speculative_accepted;
+                out.speculative.fallback_steps = lane.speculative_fallbacks;
+                out.speculative.accepted_per_position.assign(
+                    lane.speculative_accepted_at.begin(),
+                    lane.speculative_accepted_at.begin() + mtp_draft_tokens);
+                out.speculative.rounds_by_draft_length.assign(
+                    lane.speculative_full_rounds_by_length.begin(),
+                    lane.speculative_full_rounds_by_length.begin() + mtp_draft_tokens);
+            }
             lane.bound = false;
             lane.terminal = true;
             out.status = runtime::ConsumeStatus::Consumed;
@@ -708,7 +1356,9 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
     const std::uint32_t concurrency =
         std::max<std::uint32_t>(1, std::min<std::uint32_t>(options.max_concurrency, kMaximumConcurrency));
     plan.state = execution::sequence_state_bytes(text, static_cast<std::int32_t>(options.max_context)) * concurrency;
-    plan.workspace = forward_workspace_bytes(config, options.max_context) +
+    const std::uint32_t workspace_columns = std::min(options.max_context,
+                                                     std::max<std::uint32_t>(1, options.prefill_chunk));
+    plan.workspace = forward_workspace_bytes(config, workspace_columns, options.max_context) +
                      ops::sampling_workspace_capacity_bytes(static_cast<std::int32_t>(text.vocab_size), 1,
                                                             static_cast<std::int32_t>(concurrency));
     plan.io = io_bytes(concurrency, static_cast<std::uint32_t>(text.vocab_size),
@@ -722,8 +1372,7 @@ RequestBasePlan Program::plan_request(PreparedPrompt&& prompt, const runtime::Re
     return impl_->plan_request(std::move(prompt), options);
 }
 std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base, const ResumeState*) {
-    (void)base;
-    return impl_->sources();
+    return impl_->sources(&base);
 }
 BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::LaneId lane,
                                           const SourceCandidate& source, ResumeState*, ExecutionUnitKind,

@@ -306,7 +306,10 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
     for (std::size_t index = 0; index < tokens.size(); ++index) {
         const auto count = static_cast<std::uint32_t>(index + 1);
         const TokenId token = tokens[index];
-        if (token == m.eos || m.stop_token(token)) {
+        // EOS belongs to the model's default stop set. Honor the caller's policy just as we do
+        // for the other model defaults: the benchmark's raw exact-token route disables them, while
+        // ordinary generation includes them in Frontend::make_output_session.
+        if ((token == m.eos && m.s.policy.include_model_defaults) || m.stop_token(token)) {
             if (state.phase == Impl::Phase::Calls) {
                 const ParseResult parsed = parse_calls(state.calls_text, state.calls, state.diagnostics);
                 if (parsed != ParseResult::Complete) {

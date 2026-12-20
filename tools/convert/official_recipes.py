@@ -1070,6 +1070,129 @@ def nemochonk_nanobf16(model, recipe, sources):
         layout="g32_scale_rows16_v1",
         method=import_encoded,
     )
+def nemochonk_nanofp8(model, recipe, sources):
+    """Quantized FP8-trunk conversion of NemoChonk (Mistral 5 Nano): routed experts keep their
+    packed MXFP4 codes and UE8M0 scales verbatim (``mxfp4_e2m1_g32_e8m0`` in
+    ``g32_scale_rows16_v1``), router biases keep FP32, embeddings/norms/convs/gates/wide-residual
+    logits stay BF16, and every trunk & MTP linear projection plus ``text/output_head`` is
+    quantized to ``fp8_e4m3fn_row_bf16`` (max-abs row scale) to halve decode memory traffic."""
+    if model.config.get("architectures") != ["NemoChonkForCausalLM"]:
+        raise ValueError("this official recipe requires NemoChonk mathematics")
+    experts = [name for name in model.parameters if "/moe/experts/" in name]
+    if not experts:
+        raise ValueError("this recipe requires the routed experts of a NemoChonk checkpoint")
+    recipe.assign(
+        experts,
+        format="mxfp4_e2m1_g32_e8m0",
+        layout="g32_scale_rows16_v1",
+        method=import_encoded,
+    )
+    skip_substrings = (
+        "/moe/experts/",
+        "/moe/gate",
+        "/moe/router_biases",
+        "token_embedding",
+        "conv1d",
+        "_norm",
+        "/norm",
+        "a_log",
+        "dt_bias",
+        "wide_residual_readout",
+        "connection/",
+        "shortcut_reader",
+    )
+    fp8_targets = []
+    for name, parameter in model.parameters.items():
+        if not (name.startswith("text/") or name.startswith("mtp/")):
+            continue
+        if any(tok in name for tok in skip_substrings):
+            continue
+        if len(parameter.shape) != 2 or parameter.shape[1] % 16 != 0:
+            continue
+        fp8_targets.append(name)
+    if fp8_targets:
+        recipe.assign(
+            fp8_targets,
+            format=FP8,
+            method=fp8_row_maxabs,
+            activation_policy="A16Only",
+        )
+
+
+def nemochonk_nanonvfp4(model, recipe, sources):
+    """Quantized NVFP4-trunk conversion of NemoChonk (Mistral 5 Nano): routed experts keep their
+    packed MXFP4 codes and UE8M0 scales verbatim (zero double quantization), ``text/output_head``
+    stays ``fp8_e4m3fn_row_bf16`` (preserving the 2-bit screened draft head), sensitive tiny
+    projections/embeddings/norms/convs/gates stay BF16, and the 14 registered heavy trunk & MTP
+    linear shapes are quantized to ``nvfp4`` (``nvfp4_mse``, ``A16Only``)."""
+    if model.config.get("architectures") != ["NemoChonkForCausalLM"]:
+        raise ValueError("this official recipe requires NemoChonk mathematics")
+    experts = [name for name in model.parameters if "/moe/experts/" in name]
+    if not experts:
+        raise ValueError("this recipe requires the routed experts of a NemoChonk checkpoint")
+    recipe.assign(
+        experts,
+        format="mxfp4_e2m1_g32_e8m0",
+        layout="g32_scale_rows16_v1",
+        method=import_encoded,
+    )
+    skip_substrings = (
+        "/moe/experts/",
+        "/moe/gate",
+        "/moe/router_biases",
+        "token_embedding",
+        "conv1d",
+        "_norm",
+        "/norm",
+        "a_log",
+        "dt_bias",
+        "wide_residual_readout",
+        "connection/",
+        "shortcut_reader",
+    )
+    nvfp4_shapes = {
+        (3072, 3072),
+        (9216, 3072),
+        (4608, 3072),
+        (3072, 1536),
+        (1536, 3072),
+        (4096, 3072),
+        (3072, 4096),
+        (256, 3072),
+        (512, 3072),
+        (768, 3072),
+        (3072, 768),
+        (12288, 3072),
+        (3072, 12288),
+        (3072, 6144),
+    }
+    nvfp4_targets = []
+    for name, parameter in model.parameters.items():
+        if not (name.startswith("text/") or name.startswith("mtp/")):
+            continue
+        if name == "text/output_head":
+            recipe.assign(
+                name,
+                format=FP8,
+                method=fp8_row_maxabs,
+                activation_policy="A16Only",
+            )
+            continue
+        if any(tok in name for tok in skip_substrings):
+            continue
+        if len(parameter.shape) != 2:
+            continue
+        if (parameter.shape[0], parameter.shape[1]) in nvfp4_shapes:
+            nvfp4_targets.append(name)
+    if nvfp4_targets:
+        recipe.assign(
+            nvfp4_targets,
+            format="nvfp4",
+            method=nvfp4_mse,
+            activation_policy="A16Only",
+        )
+
+
 def deepseek_v41(model, recipe, sources):
     """DeepSeek-V4.1-Flash from the 1214 GGUF (``tools.convert --gguf``).
 
@@ -1137,4 +1260,6 @@ RECIPES = {
     "qwen3_8_flash_next_dflash2": qwen3_8_flash_next_dflash2,
     "qwen3_8_flash_next_nvfp4_w4dense": qwen3_8_flash_next_nvfp4_w4dense,
     "nemochonk_nanobf16": nemochonk_nanobf16,
+    "nemochonk_nanofp8": nemochonk_nanofp8,
+    "nemochonk_nanonvfp4": nemochonk_nanonvfp4,
 }

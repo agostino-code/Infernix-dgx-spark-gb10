@@ -6,6 +6,17 @@
 #include <stdexcept>
 
 namespace infernix::models::nemochonk::execution {
+
+DecodeGraph::~DecodeGraph() noexcept {
+    for (cudaGraphExec_t exec : segments) {
+        if (exec != nullptr) { (void)cudaGraphExecDestroy(exec); }
+    }
+    if (d_idx != nullptr) { (void)cudaFree(d_idx); }
+    if (d_lens != nullptr) { (void)cudaFree(d_lens); }
+    if (d_scores != nullptr) { (void)cudaFree(d_scores); }
+    if (d_token != nullptr) { (void)cudaFree(d_token); }
+}
+
 namespace {
 
 constexpr std::size_t kAlignment = 256;
@@ -26,13 +37,17 @@ std::size_t sequence_state_bytes(const TextConfig& t, std::int32_t capacity) {
             bytes += aligned(std::size_t{g.key_width()} * 3 * 2);  // q_conv (the last 3 inputs)
             bytes += aligned(std::size_t{g.k_width()} * 3 * 2);    // k_conv
             bytes += aligned(std::size_t{g.v_width()} * 3 * 2);    // v_conv
-            bytes += aligned(std::size_t{128} * 128 * g.value_heads * 4);      // ssm
+            bytes += aligned(std::size_t{128} * g.value_head_dim * g.value_heads * 4); // ssm
         } else {
             bytes += aligned(std::size_t{t.attention.key_width()} * cap * 2);  // k_cache
             bytes += aligned(std::size_t{t.attention.key_width()} * cap * 2);  // v_cache
             bytes += aligned(std::size_t{t.indexer.head_dim} * cap * 2);       // ik_cache
         }
     }
+    // MTP layer DSA caches (single-stream DSA + indexer).
+    bytes += aligned(std::size_t{t.attention.key_width()} * cap * 2);
+    bytes += aligned(std::size_t{t.attention.key_width()} * cap * 2);
+    bytes += aligned(std::size_t{t.indexer.head_dim} * cap * 2);
     return aligned(bytes);
 }
 
@@ -58,7 +73,8 @@ SequenceState sequence_state_view(const TextConfig& t, std::int32_t capacity, st
             state_layer.q_conv = next(DType::BF16, {static_cast<std::int32_t>(g.key_width()), 3});
             state_layer.k_conv = next(DType::BF16, {static_cast<std::int32_t>(g.k_width()), 3});
             state_layer.v_conv = next(DType::BF16, {static_cast<std::int32_t>(g.v_width()), 3});
-            state_layer.ssm = next(DType::FP32, {128, 128, static_cast<std::int32_t>(g.value_heads)});
+            state_layer.ssm = next(DType::FP32, {128, static_cast<std::int32_t>(g.value_head_dim),
+                                                 static_cast<std::int32_t>(g.value_heads)});
         } else {
             state_layer.k_cache = next(DType::BF16, {static_cast<std::int32_t>(t.attention.key_width()),
                                                      capacity});
@@ -68,6 +84,9 @@ SequenceState sequence_state_view(const TextConfig& t, std::int32_t capacity, st
                                                       capacity});
         }
     }
+    state.mtp.k_cache  = next(DType::BF16, {static_cast<std::int32_t>(t.attention.key_width()), capacity});
+    state.mtp.v_cache  = next(DType::BF16, {static_cast<std::int32_t>(t.attention.key_width()), capacity});
+    state.mtp.ik_cache = next(DType::BF16, {static_cast<std::int32_t>(t.indexer.head_dim), capacity});
     return state;
 }
 

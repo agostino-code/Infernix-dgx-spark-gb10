@@ -2,9 +2,9 @@
 
 // NemoChonk's Program: the lanes, their per-sequence decode state (execution/decode.h), the
 // prefill and decode calls of the execution forwards, sampling and the commit of each round,
-// behind the common EngineCore. The Program has no prefix cache (no saved state, no pause), no
-// n-gram archive and no speculative drafting yet: every lane prefills its whole prompt and then
-// decodes one token per round, the lanes' rows forming the decode batch.
+// behind the common EngineCore. The Program has no prefix cache (no saved state, no pause) or
+// n-gram archive. Single-lane greedy generation can use MTP drafts, verified by the target trunk;
+// other decode batches use the target model directly.
 
 #include "core/startup.h"
 #include "infernix/types.h"
@@ -280,6 +280,7 @@ struct ProgramOptions {
     // one call (the workspace follows max_context, like DeepSeek-V4.1's).
     std::uint32_t prefill_chunk = 256;
     bool use_cuda_graph         = false;
+    std::uint32_t mtp_draft_tokens = 0;
     DiagnosticObserver diagnostics;
 };
 

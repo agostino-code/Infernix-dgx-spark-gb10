@@ -61,6 +61,11 @@ public:
         return parameter(std::move(name), std::move(shape), format);
     }
 
+    // A linear projection matrix: accepts BF16 or row-scaled FP8 (format comes from the artifact).
+    WeightId linear(std::string name, Shape shape) {
+        return parameter(std::move(name), std::move(shape));
+    }
+
     // Read the element count of a stored binding (for the dense FFN intermediate width, which the
     // artifact config does not carry).
     bool contains(const std::string& name) const { return binder_.contains(name); }
@@ -95,11 +100,11 @@ MoeWeights bind_moe(Bindings& b, const Config& c, const std::string& p, bool wid
     MoeWeights out;
     out.gate             = b.direct(p + "gate", {t.moe.experts, h}, QType::BF16);
     out.router_biases    = b.direct(p + "router_biases", {t.moe.experts}, QType::FP32);
-    out.routed_up_proj   = b.direct(p + "routed_up_proj", {h, latent}, QType::BF16);
-    out.routed_down_proj = b.direct(p + "routed_down_proj", {latent, h}, QType::BF16);
+    out.routed_up_proj   = b.linear(p + "routed_up_proj", {h, latent});
+    out.routed_down_proj = b.linear(p + "routed_down_proj", {latent, h});
     out.routed_norm      = b.direct(p + "routed_norm", {latent}, QType::BF16);
-    out.shared_w1        = b.direct(p + "shared/w1", {inter, h}, QType::BF16);
-    out.shared_w2        = b.direct(p + "shared/w2", {h, inter}, QType::BF16);
+    out.shared_w1        = b.linear(p + "shared/w1", {inter, h});
+    out.shared_w2        = b.linear(p + "shared/w2", {h, inter});
     out.shortcut_norm    = b.direct(p + "shortcut_norm", {h}, QType::BF16);
     if (wide_residual_reader) {
         out.shortcut_reader = b.direct(p + "shortcut_reader", {t.residual.streams}, QType::BF16);
@@ -119,9 +124,9 @@ IndexerWeights bind_indexer(Bindings& b, const Config& c, const std::string& p) 
     IndexerWeights out;
     out.q_input_norm      = b.direct(p + "q_input_norm", {h}, QType::BF16);
     out.q_input_norm_bias = b.direct(p + "q_input_norm/bias", {h}, QType::BF16);
-    out.wq_b              = b.direct(p + "wq_b", {std::uint64_t(ix.heads) * ix.head_dim, h}, QType::BF16);
-    out.wk                = b.direct(p + "wk", {ix.head_dim, h}, QType::BF16);
-    out.weights_proj      = b.direct(p + "weights_proj", {ix.heads, h}, QType::BF16);
+    out.wq_b              = b.linear(p + "wq_b", {std::uint64_t(ix.heads) * ix.head_dim, h});
+    out.wk                = b.linear(p + "wk", {ix.head_dim, h});
+    out.weights_proj      = b.linear(p + "weights_proj", {ix.heads, h});
     out.k_norm            = b.direct(p + "k_norm", {ix.head_dim}, QType::BF16);
     out.k_norm_bias       = b.direct(p + "k_norm/bias", {ix.head_dim}, QType::BF16);
     return out;
@@ -143,14 +148,13 @@ BlockWeights bind_block(Bindings& b, const Config& c, std::uint32_t layer) {
 
     if (out.is_gdp) {
         const auto& g = t.gdp;
-        out.gdp.wq       = b.direct(p + "attention/wq", {g.key_width(), h}, QType::BF16);
-        out.gdp.wk       = b.direct(p + "attention/wk", {g.k_width(), h}, QType::BF16);
-        out.gdp.wv       = b.direct(p + "attention/wv", {g.v_width(), h}, QType::BF16);
-        out.gdp.wo       = b.direct(p + "attention/wo", {h, g.value_width()}, QType::BF16);
-        out.gdp.wo_gate  = b.direct(p + "attention/wo_gate", {g.value_width(), h}, QType::BF16);
-        out.gdp.w_beta   = b.direct(p + "attention/w_beta", {std::uint64_t(g.value_heads) * g.householder, h},
-                                    QType::BF16);
-        out.gdp.w_decay  = b.direct(p + "attention/w_decay", {g.value_heads, h}, QType::BF16);
+        out.gdp.wq       = b.linear(p + "attention/wq", {g.key_width(), h});
+        out.gdp.wk       = b.linear(p + "attention/wk", {g.k_width(), h});
+        out.gdp.wv       = b.linear(p + "attention/wv", {g.v_width(), h});
+        out.gdp.wo       = b.linear(p + "attention/wo", {h, g.value_width()});
+        out.gdp.wo_gate  = b.linear(p + "attention/wo_gate", {g.value_width(), h});
+        out.gdp.w_beta   = b.linear(p + "attention/w_beta", {std::uint64_t(g.value_heads) * g.householder, h});
+        out.gdp.w_decay  = b.linear(p + "attention/w_decay", {g.value_heads, h});
         out.gdp.a_log    = b.direct(p + "attention/decay/A_log", {g.value_heads}, QType::BF16);
         out.gdp.dt_bias  = b.direct(p + "attention/decay/dt_bias", {g.value_heads}, QType::BF16);
         // The artifact stores the conv weights tap-major ([taps, channels]); the execution
@@ -161,10 +165,10 @@ BlockWeights bind_block(Bindings& b, const Config& c, std::uint32_t layer) {
         out.gdp.o_norm   = b.direct(p + "attention/o_norm", {g.value_width()}, QType::BF16);
     } else {
         const auto& a = t.attention;
-        out.dsa.wq    = b.direct(p + "attention/wq", {a.query_width(), h}, QType::BF16);
-        out.dsa.wk    = b.direct(p + "attention/wk", {a.key_width(), h}, QType::BF16);
-        out.dsa.wv    = b.direct(p + "attention/wv", {a.key_width(), h}, QType::BF16);
-        out.dsa.wo    = b.direct(p + "attention/wo", {h, a.query_width()}, QType::BF16);
+        out.dsa.wq    = b.linear(p + "attention/wq", {a.query_width(), h});
+        out.dsa.wk    = b.linear(p + "attention/wk", {a.key_width(), h});
+        out.dsa.wv    = b.linear(p + "attention/wv", {a.key_width(), h});
+        out.dsa.wo    = b.linear(p + "attention/wo", {h, a.query_width()});
         out.has_indexer = layer < t.indexer.has_indexer.size() && t.indexer.has_indexer[layer];
         if (out.has_indexer) { out.indexer = bind_indexer(b, c, p + "attention/indexer/"); }
     }
@@ -176,8 +180,8 @@ BlockWeights bind_block(Bindings& b, const Config& c, std::uint32_t layer) {
         const auto elements = b.elements(w1_name);
         if (elements % h != 0) { throw ArtifactError(w1_name + ": element count is not a multiple of the hidden size"); }
         const std::uint64_t intermediate = elements / h;
-        out.dense.w1 = b.parameter(w1_name, {intermediate, h}, QType::BF16);
-        out.dense.w2 = b.parameter(p + "mlp/w2", {h, intermediate}, QType::BF16);
+        out.dense.w1 = b.linear(w1_name, {intermediate, h});
+        out.dense.w2 = b.linear(p + "mlp/w2", {h, intermediate});
     } else if (out.is_moe) {
         out.moe = bind_moe(b, c, p + "moe/", true);
     }
@@ -192,10 +196,10 @@ MtpLayerWeights bind_mtp_layer(Bindings& b, const Config& c, std::uint32_t layer
     out.attention_norm = b.direct(p + "attention_norm", {h}, QType::BF16);
     out.ffn_norm       = b.direct(p + "ffn_norm", {h}, QType::BF16);
     const auto& a      = t.attention;
-    out.attention.wq   = b.direct(p + "attention/wq", {a.query_width(), h}, QType::BF16);
-    out.attention.wk   = b.direct(p + "attention/wk", {a.key_width(), h}, QType::BF16);
-    out.attention.wv   = b.direct(p + "attention/wv", {a.key_width(), h}, QType::BF16);
-    out.attention.wo   = b.direct(p + "attention/wo", {h, a.query_width()}, QType::BF16);
+    out.attention.wq   = b.linear(p + "attention/wq", {a.query_width(), h});
+    out.attention.wk   = b.linear(p + "attention/wk", {a.key_width(), h});
+    out.attention.wv   = b.linear(p + "attention/wv", {a.key_width(), h});
+    out.attention.wo   = b.linear(p + "attention/wo", {h, a.query_width()});
     out.has_indexer    = b.contains(p + "attention/indexer/wq_b");
     if (out.has_indexer) { out.indexer = bind_indexer(b, c, p + "attention/indexer/"); }
     if (c.mtp && c.mtp->is_moe) { out.moe = bind_moe(b, c, p + "moe/", false); }
@@ -206,7 +210,7 @@ TextWeights bind_text(Bindings& b, const Config& c) {
     const auto& t = c.text;
     TextWeights out;
     out.token_embedding        = b.direct("text/token_embedding", {t.vocab_size, t.hidden_size}, QType::BF16);
-    out.output_head            = b.direct("text/output_head", {t.vocab_size, t.hidden_size}, QType::BF16);
+    out.output_head            = b.linear("text/output_head", {t.vocab_size, t.hidden_size});
     out.final_norm             = b.direct("text/final_norm", {t.hidden_size}, QType::BF16);
     out.wide_residual_readout  = b.direct("text/wide_residual_readout", {t.residual.streams}, QType::BF16);
 
@@ -221,7 +225,7 @@ TextWeights bind_text(Bindings& b, const Config& c) {
         for (std::uint32_t layer = 0; layer < c.mtp->layers; ++layer) {
             mtp.layers[layer] = bind_mtp_layer(b, c, layer);
         }
-        mtp.input_projection = b.direct("mtp/input_projection", {t.hidden_size, 2 * t.hidden_size}, QType::BF16);
+        mtp.input_projection = b.linear("mtp/input_projection", {t.hidden_size, 2 * t.hidden_size});
         mtp.final_norm       = b.direct("mtp/final_norm", {t.hidden_size}, QType::BF16);
         mtp.embedding_norm   = b.direct("mtp/embedding_norm", {t.hidden_size}, QType::BF16);
         mtp.hidden_norm      = b.direct("mtp/hidden_norm", {t.hidden_size}, QType::BF16);
