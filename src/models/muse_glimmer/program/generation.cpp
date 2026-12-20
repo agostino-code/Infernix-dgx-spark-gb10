@@ -803,7 +803,8 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, std::uint32_t w
             // its limits applied by the support mask, so a row draws the same whatever its batch holds.
             config.full_vocabulary = s.temperature > 0;
             if (penalized) { // applied to the logits: the column's counts are the lane's and the drafts before it
-                penalties[base + c] = {device_counts + static_cast<std::size_t>(rows[r].lane) * kVocab, s.presence_penalty, s.frequency_penalty};
+                penalties[base + c] = {device_counts + static_cast<std::size_t>(rows[r].lane) * kVocab, s.presence_penalty, s.frequency_penalty,
+                                       static_cast<std::int32_t>(c)};
                 penalised           = true;
             }
             if (masked) { config.mask = ops::SamplingMask{device_masks + (base + c) * mask_words, 0}; }
@@ -823,8 +824,7 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, std::uint32_t w
         const auto* const own = static_cast<const ops::TokenPenalty*>(plan_.penalties.bind(backing_).data);
         upload_pinned(plan_.penalties.bind(backing_).data, penalties.data(), columns * sizeof(penalties[0]), stream);
         Tensor adjusted = logits(columns);
-        ops::apply_token_penalties(adjusted, kVocab, own, prefill ? nullptr : CallWords{static_cast<int*>(plan_.call_words.bind(backing_).data), columns}.ids(),
-                                   static_cast<int>(width), stream);
+        ops::apply_token_penalties(adjusted, kVocab, own, prefill ? nullptr : CallWords{static_cast<int*>(plan_.call_words.bind(backing_).data), columns}.ids(), stream);
     }
     const std::int32_t purpose = prefill ? ops::kSamplePurposePrefill : ops::kSamplePurposeDecode;
     if (limited && small) { // the draw of the general route below
