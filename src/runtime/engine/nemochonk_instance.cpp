@@ -127,12 +127,12 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
         models::nemochonk::select_fast_paths(instance->parameters, instance->model->config().text, options);
     program_options.fast_paths = fast.forward();
     instance->program = std::make_unique<models::nemochonk::Program>(instance->parameters, device, program_options);
-    // The state capacity resolution (the Program's own fixed buffers; no paged pool).
+    // The state capacity resolution (the Program's per-lane FP8/BF16 KV + 512K shared block-paged prefix pool).
     KvCapacityResolution& resolution = instance->kv_capacity_resolution;
     resolution.mode = KvCapacityMode::Explicit;
     resolution.main_page_groups = 1;
     resolution.maximum_main_page_groups = 1;
-    resolution.resolved_tokens = instance->capacity;
+    resolution.resolved_tokens = instance->capacity * concurrency;
     resolution.minimum_runtime_reservation_bytes = device_plan.fixed_bytes();
     resolution.runtime_reservation_bytes = device_plan.fixed_bytes();
     resolution.bytes_per_additional_main_page_group = 0;

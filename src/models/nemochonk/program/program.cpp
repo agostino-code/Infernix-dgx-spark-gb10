@@ -146,9 +146,9 @@ std::uint64_t forward_workspace_bytes(const Config& c, std::uint32_t T,
     const std::uint64_t dense = columns * 2 * (2 * 4 * h) + 1024;
 
     // MoE: the shortcut, the latent routing path, the shared expert, the router pairs, and
-    // GPU-grouped prefill scratch (chunked internally at <= 4096 for A4, <= 2048 for BF16).
+    // GPU-grouped prefill scratch (chunked internally at <= 16384 for A4, <= 2048 for BF16).
     const std::uint64_t moe_chunk_bf16 = std::min<std::uint64_t>(columns, 2048ULL);
-    const std::uint64_t moe_chunk_a4   = std::min<std::uint64_t>(columns, 4096ULL);
+    const std::uint64_t moe_chunk_a4   = std::min<std::uint64_t>(columns, 16384ULL);
     const std::uint64_t moe_scratch_bf16 =
         moe_chunk_bf16 * static_cast<std::uint64_t>(t.moe.top_k) *
             (2ULL * t.moe.intermediate + 2ULL * t.moe.latent + 8ULL) +
@@ -478,7 +478,7 @@ public:
 
     static constexpr std::size_t kMaxPrefixEntries  = 48;
     static constexpr std::uint32_t kPrefixBlockToks = 2048;
-    static constexpr std::size_t kMaxPrefixBlocks   = 128; // 262,144 deduplicated KV tokens (~1.6 GiB max)
+    static constexpr std::size_t kMaxPrefixBlocks   = 256; // 524,288 deduplicated KV tokens (512K shared pool)
     static constexpr std::uint32_t kTapStep         = 4096;
     std::uint32_t max_cached_tokens                 = 32768;
 
@@ -2787,7 +2787,9 @@ public:
     MemorySummary memory_summary() const noexcept {
         MemorySummary out;
         out.max_context = max_context;
-        out.kv_capacity = max_context;
+        out.kv_capacity = max_context * concurrency;
+        out.kv_cache    = options.fast_paths.fp8_kv_cache ? KvCacheStorage::Fp8E4M3Row256
+                                                          : KvCacheStorage::BFloat16;
         out.sequence.capacity_bytes = plan.state;
         out.sequence.used_bytes = plan.state;
         out.workspace.capacity_bytes = plan.workspace + plan.io;
