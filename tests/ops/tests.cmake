@@ -194,6 +194,12 @@ add_test(NAME infernix_lossless_inkling2_test
 infernix_add_family_op_test(infernix_lossless_kv_encode_test FAMILY lossless
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lossless_kv_encode.cu"
   LIBRARIES infernix_ops)
+infernix_add_family_op_test(infernix_sample_top_k_test FAMILY sampling
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sample_top_k.cpp"
+  LIBRARIES infernix_ops)
+infernix_add_family_op_test(infernix_token_penalties_test FAMILY sampling
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_token_penalties.cpp"
+  LIBRARIES infernix_ops)
 infernix_add_family_op_test(infernix_linear_topk_test FAMILY sampling
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_linear_topk.cu"
   LIBRARIES infernix_ops)
