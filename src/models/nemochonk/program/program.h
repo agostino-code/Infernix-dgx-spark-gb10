@@ -281,8 +281,10 @@ struct ProgramOptions {
     // one call (the workspace follows max_context, like DeepSeek-V4.1's).
     std::uint32_t prefill_chunk = 256;
     bool use_cuda_graph         = false;
-    std::uint32_t mtp_draft_tokens = 0;
-    bool mtp_draft_tokens_auto  = false;
+    std::uint32_t mtp_draft_tokens   = 0;
+    bool mtp_draft_tokens_auto       = false;
+    std::uint32_t ngram_draft_tokens = 0;
+    std::uint32_t ngram_min_match    = 12;
     execution::ForwardFastPaths fast_paths;
     DiagnosticObserver diagnostics;
 };

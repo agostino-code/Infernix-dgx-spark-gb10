@@ -14,6 +14,7 @@
 #include "infernix/ops/top_logprobs.h"
 #include "models/nemochonk/execution/decode.h"
 #include "models/nemochonk/execution/forward.h"
+#include "models/qwen3_5/program/ngram_proposer.h"
 
 #include <algorithm>
 #include <cstring>
@@ -206,11 +207,14 @@ public:
         const std::uint32_t workspace_columns = std::min(max_context, prefill_chunk);
         const std::uint64_t forward_bytes =
             forward_workspace_bytes(config, workspace_columns, max_context);
+        const std::uint32_t spec_max_k = std::min<std::uint32_t>(
+            15U, std::max<std::uint32_t>(7U, std::max(options.mtp_draft_tokens,
+                                                      options.ngram_draft_tokens)));
         const std::uint64_t sample_bytes = std::max<std::uint64_t>(
             ops::sampling_workspace_capacity_bytes(vocab, 1, static_cast<std::int32_t>(concurrency)),
             ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
-                vocab, ops::SpeculativeAcceptExecutionEnvelope{.block_verification = true}, 1, 7, 1,
-                static_cast<std::int32_t>(concurrency)));
+                vocab, ops::SpeculativeAcceptExecutionEnvelope{.block_verification = true}, 1,
+                static_cast<std::int32_t>(spec_max_k), 1, static_cast<std::int32_t>(concurrency)));
         plan.state = state_bytes * concurrency;
         plan.workspace = forward_bytes + sample_bytes;
         plan.io = io_bytes(concurrency, static_cast<std::uint32_t>(vocab), static_cast<std::uint32_t>(H),
@@ -255,7 +259,7 @@ public:
                    "the batch ids allocation");
         check_cuda(cudaMalloc(&d_batch_argmax, kMaxVerifyToks * sizeof(TokenId)),
                    "the batch argmax allocation");
-        check_cuda(cudaMalloc(&d_draft_grid, kMaximumConcurrency * 8 * sizeof(TokenId)),
+        check_cuda(cudaMalloc(&d_draft_grid, kMaximumConcurrency * 16 * sizeof(TokenId)),
                    "the draft grid allocation");
         check_cuda(cudaMalloc(&d_batch_hidden, kMaxVerifyToks * static_cast<std::size_t>(H) * 2),
                    "the batch hidden allocation");
@@ -264,7 +268,9 @@ public:
         check_cuda(cudaMalloc(&d_mtp_h_b, kMaximumConcurrency * static_cast<std::size_t>(H) * 2),
                    "the mtp_h_b allocation");
         mtp_draft_tokens = params.mtp.has_value() ? std::min<std::uint32_t>(options.mtp_draft_tokens, 7U) : 0U;
-        if (mtp_draft_tokens > 0) {
+        ngram_draft_tokens = std::min<std::uint32_t>(options.ngram_draft_tokens, 15U);
+        ngram_min_match    = std::clamp<std::uint32_t>(options.ngram_min_match, 4U, 64U);
+        if (mtp_draft_tokens > 0 || ngram_draft_tokens > 0) {
             gdp_replay_records.resize(concurrency);
             init_gdp_replay_records();
             check_cuda(cudaMalloc(&last_hiddens, static_cast<std::size_t>(concurrency) * H * 2),
@@ -283,17 +289,17 @@ public:
                        "the top logprobs allocation");
             check_cuda(cudaMalloc(&d_draft_pos, kMaximumConcurrency * sizeof(std::int32_t)),
                        "the draft positions allocation");
-            check_cuda(cudaMalloc(&d_cand_step, 16 * kMaximumConcurrency * 8 * sizeof(std::int32_t)),
+            check_cuda(cudaMalloc(&d_cand_step, 16 * kMaximumConcurrency * 16 * sizeof(std::int32_t)),
                        "the cand step allocation");
-            check_cuda(cudaMalloc(&d_cand_kb, 16 * kMaximumConcurrency * 8 * sizeof(std::int32_t)),
+            check_cuda(cudaMalloc(&d_cand_kb, 16 * kMaximumConcurrency * 16 * sizeof(std::int32_t)),
                        "the cand kb allocation");
-            check_cuda(cudaMalloc(&d_q_step, 16 * kMaximumConcurrency * 8 * sizeof(float)),
+            check_cuda(cudaMalloc(&d_q_step, 16 * kMaximumConcurrency * 16 * sizeof(float)),
                        "the q step allocation");
-            check_cuda(cudaMalloc(&d_q_kb, 16 * kMaximumConcurrency * 8 * sizeof(float)),
+            check_cuda(cudaMalloc(&d_q_kb, 16 * kMaximumConcurrency * 16 * sizeof(float)),
                        "the q kb allocation");
             check_cuda(cudaMalloc(&d_conf_step, kMaximumConcurrency * sizeof(float)),
                        "the conf step allocation");
-            check_cuda(cudaMalloc(&d_drafts_kb, kMaximumConcurrency * 8 * sizeof(std::int32_t)),
+            check_cuda(cudaMalloc(&d_drafts_kb, kMaximumConcurrency * 16 * sizeof(std::int32_t)),
                        "the drafts kb allocation");
             check_cuda(cudaMalloc(&d_spec_extents, kMaximumConcurrency * sizeof(std::int32_t)),
                        "the spec extents allocation");
@@ -363,7 +369,7 @@ public:
         if (gdp_layer_ids.empty()) return;
         const auto& gc = text.gdp;
         const std::int32_t gl = static_cast<std::int32_t>(gdp_layer_ids.size());
-        const std::int32_t ws = 8; // max verify window (K <= 7 -> T <= 8)
+        const std::int32_t ws = 16; // max verify window (MTP K<=7 or N-gram K<=15 -> T<=16)
         const std::int32_t heads = static_cast<std::int32_t>(gc.key_heads);
         const std::int32_t kd    = static_cast<std::int32_t>(gc.key_head_dim);
         const std::int32_t vd    = static_cast<std::int32_t>(gc.value_head_dim);
@@ -698,6 +704,11 @@ public:
         std::uint64_t speculative_drafted = 0;
         std::uint64_t speculative_accepted = 0;
         std::uint64_t speculative_fallbacks = 0;
+        std::uint64_t ngram_rounds = 0;
+        std::uint64_t ngram_drafted = 0;
+        std::uint64_t ngram_accepted = 0;
+        std::unique_ptr<models::qwen3_5::detail::NgramProposer> ngram;
+        bool ngram_ingested = false;
         std::array<std::uint64_t, 7> speculative_accepted_at{};
         std::array<std::uint64_t, 7> speculative_full_rounds_by_length{};
         struct MtpCondAccept {
@@ -761,6 +772,7 @@ public:
     std::int32_t vocab = 0, H = 0, S = 0, W = 0;
     std::uint32_t head_bytes = 2;
     std::uint32_t max_context = 0, concurrency = 1, prefill_chunk = 256, mtp_draft_tokens = 0;
+    std::uint32_t ngram_draft_tokens = 0, ngram_min_match = 12;
     std::vector<execution::GdpReplayRecord> gdp_replay_records;
     std::vector<void*> gdp_replay_allocs;
     std::vector<PrefixSnapshot> prefix_cache;
@@ -1385,6 +1397,12 @@ public:
                 ops::screened_head_argmax_fp8(x, params.output_head.weight, *params.output_head_screen,
                                               vocab, ops::ScreenedHeadPolicy{}, out_tok, *arena,
                                               stream);
+                if (ngram_draft_tokens > 0 && !lane.ngram_ingested) {
+                    lane.ngram = std::make_unique<models::qwen3_5::detail::NgramProposer>(
+                        1U << 18, 1U << 17);
+                    lane.ngram->ingest(lane.prompt);
+                    lane.ngram_ingested = true;
+                }
                 TokenId value = 0;
                 check_cuda(cudaMemcpyAsync(&value, d_batch_argmax, sizeof(TokenId),
                                            cudaMemcpyDeviceToHost, stream),
@@ -1393,6 +1411,12 @@ public:
                 lane.pending = value;
             } else {
                 project_head(last_col, idx);
+                if (ngram_draft_tokens > 0 && !lane.ngram_ingested) {
+                    lane.ngram = std::make_unique<models::qwen3_5::detail::NgramProposer>(
+                        1U << 18, 1U << 17);
+                    lane.ngram->ingest(lane.prompt);
+                    lane.ngram_ingested = true;
+                }
                 sample_lane(idx);
             }
         }
@@ -1875,6 +1899,265 @@ public:
         return true;
     }
 
+    // Single-lane SuffixAutomaton copy-drafting round (K up to 15 -> T_grid in {4, 8, 16}):
+    // Zero MTP draft steps, unpruned exact verification, supports both greedy (screened head)
+    // and lossless sampled (1-hot sparse proposal via speculative_accept_sparse_drafts), and keeps
+    // MTP KV history strictly synchronized for seamless fallback to MTP on the next round.
+    bool run_ngram_round(std::span<const SequenceHandle> sequences) {
+        if (sequences.size() != 1U || ngram_draft_tokens == 0U) { return false; }
+        Lane& lane = lane_for(sequences[0]);
+        if (!lane.options || !lane.ngram) { return false; }
+        const std::uint32_t idx = static_cast<std::uint32_t>(ContractAccess::lane(sequences[0]));
+        if (idx >= gdp_replay_records.size() || gdp_replay_records[idx].gdp_layers <= 0) {
+            return false;
+        }
+        auto& st                     = state_for(idx);
+        const std::int32_t start_pos = st.position;
+        const std::uint32_t max_fit =
+            (start_pos + 1 < static_cast<std::int32_t>(max_context))
+                ? static_cast<std::uint32_t>(max_context - start_pos - 1)
+                : 0U;
+        const std::uint32_t output_left =
+            lane.options->requested_output_tokens > lane.generated
+                ? lane.options->requested_output_tokens - lane.generated
+                : 0U;
+        const std::uint32_t budget_fit = output_left > 0 ? output_left - 1 : 0U;
+        const std::uint32_t K_cap      = std::min({ngram_draft_tokens, max_fit, budget_fit});
+        if (K_cap == 0U || lane.history_tokens.empty()) { return false; }
+
+        const std::size_t h_len = std::min<std::size_t>(lane.history_tokens.size(), 64U);
+        const auto history_tail = std::span<const TokenId>(
+            lane.history_tokens.data() + lane.history_tokens.size() - h_len, h_len);
+        const std::uint32_t neural_drafts =
+            mtp_draft_tokens > 0U ? std::min<std::uint32_t>(mtp_draft_tokens, 3U) : 0U;
+        auto match =
+            lane.ngram->propose_for_round(history_tail, K_cap, neural_drafts, ngram_min_match);
+        if (match.tokens.empty()) { return false; }
+
+        const std::uint32_t K_eff =
+            static_cast<std::uint32_t>(std::min<std::size_t>(match.tokens.size(), K_cap));
+        std::int32_t T_grid = (K_eff <= 3U) ? 4 : ((K_eff <= 7U) ? 8 : 16);
+        if (start_pos + T_grid > static_cast<std::int32_t>(max_context)) {
+            T_grid = static_cast<std::int32_t>(K_eff + 1U);
+        }
+
+        const bool greedy_plain = lane.options->sampling.temperature == 0.0F &&
+                                  lane.options->sampling.presence_penalty == 0.0F &&
+                                  lane.options->sampling.frequency_penalty == 0.0F;
+        const bool use_screened =
+            options.fast_paths.screened_lm_head && params.output_head_screen.has_value();
+
+        std::array<TokenId, 16> h_ids{};
+        h_ids[0] = lane.last;
+        for (std::uint32_t d = 0; d < K_eff; ++d) { h_ids[1 + d] = match.tokens[d]; }
+        for (std::int32_t j = static_cast<std::int32_t>(1 + K_eff); j < T_grid; ++j) {
+            h_ids[j] = lane.last;
+        }
+        check_cuda(cudaMemcpyAsync(d_batch_ids, h_ids.data(),
+                                   static_cast<std::size_t>(T_grid) * sizeof(TokenId),
+                                   cudaMemcpyHostToDevice, stream),
+                   "the ngram verify ids upload");
+
+        std::array<execution::SequenceState*, kMaximumConcurrency> st_ptrs{};
+        std::array<execution::GdpReplayRecord*, kMaximumConcurrency> rep_ptrs{};
+        st_ptrs[0]  = &st;
+        rep_ptrs[0] = &gdp_replay_records[idx];
+
+        Tensor ids_t(d_batch_ids, DType::I32, {T_grid});
+        Tensor hid_t(d_batch_hidden, DType::BF16, {H, T_grid});
+        std::array<TokenId, 16> h_licensed{};
+        std::uint32_t accepted = 1U;
+
+        if (greedy_plain) {
+            Tensor argmax_t(d_batch_argmax, DType::I32, {T_grid});
+            if (use_screened) {
+                execution::BatchDecodeGraph* bg =
+                    options.use_cuda_graph
+                        ? select_batch_graph(1, T_grid, true, false, 0xFFFFU, ids_t.data,
+                                             hid_t.data, nullptr, argmax_t.data, st_ptrs, rep_ptrs)
+                        : nullptr;
+                execution::batch_trunk_forward(params, config, 1, T_grid, ids_t, hid_t, nullptr,
+                                               &argmax_t, *arena, execution, st_ptrs.data(),
+                                               rep_ptrs.data(), /*allow_draft_prune=*/false,
+                                               0xFFFFU, &moe_side, bg, options.fast_paths);
+            } else {
+                Tensor lg_t(d_verify_logits, logit_dtype(), {vocab, T_grid});
+                execution::BatchDecodeGraph* bg =
+                    options.use_cuda_graph
+                        ? select_batch_graph(1, T_grid, true, false, 0xFFFFU, ids_t.data,
+                                             hid_t.data, lg_t.data, nullptr, st_ptrs, rep_ptrs)
+                        : nullptr;
+                execution::batch_trunk_forward(params, config, 1, T_grid, ids_t, hid_t, &lg_t,
+                                               nullptr, *arena, execution, st_ptrs.data(),
+                                               rep_ptrs.data(), /*allow_draft_prune=*/false,
+                                               0xFFFFU, &moe_side, bg, options.fast_paths);
+                ops::argmax(lg_t, argmax_t, vocab, stream);
+            }
+            std::array<TokenId, 16> h_targets{};
+            check_cuda(cudaMemcpyAsync(h_targets.data(), d_batch_argmax,
+                                       static_cast<std::size_t>(T_grid) * sizeof(TokenId),
+                                       cudaMemcpyDeviceToHost, stream),
+                       "the ngram verify targets D2H");
+            check_cuda(cudaStreamSynchronize(stream), "the ngram verify sync");
+            for (std::uint32_t d = 0; d < K_eff; ++d) {
+                if (h_targets[d] == h_ids[1 + d]) {
+                    accepted += 1U;
+                } else {
+                    break;
+                }
+            }
+            for (std::uint32_t j = 0; j < accepted; ++j) { h_licensed[j] = h_targets[j]; }
+        } else {
+            const auto& ro = *lane.options;
+            ops::SamplingConfig cfg{};
+            cfg.temperature       = ro.sampling.temperature;
+            cfg.top_k             = ro.sampling.top_k;
+            cfg.top_p             = ro.sampling.top_p;
+            cfg.min_p             = ro.sampling.min_p;
+            cfg.presence_penalty  = ro.sampling.presence_penalty;
+            cfg.frequency_penalty = ro.sampling.frequency_penalty;
+            cfg.seed              = ro.sampling.seed;
+            cfg.token_counts      = counts + static_cast<std::size_t>(idx) * vocab;
+            cfg.nonfinite         = nullptr;
+            h_configs[idx]        = cfg;
+            check_cuda(cudaMemcpyAsync(d_batch_configs, &cfg, sizeof(ops::SamplingConfig),
+                                       cudaMemcpyHostToDevice, stream),
+                       "the ngram sampling config upload");
+
+            Tensor lg_t(d_verify_logits, logit_dtype(), {vocab, T_grid});
+            execution::BatchDecodeGraph* bg =
+                options.use_cuda_graph
+                    ? select_batch_graph(1, T_grid, true, false, 0xFFFFU, ids_t.data, hid_t.data,
+                                         lg_t.data, nullptr, st_ptrs, rep_ptrs)
+                    : nullptr;
+            execution::batch_trunk_forward(params, config, 1, T_grid, ids_t, hid_t, &lg_t, nullptr,
+                                           *arena, execution, st_ptrs.data(), rep_ptrs.data(),
+                                           /*allow_draft_prune=*/false, 0xFFFFU, &moe_side, bg,
+                                           options.fast_paths);
+
+            constexpr std::int32_t C = ops::kSparseSpeculativeCandidates; // 16
+            const std::int32_t K_grid = T_grid - 1;
+            std::array<std::int32_t, 16 * 15> h_cand{};
+            std::array<float, 16 * 15> h_q{};
+            h_cand.fill(-1);
+            for (std::int32_t d = 0; d < K_grid; ++d) {
+                h_cand[d * C] = h_ids[1 + d];
+                h_q[d * C]    = 1.0F;
+            }
+            check_cuda(cudaMemcpyAsync(d_drafts_kb, h_ids.data() + 1,
+                                       static_cast<std::size_t>(K_grid) * sizeof(std::int32_t),
+                                       cudaMemcpyHostToDevice, stream),
+                       "the ngram drafts upload");
+            check_cuda(cudaMemcpyAsync(d_cand_step, h_cand.data(),
+                                       static_cast<std::size_t>(K_grid * C) * sizeof(std::int32_t),
+                                       cudaMemcpyHostToDevice, stream),
+                       "the ngram cand upload");
+            check_cuda(cudaMemcpyAsync(d_q_step, h_q.data(),
+                                       static_cast<std::size_t>(K_grid * C) * sizeof(float),
+                                       cudaMemcpyHostToDevice, stream),
+                       "the ngram q upload");
+            const std::int32_t h_ext = static_cast<std::int32_t>(K_eff);
+            const std::int32_t h_len_pos = start_pos + 1;
+            const std::int32_t h_anc = lane.last;
+            check_cuda(cudaMemcpyAsync(d_spec_extents, &h_ext, 4, cudaMemcpyHostToDevice, stream),
+                       "the ngram extent upload");
+            check_cuda(cudaMemcpyAsync(d_spec_lengths, &h_len_pos, 4, cudaMemcpyHostToDevice, stream),
+                       "the ngram length upload");
+            check_cuda(cudaMemcpyAsync(d_spec_anchors, &h_anc, 4, cudaMemcpyHostToDevice, stream),
+                       "the ngram anchor upload");
+
+            Tensor target_dummy(d_target_dummy, DType::I32, {T_grid, 1});
+            Tensor drafts_kb(d_drafts_kb, DType::I32, {K_grid, 1});
+            Tensor cand_kb(d_cand_step, DType::I32, {C, K_grid, 1});
+            Tensor q_kb(d_q_step, DType::FP32, {C, K_grid, 1});
+            Tensor extents_t(d_spec_extents, DType::I32, {1});
+            Tensor lengths_t(d_spec_lengths, DType::I32, {1});
+            Tensor anchors_t(d_spec_anchors, DType::I32, {1});
+            Tensor licensed_t(d_spec_licensed, DType::I32, {T_grid, 1});
+            Tensor counts_t(d_spec_counts, DType::I32, {1});
+            Tensor accepted_t(d_spec_accepted, DType::I32, {1});
+            ops::speculative_accept_sparse_drafts(
+                target_dummy, lg_t.view({vocab, T_grid, 1}), drafts_kb, cand_kb, q_kb, extents_t,
+                lengths_t, anchors_t, licensed_t, counts_t, accepted_t, vocab,
+                reinterpret_cast<const ops::SamplingConfig*>(d_batch_configs),
+                ops::SpeculativeAcceptExecutionEnvelope{
+                    .all_rows_greedy_without_penalties = false,
+                    .block_verification                = options.fast_paths.block_verification},
+                *arena, stream);
+            std::int32_t h_cnt = 1;
+            check_cuda(cudaMemcpyAsync(h_licensed.data(), d_spec_licensed,
+                                       static_cast<std::size_t>(T_grid) * sizeof(TokenId),
+                                       cudaMemcpyDeviceToHost, stream),
+                       "the ngram licensed D2H");
+            check_cuda(cudaMemcpyAsync(&h_cnt, d_spec_counts, sizeof(std::int32_t),
+                                       cudaMemcpyDeviceToHost, stream),
+                       "the ngram count D2H");
+            check_cuda(cudaStreamSynchronize(stream), "the ngram sampled accept sync");
+            accepted = static_cast<std::uint32_t>(
+                std::clamp<std::int32_t>(h_cnt, 1, static_cast<std::int32_t>(K_eff + 1U)));
+        }
+
+        batch_stride = accepted;
+        for (std::uint32_t j = 0; j < accepted; ++j) { batch_tokens[j] = h_licensed[j]; }
+        batch_counts[0] = static_cast<std::int32_t>(accepted);
+        batch_rows[0]   = sequences[0];
+
+        if (mtp_draft_tokens > 0U && params.mtp.has_value() && last_hiddens != nullptr &&
+            start_pos >= 1) {
+            auto scope                   = arena->scope();
+            const std::int32_t refresh_n = static_cast<std::int32_t>(accepted);
+            Tensor refresh_ids           = arena->alloc(DType::I32, {refresh_n});
+            Tensor refresh_h             = arena->alloc(DType::BF16, {H, refresh_n});
+            std::array<TokenId, 16> h_ref_ids{};
+            h_ref_ids[0] = lane.last;
+            for (std::uint32_t j = 0; j + 1U < accepted; ++j) { h_ref_ids[1 + j] = h_licensed[j]; }
+            check_cuda(cudaMemcpyAsync(refresh_ids.data, h_ref_ids.data(),
+                                       static_cast<std::size_t>(refresh_n) * sizeof(TokenId),
+                                       cudaMemcpyHostToDevice, stream),
+                       "the ngram MTP refresh ids copy");
+            check_cuda(cudaMemcpyAsync(refresh_h.data,
+                                       last_hiddens + static_cast<std::size_t>(idx) * H * 2,
+                                       static_cast<std::size_t>(H) * 2, cudaMemcpyDeviceToDevice,
+                                       stream),
+                       "the ngram MTP refresh prev_h copy");
+            if (accepted >= 2U) {
+                check_cuda(cudaMemcpyAsync(static_cast<std::uint8_t*>(refresh_h.data) +
+                                               static_cast<std::size_t>(H) * 2,
+                                           d_batch_hidden,
+                                           static_cast<std::size_t>(accepted - 1U) * H * 2,
+                                           cudaMemcpyDeviceToDevice, stream),
+                           "the ngram MTP refresh verified_h copy");
+            }
+            execution::mtp_append_history(params, config, refresh_ids, refresh_h, *arena,
+                                          execution, st, start_pos - 1, options.fast_paths);
+            st.mtp_position = start_pos + static_cast<std::int32_t>(accepted) - 1;
+        }
+        if (last_hiddens != nullptr) {
+            check_cuda(cudaMemcpyAsync(last_hiddens + static_cast<std::size_t>(idx) * H * 2,
+                                       d_batch_hidden +
+                                           static_cast<std::size_t>(accepted - 1U) * H * 2,
+                                       static_cast<std::size_t>(H) * 2, cudaMemcpyDeviceToDevice,
+                                       stream),
+                       "the ngram accepted hidden copy");
+        }
+        execution::commit_gdp_replay(*rep_ptrs[0], static_cast<std::int32_t>(accepted), stream);
+        st.position = start_pos + static_cast<std::int32_t>(accepted);
+
+        const std::uint32_t accepted_drafts = accepted - 1U;
+        lane.ngram_rounds += 1;
+        lane.ngram_drafted += K_eff;
+        lane.ngram_accepted += accepted_drafts;
+        lane.speculative_rounds += 1;
+        lane.speculative_drafted += K_eff;
+        lane.speculative_accepted += accepted_drafts;
+        lane.speculative_fallbacks += accepted < K_eff + 1U ? 1U : 0U;
+        lane.round_start = start_pos;
+        lane.round_count = accepted;
+        lane.pos         = st.position;
+        lane.pending     = h_licensed[accepted - 1U];
+        return true;
+    }
+
     // Batched plain decode for rows in [1, 8]: shares all 40 layers' weights across all active
     // lanes in ONE batched forward (with screened head when all lanes are greedy, and CUDA Graphs).
     void run_plain_decode_batch(std::span<const SequenceHandle> sequences, std::size_t out_offset = 0) {
@@ -1979,7 +2262,7 @@ public:
         batch_row_count = rows;
         batch_stride = 1;
         const auto active_seq = sequences.first(rows);
-        if (!run_mtp_batch(active_seq)) {
+        if (!run_ngram_round(active_seq) && !run_mtp_batch(active_seq)) {
             if (rows > 1 && !options.fast_paths.batched_decode) {
                 for (std::size_t i = 0; i < rows; ++i) {
                     run_plain_decode_batch(active_seq.subspan(i, 1), i);
@@ -2049,6 +2332,7 @@ public:
                     const TokenId tok = batch_tokens[i * batch_stride + j];
                     increment_counts(idx, tok);
                     lane.history_tokens.push_back(tok);
+                    if (lane.ngram) { lane.ngram->append(tok); }
                 }
                 lane.generated += take;
                 lane.last = batch_tokens[i * batch_stride + take - 1];
@@ -2063,20 +2347,27 @@ public:
             row.timings.prefill_seconds = static_cast<double>(lane.prefill_ns) * 1e-9;
             row.timings.decode_seconds = static_cast<double>(lane.decode_ns) * 1e-9;
             row.timings.decode_share_seconds = static_cast<double>(lane.decode_ns) * 1e-9;
-            if (mtp_draft_tokens > 0 && lane.speculative_rounds > 0) {
-                row.speculative.backend = SpeculativeBackend::Mtp;
+            if ((mtp_draft_tokens > 0 || ngram_draft_tokens > 0) && lane.speculative_rounds > 0) {
+                row.speculative.backend =
+                    mtp_draft_tokens > 0 ? SpeculativeBackend::Mtp : SpeculativeBackend::None;
                 row.speculative.enabled = true;
-                row.speculative.draft_window = mtp_draft_tokens;
+                row.speculative.draft_window =
+                    mtp_draft_tokens > 0 ? mtp_draft_tokens : ngram_draft_tokens;
                 row.speculative.rounds = lane.speculative_rounds;
                 row.speculative.drafted_tokens = lane.speculative_drafted;
                 row.speculative.accepted_tokens = lane.speculative_accepted;
                 row.speculative.fallback_steps = lane.speculative_fallbacks;
-                row.speculative.accepted_per_position.assign(
-                    lane.speculative_accepted_at.begin(),
-                    lane.speculative_accepted_at.begin() + mtp_draft_tokens);
-                row.speculative.rounds_by_draft_length.assign(
-                    lane.speculative_full_rounds_by_length.begin(),
-                    lane.speculative_full_rounds_by_length.begin() + mtp_draft_tokens);
+                row.speculative.ngram_rounds = lane.ngram_rounds;
+                row.speculative.ngram_drafted_tokens = lane.ngram_drafted;
+                row.speculative.ngram_accepted_tokens = lane.ngram_accepted;
+                if (mtp_draft_tokens > 0) {
+                    row.speculative.accepted_per_position.assign(
+                        lane.speculative_accepted_at.begin(),
+                        lane.speculative_accepted_at.begin() + mtp_draft_tokens);
+                    row.speculative.rounds_by_draft_length.assign(
+                        lane.speculative_full_rounds_by_length.begin(),
+                        lane.speculative_full_rounds_by_length.begin() + mtp_draft_tokens);
+                }
                 row.speculative_counters = {lane.speculative_rounds, lane.speculative_drafted,
                                             lane.speculative_accepted, lane.speculative_fallbacks};
             }
@@ -2117,20 +2408,27 @@ public:
         try {
             Lane& lane = lane_for(sequence);
             lane_timings(lane, out.timings);
-            if (mtp_draft_tokens > 0 && lane.speculative_rounds > 0) {
-                out.speculative.backend = SpeculativeBackend::Mtp;
+            if ((mtp_draft_tokens > 0 || ngram_draft_tokens > 0) && lane.speculative_rounds > 0) {
+                out.speculative.backend =
+                    mtp_draft_tokens > 0 ? SpeculativeBackend::Mtp : SpeculativeBackend::None;
                 out.speculative.enabled = true;
-                out.speculative.draft_window = mtp_draft_tokens;
+                out.speculative.draft_window =
+                    mtp_draft_tokens > 0 ? mtp_draft_tokens : ngram_draft_tokens;
                 out.speculative.rounds = lane.speculative_rounds;
                 out.speculative.drafted_tokens = lane.speculative_drafted;
                 out.speculative.accepted_tokens = lane.speculative_accepted;
                 out.speculative.fallback_steps = lane.speculative_fallbacks;
-                out.speculative.accepted_per_position.assign(
-                    lane.speculative_accepted_at.begin(),
-                    lane.speculative_accepted_at.begin() + mtp_draft_tokens);
-                out.speculative.rounds_by_draft_length.assign(
-                    lane.speculative_full_rounds_by_length.begin(),
-                    lane.speculative_full_rounds_by_length.begin() + mtp_draft_tokens);
+                out.speculative.ngram_rounds = lane.ngram_rounds;
+                out.speculative.ngram_drafted_tokens = lane.ngram_drafted;
+                out.speculative.ngram_accepted_tokens = lane.ngram_accepted;
+                if (mtp_draft_tokens > 0) {
+                    out.speculative.accepted_per_position.assign(
+                        lane.speculative_accepted_at.begin(),
+                        lane.speculative_accepted_at.begin() + mtp_draft_tokens);
+                    out.speculative.rounds_by_draft_length.assign(
+                        lane.speculative_full_rounds_by_length.begin(),
+                        lane.speculative_full_rounds_by_length.begin() + mtp_draft_tokens);
+                }
             }
             lane.bound = false;
             lane.terminal = true;
@@ -2215,13 +2513,16 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
                  concurrency;
     const std::uint32_t workspace_columns = std::min(options.max_context,
                                                      std::max<std::uint32_t>(1, options.prefill_chunk));
+    const std::uint32_t spec_max_k = std::min<std::uint32_t>(
+        15U, std::max<std::uint32_t>(7U, std::max(options.mtp_draft_tokens,
+                                                  options.ngram_draft_tokens)));
     const std::uint64_t sample_bytes = std::max<std::uint64_t>(
         ops::sampling_workspace_capacity_bytes(static_cast<std::int32_t>(text.vocab_size), 1,
                                                static_cast<std::int32_t>(concurrency)),
         ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
             static_cast<std::int32_t>(text.vocab_size),
-            ops::SpeculativeAcceptExecutionEnvelope{.block_verification = true}, 1, 7, 1,
-            static_cast<std::int32_t>(concurrency)));
+            ops::SpeculativeAcceptExecutionEnvelope{.block_verification = true}, 1,
+            static_cast<std::int32_t>(spec_max_k), 1, static_cast<std::int32_t>(concurrency)));
     plan.workspace = forward_workspace_bytes(config, workspace_columns, options.max_context) +
                      sample_bytes;
     plan.io = io_bytes(concurrency, static_cast<std::uint32_t>(text.vocab_size),

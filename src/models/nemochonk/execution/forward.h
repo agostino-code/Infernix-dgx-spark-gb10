@@ -17,8 +17,8 @@ struct MoeSideStream;
 struct BatchDecodeGraph;
 struct MtpStepGraph;
 
-// Recorded per-layer GDP window for single-launch multi-layer replay after MTP verify.
-// All pointers are caller-owned device buffers; `window_stride` is the max verify tokens (<= 8).
+// Recorded per-layer GDP window for single-launch multi-layer replay after speculative verify.
+// All pointers are caller-owned device buffers; `window_stride` is the max verify tokens (<= 16).
 struct GdpReplayRecord {
     std::int32_t gdp_layers    = 0;
     std::int32_t window_stride = 0;

@@ -74,6 +74,15 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
         program_options.mtp_draft_tokens_auto = options.speculative.draft_tokens_auto;
         options.speculative.draft_tokens      = program_options.mtp_draft_tokens;
     }
+    if (options.speculative.ngram_draft_tokens_auto) {
+        options.speculative.ngram_draft_tokens_auto = false;
+        options.speculative.ngram_draft_tokens      = 15U;
+    } else if (options.speculative.ngram_draft_tokens > 15U) {
+        throw std::invalid_argument(
+            "NemoChonk: --ngram-draft-tokens takes 1-15 drafts (verify forward holds up to 16 columns)");
+    }
+    program_options.ngram_draft_tokens = options.speculative.ngram_draft_tokens;
+    program_options.ngram_min_match    = std::clamp<std::uint32_t>(options.speculative.ngram_min_match, 4U, 64U);
     const bool cand_fp16 = std::find(options.fast_path_candidates.begin(),
                                      options.fast_path_candidates.end(),
                                      FastPath::Fp16GdnState) != options.fast_path_candidates.end();
