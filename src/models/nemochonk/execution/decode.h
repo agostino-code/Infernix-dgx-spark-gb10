@@ -16,10 +16,12 @@
 namespace infernix::models::nemochonk::execution {
 
 struct LayerDecodeState {
-    Tensor k_cache, v_cache;       // DSA layers: [256, capacity] BF16
-    Tensor ik_cache;               // DSA layers: [128, capacity] BF16
+    Tensor k_cache, v_cache;       // DSA layers: [256, capacity] BF16 or FP8_E4M3FN
+    Tensor k_scales, v_scales;     // DSA layers (FP8 KV only): [capacity] FP32
+    Tensor ik_cache;               // DSA layers: [128, capacity] BF16 or FP8_E4M3FN
+    Tensor ik_scales;              // DSA layers (FP8 indexer only): [capacity] FP32
     Tensor q_conv, k_conv, v_conv; // GDP layers: [width, 3] BF16
-    Tensor ssm;                    // GDP layers: [128, value_head_dim (64), value_heads] FP32
+    Tensor ssm;                    // GDP layers: [128, value_head_dim (64), value_heads] FP32/FP16/BF16
 };
 
 struct SequenceState {
@@ -31,10 +33,12 @@ struct SequenceState {
 };
 
 [[nodiscard]] std::size_t sequence_state_bytes(const TextConfig& t, std::int32_t capacity,
-                                               DType ssm_dtype = DType::FP32);
+                                               DType ssm_dtype = DType::FP32,
+                                               bool fp8_kv = false, bool fp8_indexer = false);
 [[nodiscard]] SequenceState sequence_state_view(const TextConfig& t, std::int32_t capacity,
                                                 std::uint8_t* base,
-                                                DType ssm_dtype = DType::FP32);
+                                                DType ssm_dtype = DType::FP32,
+                                                bool fp8_kv = false, bool fp8_indexer = false);
 
 // Optional non-blocking side stream + private workspace for overlapping shortcut-routed MoE
 // with GDP/DSA + shared FFN (100% CUDA-Graph capturable via fork/join events).

@@ -2,16 +2,112 @@
 
 // infernix::ops - NemoChonk DSA sparse MQA attention kernel (K and V are separate tensors).
 
+#include "ops/linear/fp8/fp8_a16_codec.cuh"
+
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 
 #include <cstdint>
 
 namespace infernix::ops {
 
-template <int kThreads>
+namespace dsa_fp8_detail {
+
+__device__ __forceinline__ uint4 unpack_fp8x8_to_bf16x8(uint2 packed) {
+    return make_uint4(detail::fp8_e4m3x2_to_bf16x2_bits(packed.x & 0xFFFFU),
+                      detail::fp8_e4m3x2_to_bf16x2_bits(packed.x >> 16),
+                      detail::fp8_e4m3x2_to_bf16x2_bits(packed.y & 0xFFFFU),
+                      detail::fp8_e4m3x2_to_bf16x2_bits(packed.y >> 16));
+}
+
+__device__ __forceinline__ float decode_fp8_e4m3(std::uint8_t code) {
+    __nv_fp8_e4m3 f;
+    f.__x = code;
+    return static_cast<float>(f);
+}
+
+__device__ __forceinline__ float warp_max(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFU, v, off));
+    }
+    return v;
+}
+
+} // namespace dsa_fp8_detail
+
+// Row-wise BF16 [D, rows] -> FP8 E4M3FN [D, rows] + FP32 scales [rows].
+// 8 warps/block (1 warp per row); coalesced uint4 BF16 reads and uint2 FP8 writes.
+template <bool kAligned>
+__global__ void __launch_bounds__(256)
+    dsa_quantize_fp8_rows_kernel(const __nv_bfloat16* __restrict__ src,
+                                 std::uint8_t* __restrict__ dst_fp8,
+                                 float* __restrict__ dst_scales, std::int32_t d,
+                                 std::int32_t rows) {
+    const std::int32_t warp = static_cast<std::int32_t>(threadIdx.x >> 5);
+    const std::int32_t lane = static_cast<std::int32_t>(threadIdx.x & 31);
+    const std::int32_t r    = static_cast<std::int32_t>(blockIdx.x) * 8 + warp;
+    if (r >= rows) return;
+
+    const __nv_bfloat16* row_in = src + static_cast<std::int64_t>(r) * d;
+    std::uint8_t* row_out       = dst_fp8 + static_cast<std::int64_t>(r) * d;
+
+    float amax = 0.0F;
+    if constexpr (kAligned) {
+        const std::int32_t n8 = d >> 3;
+        const uint4* src4     = reinterpret_cast<const uint4*>(row_in);
+        for (std::int32_t i = lane; i < n8; i += 32) {
+            const uint4 raw          = src4[i];
+            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const float2 f = __bfloat1622float2(b2[p]);
+                amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+            }
+        }
+    } else {
+        for (std::int32_t i = lane; i < d; i += 32) {
+            amax = fmaxf(amax, fabsf(__bfloat162float(row_in[i])));
+        }
+    }
+    amax              = dsa_fp8_detail::warp_max(amax);
+    const float scale = fmaxf(amax * (1.0F / 448.0F), 1.0e-12F);
+    const float inv   = 1.0F / scale;
+    if (lane == 0) { dst_scales[r] = scale; }
+
+    if constexpr (kAligned) {
+        const std::int32_t n8 = d >> 3;
+        const uint4* src4     = reinterpret_cast<const uint4*>(row_in);
+        uint2* dst2           = reinterpret_cast<uint2*>(row_out);
+        for (std::int32_t i = lane; i < n8; i += 32) {
+            const uint4 raw          = src4[i];
+            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+            std::uint16_t p[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __bfloat1622float2(b2[j]);
+                p[j] = __nv_cvt_float2_to_fp8x2(make_float2(f.x * inv, f.y * inv),
+                                                __NV_SATFINITE, __NV_E4M3);
+            }
+            dst2[i] = make_uint2(static_cast<std::uint32_t>(p[0]) |
+                                     (static_cast<std::uint32_t>(p[1]) << 16),
+                                 static_cast<std::uint32_t>(p[2]) |
+                                     (static_cast<std::uint32_t>(p[3]) << 16));
+        }
+    } else {
+        for (std::int32_t i = lane; i < d; i += 32) {
+            const float v = __bfloat162float(row_in[i]) * inv;
+            row_out[i]    = __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
+        }
+    }
+}
+
+template <int kThreads, bool kFp8Kv = false>
 __global__ void dsa_attention_kernel(const __nv_bfloat16* __restrict__ q,
-                                     const __nv_bfloat16* __restrict__ k,
-                                     const __nv_bfloat16* __restrict__ v,
+                                     const void* __restrict__ k_raw,
+                                     const void* __restrict__ v_raw,
+                                     const float* __restrict__ k_scales,
+                                     const float* __restrict__ v_scales,
                                      const std::int32_t* __restrict__ idx,
                                      std::int32_t start_position,
                                      __nv_bfloat16* __restrict__ out, std::int32_t d,
@@ -33,11 +129,19 @@ __global__ void dsa_attention_kernel(const __nv_bfloat16* __restrict__ q,
             continue;
         }
         float acc = 0.0F;
-        const __nv_bfloat16* kp = k + static_cast<std::int64_t>(id) * d;
-        for (std::int32_t i = 0; i < d; ++i) {
-            acc = fmaf(__bfloat162float(qp[i]), __bfloat162float(kp[i]), acc);
+        if constexpr (kFp8Kv) {
+            const std::uint8_t* kp = static_cast<const std::uint8_t*>(k_raw) + static_cast<std::int64_t>(id) * d;
+            for (std::int32_t i = 0; i < d; ++i) {
+                acc = fmaf(__bfloat162float(qp[i]), dsa_fp8_detail::decode_fp8_e4m3(kp[i]), acc);
+            }
+            scores[j] = (scale * k_scales[id]) * acc;
+        } else {
+            const __nv_bfloat16* kp = static_cast<const __nv_bfloat16*>(k_raw) + static_cast<std::int64_t>(id) * d;
+            for (std::int32_t i = 0; i < d; ++i) {
+                acc = fmaf(__bfloat162float(qp[i]), __bfloat162float(kp[i]), acc);
+            }
+            scores[j] = scale * acc;
         }
-        scores[j] = scale * acc;
     }
     __syncthreads();
     // Block max.
@@ -84,7 +188,15 @@ __global__ void dsa_attention_kernel(const __nv_bfloat16* __restrict__ q,
             if (id < 0 || id >= n) continue;
             const float p = scores[j];
             if (p == 0.0F) continue;
-            acc = fmaf(p, __bfloat162float(v[static_cast<std::int64_t>(id) * d + i]), acc);
+            if constexpr (kFp8Kv) {
+                const auto* vp = static_cast<const std::uint8_t*>(v_raw);
+                acc = fmaf(p * v_scales[id],
+                           dsa_fp8_detail::decode_fp8_e4m3(vp[static_cast<std::int64_t>(id) * d + i]),
+                           acc);
+            } else {
+                const auto* vp = static_cast<const __nv_bfloat16*>(v_raw);
+                acc = fmaf(p, __bfloat162float(vp[static_cast<std::int64_t>(id) * d + i]), acc);
+            }
         }
         op[i] = __float2bfloat16_rn(acc * inv);
     }
@@ -123,11 +235,13 @@ __device__ __forceinline__ void mma_m16n8k16(float (&c)[4], const std::uint32_t 
 // Flash-MQA BF16 Tensor Core kernel specialized for NemoChonk (D=256, H=16).
 // One CTA processes all 16 query heads of a single token (or one split-K slice of its keys),
 // loading K and V tiles ONCE into shared memory and sharing them across all 16 heads.
-template <bool kSplitK>
+template <bool kSplitK, bool kFp8Kv = false>
 __global__ void __launch_bounds__(dsa_flash_detail::kThreads)
     dsa_flash_mqa_256x16_kernel(const __nv_bfloat16* __restrict__ q,
-                                const __nv_bfloat16* __restrict__ k,
-                                const __nv_bfloat16* __restrict__ v,
+                                const void* __restrict__ k_raw,
+                                const void* __restrict__ v_raw,
+                                const float* __restrict__ k_scales,
+                                const float* __restrict__ v_scales,
                                 const std::int32_t* __restrict__ idx,
                                 std::int32_t start_position,
                                 __nv_bfloat16* __restrict__ out,
@@ -161,6 +275,8 @@ __global__ void __launch_bounds__(dsa_flash_detail::kThreads)
     __shared__ float smem_s[kH][kTileN];
     __shared__ __align__(16) __nv_bfloat16 smem_p[kH][kTileN];
     __shared__ std::int32_t s_idx[kTileN];
+    __shared__ float s_ks[kTileN];
+    __shared__ float s_vs[kTileN];
     __shared__ float s_m[kH];
     __shared__ float s_l[kH];
     __shared__ float s_alpha[kH];
@@ -186,11 +302,16 @@ __global__ void __launch_bounds__(dsa_flash_detail::kThreads)
         if (tid < kTileN) {
             const std::int32_t j = j0 + tid;
             const std::int32_t id = j < j_end ? (ids != nullptr ? ids[j] : (j < causal_len ? j : -1)) : -1;
-            s_idx[tid] = (id >= 0 && id < n) ? id : -1;
+            const std::int32_t valid_id = (id >= 0 && id < n) ? id : -1;
+            s_idx[tid] = valid_id;
+            if constexpr (kFp8Kv) {
+                s_ks[tid] = valid_id >= 0 ? k_scales[valid_id] : 0.0F;
+                s_vs[tid] = valid_id >= 0 ? v_scales[valid_id] : 0.0F;
+            }
         }
         __syncthreads();
 
-        // Load K and V tiles [32, 256] ONCE (1024 uint4 each -> 4 per thread).
+        // Load K and V tiles [32, 256] ONCE (BF16: uint4; FP8: uint2 -> 2x less DRAM!).
         for (std::int32_t u = tid; u < (kTileN * kD) / 8; u += kThreads) {
             const std::int32_t r  = u >> 5;
             const std::int32_t c8 = (u & 31) * 8;
@@ -198,8 +319,19 @@ __global__ void __launch_bounds__(dsa_flash_detail::kThreads)
             uint4 kv = make_uint4(0U, 0U, 0U, 0U);
             uint4 vv = make_uint4(0U, 0U, 0U, 0U);
             if (id >= 0) {
-                kv = *reinterpret_cast<const uint4*>(k + static_cast<std::int64_t>(id) * kD + c8);
-                vv = *reinterpret_cast<const uint4*>(v + static_cast<std::int64_t>(id) * kD + c8);
+                if constexpr (kFp8Kv) {
+                    const auto* k8 = static_cast<const std::uint8_t*>(k_raw);
+                    const auto* v8 = static_cast<const std::uint8_t*>(v_raw);
+                    const uint2 kp = *reinterpret_cast<const uint2*>(k8 + static_cast<std::int64_t>(id) * kD + c8);
+                    const uint2 vp = *reinterpret_cast<const uint2*>(v8 + static_cast<std::int64_t>(id) * kD + c8);
+                    kv = dsa_fp8_detail::unpack_fp8x8_to_bf16x8(kp);
+                    vv = dsa_fp8_detail::unpack_fp8x8_to_bf16x8(vp);
+                } else {
+                    const auto* k16 = static_cast<const __nv_bfloat16*>(k_raw);
+                    const auto* v16 = static_cast<const __nv_bfloat16*>(v_raw);
+                    kv = *reinterpret_cast<const uint4*>(k16 + static_cast<std::int64_t>(id) * kD + c8);
+                    vv = *reinterpret_cast<const uint4*>(v16 + static_cast<std::int64_t>(id) * kD + c8);
+                }
             }
             *reinterpret_cast<uint4*>(&smem_k[r][c8]) = kv;
             *reinterpret_cast<uint4*>(&smem_v[r][c8]) = vv;
@@ -226,10 +358,12 @@ __global__ void __launch_bounds__(dsa_flash_detail::kThreads)
             const std::int32_t c1 = c0 + 1;
             const bool v0 = s_idx[c0] >= 0;
             const bool v1 = s_idx[c1] >= 0;
-            smem_s[gid][c0]     = v0 ? (s_acc[0] * scale) : -3.402823e38F;
-            smem_s[gid][c1]     = v1 ? (s_acc[1] * scale) : -3.402823e38F;
-            smem_s[gid + 8][c0] = v0 ? (s_acc[2] * scale) : -3.402823e38F;
-            smem_s[gid + 8][c1] = v1 ? (s_acc[3] * scale) : -3.402823e38F;
+            const float sc0 = kFp8Kv ? (scale * s_ks[c0]) : scale;
+            const float sc1 = kFp8Kv ? (scale * s_ks[c1]) : scale;
+            smem_s[gid][c0]     = v0 ? (s_acc[0] * sc0) : -3.402823e38F;
+            smem_s[gid][c1]     = v1 ? (s_acc[1] * sc1) : -3.402823e38F;
+            smem_s[gid + 8][c0] = v0 ? (s_acc[2] * sc0) : -3.402823e38F;
+            smem_s[gid + 8][c1] = v1 ? (s_acc[3] * sc1) : -3.402823e38F;
         }
         __syncthreads();
 
@@ -251,7 +385,7 @@ __global__ void __launch_bounds__(dsa_flash_detail::kThreads)
                 alpha = m_old > -3.0e38F ? expf(m_old - m_new) : 0.0F;
                 p     = s > -3.0e38F ? expf(s - m_new) : 0.0F;
             }
-            smem_p[r][lane] = __float2bfloat16_rn(p);
+            smem_p[r][lane] = __float2bfloat16_rn(kFp8Kv ? (p * s_vs[lane]) : p);
             float rsum = p;
             for (int off = 16; off > 0; off >>= 1) {
                 rsum += __shfl_xor_sync(0xFFFFFFFFU, rsum, off);

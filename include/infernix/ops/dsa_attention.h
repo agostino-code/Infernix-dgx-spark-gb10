@@ -32,7 +32,16 @@ void dsa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tens
 void dsa_attention_maybe_sparse(const Tensor& q, const Tensor& k, const Tensor& v,
                                 const Tensor* idx, std::int32_t start_position, Tensor& out,
                                 float scale, cudaStream_t stream = nullptr,
-                                WorkspaceArena* workspace = nullptr);
+                                WorkspaceArena* workspace = nullptr,
+                                const Tensor* k_scales = nullptr,
+                                const Tensor* v_scales = nullptr);
+
+/**
+ * Row-quantize BF16 [D, T] to FP8 E4M3FN [D, T] with per-row FP32 scales [T] (`scale = max(|row|)/448`).
+ * `D` must be positive and a multiple of 8.
+ */
+void dsa_quantize_fp8_rows(const Tensor& src_bf16, Tensor& dst_fp8, Tensor& dst_scales,
+                           cudaStream_t stream = nullptr);
 
 /** Fill contiguous I32 `lens[i] = start_value + i` on device (avoids host-stack async memcpy). */
 void fill_causal_lens(Tensor& lens, std::int32_t start_value, cudaStream_t stream = nullptr);

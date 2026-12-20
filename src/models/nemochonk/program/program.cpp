@@ -183,10 +183,13 @@ public:
         const DType ssm_dtype = options.fast_paths.fp16_gdn_state
                                     ? DType::FP16
                                     : (options.fast_paths.bf16_gdn_state ? DType::BF16 : DType::FP32);
+        const bool fp8_kv     = options.fast_paths.fp8_kv_cache;
+        const bool fp8_ik     = options.fast_paths.fp8_indexer;
+        max_cached_tokens     = fp8_kv ? 65536U : 32768U;
         // State capacity follows the full request window; prompt activation/workspace storage
         // follows the bounded prefill chunk. DSA still needs one max-context-by-256 score tile.
-        state_bytes =
-            execution::sequence_state_bytes(text, static_cast<std::int32_t>(max_context), ssm_dtype);
+        state_bytes = execution::sequence_state_bytes(text, static_cast<std::int32_t>(max_context),
+                                                      ssm_dtype, fp8_kv, fp8_ik);
         lanes.resize(concurrency);
         h_configs.resize(concurrency);
 
@@ -195,7 +198,8 @@ public:
         states.reserve(concurrency);
         for (std::uint32_t i = 0; i < concurrency; ++i) {
             states.push_back(execution::sequence_state_view(
-                text, static_cast<std::int32_t>(max_context), state_base + state_bytes * i, ssm_dtype));
+                text, static_cast<std::int32_t>(max_context), state_base + state_bytes * i,
+                ssm_dtype, fp8_kv, fp8_ik));
         }
         const std::uint32_t workspace_columns = std::min(max_context, prefill_chunk);
         const std::uint64_t forward_bytes =
@@ -375,8 +379,8 @@ public:
     }
 
     static constexpr std::size_t kMaxPrefixEntries  = 16;
-    static constexpr std::uint32_t kMaxCachedTokens = 32768;
     static constexpr std::uint32_t kTapStep         = 4096;
+    std::uint32_t max_cached_tokens                 = 32768;
 
     struct PrefixSnapshot {
         std::vector<TokenId> tokens;
@@ -400,17 +404,23 @@ public:
     }
 
     std::size_t kv_snapshot_bytes(std::uint32_t len) const {
-        const std::size_t kd = text.attention.head_dim;
-        const std::size_t id = text.indexer.head_dim;
-        std::size_t dsa_layers = 0;
+        const std::size_t kd     = text.attention.head_dim;
+        const std::size_t id     = text.indexer.head_dim;
+        const bool fp8_kv        = options.fast_paths.fp8_kv_cache;
+        const bool fp8_ik        = options.fast_paths.fp8_indexer;
+        const std::size_t kv_e   = fp8_kv ? 1U : 2U;
+        const std::size_t ik_e   = fp8_ik ? 1U : 2U;
+        std::size_t dsa_layers   = 0;
         for (std::uint32_t l = 0; l < text.num_hidden_layers; ++l) {
             if (text.layer_types[l] != MixerKind::Gdp) ++dsa_layers;
         }
-        const std::size_t per_layer = static_cast<std::size_t>(len) * (2 * kd * 2 + id * 2);
-        const std::size_t mtp_len   = len > 0 ? len - 1 : 0;
+        const std::size_t per_layer =
+            static_cast<std::size_t>(len) *
+            (2 * kd * kv_e + (fp8_kv ? 8U : 0U) + id * ik_e + (fp8_ik ? 4U : 0U));
+        const std::size_t mtp_len = len > 0 ? len - 1 : 0;
         const std::size_t mtp_bytes =
             (params.mtp.has_value() && states[0].mtp.k_cache.data != nullptr)
-                ? mtp_len * (2 * kd * 2 + id * 2)
+                ? mtp_len * (2 * kd * 2 + id * ik_e + (fp8_ik ? 4U : 0U))
                 : 0;
         return dsa_layers * per_layer + mtp_bytes;
     }
@@ -424,7 +434,7 @@ public:
     void save_prefix_snapshot(std::uint32_t lane_index, const std::vector<TokenId>& toks,
                               const std::uint8_t* last_h_ptr, bool is_endpoint) {
         const std::uint32_t len = static_cast<std::uint32_t>(toks.size());
-        if (len == 0 || len > kMaxCachedTokens || last_h_ptr == nullptr) return;
+        if (len == 0 || len > max_cached_tokens || last_h_ptr == nullptr) return;
         // Reuse existing exact-match slot if present.
         PrefixSnapshot* target = nullptr;
         for (auto& s : prefix_cache) {
@@ -472,10 +482,13 @@ public:
         auto& st = states[lane_index];
         std::size_t goff = 0;
         std::size_t koff = 0;
-        const std::size_t kd = text.attention.head_dim;
-        const std::size_t id = text.indexer.head_dim;
-        const std::size_t kv_bytes = static_cast<std::size_t>(len) * kd * 2;
-        const std::size_t ik_bytes = static_cast<std::size_t>(len) * id * 2;
+        const std::size_t kd   = text.attention.head_dim;
+        const std::size_t id   = text.indexer.head_dim;
+        const bool fp8_kv      = options.fast_paths.fp8_kv_cache;
+        const bool fp8_ik      = options.fast_paths.fp8_indexer;
+        const std::size_t kv_b = static_cast<std::size_t>(len) * kd * (fp8_kv ? 1U : 2U);
+        const std::size_t ik_b = static_cast<std::size_t>(len) * id * (fp8_ik ? 1U : 2U);
+        const std::size_t sc_b = static_cast<std::size_t>(len) * 4U;
         for (std::uint32_t l = 0; l < text.num_hidden_layers; ++l) {
             auto& ls = st.layers[l];
             if (text.layer_types[l] == MixerKind::Gdp) {
@@ -487,20 +500,34 @@ public:
                     goff += b;
                 }
             } else {
-                check_cuda(cudaMemcpyAsync(target->kv_buf + koff, ls.k_cache.data, kv_bytes,
+                check_cuda(cudaMemcpyAsync(target->kv_buf + koff, ls.k_cache.data, kv_b,
                                            cudaMemcpyDeviceToDevice, stream), "prefix k save");
-                koff += kv_bytes;
-                check_cuda(cudaMemcpyAsync(target->kv_buf + koff, ls.v_cache.data, kv_bytes,
+                koff += kv_b;
+                check_cuda(cudaMemcpyAsync(target->kv_buf + koff, ls.v_cache.data, kv_b,
                                            cudaMemcpyDeviceToDevice, stream), "prefix v save");
-                koff += kv_bytes;
-                check_cuda(cudaMemcpyAsync(target->kv_buf + koff, ls.ik_cache.data, ik_bytes,
+                koff += kv_b;
+                if (fp8_kv) {
+                    check_cuda(cudaMemcpyAsync(target->kv_buf + koff, ls.k_scales.data, sc_b,
+                                               cudaMemcpyDeviceToDevice, stream), "prefix ks save");
+                    koff += sc_b;
+                    check_cuda(cudaMemcpyAsync(target->kv_buf + koff, ls.v_scales.data, sc_b,
+                                               cudaMemcpyDeviceToDevice, stream), "prefix vs save");
+                    koff += sc_b;
+                }
+                check_cuda(cudaMemcpyAsync(target->kv_buf + koff, ls.ik_cache.data, ik_b,
                                            cudaMemcpyDeviceToDevice, stream), "prefix ik save");
-                koff += ik_bytes;
+                koff += ik_b;
+                if (fp8_ik) {
+                    check_cuda(cudaMemcpyAsync(target->kv_buf + koff, ls.ik_scales.data, sc_b,
+                                               cudaMemcpyDeviceToDevice, stream), "prefix iks save");
+                    koff += sc_b;
+                }
             }
         }
         if (params.mtp.has_value() && st.mtp.k_cache.data != nullptr && len > 1) {
             const std::size_t mkv = static_cast<std::size_t>(len - 1) * kd * 2;
-            const std::size_t mik = static_cast<std::size_t>(len - 1) * id * 2;
+            const std::size_t mik = static_cast<std::size_t>(len - 1) * id * (fp8_ik ? 1U : 2U);
+            const std::size_t msc = static_cast<std::size_t>(len - 1) * 4U;
             check_cuda(cudaMemcpyAsync(target->kv_buf + koff, st.mtp.k_cache.data, mkv,
                                        cudaMemcpyDeviceToDevice, stream), "prefix mtp k save");
             koff += mkv;
@@ -509,6 +536,11 @@ public:
             koff += mkv;
             check_cuda(cudaMemcpyAsync(target->kv_buf + koff, st.mtp.ik_cache.data, mik,
                                        cudaMemcpyDeviceToDevice, stream), "prefix mtp ik save");
+            koff += mik;
+            if (fp8_ik) {
+                check_cuda(cudaMemcpyAsync(target->kv_buf + koff, st.mtp.ik_scales.data, msc,
+                                           cudaMemcpyDeviceToDevice, stream), "prefix mtp iks save");
+            }
         }
         check_cuda(cudaMemcpyAsync(target->last_hidden_buf, last_h_ptr, hb,
                                    cudaMemcpyDeviceToDevice, stream), "prefix hidden save");
@@ -520,10 +552,13 @@ public:
         auto& st                = states[lane_index];
         std::size_t goff = 0;
         std::size_t koff = 0;
-        const std::size_t kd = text.attention.head_dim;
-        const std::size_t id = text.indexer.head_dim;
-        const std::size_t kv_bytes = static_cast<std::size_t>(len) * kd * 2;
-        const std::size_t ik_bytes = static_cast<std::size_t>(len) * id * 2;
+        const std::size_t kd   = text.attention.head_dim;
+        const std::size_t id   = text.indexer.head_dim;
+        const bool fp8_kv      = options.fast_paths.fp8_kv_cache;
+        const bool fp8_ik      = options.fast_paths.fp8_indexer;
+        const std::size_t kv_b = static_cast<std::size_t>(len) * kd * (fp8_kv ? 1U : 2U);
+        const std::size_t ik_b = static_cast<std::size_t>(len) * id * (fp8_ik ? 1U : 2U);
+        const std::size_t sc_b = static_cast<std::size_t>(len) * 4U;
         for (std::uint32_t l = 0; l < text.num_hidden_layers; ++l) {
             auto& ls = st.layers[l];
             if (text.layer_types[l] == MixerKind::Gdp) {
@@ -535,20 +570,34 @@ public:
                     goff += b;
                 }
             } else {
-                check_cuda(cudaMemcpyAsync(ls.k_cache.data, snap.kv_buf + koff, kv_bytes,
+                check_cuda(cudaMemcpyAsync(ls.k_cache.data, snap.kv_buf + koff, kv_b,
                                            cudaMemcpyDeviceToDevice, stream), "prefix k restore");
-                koff += kv_bytes;
-                check_cuda(cudaMemcpyAsync(ls.v_cache.data, snap.kv_buf + koff, kv_bytes,
+                koff += kv_b;
+                check_cuda(cudaMemcpyAsync(ls.v_cache.data, snap.kv_buf + koff, kv_b,
                                            cudaMemcpyDeviceToDevice, stream), "prefix v restore");
-                koff += kv_bytes;
-                check_cuda(cudaMemcpyAsync(ls.ik_cache.data, snap.kv_buf + koff, ik_bytes,
+                koff += kv_b;
+                if (fp8_kv) {
+                    check_cuda(cudaMemcpyAsync(ls.k_scales.data, snap.kv_buf + koff, sc_b,
+                                               cudaMemcpyDeviceToDevice, stream), "prefix ks restore");
+                    koff += sc_b;
+                    check_cuda(cudaMemcpyAsync(ls.v_scales.data, snap.kv_buf + koff, sc_b,
+                                               cudaMemcpyDeviceToDevice, stream), "prefix vs restore");
+                    koff += sc_b;
+                }
+                check_cuda(cudaMemcpyAsync(ls.ik_cache.data, snap.kv_buf + koff, ik_b,
                                            cudaMemcpyDeviceToDevice, stream), "prefix ik restore");
-                koff += ik_bytes;
+                koff += ik_b;
+                if (fp8_ik) {
+                    check_cuda(cudaMemcpyAsync(ls.ik_scales.data, snap.kv_buf + koff, sc_b,
+                                               cudaMemcpyDeviceToDevice, stream), "prefix iks restore");
+                    koff += sc_b;
+                }
             }
         }
         if (params.mtp.has_value() && st.mtp.k_cache.data != nullptr && len > 1) {
             const std::size_t mkv = static_cast<std::size_t>(len - 1) * kd * 2;
-            const std::size_t mik = static_cast<std::size_t>(len - 1) * id * 2;
+            const std::size_t mik = static_cast<std::size_t>(len - 1) * id * (fp8_ik ? 1U : 2U);
+            const std::size_t msc = static_cast<std::size_t>(len - 1) * 4U;
             check_cuda(cudaMemcpyAsync(st.mtp.k_cache.data, snap.kv_buf + koff, mkv,
                                        cudaMemcpyDeviceToDevice, stream), "prefix mtp k restore");
             koff += mkv;
@@ -557,6 +606,11 @@ public:
             koff += mkv;
             check_cuda(cudaMemcpyAsync(st.mtp.ik_cache.data, snap.kv_buf + koff, mik,
                                        cudaMemcpyDeviceToDevice, stream), "prefix mtp ik restore");
+            koff += mik;
+            if (fp8_ik) {
+                check_cuda(cudaMemcpyAsync(st.mtp.ik_scales.data, snap.kv_buf + koff, msc,
+                                           cudaMemcpyDeviceToDevice, stream), "prefix mtp iks restore");
+            }
         }
         st.position     = static_cast<std::int32_t>(len);
         st.mtp_position = len > 0 ? static_cast<std::int32_t>(len - 1) : 0;
@@ -1173,8 +1227,8 @@ public:
                     }
                 }
                 begin += count;
-                // Save prefix tap snapshot at prompt end (<= kMaxCachedTokens) or tap boundary.
-                if (begin <= kMaxCachedTokens &&
+                // Save prefix tap snapshot at prompt end (<= max_cached_tokens) or tap boundary.
+                if (begin <= max_cached_tokens &&
                     (begin == n || (begin % kTapStep) == 0)) {
                     std::vector<TokenId> prefix_toks(lane.prompt.begin(),
                                                      lane.prompt.begin() + begin);
@@ -1636,7 +1690,7 @@ public:
                 lane.last = batch_tokens[i * batch_stride + take - 1];
                 lane.pos = lane.round_start + static_cast<std::int32_t>(take);
             }
-            if (d.terminal && lane.history_tokens.size() <= kMaxCachedTokens &&
+            if (d.terminal && lane.history_tokens.size() <= max_cached_tokens &&
                 last_hiddens != nullptr && lane.pos == static_cast<std::int32_t>(lane.history_tokens.size())) {
                 save_prefix_snapshot(idx, lane.history_tokens,
                                      last_hiddens + static_cast<std::size_t>(idx) * H * 2,
@@ -1792,7 +1846,8 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
                                 ? DType::FP16
                                 : (options.fast_paths.bf16_gdn_state ? DType::BF16 : DType::FP32);
     plan.state = execution::sequence_state_bytes(text, static_cast<std::int32_t>(options.max_context),
-                                                 ssm_dtype) *
+                                                 ssm_dtype, options.fast_paths.fp8_kv_cache,
+                                                 options.fast_paths.fp8_indexer) *
                  concurrency;
     const std::uint32_t workspace_columns = std::min(options.max_context,
                                                      std::max<std::uint32_t>(1, options.prefill_chunk));

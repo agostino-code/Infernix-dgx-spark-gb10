@@ -26,8 +26,9 @@ struct ForwardFastPaths {
     // fp16-gdn-state / bf16-gdn-state: 16-bit GDP recurrent SSM state storage.
     bool fp16_gdn_state = false;
     bool bf16_gdn_state = false;
-    // Checkpoint-native FP8 KV + indexer caches on DSA trunk layers.
+    // Checkpoint-native FP8 KV + indexer caches on DSA layers.
     bool fp8_kv_cache = false;
+    bool fp8_indexer  = false;
     // qsa-blk8-pool / qsa-hier64-16: pooled / hierarchical prefill DSA indexing.
     bool qsa_blk8_pool = false;
     bool qsa_hier64_16 = false;

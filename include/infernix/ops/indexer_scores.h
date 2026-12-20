@@ -25,6 +25,6 @@ namespace infernix::ops {
  */
 void indexer_scores(const Tensor& q, const Tensor& k, const Tensor& wts, Tensor& out,
                     std::int32_t heads, std::int32_t head_dim, float wts_scale,
-                    cudaStream_t stream = nullptr);
+                    cudaStream_t stream = nullptr, const Tensor* k_scales = nullptr);
 
 }  // namespace infernix::ops

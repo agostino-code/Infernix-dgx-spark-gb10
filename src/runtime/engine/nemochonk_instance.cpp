@@ -73,8 +73,15 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
     const bool cand_bf16 = std::find(options.fast_path_candidates.begin(),
                                      options.fast_path_candidates.end(),
                                      FastPath::Bf16GdnState) != options.fast_path_candidates.end();
+    const bool cand_pv8  = std::find(options.fast_path_candidates.begin(),
+                                     options.fast_path_candidates.end(),
+                                     FastPath::PromptPv8) != options.fast_path_candidates.end();
     program_options.fast_paths.fp16_gdn_state = options.fast_paths || cand_fp16;
     program_options.fast_paths.bf16_gdn_state = cand_bf16;
+    program_options.fast_paths.fp8_kv_cache =
+        (options.fast_paths || cand_pv8) && plan.config().text.indexer.fp8_kv_cache;
+    program_options.fast_paths.fp8_indexer =
+        (options.fast_paths || cand_pv8) && plan.config().text.indexer.fp8_indexer;
     const models::nemochonk::ProgramDevicePlan device_plan =
         models::nemochonk::Program::plan_device(program_options, plan.config());
     if (planned != nullptr) {

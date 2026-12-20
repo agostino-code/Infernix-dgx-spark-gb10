@@ -29,14 +29,44 @@ void fill_causal_lens_launch(Tensor& lens, std::int32_t start_value, cudaStream_
     CUDA_CHECK(cudaGetLastError());
 }
 
+void dsa_quantize_fp8_rows_launch(const Tensor& src_bf16, Tensor& dst_fp8, Tensor& dst_scales,
+                                  cudaStream_t stream) {
+    const std::int32_t d    = src_bf16.ne[0];
+    const std::int32_t rows = src_bf16.ne[1];
+    if (rows <= 0) return;
+    const bool aligned = ((reinterpret_cast<std::uintptr_t>(src_bf16.data) & 15U) == 0) &&
+                         ((reinterpret_cast<std::uintptr_t>(dst_fp8.data) & 7U) == 0);
+    const std::uint32_t blocks = static_cast<std::uint32_t>((rows + 7) / 8);
+    if (aligned) {
+        dsa_quantize_fp8_rows_kernel<true><<<blocks, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(src_bf16.data),
+            static_cast<std::uint8_t*>(dst_fp8.data), static_cast<float*>(dst_scales.data), d,
+            rows);
+    } else {
+        dsa_quantize_fp8_rows_kernel<false><<<blocks, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(src_bf16.data),
+            static_cast<std::uint8_t*>(dst_fp8.data), static_cast<float*>(dst_scales.data), d,
+            rows);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void dsa_attention_launch(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor* idx,
                           std::int32_t start_position, Tensor& out, float scale,
-                          cudaStream_t stream, WorkspaceArena* workspace) {
+                          cudaStream_t stream, WorkspaceArena* workspace,
+                          const Tensor* k_scales, const Tensor* v_scales) {
     const std::int32_t d = q.ne[0], heads = q.ne[1], tokens = q.ne[2];
-    const std::int32_t n = k.ne[1];
+    const std::int32_t n    = k.ne[1];
     const std::int32_t topk = idx != nullptr ? idx->ne[0] : n;
+    const bool fp8_kv       = (k.dtype == DType::FP8_E4M3FN);
+    const float* ks_ptr     = fp8_kv ? static_cast<const float*>(k_scales->data) : nullptr;
+    const float* vs_ptr     = fp8_kv ? static_cast<const float*>(v_scales->data) : nullptr;
+    const bool aligned_kv =
+        ((reinterpret_cast<std::uintptr_t>(q.data) & 15U) == 0) &&
+        ((reinterpret_cast<std::uintptr_t>(k.data) & (fp8_kv ? 7U : 15U)) == 0) &&
+        ((reinterpret_cast<std::uintptr_t>(v.data) & (fp8_kv ? 7U : 15U)) == 0);
 
-    if (d == dsa_flash_detail::kD && heads == dsa_flash_detail::kH) {
+    if (aligned_kv && d == dsa_flash_detail::kD && heads == dsa_flash_detail::kH) {
         const std::int32_t active_keys = idx != nullptr ? topk : n;
         const bool use_splitk =
             (workspace != nullptr) && (tokens <= 8) && (active_keys > 64);
@@ -50,11 +80,11 @@ void dsa_attention_launch(const Tensor& q, const Tensor& k, const Tensor& v, con
             const pdl::LaunchConfig cfg{
                 dim3(static_cast<std::uint32_t>(tokens), static_cast<std::uint32_t>(splits)),
                 dim3(dsa_flash_detail::kThreads), 0, stream};
+            auto kernel = fp8_kv ? dsa_flash_mqa_256x16_kernel<true, true>
+                                 : dsa_flash_mqa_256x16_kernel<true, false>;
             CUDA_CHECK(pdl::launch_with(
-                pdl::Dependency::Serialized, cfg, dsa_flash_mqa_256x16_kernel<true>,
-                static_cast<const __nv_bfloat16*>(q.data),
-                static_cast<const __nv_bfloat16*>(k.data),
-                static_cast<const __nv_bfloat16*>(v.data),
+                pdl::Dependency::Serialized, cfg, kernel,
+                static_cast<const __nv_bfloat16*>(q.data), k.data, v.data, ks_ptr, vs_ptr,
                 idx != nullptr ? static_cast<const std::int32_t*>(idx->data) : nullptr,
                 start_position, static_cast<__nv_bfloat16*>(out.data),
                 static_cast<float*>(part_o.data), static_cast<float*>(part_m.data),
@@ -71,11 +101,11 @@ void dsa_attention_launch(const Tensor& q, const Tensor& k, const Tensor& v, con
         }
         const pdl::LaunchConfig cfg{
             dim3(static_cast<std::uint32_t>(tokens)), dim3(dsa_flash_detail::kThreads), 0, stream};
+        auto kernel = fp8_kv ? dsa_flash_mqa_256x16_kernel<false, true>
+                             : dsa_flash_mqa_256x16_kernel<false, false>;
         CUDA_CHECK(pdl::launch_with(
-            pdl::Dependency::Serialized, cfg, dsa_flash_mqa_256x16_kernel<false>,
-            static_cast<const __nv_bfloat16*>(q.data),
-            static_cast<const __nv_bfloat16*>(k.data),
-            static_cast<const __nv_bfloat16*>(v.data),
+            pdl::Dependency::Serialized, cfg, kernel,
+            static_cast<const __nv_bfloat16*>(q.data), k.data, v.data, ks_ptr, vs_ptr,
             idx != nullptr ? static_cast<const std::int32_t*>(idx->data) : nullptr,
             start_position, static_cast<__nv_bfloat16*>(out.data), nullptr, nullptr, nullptr,
             tokens, n, topk, 1, scale));
@@ -86,14 +116,14 @@ void dsa_attention_launch(const Tensor& q, const Tensor& k, const Tensor& v, con
     const std::size_t smem = static_cast<std::size_t>(topk) * sizeof(float);
     const pdl::LaunchConfig cfg{dim3(static_cast<std::uint32_t>(tokens), static_cast<std::uint32_t>(heads)),
                                 dim3(kThreads), smem, stream};
-    CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, cfg, dsa_attention_kernel<kThreads>,
-                                    static_cast<const __nv_bfloat16*>(q.data),
-                                    static_cast<const __nv_bfloat16*>(k.data),
-                                    static_cast<const __nv_bfloat16*>(v.data),
-                                    idx != nullptr ? static_cast<const std::int32_t*>(idx->data) : nullptr,
-                                    start_position,
-                                    static_cast<__nv_bfloat16*>(out.data), d, heads, tokens, n, topk,
-                                    scale));
+    auto fallback = fp8_kv ? dsa_attention_kernel<kThreads, true>
+                           : dsa_attention_kernel<kThreads, false>;
+    CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, cfg, fallback,
+                                static_cast<const __nv_bfloat16*>(q.data), k.data, v.data,
+                                ks_ptr, vs_ptr,
+                                idx != nullptr ? static_cast<const std::int32_t*>(idx->data) : nullptr,
+                                start_position, static_cast<__nv_bfloat16*>(out.data), d, heads,
+                                tokens, n, topk, scale));
 }
 
 } // namespace infernix::ops::detail

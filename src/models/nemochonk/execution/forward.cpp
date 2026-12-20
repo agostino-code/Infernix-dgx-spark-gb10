@@ -59,6 +59,23 @@ Tensor project(const LinearParameters& w, const Tensor& x, std::int32_t tokens, 
     return out;
 }
 
+void append_dsa_cache(const Tensor& src_bf16, Tensor& cache, Tensor& scales, std::int32_t pos,
+                      std::int32_t tokens, cudaStream_t stream, const char* what) {
+    if (cache.dtype == DType::FP8_E4M3FN) {
+        Tensor dst   = cache.slice(1, pos, tokens);
+        Tensor dst_s = scales.slice(0, pos, tokens);
+        ops::dsa_quantize_fp8_rows(src_bf16, dst, dst_s, stream);
+        return;
+    }
+    const std::size_t row = static_cast<std::size_t>(cache.ne[0]) * 2;
+    if (cudaMemcpyAsync(static_cast<std::uint8_t*>(cache.data) + static_cast<std::size_t>(pos) * row,
+                        src_bf16.data, row * static_cast<std::size_t>(tokens),
+                        cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+        throw std::runtime_error(std::string("nemochonk forward: ") + what + " failed: " +
+                                 cudaGetErrorString(cudaGetLastError()));
+    }
+}
+
 void zero(WorkspaceArena& arena, Tensor& t, cudaStream_t stream) {
     (void)arena;
     if (cudaMemsetAsync(t.data, 0, t.bytes(), stream) != cudaSuccess) {
@@ -358,23 +375,9 @@ void dsa_attention_params(const Config& c, const DsaParameters& dsa, const Index
     if (state != nullptr && state->k_cache.data != nullptr) {
         const std::int32_t cap = state->k_cache.ne[1];
         if (position + tokens > cap) { throw std::invalid_argument("nemochonk forward: DSA cache overflow"); }
-        const std::size_t row = static_cast<std::size_t>(state->k_cache.ne[0]) * 2;
-        for (const auto& pair : {std::pair<const Tensor*, Tensor*>{&k, &state->k_cache},
-                                 std::pair<const Tensor*, Tensor*>{&v, &state->v_cache}}) {
-            if (cudaMemcpyAsync(static_cast<std::uint8_t*>(pair.second->data) +
-                                    static_cast<std::size_t>(position) * row,
-                                pair.first->data, row * static_cast<std::size_t>(tokens),
-                                cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
-                throw std::runtime_error(std::string("nemochonk forward: DSA cache copy failed: ") +
-                                         cudaGetErrorString(cudaGetLastError()));
-            }
-        }
-        if (cudaMemcpyAsync(static_cast<std::uint8_t*>(state->ik_cache.data) +
-                                static_cast<std::size_t>(position) * state->ik_cache.ne[0] * 2,
-                            ik.data, static_cast<std::size_t>(id) * 2 * static_cast<std::size_t>(tokens),
-                            cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
-            throw std::runtime_error("nemochonk forward: indexer cache copy failed");
-        }
+        append_dsa_cache(k, state->k_cache, state->k_scales, position, tokens, stream, "DSA k cache");
+        append_dsa_cache(v, state->v_cache, state->v_scales, position, tokens, stream, "DSA v cache");
+        append_dsa_cache(ik, state->ik_cache, state->ik_scales, position, tokens, stream, "indexer cache");
     }
 
     const float attn_scale = 1.0F / std::sqrt(static_cast<float>(kd));
@@ -393,28 +396,34 @@ void dsa_attention_params(const Config& c, const DsaParameters& dsa, const Index
         Tensor q3 = q_c.view({kd, qh, len});
         Tensor out_c = attn.slice(1, begin, len);
         Tensor out3 = out_c.view({kd, qh, len});
-        Tensor k_c = state != nullptr && state->k_cache.data != nullptr ? state->k_cache.slice(1, 0, n)
-                                                                         : k.slice(1, 0, n);
-        Tensor v_c = state != nullptr && state->v_cache.data != nullptr ? state->v_cache.slice(1, 0, n)
-                                                                         : v.slice(1, 0, n);
+        const bool cached   = (state != nullptr && state->k_cache.data != nullptr);
+        Tensor k_c          = cached ? state->k_cache.slice(1, 0, n) : k.slice(1, 0, n);
+        Tensor v_c          = cached ? state->v_cache.slice(1, 0, n) : v.slice(1, 0, n);
+        const bool fp8_kv   = cached && (state->k_cache.dtype == DType::FP8_E4M3FN);
+        Tensor ks_c         = fp8_kv ? state->k_scales.slice(0, 0, n) : Tensor{};
+        Tensor vs_c         = fp8_kv ? state->v_scales.slice(0, 0, n) : Tensor{};
+        const Tensor* ks_p  = fp8_kv ? &ks_c : nullptr;
+        const Tensor* vs_p  = fp8_kv ? &vs_c : nullptr;
         if (n <= static_cast<std::int32_t>(ix.top_k)) {
             ops::dsa_attention_maybe_sparse(q3, k_c, v_c, nullptr, position + begin, out3,
-                                            attn_scale, stream, &arena);
+                                            attn_scale, stream, &arena, ks_p, vs_p);
         } else {
             Tensor iq_c = iq.slice(1, begin, len);
             Tensor iq3 = iq_c.view({id, ih, len});
             Tensor iw_c = iw.slice(1, begin, len);
-            Tensor ik_c = state != nullptr && state->ik_cache.data != nullptr ? state->ik_cache.slice(1, 0, n)
-                                                                             : ik.slice(1, 0, n);
+            Tensor ik_c = cached ? state->ik_cache.slice(1, 0, n) : ik.slice(1, 0, n);
+            const bool fp8_ik = cached && (state->ik_cache.dtype == DType::FP8_E4M3FN);
+            Tensor iks_c      = fp8_ik ? state->ik_scales.slice(0, 0, n) : Tensor{};
             Tensor scores = arena.alloc(DType::FP32, {n, len});
-            ops::indexer_scores(iq3, ik_c, iw_c, scores, ih, id, wts_scale, stream);
+            ops::indexer_scores(iq3, ik_c, iw_c, scores, ih, id, wts_scale, stream,
+                                fp8_ik ? &iks_c : nullptr);
             Tensor lens = arena.alloc(DType::I32, {len});
             ops::fill_causal_lens(lens, position + begin + 1, stream);
             const std::int32_t k_eff = std::min<std::int32_t>(static_cast<std::int32_t>(ix.top_k), n);
             Tensor idx = arena.alloc(DType::I32, {k_eff, len});
             ops::indexer_topk(scores, lens, nullptr, idx, k_eff, 0, stream);
             ops::dsa_attention_maybe_sparse(q3, k_c, v_c, &idx, position + begin, out3,
-                                            attn_scale, stream, &arena);
+                                            attn_scale, stream, &arena, ks_p, vs_p);
         }
         begin += len;
     }
@@ -683,48 +692,43 @@ void dsa_batch_cache_and_attend(const Config& c, std::int32_t lanes, std::int32_
         if (pos < 0 || pos + tokens_per_lane > cap) {
             throw std::invalid_argument("nemochonk decode: DSA cache overflow");
         }
-        const std::int32_t off   = b * tokens_per_lane;
-        const std::size_t kv_row = static_cast<std::size_t>(ls.k_cache.ne[0]) * 2;
-        const std::size_t ik_row = static_cast<std::size_t>(id) * 2;
-        Tensor k_b = rec.k.slice(1, off, tokens_per_lane);
-        Tensor v_b = rec.v.slice(1, off, tokens_per_lane);
+        const std::int32_t off = b * tokens_per_lane;
+        Tensor k_b  = rec.k.slice(1, off, tokens_per_lane);
+        Tensor v_b  = rec.v.slice(1, off, tokens_per_lane);
         Tensor ik_b = rec.ik.slice(1, off, tokens_per_lane);
-        if (cudaMemcpyAsync(static_cast<std::uint8_t*>(ls.k_cache.data) +
-                                static_cast<std::size_t>(pos) * kv_row,
-                            k_b.data, kv_row * static_cast<std::size_t>(tokens_per_lane),
-                            cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
-            cudaMemcpyAsync(static_cast<std::uint8_t*>(ls.v_cache.data) +
-                                static_cast<std::size_t>(pos) * kv_row,
-                            v_b.data, kv_row * static_cast<std::size_t>(tokens_per_lane),
-                            cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
-            cudaMemcpyAsync(static_cast<std::uint8_t*>(ls.ik_cache.data) +
-                                static_cast<std::size_t>(pos) * ik_row,
-                            ik_b.data, ik_row * static_cast<std::size_t>(tokens_per_lane),
-                            cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
-            throw std::runtime_error("nemochonk decode: DSA cache copy failed");
-        }
+        append_dsa_cache(k_b, ls.k_cache, ls.k_scales, pos, tokens_per_lane, stream, "decode k");
+        append_dsa_cache(v_b, ls.v_cache, ls.v_scales, pos, tokens_per_lane, stream, "decode v");
+        append_dsa_cache(ik_b, ls.ik_cache, ls.ik_scales, pos, tokens_per_lane, stream, "decode ik");
 
         const std::int32_t n = pos + tokens_per_lane;
         Tensor q3   = rec.q.slice(1, off, tokens_per_lane).view({kd, qh, tokens_per_lane});
         Tensor out3 = rec.attn.slice(1, off, tokens_per_lane).view({kd, qh, tokens_per_lane});
         Tensor k_c  = ls.k_cache.slice(1, 0, n);
         Tensor v_c  = ls.v_cache.slice(1, 0, n);
+        const bool fp8_kv  = (ls.k_cache.dtype == DType::FP8_E4M3FN);
+        Tensor ks_c        = fp8_kv ? ls.k_scales.slice(0, 0, n) : Tensor{};
+        Tensor vs_c        = fp8_kv ? ls.v_scales.slice(0, 0, n) : Tensor{};
+        const Tensor* ks_p = fp8_kv ? &ks_c : nullptr;
+        const Tensor* vs_p = fp8_kv ? &vs_c : nullptr;
         if (n <= static_cast<std::int32_t>(ix.top_k)) {
             ops::dsa_attention_maybe_sparse(q3, k_c, v_c, nullptr, pos, out3, attn_scale, stream,
-                                            &dsa_arena);
+                                            &dsa_arena, ks_p, vs_p);
         } else {
             Tensor lens(d_lens, DType::I32, {tokens_per_lane});
             ops::fill_causal_lens(lens, pos + 1, stream);
             Tensor iq3  = rec.iq.slice(1, off, tokens_per_lane).view({id, ih, tokens_per_lane});
             Tensor iw_b = rec.iw.slice(1, off, tokens_per_lane);
             Tensor ik_c = ls.ik_cache.slice(1, 0, n);
+            const bool fp8_ik = (ls.ik_cache.dtype == DType::FP8_E4M3FN);
+            Tensor iks_c      = fp8_ik ? ls.ik_scales.slice(0, 0, n) : Tensor{};
             Tensor scores(d_scores, DType::FP32, {n, tokens_per_lane});
-            ops::indexer_scores(iq3, ik_c, iw_b, scores, ih, id, wts_scale, stream);
+            ops::indexer_scores(iq3, ik_c, iw_b, scores, ih, id, wts_scale, stream,
+                                fp8_ik ? &iks_c : nullptr);
             const std::int32_t k_eff = std::min<std::int32_t>(static_cast<std::int32_t>(ix.top_k), n);
             Tensor idx(d_idx, DType::I32, {k_eff, tokens_per_lane});
             ops::indexer_topk(scores, lens, nullptr, idx, k_eff, 0, stream);
             ops::dsa_attention_maybe_sparse(q3, k_c, v_c, &idx, pos, out3, attn_scale, stream,
-                                            &dsa_arena);
+                                            &dsa_arena, ks_p, vs_p);
         }
     }
 }
@@ -1575,22 +1579,12 @@ void mtp_append_history(const Parameters& p, const Config& c, const Tensor& next
     Tensor ik = alloc_bf16(arena, id, tokens);
     ops::layer_norm(ik_raw, ml.indexer.k_norm, ml.indexer.k_norm_bias, ix.norm_eps, ik, stream);
 
-    const std::size_t kv_row = static_cast<std::size_t>(state.mtp.k_cache.ne[0]) * 2;
-    const std::size_t ik_row = static_cast<std::size_t>(state.mtp.ik_cache.ne[0]) * 2;
-    if (cudaMemcpyAsync(static_cast<std::uint8_t*>(state.mtp.k_cache.data) +
-                            static_cast<std::size_t>(start_pos) * kv_row,
-                        k.data, kv_row * static_cast<std::size_t>(tokens),
-                        cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
-        cudaMemcpyAsync(static_cast<std::uint8_t*>(state.mtp.v_cache.data) +
-                            static_cast<std::size_t>(start_pos) * kv_row,
-                        v.data, kv_row * static_cast<std::size_t>(tokens),
-                        cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
-        cudaMemcpyAsync(static_cast<std::uint8_t*>(state.mtp.ik_cache.data) +
-                            static_cast<std::size_t>(start_pos) * ik_row,
-                        ik.data, ik_row * static_cast<std::size_t>(tokens),
-                        cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
-        throw std::runtime_error("nemochonk mtp_append_history: MTP cache copy failed");
-    }
+    append_dsa_cache(k, state.mtp.k_cache, state.mtp.k_scales, start_pos, tokens, stream,
+                     "mtp k cache");
+    append_dsa_cache(v, state.mtp.v_cache, state.mtp.v_scales, start_pos, tokens, stream,
+                     "mtp v cache");
+    append_dsa_cache(ik, state.mtp.ik_cache, state.mtp.ik_scales, start_pos, tokens, stream,
+                     "mtp ik cache");
 }
 
 void decode_forward(const Parameters& p, const Config& c, std::int32_t token, Tensor& hidden,

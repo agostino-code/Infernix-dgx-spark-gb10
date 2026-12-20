@@ -92,11 +92,14 @@ std::size_t aligned(std::size_t bytes) { return (bytes + kAlignment - 1) & ~(kAl
 
 } // namespace
 
-std::size_t sequence_state_bytes(const TextConfig& t, std::int32_t capacity, DType ssm_dtype) {
+std::size_t sequence_state_bytes(const TextConfig& t, std::int32_t capacity, DType ssm_dtype,
+                                 bool fp8_kv, bool fp8_indexer) {
     if (capacity <= 0) {
         throw std::invalid_argument("nemochonk state: the capacity must be positive");
     }
     const std::size_t ssm_elem_bytes = (ssm_dtype == DType::FP16 || ssm_dtype == DType::BF16) ? 2U : 4U;
+    const std::size_t kv_elem_bytes  = fp8_kv ? 1U : 2U;
+    const std::size_t ik_elem_bytes  = fp8_indexer ? 1U : 2U;
     const std::size_t cap = static_cast<std::size_t>(capacity);
     std::size_t bytes     = 0;
     for (std::uint32_t layer = 0; layer < t.num_hidden_layers; ++layer) {
@@ -107,24 +110,32 @@ std::size_t sequence_state_bytes(const TextConfig& t, std::int32_t capacity, DTy
             bytes += aligned(std::size_t{g.v_width()} * 3 * 2);    // v_conv
             bytes += aligned(std::size_t{128} * g.value_head_dim * g.value_heads * ssm_elem_bytes); // ssm
         } else {
-            bytes += aligned(std::size_t{t.attention.key_width()} * cap * 2);  // k_cache
-            bytes += aligned(std::size_t{t.attention.key_width()} * cap * 2);  // v_cache
-            bytes += aligned(std::size_t{t.indexer.head_dim} * cap * 2);       // ik_cache
+            bytes += aligned(std::size_t{t.attention.key_width()} * cap * kv_elem_bytes); // k_cache
+            bytes += aligned(std::size_t{t.attention.key_width()} * cap * kv_elem_bytes); // v_cache
+            if (fp8_kv) {
+                bytes += aligned(cap * 4); // k_scales
+                bytes += aligned(cap * 4); // v_scales
+            }
+            bytes += aligned(std::size_t{t.indexer.head_dim} * cap * ik_elem_bytes); // ik_cache
+            if (fp8_indexer) { bytes += aligned(cap * 4); }                           // ik_scales
         }
     }
-    // MTP layer DSA caches (single-stream DSA + indexer).
+    // MTP layer DSA caches (K/V stays BF16 per checkpoint mtp.dsa.fp8_kv_cache=false; indexer follows fp8_indexer).
     bytes += aligned(std::size_t{t.attention.key_width()} * cap * 2);
     bytes += aligned(std::size_t{t.attention.key_width()} * cap * 2);
-    bytes += aligned(std::size_t{t.indexer.head_dim} * cap * 2);
+    bytes += aligned(std::size_t{t.indexer.head_dim} * cap * ik_elem_bytes);
+    if (fp8_indexer) { bytes += aligned(cap * 4); }
     return aligned(bytes);
 }
 
 SequenceState sequence_state_view(const TextConfig& t, std::int32_t capacity, std::uint8_t* base,
-                                  DType ssm_dtype) {
+                                  DType ssm_dtype, bool fp8_kv, bool fp8_indexer) {
     if (base == nullptr) { throw std::invalid_argument("nemochonk state: null backing buffer"); }
     if (capacity <= 0) {
         throw std::invalid_argument("nemochonk state: the capacity must be positive");
     }
+    const DType kv_dtype = fp8_kv ? DType::FP8_E4M3FN : DType::BF16;
+    const DType ik_dtype = fp8_indexer ? DType::FP8_E4M3FN : DType::BF16;
     SequenceState state;
     state.capacity = capacity;
     state.layers.resize(t.num_hidden_layers);
@@ -145,17 +156,23 @@ SequenceState sequence_state_view(const TextConfig& t, std::int32_t capacity, st
             state_layer.ssm = next(ssm_dtype, {128, static_cast<std::int32_t>(g.value_head_dim),
                                                static_cast<std::int32_t>(g.value_heads)});
         } else {
-            state_layer.k_cache = next(DType::BF16, {static_cast<std::int32_t>(t.attention.key_width()),
-                                                     capacity});
-            state_layer.v_cache = next(DType::BF16, {static_cast<std::int32_t>(t.attention.key_width()),
-                                                     capacity});
-            state_layer.ik_cache = next(DType::BF16, {static_cast<std::int32_t>(t.indexer.head_dim),
-                                                      capacity});
+            state_layer.k_cache = next(kv_dtype, {static_cast<std::int32_t>(t.attention.key_width()),
+                                                  capacity});
+            state_layer.v_cache = next(kv_dtype, {static_cast<std::int32_t>(t.attention.key_width()),
+                                                  capacity});
+            if (fp8_kv) {
+                state_layer.k_scales = next(DType::FP32, {capacity});
+                state_layer.v_scales = next(DType::FP32, {capacity});
+            }
+            state_layer.ik_cache = next(ik_dtype, {static_cast<std::int32_t>(t.indexer.head_dim),
+                                                   capacity});
+            if (fp8_indexer) { state_layer.ik_scales = next(DType::FP32, {capacity}); }
         }
     }
     state.mtp.k_cache  = next(DType::BF16, {static_cast<std::int32_t>(t.attention.key_width()), capacity});
     state.mtp.v_cache  = next(DType::BF16, {static_cast<std::int32_t>(t.attention.key_width()), capacity});
-    state.mtp.ik_cache = next(DType::BF16, {static_cast<std::int32_t>(t.indexer.head_dim), capacity});
+    state.mtp.ik_cache = next(ik_dtype, {static_cast<std::int32_t>(t.indexer.head_dim), capacity});
+    if (fp8_indexer) { state.mtp.ik_scales = next(DType::FP32, {capacity}); }
     return state;
 }
 

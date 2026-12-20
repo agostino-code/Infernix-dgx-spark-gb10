@@ -49,6 +49,7 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::ExpertA4Residual: return true;
     case FastPath::Fp16GdnState:
     case FastPath::Bf16GdnState: return true;
+    case FastPath::PromptPv8: return configuration.fp8_kv_config || configuration.fp8_indexer_config;
     default: return false;
     }
 }
@@ -61,6 +62,7 @@ bool fast_path_qualified(FastPath path, const FastPathConfiguration& configurati
     case FastPath::BatchedDecode: return true;
     case FastPath::ExpertA4Residual: return true;
     case FastPath::Fp16GdnState: return true;
+    case FastPath::PromptPv8: return configuration.fp8_kv_config || configuration.fp8_indexer_config;
     default: return false;
     }
 }
@@ -95,7 +97,8 @@ execution::ForwardFastPaths FastPathSelection::forward() const noexcept {
         .batched_a4_decode     = selected(FastPath::BatchedA4Decode),
         .fp16_gdn_state        = selected(FastPath::Fp16GdnState),
         .bf16_gdn_state        = selected(FastPath::Bf16GdnState),
-        .fp8_kv_cache          = false,
+        .fp8_kv_cache          = selected(FastPath::PromptPv8) && configuration.fp8_kv_config,
+        .fp8_indexer           = selected(FastPath::PromptPv8) && configuration.fp8_indexer_config,
         .qsa_blk8_pool         = selected(FastPath::QsaBlk8Pool),
         .qsa_hier64_16         = selected(FastPath::QsaHier64_16),
         .gdn_conv_fused        = selected(FastPath::GdnConvFused),

@@ -607,6 +607,9 @@ infernix_add_family_op_test(infernix_sigmoid_router_test FAMILY projection
 infernix_add_family_op_test(infernix_wide_residual_test FAMILY elementwise
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_wide_residual.cpp"
   LIBRARIES infernix_ops)
+infernix_add_family_op_test(infernix_dsa_fp8_test FAMILY attention
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dsa_fp8.cpp"
+  LIBRARIES infernix_ops)
 
 # The family executables of every op test above (infernix_ops_<family>_test).
 infernix_finish_op_families()

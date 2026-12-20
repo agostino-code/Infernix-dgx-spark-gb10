@@ -10,11 +10,29 @@ namespace infernix::ops {
 
 void dsa_attention_maybe_sparse(const Tensor& q, const Tensor& k, const Tensor& v,
                                 const Tensor* idx, std::int32_t start_position, Tensor& out,
-                                float scale, cudaStream_t stream, WorkspaceArena* workspace) {
-    const Tensor* const bf16[4] = {&q, &k, &v, &out};
-    for (const Tensor* t : bf16) {
-        if (t->data == nullptr || t->dtype != DType::BF16 || !t->is_contiguous()) {
-            throw std::invalid_argument("dsa_attention: q/k/v/out must be contiguous BF16");
+                                float scale, cudaStream_t stream, WorkspaceArena* workspace,
+                                const Tensor* k_scales, const Tensor* v_scales) {
+    if (q.data == nullptr || q.dtype != DType::BF16 || !q.is_contiguous() ||
+        out.data == nullptr || out.dtype != DType::BF16 || !out.is_contiguous()) {
+        throw std::invalid_argument("dsa_attention: q/out must be contiguous BF16");
+    }
+    const bool fp8_kv = (k.dtype == DType::FP8_E4M3FN || v.dtype == DType::FP8_E4M3FN);
+    if (fp8_kv) {
+        if (k.data == nullptr || v.data == nullptr || k.dtype != DType::FP8_E4M3FN ||
+            v.dtype != DType::FP8_E4M3FN || !k.is_contiguous() || !v.is_contiguous()) {
+            throw std::invalid_argument("dsa_attention: FP8 k/v must both be contiguous FP8_E4M3FN");
+        }
+        if (k_scales == nullptr || v_scales == nullptr || k_scales->data == nullptr ||
+            v_scales->data == nullptr || k_scales->dtype != DType::FP32 ||
+            v_scales->dtype != DType::FP32 || !k_scales->is_contiguous() ||
+            !v_scales->is_contiguous() || k_scales->ne[0] != k.ne[1] ||
+            v_scales->ne[0] != v.ne[1]) {
+            throw std::invalid_argument("dsa_attention: FP8 k/v require contiguous FP32 [n] scales");
+        }
+    } else {
+        if (k.data == nullptr || v.data == nullptr || k.dtype != DType::BF16 ||
+            v.dtype != DType::BF16 || !k.is_contiguous() || !v.is_contiguous()) {
+            throw std::invalid_argument("dsa_attention: k/v must be contiguous BF16");
         }
     }
     const std::int32_t d = q.ne[0], heads = q.ne[1], tokens = q.ne[2];
@@ -39,7 +57,25 @@ void dsa_attention_maybe_sparse(const Tensor& q, const Tensor& k, const Tensor& 
         throw std::invalid_argument("dsa_attention: expected q/out [D,H,T], k/v [D,n], idx [K,T]");
     }
     if (!std::isfinite(scale)) { throw std::invalid_argument("dsa_attention: scale must be finite"); }
-    detail::dsa_attention_launch(q, k, v, idx, start_position, out, scale, stream, workspace);
+    detail::dsa_attention_launch(q, k, v, idx, start_position, out, scale, stream, workspace,
+                                 k_scales, v_scales);
+}
+
+void dsa_quantize_fp8_rows(const Tensor& src_bf16, Tensor& dst_fp8, Tensor& dst_scales,
+                           cudaStream_t stream) {
+    if (src_bf16.data == nullptr || src_bf16.dtype != DType::BF16 || !src_bf16.is_contiguous() ||
+        dst_fp8.data == nullptr || dst_fp8.dtype != DType::FP8_E4M3FN || !dst_fp8.is_contiguous() ||
+        dst_scales.data == nullptr || dst_scales.dtype != DType::FP32 ||
+        !dst_scales.is_contiguous()) {
+        throw std::invalid_argument("dsa_quantize_fp8_rows: invalid tensor dtypes/contiguity");
+    }
+    const std::int32_t d = src_bf16.ne[0], rows = src_bf16.ne[1];
+    if (d <= 0 || (d & 7) != 0 || rows <= 0 || src_bf16.ne[2] != 1 || src_bf16.ne[3] != 1 ||
+        dst_fp8.ne[0] != d || dst_fp8.ne[1] != rows || dst_fp8.ne[2] != 1 || dst_fp8.ne[3] != 1 ||
+        dst_scales.ne[0] != rows || dst_scales.ne[1] != 1) {
+        throw std::invalid_argument("dsa_quantize_fp8_rows: expected [D, T] (D%8==0) and scales [T]");
+    }
+    detail::dsa_quantize_fp8_rows_launch(src_bf16, dst_fp8, dst_scales, stream);
 }
 
 void dsa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& idx,

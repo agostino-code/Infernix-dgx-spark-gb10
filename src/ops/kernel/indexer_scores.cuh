@@ -5,11 +5,43 @@
 // Layouts: q [head_dim, heads, T] (i + head_dim*(h + heads*t)); k [head_dim, n] (i + head_dim*d);
 // wts [heads, T] (h + heads*t); out FP32 [n, T] (d + n*t).
 
+#include "ops/linear/fp8/fp8_a16_codec.cuh"
+
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 
 #include <cstdint>
 
 namespace infernix::ops {
+
+__global__ void indexer_scores_fp8_kernel(const __nv_bfloat16* __restrict__ q,
+                                          const std::uint8_t* __restrict__ k,
+                                          const float* __restrict__ k_scales,
+                                          const __nv_bfloat16* __restrict__ wts, float wts_scale,
+                                          float* __restrict__ out, std::int32_t head_dim,
+                                          std::int32_t heads, std::int32_t n,
+                                          std::int32_t columns) {
+    const int d = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int t = static_cast<int>(blockIdx.y);
+    if (d >= n || t >= columns) return;
+    const std::uint8_t* kd = k + static_cast<std::int64_t>(d) * head_dim;
+    const float ks         = k_scales[d];
+    float acc              = 0.0f;
+    for (int h = 0; h < heads; ++h) {
+        const __nv_bfloat16* qh = q + static_cast<std::int64_t>(h) * head_dim +
+                                  static_cast<std::int64_t>(t) * heads * head_dim;
+        float dot = 0.0f;
+        for (int i = 0; i < head_dim; ++i) {
+            __nv_fp8_e4m3 fv;
+            fv.__x = kd[i];
+            dot += __bfloat162float(qh[i]) * static_cast<float>(fv);
+        }
+        const float w = __bfloat162float(
+            __float2bfloat16_rn(__bfloat162float(wts[h + heads * t]) * wts_scale));
+        acc += fmaxf(dot, 0.0f) * w;
+    }
+    out[static_cast<std::int64_t>(d) + static_cast<std::int64_t>(n) * t] = acc * ks;
+}
 
 __global__ void indexer_scores_kernel(const __nv_bfloat16* __restrict__ q,
                                       const __nv_bfloat16* __restrict__ k,
@@ -92,9 +124,12 @@ __global__ void __launch_bounds__(kThreads)
 
 // Native BF16 Tensor-Core (mma.sync.aligned.m16n8k16) indexer scores kernel for head_dim == 128,
 // heads <= 4 (NemoChonk exact geometry). Each 256-thread CTA scores 64 keys across 8 warps.
+// When kFp8K=true, streams FP8 E4M3FN keys with 2x less DRAM bandwidth and applies k_scales once.
+template <bool kFp8K = false>
 __global__ void __launch_bounds__(256, 4)
     indexer_scores_tc_d128_kernel(const __nv_bfloat16* __restrict__ q,
-                                  const __nv_bfloat16* __restrict__ k,
+                                  const void* __restrict__ k_raw,
+                                  const float* __restrict__ k_scales,
                                   const __nv_bfloat16* __restrict__ wts, float wts_scale,
                                   float* __restrict__ out, std::int32_t heads, std::int32_t n,
                                   std::int32_t columns) {
@@ -105,10 +140,11 @@ __global__ void __launch_bounds__(256, 4)
     __shared__ alignas(16) __nv_bfloat16 s_q[4 * 136];
     __shared__ alignas(16) __nv_bfloat16 s_k[64 * 136];
     __shared__ float s_w[4];
+    __shared__ float s_ks[64];
 
-    const std::int32_t tid  = static_cast<std::int32_t>(threadIdx.x);
-    const std::int32_t warp = tid >> 5;
-    const std::int32_t lane = tid & 31;
+    const std::int32_t tid        = static_cast<std::int32_t>(threadIdx.x);
+    const std::int32_t warp       = tid >> 5;
+    const std::int32_t lane       = tid & 31;
     const std::int32_t tile_valid = min(64, n - tok_base);
 
     // Load Q[heads, 128] and wts[heads]
@@ -128,16 +164,34 @@ __global__ void __launch_bounds__(256, 4)
             if (lane == 0) { s_w[warp] = 0.0F; }
         }
     }
+    if constexpr (kFp8K) {
+        if (tid < 64) { s_ks[tid] = (tid < tile_valid) ? k_scales[tok_base + tid] : 0.0F; }
+    }
 
-    // Load 64 keys K[tok_base..tok_base+63, 128] using coalesced uint4 loads (32 BF16/thread)
+    // Load 64 keys K[tok_base..tok_base+63, 128] (BF16: uint4; FP8: uint2 -> 2x less DRAM!).
     const std::int32_t k_i   = tid >> 2;
     const std::int32_t k_seg = (tid & 3) * 32;
-    uint4* k_dst = reinterpret_cast<uint4*>(&s_k[k_i * 136 + k_seg]);
+    uint4* k_dst             = reinterpret_cast<uint4*>(&s_k[k_i * 136 + k_seg]);
     if (k_i < tile_valid) {
-        const uint4* k_src = reinterpret_cast<const uint4*>(
-            k + static_cast<std::int64_t>(tok_base + k_i) * 128 + k_seg);
+        if constexpr (kFp8K) {
+            const uint2* k_src = reinterpret_cast<const uint2*>(
+                static_cast<const std::uint8_t*>(k_raw) +
+                static_cast<std::int64_t>(tok_base + k_i) * 128 + k_seg);
 #pragma unroll
-        for (int blk = 0; blk < 4; ++blk) { k_dst[blk] = k_src[blk]; }
+            for (int blk = 0; blk < 4; ++blk) {
+                const uint2 p = k_src[blk];
+                k_dst[blk]    = make_uint4(detail::fp8_e4m3x2_to_bf16x2_bits(p.x & 0xFFFFU),
+                                           detail::fp8_e4m3x2_to_bf16x2_bits(p.x >> 16),
+                                           detail::fp8_e4m3x2_to_bf16x2_bits(p.y & 0xFFFFU),
+                                           detail::fp8_e4m3x2_to_bf16x2_bits(p.y >> 16));
+            }
+        } else {
+            const uint4* k_src = reinterpret_cast<const uint4*>(
+                static_cast<const __nv_bfloat16*>(k_raw) +
+                static_cast<std::int64_t>(tok_base + k_i) * 128 + k_seg);
+#pragma unroll
+            for (int blk = 0; blk < 4; ++blk) { k_dst[blk] = k_src[blk]; }
+        }
     } else {
         const uint4 zero = make_uint4(0U, 0U, 0U, 0U);
 #pragma unroll
@@ -145,12 +199,12 @@ __global__ void __launch_bounds__(256, 4)
     }
     __syncthreads();
 
-    const int g        = lane >> 2;
-    const int t4       = lane & 3;
-    const int a_row    = (lane & 15) < 4 ? (lane & 15) : 0;
-    const int a_col    = (lane >> 4) * 8;
-    const int b_row    = lane & 7;
-    const int b_col    = ((lane >> 3) & 1) * 8;
+    const int g     = lane >> 2;
+    const int t4    = lane & 3;
+    const int a_row = (lane & 15) < 4 ? (lane & 15) : 0;
+    const int a_col = (lane >> 4) * 8;
+    const int b_row = lane & 7;
+    const int b_col = ((lane >> 3) & 1) * 8;
 
     float s0 = 0.0F, s1 = 0.0F, s2 = 0.0F, s3 = 0.0F;
 #pragma unroll
@@ -184,8 +238,8 @@ __global__ void __launch_bounds__(256, 4)
             const std::int32_t k0 = warp * 8 + 2 * t4;
             const std::int32_t k1 = k0 + 1;
             const std::int64_t row_off = static_cast<std::int64_t>(n) * t + tok_base;
-            if (k0 < tile_valid) { out[row_off + k0] = v0; }
-            if (k1 < tile_valid) { out[row_off + k1] = v1; }
+            if (k0 < tile_valid) { out[row_off + k0] = kFp8K ? (v0 * s_ks[k0]) : v0; }
+            if (k1 < tile_valid) { out[row_off + k1] = kFp8K ? (v1 * s_ks[k1]) : v1; }
         }
     }
 }
