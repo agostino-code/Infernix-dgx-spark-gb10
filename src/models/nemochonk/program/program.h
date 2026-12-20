@@ -285,6 +285,7 @@ struct ProgramOptions {
     bool mtp_draft_tokens_auto       = false;
     std::uint32_t ngram_draft_tokens = 0;
     std::uint32_t ngram_min_match    = 12;
+    bool context_cache_enabled       = true;
     execution::ForwardFastPaths fast_paths;
     DiagnosticObserver diagnostics;
 };
@@ -382,7 +383,7 @@ public:
     }
     [[nodiscard]] std::uint32_t hybrid_prefetch_room() const noexcept { return 0; }
     [[nodiscard]] bool hybrid_reclaim(runtime::ContextResourceUsage shortage);
-    [[nodiscard]] std::uint64_t hybrid_cache_epoch() const noexcept { return 0; }
+    [[nodiscard]] std::uint64_t hybrid_cache_epoch() const noexcept;
     [[nodiscard]] bool hybrid_holds_stale() const noexcept { return false; }
     void hybrid_hold_queue(std::span<const RequestBasePlan* const> queue, std::span<const ResumeState* const> resumes);
     void hybrid_hold_continuation(std::chrono::steady_clock::time_point) {}

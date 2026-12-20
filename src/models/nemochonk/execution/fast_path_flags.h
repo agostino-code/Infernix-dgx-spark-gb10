@@ -43,6 +43,10 @@ struct ForwardFastPaths {
     bool batch_split_attention = false;
     // idle-wide-prefill: full prefill_chunk when idle, bounded chunk when another lane decodes.
     bool idle_wide_prefill = false;
+    // free-cache-resume: arbitrary-boundary block-paged prefix cache reuse up to max_context.
+    bool free_cache_resume = false;
+    // preemption: pause + replay recovery under resource pressure.
+    bool preemption = false;
     // Speculative decoding fast paths: sampled MTP drafts, block verification, adaptive K, c=5..8 MTP.
     bool sampled_mtp_drafts = false;
     bool block_verification = false;

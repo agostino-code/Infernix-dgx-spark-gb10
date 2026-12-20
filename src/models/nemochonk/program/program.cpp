@@ -26,7 +26,24 @@ namespace infernix::models::nemochonk {
 namespace detail {
 
 struct QuoteImpl {};
-struct ResumeStateImpl {};
+struct ResumeStateImpl {
+    std::vector<TokenId> tokens;
+    std::uint32_t prompt_len              = 0;
+    std::uint32_t generated               = 0;
+    TokenId last                          = -1;
+    bool was_decode_ready                 = false;
+    std::uint64_t prefill_ns              = 0;
+    std::uint64_t decode_ns               = 0;
+    std::uint64_t speculative_rounds      = 0;
+    std::uint64_t speculative_drafted     = 0;
+    std::uint64_t speculative_accepted    = 0;
+    std::uint64_t speculative_fallbacks   = 0;
+    std::uint64_t ngram_rounds            = 0;
+    std::uint64_t ngram_drafted           = 0;
+    std::uint64_t ngram_accepted          = 0;
+    std::array<std::uint64_t, 7> speculative_accepted_at{};
+    std::array<std::uint64_t, 7> speculative_full_rounds_by_length{};
+};
 
 struct BasePlanImpl {
     std::vector<TokenId> tokens;
@@ -46,6 +63,12 @@ struct ContractAccess {
     static std::uint32_t lane(SequenceHandle h) noexcept { return h.lane_; }
     static std::uint64_t epoch(SequenceHandle h) noexcept { return h.epoch_; }
     static ResumeStateImpl* resume(ResumeState* r) noexcept { return r != nullptr ? r->impl_.get() : nullptr; }
+    static const ResumeStateImpl* resume(const ResumeState* r) noexcept {
+        return r != nullptr ? r->impl_.get() : nullptr;
+    }
+    static ResumeState make_resume(std::unique_ptr<ResumeStateImpl> impl, std::uint32_t frontier) noexcept {
+        return ResumeState(std::move(impl), frontier);
+    }
     static void set_pending(PendingBatch& p, const void* owner, std::uint64_t transaction,
                             std::span<const SequenceHandle> rows, std::span<const TokenId> tokens,
                             std::span<const std::int32_t> counts, std::uint32_t stride,
@@ -188,7 +211,9 @@ public:
                                     : (options.fast_paths.bf16_gdn_state ? DType::BF16 : DType::FP32);
         const bool fp8_kv     = options.fast_paths.fp8_kv_cache;
         const bool fp8_ik     = options.fast_paths.fp8_indexer;
-        max_cached_tokens     = fp8_kv ? 65536U : 32768U;
+        max_cached_tokens     = options.fast_paths.free_cache_resume
+                                    ? max_context
+                                    : std::min<std::uint32_t>(max_context, fp8_kv ? 65536U : 32768U);
         // State capacity follows the full request window; prompt activation/workspace storage
         // follows the bounded prefill chunk. DSA still needs one max-context-by-256 score tile.
         state_bytes = execution::sequence_state_bytes(text, static_cast<std::int32_t>(max_context),
@@ -324,10 +349,14 @@ public:
     ~ProgramImpl() {
         for (auto& snap : prefix_cache) {
             if (snap.gdp_buf != nullptr) cudaFree(snap.gdp_buf);
-            if (snap.kv_buf != nullptr) cudaFree(snap.kv_buf);
+            if (snap.tail_kv_buf != nullptr) cudaFree(snap.tail_kv_buf);
             if (snap.last_hidden_buf != nullptr) cudaFree(snap.last_hidden_buf);
         }
         prefix_cache.clear();
+        for (auto& blk : kv_blocks) {
+            if (blk.device_buf != nullptr) cudaFree(blk.device_buf);
+        }
+        kv_blocks.clear();
         if (d_target_dummy != nullptr) cudaFree(d_target_dummy);
         if (d_spec_licensed != nullptr) cudaFree(d_spec_licensed);
         if (d_spec_accepted != nullptr) cudaFree(d_spec_accepted);
@@ -447,20 +476,51 @@ public:
         st.mtp_position = 0;
     }
 
-    static constexpr std::size_t kMaxPrefixEntries  = 16;
+    static constexpr std::size_t kMaxPrefixEntries  = 48;
+    static constexpr std::uint32_t kPrefixBlockToks = 2048;
+    static constexpr std::size_t kMaxPrefixBlocks   = 128; // 262,144 deduplicated KV tokens (~1.6 GiB max)
     static constexpr std::uint32_t kTapStep         = 4096;
     std::uint32_t max_cached_tokens                 = 32768;
+
+    struct PrefixKvBlock {
+        bool valid                   = false;
+        std::uint64_t key_hash       = 0;
+        std::uint64_t prev_hash      = 0;
+        std::uint32_t block_index    = 0;
+        std::uint32_t ref_count      = 0;
+        std::uint64_t lru_tick       = 0;
+        std::vector<TokenId> tokens;
+        std::uint8_t* device_buf     = nullptr;
+        std::size_t device_cap       = 0;
+    };
 
     struct PrefixSnapshot {
         std::vector<TokenId> tokens;
         bool is_endpoint             = false;
         std::uint64_t lru_tick       = 0;
+        std::vector<std::uint32_t> block_ids;
+        std::uint32_t tail_len       = 0;
         std::uint8_t* gdp_buf        = nullptr;
         std::size_t gdp_cap          = 0;
-        std::uint8_t* kv_buf         = nullptr;
-        std::size_t kv_cap           = 0;
+        std::uint8_t* tail_kv_buf    = nullptr;
+        std::size_t tail_kv_cap      = 0;
         std::uint8_t* last_hidden_buf = nullptr;
     };
+
+    static std::uint64_t hash_block_step(std::uint64_t prev_hash, std::uint32_t block_index,
+                                         const TokenId* toks, std::uint32_t count) noexcept {
+        std::uint64_t h = prev_hash ^ (static_cast<std::uint64_t>(block_index) * 0x9E3779B97F4A7C15ULL);
+        for (std::uint32_t i = 0; i < count; ++i) {
+            std::uint64_t x = static_cast<std::uint64_t>(static_cast<std::uint32_t>(toks[i])) +
+                              0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+            x ^= x >> 30;
+            x *= 0xBF58476D1CE4E5B9ULL;
+            x ^= x >> 27;
+            x *= 0x94D049BB133111EBULL;
+            h ^= x ^ (x >> 31);
+        }
+        return h;
+    }
 
     std::size_t gdp_snapshot_bytes() const {
         std::size_t bytes = 0;
@@ -472,7 +532,8 @@ public:
         return bytes;
     }
 
-    std::size_t kv_snapshot_bytes(std::uint32_t len) const {
+    std::size_t kv_range_bytes(std::uint32_t start_col, std::uint32_t count) const {
+        if (count == 0) return 0;
         const std::size_t kd     = text.attention.head_dim;
         const std::size_t id     = text.indexer.head_dim;
         const bool fp8_kv        = options.fast_paths.fp8_kv_cache;
@@ -484,30 +545,178 @@ public:
             if (text.layer_types[l] != MixerKind::Gdp) ++dsa_layers;
         }
         const std::size_t per_layer =
-            static_cast<std::size_t>(len) *
+            static_cast<std::size_t>(count) *
             (2 * kd * kv_e + (fp8_kv ? 8U : 0U) + id * ik_e + (fp8_ik ? 4U : 0U));
-        const std::size_t mtp_len = len > 0 ? len - 1 : 0;
+        const std::uint32_t m_count = (start_col == 0) ? (count > 0 ? count - 1U : 0U) : count;
         const std::size_t mtp_bytes =
             (params.mtp.has_value() && states[0].mtp.k_cache.data != nullptr)
-                ? mtp_len * (2 * kd * 2 + id * ik_e + (fp8_ik ? 4U : 0U))
+                ? static_cast<std::size_t>(m_count) * (2 * kd * 2 + id * ik_e + (fp8_ik ? 4U : 0U))
                 : 0;
         return dsa_layers * per_layer + mtp_bytes;
     }
 
-    void free_snapshot(PrefixSnapshot& s) {
-        if (s.gdp_buf != nullptr) { cudaFree(s.gdp_buf); s.gdp_buf = nullptr; }
-        if (s.kv_buf != nullptr) { cudaFree(s.kv_buf); s.kv_buf = nullptr; }
-        if (s.last_hidden_buf != nullptr) { cudaFree(s.last_hidden_buf); s.last_hidden_buf = nullptr; }
+    void copy_kv_range(std::uint32_t lane_index, std::uint8_t* buf, std::uint32_t start_col,
+                       std::uint32_t count, bool to_state) {
+        if (count == 0 || buf == nullptr) return;
+        auto& st             = states[lane_index];
+        std::size_t koff     = 0;
+        const std::size_t kd = text.attention.head_dim;
+        const std::size_t id = text.indexer.head_dim;
+        const bool fp8_kv    = options.fast_paths.fp8_kv_cache;
+        const bool fp8_ik    = options.fast_paths.fp8_indexer;
+        const std::size_t kv_row = kd * (fp8_kv ? 1U : 2U);
+        const std::size_t ik_row = id * (fp8_ik ? 1U : 2U);
+        const std::size_t kv_b   = static_cast<std::size_t>(count) * kv_row;
+        const std::size_t ik_b   = static_cast<std::size_t>(count) * ik_row;
+        const std::size_t sc_b   = static_cast<std::size_t>(count) * 4U;
+        const auto xfer = [&](void* state_ptr, std::size_t bytes, const char* what) {
+            if (to_state) {
+                check_cuda(cudaMemcpyAsync(state_ptr, buf + koff, bytes, cudaMemcpyDeviceToDevice, stream), what);
+            } else {
+                check_cuda(cudaMemcpyAsync(buf + koff, state_ptr, bytes, cudaMemcpyDeviceToDevice, stream), what);
+            }
+            koff += bytes;
+        };
+        for (std::uint32_t l = 0; l < text.num_hidden_layers; ++l) {
+            if (text.layer_types[l] == MixerKind::Gdp) continue;
+            auto& ls = st.layers[l];
+            xfer(static_cast<std::uint8_t*>(ls.k_cache.data) + static_cast<std::size_t>(start_col) * kv_row, kv_b, "prefix k");
+            xfer(static_cast<std::uint8_t*>(ls.v_cache.data) + static_cast<std::size_t>(start_col) * kv_row, kv_b, "prefix v");
+            if (fp8_kv) {
+                xfer(static_cast<std::uint8_t*>(ls.k_scales.data) + static_cast<std::size_t>(start_col) * 4U, sc_b, "prefix ks");
+                xfer(static_cast<std::uint8_t*>(ls.v_scales.data) + static_cast<std::size_t>(start_col) * 4U, sc_b, "prefix vs");
+            }
+            xfer(static_cast<std::uint8_t*>(ls.ik_cache.data) + static_cast<std::size_t>(start_col) * ik_row, ik_b, "prefix ik");
+            if (fp8_ik) {
+                xfer(static_cast<std::uint8_t*>(ls.ik_scales.data) + static_cast<std::size_t>(start_col) * 4U, sc_b, "prefix iks");
+            }
+        }
+        const std::uint32_t m_start = (start_col == 0) ? 0U : (start_col - 1U);
+        const std::uint32_t m_count = (start_col == 0) ? (count > 0 ? count - 1U : 0U) : count;
+        if (params.mtp.has_value() && st.mtp.k_cache.data != nullptr && m_count > 0) {
+            const std::size_t mkv_row = kd * 2U;
+            const std::size_t mkv     = static_cast<std::size_t>(m_count) * mkv_row;
+            const std::size_t mik     = static_cast<std::size_t>(m_count) * ik_row;
+            const std::size_t msc     = static_cast<std::size_t>(m_count) * 4U;
+            xfer(static_cast<std::uint8_t*>(st.mtp.k_cache.data) + static_cast<std::size_t>(m_start) * mkv_row, mkv, "prefix mtp k");
+            xfer(static_cast<std::uint8_t*>(st.mtp.v_cache.data) + static_cast<std::size_t>(m_start) * mkv_row, mkv, "prefix mtp v");
+            xfer(static_cast<std::uint8_t*>(st.mtp.ik_cache.data) + static_cast<std::size_t>(m_start) * ik_row, mik, "prefix mtp ik");
+            if (fp8_ik) {
+                xfer(static_cast<std::uint8_t*>(st.mtp.ik_scales.data) + static_cast<std::size_t>(m_start) * 4U, msc, "prefix mtp iks");
+            }
+        }
+    }
+
+    void release_snapshot_blocks(PrefixSnapshot& s) {
+        for (std::uint32_t bid : s.block_ids) {
+            if (bid < kv_blocks.size() && kv_blocks[bid].ref_count > 0) {
+                kv_blocks[bid].ref_count -= 1;
+            }
+        }
+        s.block_ids.clear();
+        s.tail_len = 0;
+    }
+
+    void evict_snapshot_index(std::size_t snap_idx) {
+        if (snap_idx >= prefix_cache.size()) return;
+        release_snapshot_blocks(prefix_cache[snap_idx]);
+        prefix_cache[snap_idx].tokens.clear();
+        prefix_cache[snap_idx].lru_tick = 0;
+        ++prefix_cache_epoch_;
+    }
+
+    std::uint32_t acquire_kv_block(std::uint32_t lane_index, std::uint32_t block_index,
+                                   std::uint64_t key_hash, std::uint64_t prev_hash,
+                                   const TokenId* block_toks) {
+        // 1. Content-addressed dedup hit across all cached prefixes & taps.
+        for (std::uint32_t i = 0; i < kv_blocks.size(); ++i) {
+            auto& b = kv_blocks[i];
+            if (b.valid && b.block_index == block_index && b.key_hash == key_hash &&
+                b.prev_hash == prev_hash && b.tokens.size() == kPrefixBlockToks &&
+                std::equal(b.tokens.begin(), b.tokens.end(), block_toks)) {
+                b.ref_count += 1;
+                b.lru_tick = ++prefix_lru_clock;
+                prefix_stats_.blocks_reattached += 1;
+                return i;
+            }
+        }
+        // 2. Reuse a zero-refcount LRU block slot if available or at pool cap.
+        std::uint32_t slot = UINT32_MAX;
+        std::uint64_t best_lru = UINT64_MAX;
+        for (std::uint32_t i = 0; i < kv_blocks.size(); ++i) {
+            if (!kv_blocks[i].valid || kv_blocks[i].ref_count == 0) {
+                if (kv_blocks[i].lru_tick < best_lru) {
+                    best_lru = kv_blocks[i].lru_tick;
+                    slot     = i;
+                }
+            }
+        }
+        if (slot == UINT32_MAX && kv_blocks.size() < kMaxPrefixBlocks) {
+            slot = static_cast<std::uint32_t>(kv_blocks.size());
+            kv_blocks.emplace_back();
+        }
+        // 3. If every block is referenced and we are at cap, evict oldest snapshot(s) to free blocks.
+        while (slot == UINT32_MAX && !prefix_cache.empty()) {
+            std::size_t oldest_idx = 0;
+            std::uint64_t oldest_tick = UINT64_MAX;
+            for (std::size_t i = 0; i < prefix_cache.size(); ++i) {
+                if (!prefix_cache[i].tokens.empty() && prefix_cache[i].lru_tick < oldest_tick) {
+                    oldest_tick = prefix_cache[i].lru_tick;
+                    oldest_idx  = i;
+                }
+            }
+            if (oldest_tick == UINT64_MAX) break;
+            evict_snapshot_index(oldest_idx);
+            for (std::uint32_t i = 0; i < kv_blocks.size(); ++i) {
+                if (kv_blocks[i].ref_count == 0 && kv_blocks[i].lru_tick < best_lru) {
+                    best_lru = kv_blocks[i].lru_tick;
+                    slot     = i;
+                }
+            }
+        }
+        if (slot == UINT32_MAX) return UINT32_MAX;
+
+        auto& b = kv_blocks[slot];
+        if (b.valid) { prefix_stats_.evicted_blocks += 1; }
+        const std::uint32_t start_col = block_index * kPrefixBlockToks;
+        const std::size_t need = kv_range_bytes(start_col, kPrefixBlockToks);
+        if (need > b.device_cap) {
+            if (b.device_buf != nullptr) cudaFree(b.device_buf);
+            b.device_buf = nullptr;
+            check_cuda(cudaMalloc(&b.device_buf, need), "prefix kv block alloc");
+            b.device_cap = need;
+        }
+        copy_kv_range(lane_index, b.device_buf, start_col, kPrefixBlockToks, /*to_state=*/false);
+        b.valid       = true;
+        b.key_hash    = key_hash;
+        b.prev_hash   = prev_hash;
+        b.block_index = block_index;
+        b.ref_count   = 1;
+        b.lru_tick    = ++prefix_lru_clock;
+        b.tokens.assign(block_toks, block_toks + kPrefixBlockToks);
+        prefix_stats_.blocks_inserted += 1;
+        return slot;
     }
 
     void save_prefix_snapshot(std::uint32_t lane_index, const std::vector<TokenId>& toks,
                               const std::uint8_t* last_h_ptr, bool is_endpoint) {
+        if (!options.context_cache_enabled) return;
         const std::uint32_t len = static_cast<std::uint32_t>(toks.size());
         if (len == 0 || len > max_cached_tokens || last_h_ptr == nullptr) return;
-        // Reuse existing exact-match slot if present.
-        PrefixSnapshot* target = nullptr;
+        // Reuse existing exact-match slot if present (zero KV copy!).
         for (auto& s : prefix_cache) {
             if (s.tokens == toks) {
+                s.lru_tick = ++prefix_lru_clock;
+                s.is_endpoint = s.is_endpoint || is_endpoint;
+                for (std::uint32_t bid : s.block_ids) {
+                    if (bid < kv_blocks.size()) kv_blocks[bid].lru_tick = s.lru_tick;
+                }
+                return;
+            }
+        }
+        PrefixSnapshot* target = nullptr;
+        for (auto& s : prefix_cache) {
+            if (s.tokens.empty()) {
                 target = &s;
                 break;
             }
@@ -519,18 +728,44 @@ public:
                     [](const PrefixSnapshot& a, const PrefixSnapshot& b) {
                         return a.lru_tick < b.lru_tick;
                     });
+                release_snapshot_blocks(*oldest);
                 target = &(*oldest);
             } else {
                 prefix_cache.emplace_back();
                 target = &prefix_cache.back();
             }
         }
+
+        const std::uint32_t num_blocks = len / kPrefixBlockToks;
+        const std::uint32_t tail_len   = len % kPrefixBlockToks;
+        std::vector<std::uint32_t> new_blocks;
+        new_blocks.reserve(num_blocks);
+        std::uint64_t rolling_hash = 0xCBF29CE484222325ULL;
+        for (std::uint32_t b = 0; b < num_blocks; ++b) {
+            const std::uint64_t prev_h = rolling_hash;
+            rolling_hash = hash_block_step(prev_h, b, toks.data() + b * kPrefixBlockToks,
+                                           kPrefixBlockToks);
+            const std::uint32_t bid = acquire_kv_block(
+                lane_index, b, rolling_hash, prev_h, toks.data() + b * kPrefixBlockToks);
+            if (bid == UINT32_MAX) {
+                for (std::uint32_t got : new_blocks) {
+                    if (got < kv_blocks.size() && kv_blocks[got].ref_count > 0) {
+                        kv_blocks[got].ref_count -= 1;
+                    }
+                }
+                return;
+            }
+            new_blocks.push_back(bid);
+        }
+
         target->tokens      = toks;
         target->is_endpoint = is_endpoint;
         target->lru_tick    = ++prefix_lru_clock;
+        target->block_ids   = std::move(new_blocks);
+        target->tail_len    = tail_len;
 
         const std::size_t gb = gdp_snapshot_bytes();
-        const std::size_t kb = kv_snapshot_bytes(len);
+        const std::size_t tb = kv_range_bytes(num_blocks * kPrefixBlockToks, tail_len);
         const std::size_t hb = static_cast<std::size_t>(H) * 2;
         if (gb > target->gdp_cap) {
             if (target->gdp_buf != nullptr) cudaFree(target->gdp_buf);
@@ -538,11 +773,11 @@ public:
             check_cuda(cudaMalloc(&target->gdp_buf, gb), "prefix gdp alloc");
             target->gdp_cap = gb;
         }
-        if (kb > target->kv_cap) {
-            if (target->kv_buf != nullptr) cudaFree(target->kv_buf);
-            target->kv_buf = nullptr;
-            check_cuda(cudaMalloc(&target->kv_buf, kb), "prefix kv alloc");
-            target->kv_cap = kb;
+        if (tb > target->tail_kv_cap) {
+            if (target->tail_kv_buf != nullptr) cudaFree(target->tail_kv_buf);
+            target->tail_kv_buf = nullptr;
+            check_cuda(cudaMalloc(&target->tail_kv_buf, tb), "prefix tail kv alloc");
+            target->tail_kv_cap = tb;
         }
         if (target->last_hidden_buf == nullptr) {
             check_cuda(cudaMalloc(&target->last_hidden_buf, hb), "prefix hidden alloc");
@@ -550,140 +785,65 @@ public:
 
         auto& st = states[lane_index];
         std::size_t goff = 0;
-        std::size_t koff = 0;
-        const std::size_t kd   = text.attention.head_dim;
-        const std::size_t id   = text.indexer.head_dim;
-        const bool fp8_kv      = options.fast_paths.fp8_kv_cache;
-        const bool fp8_ik      = options.fast_paths.fp8_indexer;
-        const std::size_t kv_b = static_cast<std::size_t>(len) * kd * (fp8_kv ? 1U : 2U);
-        const std::size_t ik_b = static_cast<std::size_t>(len) * id * (fp8_ik ? 1U : 2U);
-        const std::size_t sc_b = static_cast<std::size_t>(len) * 4U;
         for (std::uint32_t l = 0; l < text.num_hidden_layers; ++l) {
+            if (text.layer_types[l] != MixerKind::Gdp) continue;
             auto& ls = st.layers[l];
-            if (text.layer_types[l] == MixerKind::Gdp) {
-                for (const Tensor* t : {&ls.q_conv, &ls.k_conv, &ls.v_conv, &ls.ssm}) {
-                    const std::size_t b = t->bytes();
-                    check_cuda(cudaMemcpyAsync(target->gdp_buf + goff, t->data, b,
-                                               cudaMemcpyDeviceToDevice, stream),
-                               "prefix gdp save");
-                    goff += b;
-                }
-            } else {
-                check_cuda(cudaMemcpyAsync(target->kv_buf + koff, ls.k_cache.data, kv_b,
-                                           cudaMemcpyDeviceToDevice, stream), "prefix k save");
-                koff += kv_b;
-                check_cuda(cudaMemcpyAsync(target->kv_buf + koff, ls.v_cache.data, kv_b,
-                                           cudaMemcpyDeviceToDevice, stream), "prefix v save");
-                koff += kv_b;
-                if (fp8_kv) {
-                    check_cuda(cudaMemcpyAsync(target->kv_buf + koff, ls.k_scales.data, sc_b,
-                                               cudaMemcpyDeviceToDevice, stream), "prefix ks save");
-                    koff += sc_b;
-                    check_cuda(cudaMemcpyAsync(target->kv_buf + koff, ls.v_scales.data, sc_b,
-                                               cudaMemcpyDeviceToDevice, stream), "prefix vs save");
-                    koff += sc_b;
-                }
-                check_cuda(cudaMemcpyAsync(target->kv_buf + koff, ls.ik_cache.data, ik_b,
-                                           cudaMemcpyDeviceToDevice, stream), "prefix ik save");
-                koff += ik_b;
-                if (fp8_ik) {
-                    check_cuda(cudaMemcpyAsync(target->kv_buf + koff, ls.ik_scales.data, sc_b,
-                                               cudaMemcpyDeviceToDevice, stream), "prefix iks save");
-                    koff += sc_b;
-                }
+            for (const Tensor* t : {&ls.q_conv, &ls.k_conv, &ls.v_conv, &ls.ssm}) {
+                const std::size_t b = t->bytes();
+                check_cuda(cudaMemcpyAsync(target->gdp_buf + goff, t->data, b,
+                                           cudaMemcpyDeviceToDevice, stream),
+                           "prefix gdp save");
+                goff += b;
             }
         }
-        if (params.mtp.has_value() && st.mtp.k_cache.data != nullptr && len > 1) {
-            const std::size_t mkv = static_cast<std::size_t>(len - 1) * kd * 2;
-            const std::size_t mik = static_cast<std::size_t>(len - 1) * id * (fp8_ik ? 1U : 2U);
-            const std::size_t msc = static_cast<std::size_t>(len - 1) * 4U;
-            check_cuda(cudaMemcpyAsync(target->kv_buf + koff, st.mtp.k_cache.data, mkv,
-                                       cudaMemcpyDeviceToDevice, stream), "prefix mtp k save");
-            koff += mkv;
-            check_cuda(cudaMemcpyAsync(target->kv_buf + koff, st.mtp.v_cache.data, mkv,
-                                       cudaMemcpyDeviceToDevice, stream), "prefix mtp v save");
-            koff += mkv;
-            check_cuda(cudaMemcpyAsync(target->kv_buf + koff, st.mtp.ik_cache.data, mik,
-                                       cudaMemcpyDeviceToDevice, stream), "prefix mtp ik save");
-            koff += mik;
-            if (fp8_ik) {
-                check_cuda(cudaMemcpyAsync(target->kv_buf + koff, st.mtp.ik_scales.data, msc,
-                                           cudaMemcpyDeviceToDevice, stream), "prefix mtp iks save");
-            }
+        if (tail_len > 0) {
+            copy_kv_range(lane_index, target->tail_kv_buf, num_blocks * kPrefixBlockToks, tail_len,
+                          /*to_state=*/false);
         }
         check_cuda(cudaMemcpyAsync(target->last_hidden_buf, last_h_ptr, hb,
-                                   cudaMemcpyDeviceToDevice, stream), "prefix hidden save");
+                                   cudaMemcpyDeviceToDevice, stream),
+                   "prefix hidden save");
+        if (is_endpoint) {
+            prefix_stats_.endpoints_created += 1;
+        } else {
+            prefix_stats_.taps_created += 1;
+        }
+        ++prefix_cache_epoch_;
     }
 
     void restore_prefix_snapshot(std::uint32_t lane_index, PrefixSnapshot& snap) {
         const std::uint32_t len = static_cast<std::uint32_t>(snap.tokens.size());
         snap.lru_tick           = ++prefix_lru_clock;
         auto& st                = states[lane_index];
-        std::size_t goff = 0;
-        std::size_t koff = 0;
-        const std::size_t kd   = text.attention.head_dim;
-        const std::size_t id   = text.indexer.head_dim;
-        const bool fp8_kv      = options.fast_paths.fp8_kv_cache;
-        const bool fp8_ik      = options.fast_paths.fp8_indexer;
-        const std::size_t kv_b = static_cast<std::size_t>(len) * kd * (fp8_kv ? 1U : 2U);
-        const std::size_t ik_b = static_cast<std::size_t>(len) * id * (fp8_ik ? 1U : 2U);
-        const std::size_t sc_b = static_cast<std::size_t>(len) * 4U;
+        std::size_t goff        = 0;
         for (std::uint32_t l = 0; l < text.num_hidden_layers; ++l) {
+            if (text.layer_types[l] != MixerKind::Gdp) continue;
             auto& ls = st.layers[l];
-            if (text.layer_types[l] == MixerKind::Gdp) {
-                for (Tensor* t : {&ls.q_conv, &ls.k_conv, &ls.v_conv, &ls.ssm}) {
-                    const std::size_t b = t->bytes();
-                    check_cuda(cudaMemcpyAsync(t->data, snap.gdp_buf + goff, b,
-                                               cudaMemcpyDeviceToDevice, stream),
-                               "prefix gdp restore");
-                    goff += b;
-                }
-            } else {
-                check_cuda(cudaMemcpyAsync(ls.k_cache.data, snap.kv_buf + koff, kv_b,
-                                           cudaMemcpyDeviceToDevice, stream), "prefix k restore");
-                koff += kv_b;
-                check_cuda(cudaMemcpyAsync(ls.v_cache.data, snap.kv_buf + koff, kv_b,
-                                           cudaMemcpyDeviceToDevice, stream), "prefix v restore");
-                koff += kv_b;
-                if (fp8_kv) {
-                    check_cuda(cudaMemcpyAsync(ls.k_scales.data, snap.kv_buf + koff, sc_b,
-                                               cudaMemcpyDeviceToDevice, stream), "prefix ks restore");
-                    koff += sc_b;
-                    check_cuda(cudaMemcpyAsync(ls.v_scales.data, snap.kv_buf + koff, sc_b,
-                                               cudaMemcpyDeviceToDevice, stream), "prefix vs restore");
-                    koff += sc_b;
-                }
-                check_cuda(cudaMemcpyAsync(ls.ik_cache.data, snap.kv_buf + koff, ik_b,
-                                           cudaMemcpyDeviceToDevice, stream), "prefix ik restore");
-                koff += ik_b;
-                if (fp8_ik) {
-                    check_cuda(cudaMemcpyAsync(ls.ik_scales.data, snap.kv_buf + koff, sc_b,
-                                               cudaMemcpyDeviceToDevice, stream), "prefix iks restore");
-                    koff += sc_b;
-                }
+            for (Tensor* t : {&ls.q_conv, &ls.k_conv, &ls.v_conv, &ls.ssm}) {
+                const std::size_t b = t->bytes();
+                check_cuda(cudaMemcpyAsync(t->data, snap.gdp_buf + goff, b,
+                                           cudaMemcpyDeviceToDevice, stream),
+                           "prefix gdp restore");
+                goff += b;
             }
         }
-        if (params.mtp.has_value() && st.mtp.k_cache.data != nullptr && len > 1) {
-            const std::size_t mkv = static_cast<std::size_t>(len - 1) * kd * 2;
-            const std::size_t mik = static_cast<std::size_t>(len - 1) * id * (fp8_ik ? 1U : 2U);
-            const std::size_t msc = static_cast<std::size_t>(len - 1) * 4U;
-            check_cuda(cudaMemcpyAsync(st.mtp.k_cache.data, snap.kv_buf + koff, mkv,
-                                       cudaMemcpyDeviceToDevice, stream), "prefix mtp k restore");
-            koff += mkv;
-            check_cuda(cudaMemcpyAsync(st.mtp.v_cache.data, snap.kv_buf + koff, mkv,
-                                       cudaMemcpyDeviceToDevice, stream), "prefix mtp v restore");
-            koff += mkv;
-            check_cuda(cudaMemcpyAsync(st.mtp.ik_cache.data, snap.kv_buf + koff, mik,
-                                       cudaMemcpyDeviceToDevice, stream), "prefix mtp ik restore");
-            koff += mik;
-            if (fp8_ik) {
-                check_cuda(cudaMemcpyAsync(st.mtp.ik_scales.data, snap.kv_buf + koff, msc,
-                                           cudaMemcpyDeviceToDevice, stream), "prefix mtp iks restore");
-            }
+        for (std::size_t b = 0; b < snap.block_ids.size(); ++b) {
+            auto& blk = kv_blocks[snap.block_ids[b]];
+            blk.lru_tick = snap.lru_tick;
+            copy_kv_range(lane_index, blk.device_buf,
+                          static_cast<std::uint32_t>(b) * kPrefixBlockToks, kPrefixBlockToks,
+                          /*to_state=*/true);
+        }
+        if (snap.tail_len > 0) {
+            copy_kv_range(lane_index, snap.tail_kv_buf,
+                          static_cast<std::uint32_t>(snap.block_ids.size()) * kPrefixBlockToks,
+                          snap.tail_len, /*to_state=*/true);
         }
         st.position     = static_cast<std::int32_t>(len);
         st.mtp_position = len > 0 ? static_cast<std::int32_t>(len - 1) : 0;
         lanes[lane_index].saved_prefix_hidden = snap.last_hidden_buf;
+        prefix_stats_.snapshot_hits += 1;
+        prefix_stats_.reused_tokens += len;
     }
 
     struct Lane {
@@ -697,6 +857,11 @@ public:
         std::uint32_t prefill_cursor = 0;
         bool prefill_have_carry = false;
         bool decode_ready = false;
+        bool replaying = false;
+        bool replay_have_carry = false;
+        bool resume_was_decode_ready = false;
+        std::uint32_t replay_cursor = 0;
+        std::uint32_t replay_target = 0;
         std::uint32_t processed = 0;  // prompt suffix tokens consumed so far
         std::int32_t pos = 0;         // the next position the state will consume
         TokenId last = -1;            // the token the next decode consumes (the last accepted output)
@@ -781,7 +946,10 @@ public:
     std::uint32_t ngram_draft_tokens = 0, ngram_min_match = 12;
     std::vector<execution::GdpReplayRecord> gdp_replay_records;
     std::vector<void*> gdp_replay_allocs;
+    std::vector<PrefixKvBlock> kv_blocks;
     std::vector<PrefixSnapshot> prefix_cache;
+    HybridPrefixCacheStats prefix_stats_;
+    std::uint64_t prefix_cache_epoch_ = 0;
     std::uint64_t prefix_lru_clock = 0;
     std::uint8_t* last_hiddens = nullptr;
     std::uint8_t* mtp_hiddens = nullptr;
@@ -832,6 +1000,8 @@ public:
     std::vector<Lane> lanes;
     bool binding = false;
     std::uint32_t binding_lane = 0;
+    bool pausing = false;
+    std::uint32_t pausing_lane = 0;
     std::uint64_t next_transaction = 1;
     std::uint64_t pending_transaction = 0;
     // the pending batch's host storage
@@ -1196,17 +1366,24 @@ public:
         return RequestBasePlan(std::move(base));
     }
 
-    std::vector<SourceCandidate> sources(const RequestBasePlan* base = nullptr) {
+    std::vector<SourceCandidate> sources(const RequestBasePlan* base = nullptr,
+                                         const ResumeState* resume = nullptr) {
         SourceCandidate root;
         root.reused_tokens = 0;
         root.reuse_path = PrefixReusePath::Root;
-        if (base == nullptr) return {root};
-        const auto& req = base->impl_->tokens;
+        if (!options.context_cache_enabled || (base == nullptr && resume == nullptr)) return {root};
+        const ResumeStateImpl* rs = ContractAccess::resume(resume);
+        const std::vector<TokenId>& req = rs != nullptr ? rs->tokens : base->impl_->tokens;
+        const bool allow_exact = (rs != nullptr);
         std::uint32_t best_len = 0;
         bool best_endpoint     = false;
         for (const auto& s : prefix_cache) {
             const std::uint32_t slen = static_cast<std::uint32_t>(s.tokens.size());
-            if (slen == 0 || slen >= req.size() || slen <= best_len) continue;
+            if (slen == 0 || slen <= best_len) continue;
+            if (allow_exact ? (slen > req.size()) : (slen >= req.size())) continue;
+            if (!options.fast_paths.free_cache_resume && (slen % kTapStep) != 0 && !s.is_endpoint) {
+                continue;
+            }
             if (std::equal(s.tokens.begin(), s.tokens.end(), req.begin())) {
                 best_len      = slen;
                 best_endpoint = s.is_endpoint;
@@ -1215,7 +1392,7 @@ public:
         if (best_len > 0) {
             SourceCandidate hit;
             hit.reused_tokens       = best_len;
-            hit.cached_block_tokens = best_len;
+            hit.cached_block_tokens = (best_len / kPrefixBlockToks) * kPrefixBlockToks;
             hit.reuse_path = best_endpoint ? PrefixReusePath::HybridEndpoint
                                            : PrefixReusePath::HybridSnapshot;
             return {hit, root};
@@ -1224,18 +1401,21 @@ public:
     }
 
     BindingReservation start_binding(const RequestBasePlan& base, runtime::LaneId lane_id,
-                                     const SourceCandidate& source) {
-        if (binding) throw std::logic_error("nemochonk: a context transaction is already open");
+                                     const SourceCandidate& source, ResumeState* resume = nullptr) {
+        if (has_context_transaction()) {
+            throw std::logic_error("nemochonk: a context transaction is already open");
+        }
         if (lane_id.value >= lanes.size() || lanes[lane_id.value].bound) {
             throw std::logic_error("nemochonk: the binding's lane is not free");
         }
         const BasePlanImpl& b = *base.impl_;
+        const ResumeStateImpl* rs = ContractAccess::resume(resume);
         Lane& lane = lanes[lane_id.value];
         lane = Lane{};
         lane.bound = true;
         lane.epoch += 1;
         lane.prompt = b.tokens;
-        lane.history_tokens = b.tokens;
+        lane.history_tokens = rs != nullptr ? rs->tokens : b.tokens;
         lane.options = b.options;
         lane.seed = b.options.sampling.seed;
         lane.reused_tokens = source.reused_tokens;
@@ -1244,7 +1424,8 @@ public:
         if (source.reused_tokens > 0) {
             for (auto& s : prefix_cache) {
                 if (s.tokens.size() == source.reused_tokens &&
-                    std::equal(s.tokens.begin(), s.tokens.end(), b.tokens.begin())) {
+                    s.tokens.size() <= lane.history_tokens.size() &&
+                    std::equal(s.tokens.begin(), s.tokens.end(), lane.history_tokens.begin())) {
                     restore_prefix_snapshot(lane_id.value, s);
                     restored = true;
                     break;
@@ -1256,12 +1437,73 @@ public:
             lane.reuse_path    = PrefixReusePath::Root;
             zero_gdp_state(lane_id.value);
         }
-        lane.prefill_cursor = lane.reused_tokens;
-        lane.prefill_have_carry = false;
-        lane.decode_ready = false;
         check_cuda(cudaMemsetAsync(counts + static_cast<std::size_t>(lane_id.value) * vocab, 0,
                                    static_cast<std::size_t>(vocab) * 4, stream),
                    "the counts zero");
+        if (rs != nullptr) {
+            const std::uint32_t frontier      = resume->frontier();
+            lane.generated                    = rs->generated;
+            lane.last                         = rs->last;
+            lane.prefill_ns                   = rs->prefill_ns;
+            lane.decode_ns                    = rs->decode_ns;
+            lane.speculative_rounds           = rs->speculative_rounds;
+            lane.speculative_drafted          = rs->speculative_drafted;
+            lane.speculative_accepted         = rs->speculative_accepted;
+            lane.speculative_fallbacks        = rs->speculative_fallbacks;
+            lane.ngram_rounds                 = rs->ngram_rounds;
+            lane.ngram_drafted                = rs->ngram_drafted;
+            lane.ngram_accepted               = rs->ngram_accepted;
+            lane.speculative_accepted_at      = rs->speculative_accepted_at;
+            lane.speculative_full_rounds_by_length = rs->speculative_full_rounds_by_length;
+            lane.resume_was_decode_ready      = rs->was_decode_ready;
+            lane.pos                          = static_cast<std::int32_t>(lane.reused_tokens);
+            if (lane.reused_tokens < frontier) {
+                lane.replaying         = true;
+                lane.replay_cursor     = lane.reused_tokens;
+                lane.replay_target     = frontier;
+                lane.replay_have_carry = false;
+                lane.decode_ready      = false;
+            } else {
+                lane.replaying     = false;
+                lane.replay_cursor = frontier;
+                lane.replay_target = frontier;
+                lane.decode_ready  = rs->was_decode_ready;
+                lane.prefill_cursor = std::min<std::uint32_t>(frontier, static_cast<std::uint32_t>(lane.prompt.size()));
+                lane.processed      = lane.prefill_cursor;
+                if (lane.saved_prefix_hidden != nullptr) {
+                    if (last_hiddens != nullptr) {
+                        check_cuda(cudaMemcpyAsync(
+                                       last_hiddens + static_cast<std::size_t>(lane_id.value) * H * 2,
+                                       lane.saved_prefix_hidden, static_cast<std::size_t>(H) * 2,
+                                       cudaMemcpyDeviceToDevice, stream),
+                                   "the resume last_hidden copy");
+                    }
+                    if (!rs->was_decode_ready && d_prefill_carry != nullptr) {
+                        check_cuda(cudaMemcpyAsync(
+                                       d_prefill_carry + static_cast<std::size_t>(lane_id.value) * H * 2,
+                                       lane.saved_prefix_hidden, static_cast<std::size_t>(H) * 2,
+                                       cudaMemcpyDeviceToDevice, stream),
+                                   "the resume prefill carry copy");
+                        lane.prefill_have_carry = true;
+                    }
+                }
+            }
+            if (rs->was_decode_ready) {
+                for (std::uint32_t k = rs->prompt_len; k < lane.history_tokens.size(); ++k) {
+                    increment_counts(lane_id.value, lane.history_tokens[k]);
+                }
+                if (ngram_draft_tokens > 0) {
+                    lane.ngram = std::make_unique<models::qwen3_5::detail::NgramProposer>(
+                        1U << 18, 1U << 17);
+                    lane.ngram->ingest(lane.history_tokens);
+                    lane.ngram_ingested = true;
+                }
+            }
+        } else {
+            lane.prefill_cursor = lane.reused_tokens;
+            lane.prefill_have_carry = false;
+            lane.decode_ready = false;
+        }
         binding = true;
         binding_lane = lane_id.value;
         BindingReservation out;
@@ -1271,20 +1513,65 @@ public:
 
     ContextProgress poll_context() {
         ContextProgress p;
+        if (pausing) {
+            p.kind         = ContextOperationKind::Pause;
+            pausing        = false;
+            Lane& lane     = lanes[pausing_lane];
+            const std::uint32_t frontier = lane.decode_ready
+                                               ? static_cast<std::uint32_t>(std::max<std::int32_t>(0, lane.pos))
+                                               : lane.prefill_cursor;
+            auto rs = std::make_unique<ResumeStateImpl>();
+            const std::uint32_t take_len =
+                std::min<std::uint32_t>(frontier, static_cast<std::uint32_t>(lane.history_tokens.size()));
+            rs->tokens.assign(lane.history_tokens.begin(), lane.history_tokens.begin() + take_len);
+            rs->prompt_len                    = static_cast<std::uint32_t>(lane.prompt.size());
+            rs->generated                     = lane.generated;
+            rs->last                          = lane.last;
+            rs->was_decode_ready              = lane.decode_ready;
+            rs->prefill_ns                    = lane.prefill_ns;
+            rs->decode_ns                     = lane.decode_ns;
+            rs->speculative_rounds            = lane.speculative_rounds;
+            rs->speculative_drafted           = lane.speculative_drafted;
+            rs->speculative_accepted          = lane.speculative_accepted;
+            rs->speculative_fallbacks         = lane.speculative_fallbacks;
+            rs->ngram_rounds                  = lane.ngram_rounds;
+            rs->ngram_drafted                 = lane.ngram_drafted;
+            rs->ngram_accepted                = lane.ngram_accepted;
+            rs->speculative_accepted_at       = lane.speculative_accepted_at;
+            rs->speculative_full_rounds_by_length = lane.speculative_full_rounds_by_length;
+            const std::uint8_t* h_ptr =
+                lane.decode_ready
+                    ? (last_hiddens != nullptr ? last_hiddens + static_cast<std::size_t>(pausing_lane) * H * 2 : nullptr)
+                    : (lane.prefill_have_carry && d_prefill_carry != nullptr
+                           ? d_prefill_carry + static_cast<std::size_t>(pausing_lane) * H * 2
+                           : nullptr);
+            if (!rs->tokens.empty() && h_ptr != nullptr && rs->tokens.size() <= max_cached_tokens) {
+                save_prefix_snapshot(pausing_lane, rs->tokens, h_ptr, false);
+            }
+            lane.bound        = false;
+            lane.decode_ready = false;
+            lane.replaying    = false;
+            p.advanced        = true;
+            p.complete        = true;
+            p.published       = true;
+            p.paused.emplace(ContractAccess::make_resume(std::move(rs), take_len));
+            return p;
+        }
         p.kind = ContextOperationKind::Bind;
         if (!binding) {
             p.complete = true;
             return p;
         }
-        binding = false;
-        p.advanced = true;
-        p.complete = true;
+        binding     = false;
+        p.advanced  = true;
+        p.complete  = true;
         p.published = true;
-        p.sequence = handle_for(binding_lane);
+        p.replaying = lanes[binding_lane].replaying;
+        p.sequence  = handle_for(binding_lane);
         return p;
     }
 
-    bool has_context_transaction() const noexcept { return binding; }
+    bool has_context_transaction() const noexcept { return binding || pausing; }
     bool context_blocks(SequenceHandle) const noexcept { return false; }
 
     runtime::ResourceReservation reserve_units(std::span<const ExecutionUnit> units) {
@@ -2478,8 +2765,13 @@ public:
         return out;
     }
     void release_all() noexcept {
-        for (Lane& lane : lanes) lane.bound = false;
+        for (Lane& lane : lanes) {
+            lane.bound = false;
+            lane.decode_ready = false;
+            lane.replaying = false;
+        }
         binding = false;
+        pausing = false;
         batch_row_count = 0;
     }
     bool recover() noexcept { return false; }
@@ -2503,7 +2795,25 @@ public:
         out.workspace_logical_peak_bytes = plan.workspace + plan.io;
         return out;
     }
-    HybridPrefixCacheStats prefix_stats() const noexcept { return {}; }
+    HybridPrefixCacheStats prefix_stats() const noexcept {
+        HybridPrefixCacheStats out = prefix_stats_;
+        std::uint32_t live_snaps   = 0;
+        for (const auto& s : prefix_cache) {
+            if (!s.tokens.empty()) ++live_snaps;
+        }
+        std::uint32_t res_blks = 0, evict_blks = 0;
+        for (const auto& b : kv_blocks) {
+            if (!b.valid) continue;
+            ++res_blks;
+            if (b.ref_count == 0) ++evict_blks;
+        }
+        out.nodes                   = live_snaps;
+        out.snapshots               = live_snaps;
+        out.device_resident_blocks  = res_blks;
+        out.device_evictable_blocks = evict_blks;
+        return out;
+    }
+    std::uint64_t cache_epoch() const noexcept { return prefix_cache_epoch_; }
     PhysicalUsageSnapshot physical_usage() const noexcept {
         PhysicalUsageSnapshot out;
         std::uint32_t bound = 0;
@@ -2512,11 +2822,150 @@ public:
         out.capacity.state_slots = concurrency;
         return out;
     }
-    bool reclaim(runtime::ContextResourceUsage) { return false; }
+    bool reclaim(runtime::ContextResourceUsage) {
+        std::size_t oldest_idx    = prefix_cache.size();
+        std::uint64_t oldest_tick = UINT64_MAX;
+        for (std::size_t i = 0; i < prefix_cache.size(); ++i) {
+            if (!prefix_cache[i].tokens.empty() && prefix_cache[i].lru_tick < oldest_tick) {
+                oldest_tick = prefix_cache[i].lru_tick;
+                oldest_idx  = i;
+            }
+        }
+        if (oldest_idx >= prefix_cache.size()) return false;
+        evict_snapshot_index(oldest_idx);
+        return true;
+    }
     void hold_queue(std::span<const RequestBasePlan* const>, std::span<const ResumeState* const>) {}
-    std::uint32_t pause_replay_tokens(SequenceHandle) const noexcept { return 0; }
-    bool start_pause(SequenceHandle) { return false; }
-    ReplayProgress advance_replay(SequenceHandle) noexcept { return ReplayProgress{}; }
+    std::uint32_t pause_replay_tokens(SequenceHandle sequence) const noexcept {
+        const std::uint32_t ln = ContractAccess::lane(sequence);
+        if (ContractAccess::owner(sequence) != this || ln >= lanes.size() || !lanes[ln].bound ||
+            lanes[ln].epoch != ContractAccess::epoch(sequence)) {
+            return 0;
+        }
+        const Lane& lane = lanes[ln];
+        const std::uint32_t frontier =
+            lane.decode_ready ? static_cast<std::uint32_t>(std::max<std::int32_t>(0, lane.pos))
+                              : lane.prefill_cursor;
+        if (options.context_cache_enabled && options.fast_paths.preemption &&
+            frontier <= max_cached_tokens) {
+            return 0;
+        }
+        std::uint32_t best = 0;
+        for (const auto& s : prefix_cache) {
+            const std::uint32_t slen = static_cast<std::uint32_t>(s.tokens.size());
+            if (slen > best && slen <= frontier && slen <= lane.history_tokens.size() &&
+                std::equal(s.tokens.begin(), s.tokens.end(), lane.history_tokens.begin())) {
+                best = slen;
+            }
+        }
+        return frontier > best ? frontier - best : 0U;
+    }
+    bool start_pause(SequenceHandle sequence) {
+        if (!options.fast_paths.preemption || has_context_transaction()) return false;
+        const std::uint32_t ln = ContractAccess::lane(sequence);
+        if (ContractAccess::owner(sequence) != this || ln >= lanes.size() || !lanes[ln].bound ||
+            lanes[ln].epoch != ContractAccess::epoch(sequence) || lanes[ln].transaction != 0) {
+            return false;
+        }
+        pausing      = true;
+        pausing_lane = ln;
+        return true;
+    }
+    ReplayProgress advance_replay(SequenceHandle sequence) {
+        ReplayProgress progress;
+        Lane& lane = lane_for(sequence);
+        if (!lane.replaying || lane.replay_cursor >= lane.replay_target) {
+            lane.replaying = false;
+            progress.complete = true;
+            return progress;
+        }
+        const std::uint32_t idx       = lane_index_of(lane);
+        const std::uint32_t begin     = lane.replay_cursor;
+        const std::uint32_t remaining = lane.replay_target - begin;
+        const std::uint32_t step_chunk =
+            (options.fast_paths.idle_wide_prefill && other_lane_decoding(idx) &&
+             remaining > prefill_chunk)
+                ? std::min<std::uint32_t>(prefill_chunk, 2048U)
+                : prefill_chunk;
+        const std::uint32_t count = std::min(step_chunk, remaining);
+        const bool is_final       = (begin + count >= lane.replay_target);
+        {
+            auto scope = arena->scope();
+            Tensor ids_part    = arena->alloc(DType::I32, {static_cast<std::int32_t>(count)});
+            Tensor hidden_part = arena->alloc(DType::BF16, {H, static_cast<std::int32_t>(count)});
+            Tensor carry_h(d_prefill_carry + static_cast<std::size_t>(idx) * H * 2, DType::BF16,
+                           {H, 1});
+            if (begin == lane.reused_tokens && begin > 0 && lane.saved_prefix_hidden != nullptr &&
+                mtp_draft_tokens > 0 && params.mtp.has_value()) {
+                check_cuda(cudaMemcpyAsync(carry_h.data, lane.saved_prefix_hidden,
+                                           static_cast<std::size_t>(H) * 2,
+                                           cudaMemcpyDeviceToDevice, stream),
+                           "the replay carry hidden copy");
+                lane.replay_have_carry = true;
+            }
+            auto& st = state_for(idx);
+            check_cuda(cudaMemcpyAsync(ids_part.data, lane.history_tokens.data() + begin,
+                                       static_cast<std::size_t>(count) * sizeof(TokenId),
+                                       cudaMemcpyHostToDevice, stream),
+                       "the replay ids chunk copy");
+            execution::prefill_forward(params, config, ids_part, hidden_part, nullptr, *arena,
+                                       execution, &st, &moe_side, options.fast_paths);
+            if (mtp_draft_tokens > 0 && params.mtp.has_value()) {
+                if (lane.replay_have_carry) {
+                    Tensor first_id = ids_part.slice(0, 0, 1);
+                    execution::mtp_append_history(params, config, first_id, carry_h, *arena,
+                                                  execution, st,
+                                                  static_cast<std::int32_t>(begin - 1),
+                                                  options.fast_paths);
+                }
+                if (count > 1) {
+                    Tensor next_ids = ids_part.slice(0, 1, static_cast<std::int32_t>(count - 1));
+                    Tensor prev_h = hidden_part.slice(1, 0, static_cast<std::int32_t>(count - 1));
+                    execution::mtp_append_history(params, config, next_ids, prev_h, *arena,
+                                                  execution, st,
+                                                  static_cast<std::int32_t>(begin),
+                                                  options.fast_paths);
+                }
+                if (!is_final) {
+                    check_cuda(cudaMemcpyAsync(carry_h.data,
+                                               static_cast<const std::uint8_t*>(hidden_part.data) +
+                                                   static_cast<std::size_t>(count - 1) * H * 2,
+                                               static_cast<std::size_t>(H) * 2,
+                                               cudaMemcpyDeviceToDevice, stream),
+                               "the replay MTP carry copy");
+                    lane.replay_have_carry = true;
+                }
+            }
+            lane.replay_cursor = begin + count;
+            lane.pos           = st.position;
+            progress.processed_tokens = count;
+            if (is_final) {
+                const std::uint8_t* last_col =
+                    static_cast<const std::uint8_t*>(hidden_part.data) +
+                    static_cast<std::size_t>(count - 1) * H * 2;
+                if (last_hiddens != nullptr) {
+                    check_cuda(cudaMemcpyAsync(last_hiddens + static_cast<std::size_t>(idx) * H * 2,
+                                               last_col, static_cast<std::size_t>(H) * 2,
+                                               cudaMemcpyDeviceToDevice, stream),
+                               "the replay last_hidden copy");
+                }
+                if (!lane.resume_was_decode_ready && d_prefill_carry != nullptr) {
+                    check_cuda(cudaMemcpyAsync(d_prefill_carry + static_cast<std::size_t>(idx) * H * 2,
+                                               last_col, static_cast<std::size_t>(H) * 2,
+                                               cudaMemcpyDeviceToDevice, stream),
+                               "the replay prefill carry copy");
+                    lane.prefill_have_carry = true;
+                    lane.prefill_cursor     = lane.replay_target;
+                    lane.processed          = lane.replay_target;
+                }
+                st.mtp_position   = st.position > 0 ? st.position - 1 : 0;
+                lane.replaying    = false;
+                lane.decode_ready = lane.resume_was_decode_ready;
+                progress.complete = true;
+            }
+        }
+        return progress;
+    }
     void set_waker(std::function<void()> w) { waker = std::move(w); }
 };
 
@@ -2562,13 +3011,13 @@ const ProgramDevicePlan& Program::device_plan() const noexcept { return impl_->p
 RequestBasePlan Program::plan_request(PreparedPrompt&& prompt, const runtime::ResolvedExecutionOptions& options) {
     return impl_->plan_request(std::move(prompt), options);
 }
-std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base, const ResumeState*) {
-    return impl_->sources(&base);
+std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base, const ResumeState* resume) {
+    return impl_->sources(&base, resume);
 }
 BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::LaneId lane,
-                                          const SourceCandidate& source, ResumeState*, ExecutionUnitKind,
-                                          std::uint32_t) {
-    return impl_->start_binding(base, lane, source);
+                                          const SourceCandidate& source, ResumeState* resume,
+                                          ExecutionUnitKind, std::uint32_t) {
+    return impl_->start_binding(base, lane, source, resume);
 }
 ContextProgress Program::poll_context(runtime::CancellationFlagView) { return impl_->poll_context(); }
 bool Program::has_context_transaction() const noexcept { return impl_->has_context_transaction(); }
@@ -2621,6 +3070,7 @@ void Program::set_maintenance_waker(std::function<void()> waker) { impl_->set_wa
 HybridPrefixCacheStats Program::hybrid_stats() const noexcept { return impl_->prefix_stats(); }
 PhysicalUsageSnapshot Program::physical_usage() const noexcept { return impl_->physical_usage(); }
 bool Program::hybrid_reclaim(runtime::ContextResourceUsage shortage) { return impl_->reclaim(shortage); }
+std::uint64_t Program::hybrid_cache_epoch() const noexcept { return impl_->cache_epoch(); }
 void Program::hybrid_hold_queue(std::span<const RequestBasePlan* const> q, std::span<const ResumeState* const> r) {
     impl_->hold_queue(q, r);
 }

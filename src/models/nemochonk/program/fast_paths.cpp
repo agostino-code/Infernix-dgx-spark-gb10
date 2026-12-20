@@ -69,7 +69,10 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
                options.max_concurrency > 1;
     case FastPath::BatchSplitAttention:
     case FastPath::IdleWidePrefill:
+    case FastPath::Preemption:
         return options.purpose == EnginePurpose::Generation;
+    case FastPath::FreeCacheResume:
+        return options.purpose == EnginePurpose::Generation && options.context_cache.enabled;
     default: return false;
     }
 }
@@ -91,7 +94,9 @@ bool fast_path_qualified(FastPath path, const FastPathConfiguration& configurati
     case FastPath::BlockVerification:
     case FastPath::AdaptiveMtp:
     case FastPath::BatchSplitAttention:
-    case FastPath::IdleWidePrefill: return true;
+    case FastPath::IdleWidePrefill:
+    case FastPath::FreeCacheResume:
+    case FastPath::Preemption: return true;
     default: return false;
     }
 }
@@ -137,6 +142,8 @@ execution::ForwardFastPaths FastPathSelection::forward() const noexcept {
         .gdn_f16_accumulate    = selected(FastPath::GdnF16Accumulate),
         .batch_split_attention = selected(FastPath::BatchSplitAttention),
         .idle_wide_prefill     = selected(FastPath::IdleWidePrefill),
+        .free_cache_resume     = selected(FastPath::FreeCacheResume),
+        .preemption            = selected(FastPath::Preemption),
         .sampled_mtp_drafts    = selected(FastPath::SampledMtpDrafts),
         .block_verification    = selected(FastPath::BlockVerification),
         .adaptive_mtp          = selected(FastPath::AdaptiveMtp),

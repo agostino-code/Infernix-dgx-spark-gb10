@@ -67,6 +67,8 @@ int main() {
         check(sel.selected(FastPath::HcI8Residual), "default selects HcI8Residual");
         check(sel.selected(FastPath::BatchSplitAttention), "default selects BatchSplitAttention");
         check(sel.selected(FastPath::IdleWidePrefill), "default selects IdleWidePrefill");
+        check(sel.selected(FastPath::FreeCacheResume), "default selects FreeCacheResume");
+        check(sel.selected(FastPath::Preemption), "default selects Preemption");
         check(!sel.request_invariant(), "default fast paths are not request_invariant");
         const auto fwd = sel.forward();
         check(ops::has_route(fwd.prefill_routes, ops::LinearRoutes::Nvfp4A4Pair), "prefill Nvfp4A4Pair");
@@ -74,7 +76,8 @@ int main() {
                   fwd.batched_decode && fwd.fp16_gdn_state && !fwd.bf16_gdn_state &&
                   fwd.fp8_kv_cache && fwd.fp8_indexer && fwd.qsa_blk8_pool && !fwd.qsa_hier64_16 &&
                   fwd.gdn_conv_fused && fwd.qsa_prepare_fused && fwd.hc_i8_residual &&
-                  fwd.batch_split_attention && fwd.idle_wide_prefill,
+                  fwd.batch_split_attention && fwd.idle_wide_prefill &&
+                  fwd.free_cache_resume && fwd.preemption,
               "default forward flags set");
     }
 
