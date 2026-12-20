@@ -54,14 +54,6 @@ __device__ __forceinline__ __nv_bfloat162 e2m1_pair_to_bf162(unsigned byte, floa
     return __floats2bfloat162_rn(f.x * scale, f.y * scale);
 }
 
-__device__ __forceinline__ uint2 ld_global_cs_u2_pf(const void* ptr) {
-    uint2 v;
-    asm volatile("ld.global.cs.v2.u32 {%0, %1}, [%2];\n"
-                 : "=r"(v.x), "=r"(v.y)
-                 : "l"(ptr));
-    return v;
-}
-
 __device__ __forceinline__ void ldmatrix_x4_bf16(std::uint32_t (&dst)[4], const void* smem_ptr) {
     const std::uint32_t addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr));
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
@@ -224,11 +216,11 @@ __global__ void __launch_bounds__(mxfp4_moe_prefill_detail::kThreads)
     const std::int32_t b_half = tid & 1;
     const std::int32_t b_nr   = n0 + b_rn;
 
-    uint4 a_reg        = make_uint4(0U, 0U, 0U, 0U);
-    uint2 b_reg        = make_uint2(0U, 0U);
-    std::uint8_t s_reg = 0U;
+    uint4 a_reg          = make_uint4(0U, 0U, 0U, 0U);
+    uint4 b_w4_reg       = make_uint4(0U, 0U, 0U, 0U);
+    std::uint8_t b_s_reg = 0U;
 
-    const auto prefetch_stage = [&](int g) {
+    const auto prefetch_a = [&](int g) {
         const std::int32_t k0 = g * kTileK;
         if (a_tok >= 0 && k0 + a_k4 < k_dim) {
             a_reg = *reinterpret_cast<const uint4*>(
@@ -236,22 +228,48 @@ __global__ void __launch_bounds__(mxfp4_moe_prefill_detail::kThreads)
         } else {
             a_reg = make_uint4(0U, 0U, 0U, 0U);
         }
-        if (b_nr < n_dim && k0 < k_dim) {
-            s_reg = scales[static_cast<std::int64_t>(b_nr >> 4) * groups * 16 + g * 16 +
-                           (b_nr & 15)];
-            b_reg = ld_global_cs_u2_pf(codes + static_cast<std::int64_t>(b_nr) * (k_dim >> 1) +
-                                       static_cast<std::int64_t>(g) * 16 + b_half * 8);
+    };
+
+    // b_half == 0 loads group g_pair (16B), b_half == 1 loads group g_pair + 1 (16B)
+    // Together they form a contiguous 32-byte DRAM sector for row b_nr.
+    const auto prefetch_b_pair = [&](int g_pair) {
+        const std::int32_t g_mine = g_pair + b_half;
+        if (b_nr < n_dim && g_mine < groups) {
+            b_s_reg = scales[static_cast<std::int64_t>(b_nr >> 4) * groups * 16 + g_mine * 16 +
+                             (b_nr & 15)];
+            b_w4_reg = ld_global_cs_u4_pf(codes + static_cast<std::int64_t>(b_nr) * (k_dim >> 1) +
+                                          static_cast<std::int64_t>(g_mine) * 16);
         } else {
-            s_reg = 0U;
-            b_reg = make_uint2(0U, 0U);
+            b_s_reg  = 0U;
+            b_w4_reg = make_uint4(0U, 0U, 0U, 0U);
         }
     };
 
-    const auto commit_stage = [&](int st) {
+    const auto commit_a = [&](int st) {
         *reinterpret_cast<uint4*>(&smem_a[st][a_m][a_k4]) = a_reg;
+    };
+
+    const auto commit_b = [&](int st, int is_odd) {
+        const std::uint32_t peer_x = __shfl_xor_sync(0xFFFFFFFFU, b_w4_reg.x, 1);
+        const std::uint32_t peer_y = __shfl_xor_sync(0xFFFFFFFFU, b_w4_reg.y, 1);
+        const std::uint32_t peer_z = __shfl_xor_sync(0xFFFFFFFFU, b_w4_reg.z, 1);
+        const std::uint32_t peer_w = __shfl_xor_sync(0xFFFFFFFFU, b_w4_reg.w, 1);
+        const std::uint32_t peer_s =
+            __shfl_xor_sync(0xFFFFFFFFU, static_cast<std::uint32_t>(b_s_reg), 1);
+        std::uint32_t w0, w1;
+        std::uint8_t s_use;
+        if (is_odd == 0) {
+            w0    = (b_half == 0) ? b_w4_reg.x : peer_z;
+            w1    = (b_half == 0) ? b_w4_reg.y : peer_w;
+            s_use = (b_half == 0) ? b_s_reg : static_cast<std::uint8_t>(peer_s);
+        } else {
+            w0    = (b_half == 0) ? peer_x : b_w4_reg.z;
+            w1    = (b_half == 0) ? peer_y : b_w4_reg.w;
+            s_use = (b_half == 0) ? static_cast<std::uint8_t>(peer_s) : b_s_reg;
+        }
         if (b_nr < n_dim) {
-            const float sc               = ue8m0_f32(s_reg);
-            const std::uint32_t words[2] = {b_reg.x, b_reg.y};
+            const float sc               = ue8m0_f32(s_use);
+            const std::uint32_t words[2] = {w0, w1};
 #pragma unroll
             for (int c = 0; c < 2; ++c) {
                 const std::uint32_t word = words[c];
@@ -280,14 +298,19 @@ __global__ void __launch_bounds__(mxfp4_moe_prefill_detail::kThreads)
     const std::int32_t ldm_b_n = ((lane >> 4) * 8) + (lane & 7);
     const std::int32_t ldm_b_k = ((lane >> 3) & 1) * 8;
 
-    prefetch_stage(0);
-    commit_stage(0);
+    prefetch_a(0);
+    prefetch_b_pair(0);
+    commit_a(0);
+    commit_b(0, 0);
     __syncthreads();
 
     for (std::int32_t g = 0; g < groups; ++g) {
         const int st = g & 1;
         if (g + 1 < groups) {
-            prefetch_stage(g + 1);
+            prefetch_a(g + 1);
+            if (st == 1) {
+                prefetch_b_pair(g + 1);
+            }
         }
 #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
@@ -311,7 +334,8 @@ __global__ void __launch_bounds__(mxfp4_moe_prefill_detail::kThreads)
             }
         }
         if (g + 1 < groups) {
-            commit_stage(st ^ 1);
+            commit_a(st ^ 1);
+            commit_b(st ^ 1, st ^ 1);
         }
         __syncthreads();
     }
