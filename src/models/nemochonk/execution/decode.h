@@ -16,12 +16,15 @@
 namespace infernix::models::nemochonk::execution {
 
 struct LayerDecodeState {
-    Tensor k_cache, v_cache;       // DSA layers: [256, capacity] BF16 or FP8_E4M3FN
-    Tensor k_scales, v_scales;     // DSA layers (FP8 KV only): [capacity] FP32
-    Tensor ik_cache;               // DSA layers: [128, capacity] BF16 or FP8_E4M3FN
-    Tensor ik_scales;              // DSA layers (FP8 indexer only): [capacity] FP32
-    Tensor q_conv, k_conv, v_conv; // GDP layers: [width, 3] BF16
-    Tensor ssm;                    // GDP layers: [128, value_head_dim (64), value_heads] FP32/FP16/BF16
+    Tensor k_cache, v_cache;          // DSA layers: [256, capacity] BF16 or FP8_E4M3FN
+    Tensor k_scales, v_scales;        // DSA layers (FP8 KV only): [capacity] FP32
+    Tensor ik_cache;                  // DSA layers: [128, capacity] BF16 or FP8_E4M3FN
+    Tensor ik_scales;                 // DSA layers (FP8 indexer only): [capacity] FP32
+    Tensor cached_idx;                // DSA layers: [top_k] I32 (cached historical indices)
+    std::int32_t cached_idx_pos = -1; // history boundary when cached_idx was populated (<0 = invalid)
+    std::int32_t cached_idx_k   = 0;  // valid historical count in cached_idx[0..k-1]
+    Tensor q_conv, k_conv, v_conv;    // GDP layers: [width, 3] BF16
+    Tensor ssm;                       // GDP layers: [128, value_head_dim (64), value_heads] FP32/FP16/BF16
 };
 
 struct SequenceState {
@@ -30,6 +33,15 @@ struct SequenceState {
     std::vector<LayerDecodeState> layers; // one per text block
     LayerDecodeState mtp;                 // the MTP layer's DSA caches
     std::int32_t mtp_position = 0;
+
+    void invalidate_indexer_cache() noexcept {
+        for (auto& ls : layers) {
+            ls.cached_idx_pos = -1;
+            ls.cached_idx_k   = 0;
+        }
+        mtp.cached_idx_pos = -1;
+        mtp.cached_idx_k   = 0;
+    }
 };
 
 [[nodiscard]] std::size_t sequence_state_bytes(const TextConfig& t, std::int32_t capacity,

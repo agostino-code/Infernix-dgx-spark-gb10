@@ -118,6 +118,7 @@ std::size_t sequence_state_bytes(const TextConfig& t, std::int32_t capacity, DTy
             }
             bytes += aligned(std::size_t{t.indexer.head_dim} * cap * ik_elem_bytes); // ik_cache
             if (fp8_indexer) { bytes += aligned(cap * 4); }                           // ik_scales
+            bytes += aligned(std::size_t{t.indexer.top_k} * 4);                       // cached_idx
         }
     }
     // MTP layer DSA caches (K/V stays BF16 per checkpoint mtp.dsa.fp8_kv_cache=false; indexer follows fp8_indexer).
@@ -125,6 +126,7 @@ std::size_t sequence_state_bytes(const TextConfig& t, std::int32_t capacity, DTy
     bytes += aligned(std::size_t{t.attention.key_width()} * cap * 2);
     bytes += aligned(std::size_t{t.indexer.head_dim} * cap * ik_elem_bytes);
     if (fp8_indexer) { bytes += aligned(cap * 4); }
+    bytes += aligned(std::size_t{t.indexer.top_k} * 4); // mtp cached_idx
     return aligned(bytes);
 }
 
@@ -167,12 +169,15 @@ SequenceState sequence_state_view(const TextConfig& t, std::int32_t capacity, st
             state_layer.ik_cache = next(ik_dtype, {static_cast<std::int32_t>(t.indexer.head_dim),
                                                    capacity});
             if (fp8_indexer) { state_layer.ik_scales = next(DType::FP32, {capacity}); }
+            state_layer.cached_idx =
+                next(DType::I32, {static_cast<std::int32_t>(t.indexer.top_k)});
         }
     }
     state.mtp.k_cache  = next(DType::BF16, {static_cast<std::int32_t>(t.attention.key_width()), capacity});
     state.mtp.v_cache  = next(DType::BF16, {static_cast<std::int32_t>(t.attention.key_width()), capacity});
     state.mtp.ik_cache = next(ik_dtype, {static_cast<std::int32_t>(t.indexer.head_dim), capacity});
     if (fp8_indexer) { state.mtp.ik_scales = next(DType::FP32, {capacity}); }
+    state.mtp.cached_idx = next(DType::I32, {static_cast<std::int32_t>(t.indexer.top_k)});
     return state;
 }
 

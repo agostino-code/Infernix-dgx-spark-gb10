@@ -31,6 +31,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -802,7 +803,10 @@ void run_trunk_forward(const Parameters& p, const Config& c, const Tensor& ids, 
     if (logits != nullptr) {
         project_into(p.output_head, hidden, *logits, arena, stream);
     }
-    if (state != nullptr) { state->position = start_position + tokens; }
+    if (state != nullptr) {
+        state->position = start_position + tokens;
+        state->invalidate_indexer_cache();
+    }
 }
 
 void begin_segment(cudaStream_t stream) {
@@ -830,6 +834,29 @@ cudaGraphExec_t end_segment(cudaStream_t stream) {
     return exec;
 }
 
+// Decode DSA indexer reuse window at deep context (d8192+) when fast.qsa_blk8_pool is active.
+// Both target-trunk (INFERNIX_DSA_INDEX_REUSE) and MTP-drafter (INFERNIX_MTP_INDEX_REUSE) reuse
+// default to 0 (100% exact top-k, accelerated by the direct-atomic indexer_topk_radix_kernel):
+// controlled GB10 A/B showed trunk reuse R>=8 drops 64K NIAH from 32/32 to 31/32, trunk R=4
+// reduces MTP acceptance (-5% on d16k, -6.8% on 64K NIAH), and MTP reuse R=4 reduces MTP
+// acceptance (-4.1% on d16k, -8.0% tok/s on 64K NIAH). Both remain opt-in env knobs (<0..64>).
+std::int32_t dsa_decode_index_reuse_window(bool is_mtp) noexcept {
+    if (is_mtp) {
+        static const std::int32_t mtp_window = []() -> std::int32_t {
+            const char* env = std::getenv("INFERNIX_MTP_INDEX_REUSE");
+            if (env == nullptr || env[0] == '\0') { return 0; }
+            return std::clamp(std::atoi(env), 0, 64);
+        }();
+        return mtp_window;
+    }
+    static const std::int32_t trunk_window = []() -> std::int32_t {
+        const char* env = std::getenv("INFERNIX_DSA_INDEX_REUSE");
+        if (env == nullptr || env[0] == '\0') { return 0; }
+        return std::clamp(std::atoi(env), 0, 64);
+    }();
+    return trunk_window;
+}
+
 // Position-dependent middle of a batched DSA layer (works for lanes=1..8, tokens_per_lane=1..8,
 // and always enables split-K Flash-MQA via `dsa_arena`).
 template <class DsaRec>
@@ -839,7 +866,9 @@ void dsa_batch_cache_and_attend(const Config& c, std::int32_t lanes, std::int32_
                                 float* d_scores, std::int32_t* d_lens, std::int32_t* d_idx,
                                 WorkspaceArena& dsa_arena, cudaStream_t stream,
                                 bool qsa_prepare_fused = false,
-                                bool batch_split_attention = false) {
+                                bool batch_split_attention = false,
+                                bool amortize_indexer = false,
+                                bool is_mtp = false) {
     const auto& ac = c.text.attention;
     const auto& ix = c.text.indexer;
     const std::int32_t qh = static_cast<std::int32_t>(ac.heads);
@@ -899,25 +928,60 @@ void dsa_batch_cache_and_attend(const Config& c, std::int32_t lanes, std::int32_
         Tensor vs_c        = fp8_kv ? ls.v_scales.slice(0, 0, n) : Tensor{};
         const Tensor* ks_p = fp8_kv ? &ks_c : nullptr;
         const Tensor* vs_p = fp8_kv ? &vs_c : nullptr;
-        if (n <= static_cast<std::int32_t>(ix.top_k)) {
+        const std::int32_t top_k = static_cast<std::int32_t>(ix.top_k);
+        if (n <= top_k) {
             ops::dsa_attention_maybe_sparse(q3, k_c, v_c, nullptr, pos, out3, attn_scale, stream,
                                             &dsa_arena, ks_p, vs_p, batch_split_attention);
         } else {
-            Tensor lens(d_lens, DType::I32, {tokens_per_lane});
-            ops::fill_causal_lens(lens, pos + 1, stream);
-            Tensor iq3  = rec.iq.slice(1, off, tokens_per_lane).view({id, ih, tokens_per_lane});
-            Tensor iw_b = rec.iw.slice(1, off, tokens_per_lane);
-            Tensor ik_c = ls.ik_cache.slice(1, 0, n);
-            const bool fp8_ik = (ls.ik_cache.dtype == DType::FP8_E4M3FN);
-            Tensor iks_c      = fp8_ik ? ls.ik_scales.slice(0, 0, n) : Tensor{};
-            Tensor scores(d_scores, DType::FP32, {n, tokens_per_lane});
-            ops::indexer_scores(iq3, ik_c, iw_b, scores, ih, id, wts_scale, stream,
-                                fp8_ik ? &iks_c : nullptr);
-            const std::int32_t k_eff = std::min<std::int32_t>(static_cast<std::int32_t>(ix.top_k), n);
-            Tensor idx(d_idx, DType::I32, {k_eff, tokens_per_lane});
-            ops::indexer_topk(scores, lens, nullptr, idx, k_eff, 0, stream);
-            ops::dsa_attention_maybe_sparse(q3, k_c, v_c, &idx, pos, out3, attn_scale, stream,
-                                            &dsa_arena, ks_p, vs_p, batch_split_attention);
+            const std::int32_t reuse_win =
+                amortize_indexer ? dsa_decode_index_reuse_window(is_mtp) : 0;
+            constexpr std::int32_t kAmortizeMinDepth = 8192;
+            const bool can_reuse =
+                reuse_win > 0 && n >= kAmortizeMinDepth && ls.cached_idx.data != nullptr &&
+                top_k > reuse_win && tokens_per_lane <= reuse_win && pos >= (top_k - reuse_win);
+            if (can_reuse) {
+                const bool hit =
+                    ls.cached_idx_pos >= 0 && pos >= ls.cached_idx_pos && ls.cached_idx_k > 0 &&
+                    (pos + tokens_per_lane - ls.cached_idx_pos) <= (top_k - ls.cached_idx_k);
+                if (!hit) {
+                    const std::int32_t k_hist = top_k - reuse_win;
+                    Tensor lens1(d_lens, DType::I32, {1});
+                    ops::fill_causal_lens(lens1, pos, stream);
+                    Tensor iq0  = rec.iq.slice(1, off, 1).view({id, ih, 1});
+                    Tensor iw0  = rec.iw.slice(1, off, 1);
+                    Tensor ik_h = ls.ik_cache.slice(1, 0, pos);
+                    const bool fp8_ik = (ls.ik_cache.dtype == DType::FP8_E4M3FN);
+                    Tensor iks_h      = fp8_ik ? ls.ik_scales.slice(0, 0, pos) : Tensor{};
+                    Tensor scores1(d_scores, DType::FP32, {pos, 1});
+                    ops::indexer_scores(iq0, ik_h, iw0, scores1, ih, id, wts_scale, stream,
+                                        fp8_ik ? &iks_h : nullptr);
+                    Tensor dst_cached = ls.cached_idx.slice(0, 0, k_hist).view({k_hist, 1});
+                    ops::indexer_topk(scores1, lens1, nullptr, dst_cached, k_hist, 0, stream);
+                    ls.cached_idx_pos = pos;
+                    ls.cached_idx_k   = k_hist;
+                }
+                Tensor idx(d_idx, DType::I32, {top_k, tokens_per_lane});
+                ops::indexer_expand_cached_idx(ls.cached_idx, idx, ls.cached_idx_k,
+                                               ls.cached_idx_pos, pos, stream);
+                ops::dsa_attention_maybe_sparse(q3, k_c, v_c, &idx, pos, out3, attn_scale, stream,
+                                                &dsa_arena, ks_p, vs_p, batch_split_attention);
+            } else {
+                Tensor lens(d_lens, DType::I32, {tokens_per_lane});
+                ops::fill_causal_lens(lens, pos + 1, stream);
+                Tensor iq3  = rec.iq.slice(1, off, tokens_per_lane).view({id, ih, tokens_per_lane});
+                Tensor iw_b = rec.iw.slice(1, off, tokens_per_lane);
+                Tensor ik_c = ls.ik_cache.slice(1, 0, n);
+                const bool fp8_ik = (ls.ik_cache.dtype == DType::FP8_E4M3FN);
+                Tensor iks_c      = fp8_ik ? ls.ik_scales.slice(0, 0, n) : Tensor{};
+                Tensor scores(d_scores, DType::FP32, {n, tokens_per_lane});
+                ops::indexer_scores(iq3, ik_c, iw_b, scores, ih, id, wts_scale, stream,
+                                    fp8_ik ? &iks_c : nullptr);
+                const std::int32_t k_eff = std::min<std::int32_t>(top_k, n);
+                Tensor idx(d_idx, DType::I32, {k_eff, tokens_per_lane});
+                ops::indexer_topk(scores, lens, nullptr, idx, k_eff, 0, stream);
+                ops::dsa_attention_maybe_sparse(q3, k_c, v_c, &idx, pos, out3, attn_scale, stream,
+                                                &dsa_arena, ks_p, vs_p, batch_split_attention);
+            }
         }
     }
 }
@@ -1105,7 +1169,8 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
             }
             dsa_batch_cache_and_attend(c, lanes, tokens_per_lane, lstates.data(), positions.data(),
                                        rec, g.d_scores, g.d_lens, g.d_idx, *g.dsa_arena, stream,
-                                       fast.qsa_prepare_fused, fast.batch_split_attention);
+                                       fast.qsa_prepare_fused, fast.batch_split_attention,
+                                       fast.qsa_blk8_pool);
         }
         if (cudaGraphLaunch(g.segments[dsa_count], stream) != cudaSuccess) {
             throw std::runtime_error("nemochonk batch graph: final segment launch failed");
@@ -1367,7 +1432,8 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
                                        rec, static_cast<float*>(d_scores_t.data),
                                        static_cast<std::int32_t*>(d_lens_t.data),
                                        static_cast<std::int32_t*>(d_idx_t.data), arena, stream,
-                                       fast.qsa_prepare_fused, fast.batch_split_attention);
+                                       fast.qsa_prepare_fused, fast.batch_split_attention,
+                                       fast.qsa_blk8_pool);
             project_into(lp.dsa.wo, attn, mixer, arena, stream, fast);
         }
         if (lp.has_ffn) {
@@ -1485,7 +1551,8 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
         }
         dsa_batch_cache_and_attend(c, lanes, 1, mtp_states.data(), positions.data(), g.dsa_record,
                                    g.d_scores, g.d_lens, g.d_idx, *g.dsa_arena, stream,
-                                   fast.qsa_prepare_fused, fast.batch_split_attention);
+                                   fast.qsa_prepare_fused, fast.batch_split_attention,
+                                   fast.qsa_blk8_pool, /*is_mtp=*/true);
         if (cudaGraphLaunch(g.seg_post, stream) != cudaSuccess) {
             throw std::runtime_error("nemochonk mtp graph: post segment launch failed");
         }
@@ -1693,7 +1760,8 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
                                static_cast<float*>(d_sc.data),
                                static_cast<std::int32_t*>(d_ln.data),
                                static_cast<std::int32_t*>(d_ix.data), arena, stream,
-                               fast.qsa_prepare_fused, fast.batch_split_attention);
+                               fast.qsa_prepare_fused, fast.batch_split_attention,
+                               fast.qsa_blk8_pool, /*is_mtp=*/true);
     Tensor attn_out = alloc_bf16(arena, h, lanes);
     project_into(ml.attention.wo, attn, attn_out, arena, stream, fast);
     ops::residual_add(x, attn_out, stream);

@@ -5,6 +5,7 @@
 
 #include "infernix/ops/dsa_attention.h"
 #include "infernix/ops/indexer_scores.h"
+#include "infernix/ops/indexer_topk.h"
 
 #include "core/arena.h"
 #include "core/tensor.h"
@@ -611,6 +612,147 @@ void check_qsa_prepare_fused() {
     cudaFree(d_ks); cudaFree(d_vs); cudaFree(d_iks);
 }
 
+void check_indexer_topk_radix() {
+    auto run_case = [](int clen, int T, int topk, int offset, bool equal_scores, bool insert_nan,
+                       bool use_blocks, const char* tag) {
+        std::mt19937 rng(0x5EED1234U + static_cast<std::uint32_t>(clen) * 17U +
+                         static_cast<std::uint32_t>(equal_scores) * 3U);
+        std::uniform_real_distribution<float> dist(-2.0F, 2.0F);
+        std::vector<float> scores(static_cast<std::size_t>(clen) * T);
+        for (float& v : scores) v = equal_scores ? 1.25F : dist(rng);
+        if (insert_nan) {
+            for (int t = 0; t < T; ++t) {
+                scores[static_cast<std::size_t>(clen) * t + t] = NAN;
+                if (clen > 100 + t) scores[static_cast<std::size_t>(clen) * t + 100 + t] = NAN;
+            }
+        }
+        std::vector<std::int32_t> lens(T);
+        for (int t = 0; t < T; ++t) lens[t] = clen - (t % 3);
+        const int nb = (clen + 7) / 8;
+        std::vector<std::uint8_t> blocks;
+        if (use_blocks) {
+            blocks.resize(static_cast<std::size_t>(nb) * T);
+            for (std::uint8_t& b : blocks) b = static_cast<std::uint8_t>(rng() & 1U);
+        }
+
+        auto* d_s = dev_alloc<float>(scores.size());
+        auto* d_l = dev_alloc<std::int32_t>(lens.size());
+        auto* d_b = dev_alloc<std::uint8_t>(blocks.empty() ? 1 : blocks.size());
+        auto* d_o = dev_alloc<std::int32_t>(static_cast<std::size_t>(topk) * T);
+        dev_up(d_s, scores);
+        dev_up(d_l, lens);
+        if (!blocks.empty()) dev_up(d_b, blocks);
+
+        const Tensor tS(d_s, DType::FP32, {clen, T});
+        const Tensor tL(d_l, DType::I32, {T, 1});
+        const Tensor tB(d_b, DType::U8, {nb, T});
+        Tensor tO(d_o, DType::I32, {topk, T});
+        infernix::ops::indexer_topk(tS, tL, use_blocks ? &tB : nullptr, tO, topk, offset);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            std::fprintf(stderr, "CUDA sync failed (indexer_topk %s)\n", tag);
+            std::exit(1);
+        }
+        const auto got = dev_down(d_o, static_cast<std::size_t>(topk) * T);
+
+        // Independent exact oracle: (score desc, position asc), then ascending output order.
+        for (int t = 0; t < T; ++t) {
+            struct Cand {
+                double v;
+                int d;
+            };
+            std::vector<Cand> cand;
+            cand.reserve(static_cast<std::size_t>(clen));
+            for (int d = 0; d < clen; ++d) {
+                const float raw = scores[static_cast<std::size_t>(clen) * t + d];
+                const bool blocked =
+                    use_blocks && blocks[static_cast<std::size_t>(nb) * t + (d >> 3)] == 0;
+                const bool reachable = d < lens[t] && !blocked;
+                if (reachable && std::isnan(raw)) continue;
+                cand.push_back({reachable ? static_cast<double>(raw) : -INFINITY, d});
+            }
+            std::sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) {
+                if (a.v != b.v) return a.v > b.v;
+                return a.d < b.d;
+            });
+            const int take = std::min<int>(topk, static_cast<int>(cand.size()));
+            std::vector<int> pos;
+            pos.reserve(static_cast<std::size_t>(take));
+            for (int i = 0; i < take; ++i) pos.push_back(cand[static_cast<std::size_t>(i)].d);
+            std::sort(pos.begin(), pos.end());
+            for (int j = 0; j < topk; ++j) {
+                const std::int32_t want =
+                    (j < take && pos[static_cast<std::size_t>(j)] < lens[t])
+                        ? pos[static_cast<std::size_t>(j)] + offset
+                        : -1;
+                const std::int32_t g = got[static_cast<std::size_t>(topk) * t + j];
+                if (g != want) {
+                    std::fprintf(stderr, "FAIL: indexer_topk %s t=%d j=%d got=%d want=%d\n", tag, t,
+                                 j, g, want);
+                    std::exit(1);
+                }
+            }
+        }
+        cudaFree(d_s);
+        cudaFree(d_l);
+        cudaFree(d_b);
+        cudaFree(d_o);
+    };
+
+    run_case(2049, 4, 2048, 0, false, false, false, "clen=2049_normal");
+    run_case(2064, 2, 2048, 16, true, true, false, "clen=2064_ties_nan");
+    run_case(8192, 4, 2048, 0, false, true, false, "clen=8192_nan");
+    run_case(16384, 4, 2048, 0, false, false, false, "clen=16384_normal");
+    run_case(4096, 4, 2048, 8, true, false, true, "clen=4096_blocks_ties");
+    std::printf("indexer_topk_radix: exact PASS\n");
+}
+
+void check_indexer_expand_cached_idx() {
+    constexpr int kTopK = 2048;
+    constexpr int kHist = 2032;
+    constexpr int kBasePos = 8192;
+    std::vector<std::int32_t> h_cached(kTopK, -1);
+    for (int i = 0; i < kHist - 2; ++i) h_cached[i] = i * 4;
+    // Leave trailing 2 historical entries as -1 to exercise -1 preservation.
+    auto* d_cached = dev_alloc<std::int32_t>(kTopK);
+    dev_up(d_cached, h_cached);
+
+    for (const int T : {1, 4}) {
+        for (const int pos : {kBasePos, kBasePos + 3, kBasePos + 12}) {
+            auto* d_out = dev_alloc<std::int32_t>(static_cast<std::size_t>(kTopK) * T);
+            const Tensor tC(d_cached, DType::I32, {kTopK});
+            Tensor tO(d_out, DType::I32, {kTopK, T});
+            infernix::ops::indexer_expand_cached_idx(tC, tO, kHist, kBasePos, pos);
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                std::fprintf(stderr, "CUDA sync failed (indexer_expand_cached_idx)\n");
+                std::exit(1);
+            }
+            const auto got = dev_down(d_out, static_cast<std::size_t>(kTopK) * T);
+            for (int t = 0; t < T; ++t) {
+                const int recent = (pos + t) - kBasePos + 1;
+                for (int j = 0; j < kTopK; ++j) {
+                    std::int32_t want = -1;
+                    if (j < kHist) {
+                        want = h_cached[j];
+                    } else if (j < kHist + recent) {
+                        want = kBasePos + (j - kHist);
+                    }
+                    const std::int32_t g = got[static_cast<std::size_t>(kTopK) * t + j];
+                    if (g != want) {
+                        std::fprintf(stderr,
+                                     "FAIL: indexer_expand_cached_idx T=%d pos=%d t=%d j=%d "
+                                     "got=%d want=%d\n",
+                                     T, pos, t, j, g, want);
+                        std::exit(1);
+                    }
+                }
+            }
+            cudaFree(d_out);
+        }
+    }
+    cudaFree(d_cached);
+    std::printf("indexer_expand_cached_idx: exact PASS\n");
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(dsa_fp8) {
@@ -627,6 +769,8 @@ INFERNIX_OP_TEST(dsa_fp8) {
     check_indexer_pool_and_hier(4, 128, 512, 35, 259, 64);
     check_indexer_pool_and_hier(4, 128, 256, 20, 44, 64);
     check_qsa_prepare_fused();
+    check_indexer_topk_radix();
+    check_indexer_expand_cached_idx();
     check_dsa_attn_fp8(256, 16, 256, 4, 256, false);
     check_dsa_attn_fp8(256, 16, 513, 4, 128, true);
     check_dsa_attn_fp8(256, 16, 513, 16, 128, true);

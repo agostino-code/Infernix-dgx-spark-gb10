@@ -501,6 +501,7 @@ public:
         }
         st.position = 0;
         st.mtp_position = 0;
+        st.invalidate_indexer_cache();
     }
 
     static constexpr std::size_t kMaxPrefixEntries  = 48;
@@ -923,6 +924,7 @@ public:
         }
         st.position     = static_cast<std::int32_t>(len);
         st.mtp_position = len > 0 ? static_cast<std::int32_t>(len - 1) : 0;
+        st.invalidate_indexer_cache();
         lanes[lane_index].saved_prefix_hidden = snap.last_hidden_buf;
         prefix_stats_.snapshot_hits += 1;
         prefix_stats_.reused_tokens += len;

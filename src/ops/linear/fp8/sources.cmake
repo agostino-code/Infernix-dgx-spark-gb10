@@ -10,6 +10,7 @@ target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n5120_k6144.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n5120_k17408.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n248320_k5120.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/n262144_k3072.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n16384_k2560.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n13312_k2560.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n2560_k6144.cu"

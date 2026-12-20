@@ -32,4 +32,8 @@ void indexer_broadcast_blk8_idx_launch(const Tensor& idx_blk, Tensor& out_idx,
                                        std::int32_t start_pos, cudaStream_t stream,
                                        const Tensor* coarse_idx, std::int32_t coarse_group);
 
+void indexer_expand_cached_idx_launch(const Tensor& cached_idx, Tensor& out_idx,
+                                      std::int32_t k_hist, std::int32_t base_pos,
+                                      std::int32_t pos, cudaStream_t stream);
+
 }  // namespace infernix::ops::detail

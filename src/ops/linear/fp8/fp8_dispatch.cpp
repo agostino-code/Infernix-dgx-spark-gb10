@@ -10,8 +10,8 @@ namespace infernix::ops::detail {
 namespace {
 // fp8_e4m3fn_row_bf16 problems, and fp8_e4m3fn_row_f32 ones (their kernels read FP32 row words).
 const std::array kShapes{&kFp8N14336K5120, &kFp8N16384K5120, &kFp8N34816K5120, &kFp8N5120K6144,
-                         &kFp8N5120K17408,  &kFp8N248320K5120, &kFp8N16384K2560, &kFp8N13312K2560,
-                         &kFp8N2560K6144,   &kFp8N1280K2560,   &kFp8N2560K640};
+                         &kFp8N5120K17408,  &kFp8N248320K5120, &kFp8N262144K3072, &kFp8N16384K2560,
+                         &kFp8N13312K2560,  &kFp8N2560K6144,   &kFp8N1280K2560,   &kFp8N2560K640};
 const std::array kF32Shapes{&kFp8F32N3072K1024, &kFp8F32N248320K3072};
 
 const Fp8LinearShape* find_shape(QType qtype, std::int32_t n, std::int32_t k) noexcept {
@@ -27,7 +27,8 @@ const Fp8LinearShape* find_shape(QType qtype, std::int32_t n, std::int32_t k) no
 
 // The vocabulary heads, the problems that write FP32 logits (A16 and column-invariant routes).
 bool vocabulary_head(const Fp8LinearShape& shape) noexcept {
-    return &shape == &kFp8N248320K5120 || &shape == &kFp8F32N248320K3072;
+    return &shape == &kFp8N248320K5120 || &shape == &kFp8N262144K3072 ||
+           &shape == &kFp8F32N248320K3072;
 }
 
 // The single-term A8 route takes precedence where the policy permits it; the pair route only
@@ -107,7 +108,8 @@ void fp8_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPoli
     const auto& shape = *found;
     // FP32 output: the vocabulary heads' A16 and column-invariant routes only.
     if (out.dtype == DType::FP32 && !vocabulary_head(shape)) {
-        throw std::invalid_argument("fp8 linear: FP32 output needs a [248320, 5120] or [248320, 3072] head");
+        throw std::invalid_argument(
+            "fp8 linear: FP32 output needs a [248320, 5120], [262144, 3072], or [248320, 3072] head");
     }
     if (column_invariant(policy)) {
         if (shape.invariant == nullptr)

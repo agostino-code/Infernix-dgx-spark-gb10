@@ -32,6 +32,12 @@ EngineOptions normalize_nemochonk_options(EngineOptions options) {
     refuse(options.lossless || options.reference, "the lossless route is not supported yet");
     if (options.prefill_chunk == 0) { options.prefill_chunk = 4096; }
     if (options.max_concurrency == 0) { options.max_concurrency = 1; }
+    // Serving consumers (metrics.cpp, request_log.cpp, operational_log.cpp) read both fields
+    // unconditionally. NemoChonk keeps its block-paged prefix snapshots in device memory (up to
+    // kMaxPrefixEntries = 48 snapshots, 0 host RAM).
+    options.context_cache.host_capacity_bytes = 0U;
+    options.context_cache.hybrid.device_snapshot_slots =
+        options.context_cache.enabled ? 48U : 0U;
     return options;
 }
 

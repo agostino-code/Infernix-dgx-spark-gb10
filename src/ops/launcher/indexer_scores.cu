@@ -164,4 +164,15 @@ void indexer_broadcast_blk8_idx_launch(const Tensor& idx_blk, Tensor& out_idx,
     CUDA_CHECK(cudaGetLastError());
 }
 
+void indexer_expand_cached_idx_launch(const Tensor& cached_idx, Tensor& out_idx,
+                                      std::int32_t k_hist, std::int32_t base_pos,
+                                      std::int32_t pos, cudaStream_t stream) {
+    const std::int32_t top_k  = out_idx.ne[0];
+    const std::int32_t tokens = out_idx.ne[1];
+    indexer_expand_cached_idx_kernel<<<static_cast<std::uint32_t>(tokens), 256, 0, stream>>>(
+        static_cast<const std::int32_t*>(cached_idx.data),
+        static_cast<std::int32_t*>(out_idx.data), top_k, k_hist, base_pos, pos, tokens);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace infernix::ops::detail

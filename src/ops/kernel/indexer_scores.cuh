@@ -613,4 +613,26 @@ __global__ void __launch_bounds__(256)
     }
 }
 
+// Expand cached historical top-k indices cached_idx[0 .. k_hist - 1] (all < base_pos, ascending)
+// into out_idx[top_k, tokens] for consecutive decode tokens [pos .. pos + tokens - 1], appending
+// the exact causal recent window [base_pos .. pos + t] in ascending order and padding with -1.
+__global__ void __launch_bounds__(256)
+    indexer_expand_cached_idx_kernel(const std::int32_t* __restrict__ cached_idx,
+                                     std::int32_t* __restrict__ out_idx, std::int32_t top_k,
+                                     std::int32_t k_hist, std::int32_t base_pos, std::int32_t pos,
+                                     std::int32_t tokens) {
+    const std::int32_t t = static_cast<std::int32_t>(blockIdx.x);
+    if (t >= tokens) return;
+    std::int32_t* dst             = out_idx + static_cast<std::int64_t>(top_k) * t;
+    const std::int32_t recent_cnt = (pos + t + 1) - base_pos;
+    for (std::int32_t j = static_cast<std::int32_t>(threadIdx.x); j < top_k; j += 256) {
+        if (j < k_hist) {
+            dst[j] = cached_idx[j];
+        } else {
+            const std::int32_t r = j - k_hist;
+            dst[j]               = (r < recent_cnt) ? (base_pos + r) : -1;
+        }
+    }
+}
+
 }  // namespace infernix::ops

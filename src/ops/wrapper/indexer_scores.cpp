@@ -158,4 +158,19 @@ void indexer_broadcast_blk8_idx(const Tensor& idx_blk, Tensor& out_idx, std::int
                                               coarse_group);
 }
 
+void indexer_expand_cached_idx(const Tensor& cached_idx, Tensor& out_idx, std::int32_t k_hist,
+                               std::int32_t base_pos, std::int32_t pos, cudaStream_t stream) {
+    if (cached_idx.data == nullptr || cached_idx.dtype != DType::I32 ||
+        !cached_idx.is_contiguous() || out_idx.data == nullptr || out_idx.dtype != DType::I32 ||
+        !out_idx.is_contiguous()) {
+        throw std::invalid_argument("indexer_expand_cached_idx: invalid dtypes/contiguity");
+    }
+    const std::int32_t top_k = out_idx.ne[0], tokens = out_idx.ne[1];
+    if (top_k <= 0 || tokens <= 0 || k_hist < 0 || k_hist > top_k || cached_idx.ne[0] < k_hist ||
+        base_pos < 0 || pos < base_pos || (pos + tokens - base_pos) > (top_k - k_hist)) {
+        throw std::invalid_argument("indexer_expand_cached_idx: invalid bounds/shapes");
+    }
+    detail::indexer_expand_cached_idx_launch(cached_idx, out_idx, k_hist, base_pos, pos, stream);
+}
+
 }  // namespace infernix::ops

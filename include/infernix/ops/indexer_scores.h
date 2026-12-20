@@ -67,4 +67,14 @@ void indexer_broadcast_blk8_idx(const Tensor& idx_blk, Tensor& out_idx, std::int
                                 cudaStream_t stream = nullptr, const Tensor* coarse_idx = nullptr,
                                 std::int32_t coarse_group = 0);
 
+/**
+ * Expand cached historical top-k indices cached_idx [top_k] (first k_hist entries < base_pos,
+ * ascending) into out_idx [top_k, T] for consecutive decode tokens [pos .. pos + T - 1],
+ * appending exact causal recent tokens [base_pos .. pos + t] in ascending order and padding
+ * remaining slots with -1. Requires base_pos <= pos and (pos + T - base_pos) <= (top_k - k_hist).
+ */
+void indexer_expand_cached_idx(const Tensor& cached_idx, Tensor& out_idx, std::int32_t k_hist,
+                               std::int32_t base_pos, std::int32_t pos,
+                               cudaStream_t stream = nullptr);
+
 }  // namespace infernix::ops
