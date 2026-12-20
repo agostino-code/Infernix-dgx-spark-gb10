@@ -384,10 +384,29 @@ void dsa_attention_params(const Config& c, const DsaParameters& dsa, const Index
     const float wts_scale = 1.0F / (std::sqrt(static_cast<float>(id)) * std::sqrt(static_cast<float>(ih)));
     Tensor attn = alloc_bf16(arena, qh * kd, tokens);
     constexpr std::int64_t kScoreCapFloats = (64LL << 20) / sizeof(float);
+    constexpr std::int32_t kCoarseGroup    = 8;
+    constexpr std::int32_t kCoarseTopK     = 1024;
+    const bool cached_all                  = (state != nullptr && state->k_cache.data != nullptr);
+    const bool fp8_ik_all                  = cached_all && (state->ik_cache.dtype == DType::FP8_E4M3FN);
+    Tensor ik_coarse;
+    if (need_indexer && fast.qsa_blk8_pool && fast.qsa_hier64_16 && n_total >= 16384 &&
+        static_cast<std::int32_t>(ix.top_k) > 16) {
+        const std::int32_t n_coarse_all = n_total / kCoarseGroup;
+        if (n_coarse_all > kCoarseTopK) {
+            Tensor ik_all  = cached_all ? state->ik_cache.slice(1, 0, n_total) : ik.slice(1, 0, n_total);
+            Tensor iks_all = fp8_ik_all ? state->ik_scales.slice(0, 0, n_total) : Tensor{};
+            ik_coarse      = alloc_bf16(arena, id, n_coarse_all);
+            ops::indexer_pool_k_coarse(ik_all, ik_coarse, kCoarseGroup, stream,
+                                       fp8_ik_all ? &iks_all : nullptr);
+        }
+    }
     for (std::int32_t begin = 0; begin < tokens; ) {
         const std::int32_t n_est = position + begin + 1;
+        const std::int64_t pool_mult = fast.qsa_blk8_pool ? 8LL : 1LL;
         const std::int32_t max_len_for_scores =
-            need_indexer ? static_cast<std::int32_t>(std::max<std::int64_t>(1, kScoreCapFloats / n_est)) : 256;
+            need_indexer
+                ? static_cast<std::int32_t>(std::max<std::int64_t>(1, (kScoreCapFloats / n_est) * pool_mult))
+                : 256;
         const std::int32_t chunk = std::clamp<std::int32_t>(max_len_for_scores, 1, 256);
         const std::int32_t len = std::min(chunk, tokens - begin);
         const std::int32_t n = position + begin + len;
@@ -396,7 +415,7 @@ void dsa_attention_params(const Config& c, const DsaParameters& dsa, const Index
         Tensor q3 = q_c.view({kd, qh, len});
         Tensor out_c = attn.slice(1, begin, len);
         Tensor out3 = out_c.view({kd, qh, len});
-        const bool cached   = (state != nullptr && state->k_cache.data != nullptr);
+        const bool cached   = cached_all;
         Tensor k_c          = cached ? state->k_cache.slice(1, 0, n) : k.slice(1, 0, n);
         Tensor v_c          = cached ? state->v_cache.slice(1, 0, n) : v.slice(1, 0, n);
         const bool fp8_kv   = cached && (state->k_cache.dtype == DType::FP8_E4M3FN);
@@ -404,7 +423,8 @@ void dsa_attention_params(const Config& c, const DsaParameters& dsa, const Index
         Tensor vs_c         = fp8_kv ? state->v_scales.slice(0, 0, n) : Tensor{};
         const Tensor* ks_p  = fp8_kv ? &ks_c : nullptr;
         const Tensor* vs_p  = fp8_kv ? &vs_c : nullptr;
-        if (n <= static_cast<std::int32_t>(ix.top_k)) {
+        const std::int32_t top_k = static_cast<std::int32_t>(ix.top_k);
+        if (n <= top_k) {
             ops::dsa_attention_maybe_sparse(q3, k_c, v_c, nullptr, position + begin, out3,
                                             attn_scale, stream, &arena, ks_p, vs_p);
         } else {
@@ -412,18 +432,62 @@ void dsa_attention_params(const Config& c, const DsaParameters& dsa, const Index
             Tensor iq3 = iq_c.view({id, ih, len});
             Tensor iw_c = iw.slice(1, begin, len);
             Tensor ik_c = cached ? state->ik_cache.slice(1, 0, n) : ik.slice(1, 0, n);
-            const bool fp8_ik = cached && (state->ik_cache.dtype == DType::FP8_E4M3FN);
+            const bool fp8_ik = fp8_ik_all;
             Tensor iks_c      = fp8_ik ? state->ik_scales.slice(0, 0, n) : Tensor{};
-            Tensor scores = arena.alloc(DType::FP32, {n, len});
-            ops::indexer_scores(iq3, ik_c, iw_c, scores, ih, id, wts_scale, stream,
-                                fp8_ik ? &iks_c : nullptr);
-            Tensor lens = arena.alloc(DType::I32, {len});
-            ops::fill_causal_lens(lens, position + begin + 1, stream);
-            const std::int32_t k_eff = std::min<std::int32_t>(static_cast<std::int32_t>(ix.top_k), n);
-            Tensor idx = arena.alloc(DType::I32, {k_eff, len});
-            ops::indexer_topk(scores, lens, nullptr, idx, k_eff, 0, stream);
-            ops::dsa_attention_maybe_sparse(q3, k_c, v_c, &idx, position + begin, out3,
-                                            attn_scale, stream, &arena, ks_p, vs_p);
+            const Tensor* iks_p = fp8_ik ? &iks_c : nullptr;
+            const std::int32_t k_eff = std::min<std::int32_t>(top_k, n);
+            if (fast.qsa_blk8_pool && len >= 16 && top_k > 16) {
+                const std::int32_t n_blk  = (len + 7) / 8;
+                const std::int32_t k_pool = top_k - 8;
+                Tensor iq_blk  = arena.alloc(DType::BF16, {id, ih, n_blk});
+                Tensor iw_blk  = arena.alloc(DType::BF16, {ih, n_blk});
+                Tensor len_blk = arena.alloc(DType::I32, {n_blk});
+                Tensor idx_blk = arena.alloc(DType::I32, {k_pool, n_blk});
+                Tensor idx     = arena.alloc(DType::I32, {top_k, len});
+                const bool use_hier = fast.qsa_hier64_16 && (ik_coarse.data != nullptr) &&
+                                      (n >= 16384) && ((position + begin) >= kCoarseTopK * kCoarseGroup);
+                if (use_hier) {
+                    const std::int32_t n_coarse = n / kCoarseGroup;
+                    const std::int32_t n_cand   = kCoarseTopK * kCoarseGroup + kCoarseGroup;
+                    Tensor coarse_lens = arena.alloc(DType::I32, {n_blk});
+                    Tensor fine_lens   = arena.alloc(DType::I32, {n_blk});
+                    ops::indexer_pool_q_blk8(iq3, iw_c, iq_blk, iw_blk, len_blk, position + begin,
+                                             stream, &coarse_lens, kCoarseGroup, &fine_lens, n_cand);
+                    Tensor ik_coarse_c   = ik_coarse.slice(1, 0, n_coarse);
+                    Tensor coarse_scores = arena.alloc(DType::FP32, {n_coarse, n_blk});
+                    ops::indexer_scores(iq_blk, ik_coarse_c, iw_blk, coarse_scores, ih, id,
+                                        wts_scale, stream);
+                    Tensor coarse_idx = arena.alloc(DType::I32, {kCoarseTopK, n_blk});
+                    ops::indexer_topk(coarse_scores, coarse_lens, nullptr, coarse_idx, kCoarseTopK,
+                                      0, stream);
+                    Tensor fine_scores = arena.alloc(DType::FP32, {n_cand, n_blk});
+                    ops::indexer_scores_gathered(iq_blk, ik_c, iw_blk, coarse_idx, position + begin,
+                                                 kCoarseGroup, fine_scores, ih, id, wts_scale,
+                                                 stream, iks_p);
+                    ops::indexer_topk(fine_scores, fine_lens, nullptr, idx_blk, k_pool, 0, stream);
+                    ops::indexer_broadcast_blk8_idx(idx_blk, idx, position + begin, stream,
+                                                    &coarse_idx, kCoarseGroup);
+                } else {
+                    ops::indexer_pool_q_blk8(iq3, iw_c, iq_blk, iw_blk, len_blk, position + begin,
+                                             stream);
+                    Tensor scores = arena.alloc(DType::FP32, {n, n_blk});
+                    ops::indexer_scores(iq_blk, ik_c, iw_blk, scores, ih, id, wts_scale, stream,
+                                        iks_p);
+                    ops::indexer_topk(scores, len_blk, nullptr, idx_blk, k_pool, 0, stream);
+                    ops::indexer_broadcast_blk8_idx(idx_blk, idx, position + begin, stream);
+                }
+                ops::dsa_attention_maybe_sparse(q3, k_c, v_c, &idx, position + begin, out3,
+                                                attn_scale, stream, &arena, ks_p, vs_p);
+            } else {
+                Tensor scores = arena.alloc(DType::FP32, {n, len});
+                ops::indexer_scores(iq3, ik_c, iw_c, scores, ih, id, wts_scale, stream, iks_p);
+                Tensor lens = arena.alloc(DType::I32, {len});
+                ops::fill_causal_lens(lens, position + begin + 1, stream);
+                Tensor idx = arena.alloc(DType::I32, {k_eff, len});
+                ops::indexer_topk(scores, lens, nullptr, idx, k_eff, 0, stream);
+                ops::dsa_attention_maybe_sparse(q3, k_c, v_c, &idx, position + begin, out3,
+                                                attn_scale, stream, &arena, ks_p, vs_p);
+            }
         }
         begin += len;
     }

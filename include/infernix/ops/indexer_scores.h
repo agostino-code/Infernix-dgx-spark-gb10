@@ -27,4 +27,44 @@ void indexer_scores(const Tensor& q, const Tensor& k, const Tensor& wts, Tensor&
                     std::int32_t heads, std::int32_t head_dim, float wts_scale,
                     cudaStream_t stream = nullptr, const Tensor* k_scales = nullptr);
 
+/**
+ * Pool consecutive indexer queries in blocks of 8 tokens for prefill QsaBlk8Pool.
+ * q: BF16 [head_dim, heads, T]; wts: BF16 [heads, T];
+ * q_blk: BF16 [head_dim, heads, B]; wts_blk: BF16 [heads, B];
+ * len_blk: I32 [B] (= start_pos + b * 8);
+ * coarse_len_blk: optional I32 [B] (= (start_pos + b * 8) / coarse_group when coarse_group > 0).
+ */
+void indexer_pool_q_blk8(const Tensor& q, const Tensor& wts, Tensor& q_blk, Tensor& wts_blk,
+                         Tensor& len_blk, std::int32_t start_pos, cudaStream_t stream = nullptr,
+                         Tensor* coarse_len_blk = nullptr, std::int32_t coarse_group = 0,
+                         Tensor* fine_len_blk = nullptr, std::int32_t fine_cand = 0);
+
+/**
+ * Pool consecutive indexer keys (BF16 or FP8_E4M3FN with k_scales) into coarse mean keys
+ * BF16 [head_dim, n_coarse] with group_size tokens per coarse block (QsaHier64_16).
+ */
+void indexer_pool_k_coarse(const Tensor& k, Tensor& k_coarse, std::int32_t group_size,
+                           cudaStream_t stream = nullptr, const Tensor* k_scales = nullptr);
+
+/**
+ * Score pooled indexer queries q [head_dim, heads, B] against gathered candidate keys selected
+ * by coarse_idx I32 [k_coarse, B] (expanding each coarse block to group_size tokens) plus any
+ * causal tail tokens [((start_pos+8b)&~(G-1)), start_pos+8b). Invalid slots receive NaN.
+ * out: FP32 [k_coarse * group_size + group_size, B].
+ */
+void indexer_scores_gathered(const Tensor& q, const Tensor& k, const Tensor& wts,
+                             const Tensor& coarse_idx, std::int32_t start_pos,
+                             std::int32_t group_size, Tensor& out, std::int32_t heads,
+                             std::int32_t head_dim, float wts_scale,
+                             cudaStream_t stream = nullptr, const Tensor* k_scales = nullptr);
+
+/**
+ * Broadcast block-8 pooled top-k indices idx_blk [k_pool, B] (k_pool == top_k - 8) to per-token
+ * out_idx [top_k, T], enforcing strict causality and appending the local block keys [pos0..pos0+r].
+ * If coarse_idx != nullptr (QsaHier64_16), remaps candidate slot indices through coarse_idx.
+ */
+void indexer_broadcast_blk8_idx(const Tensor& idx_blk, Tensor& out_idx, std::int32_t start_pos,
+                                cudaStream_t stream = nullptr, const Tensor* coarse_idx = nullptr,
+                                std::int32_t coarse_group = 0);
+
 }  // namespace infernix::ops

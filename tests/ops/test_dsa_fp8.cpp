@@ -306,6 +306,192 @@ void check_dsa_attn_fp8(int d, int heads, int n, int T, int topk, bool sparse) {
     if (d_idx != nullptr) cudaFree(d_idx);
 }
 
+void check_indexer_pool_and_hier(int heads, int d, int n, int T, int start_pos, int top_k) {
+    std::mt19937 rng(707 + n + T * 5 + start_pos);
+    std::normal_distribution<float> nd(0.0F, 0.7F);
+    const int n_blk = (T + 7) / 8;
+    const int k_pool = top_k - 8;
+    constexpr int kG = 8;
+    const int n_coarse = n / kG;
+    const int k_coarse = std::min(16, n_coarse);
+    const int n_cand = k_coarse * kG + kG;
+    const float wts_scale = 1.0F / (std::sqrt(static_cast<float>(d)) * std::sqrt(static_cast<float>(heads)));
+
+    std::vector<__nv_bfloat16> h_q(static_cast<std::size_t>(d) * heads * T);
+    std::vector<__nv_bfloat16> h_w(static_cast<std::size_t>(heads) * T);
+    std::vector<__nv_bfloat16> h_kb(static_cast<std::size_t>(d) * n);
+    for (auto& v : h_q) v = to_bf16(nd(rng));
+    for (auto& v : h_w) v = to_bf16(std::abs(nd(rng)) + 0.1F);
+    for (auto& v : h_kb) v = to_bf16(nd(rng));
+
+    auto* d_q   = dev_alloc<__nv_bfloat16>(h_q.size());
+    auto* d_w   = dev_alloc<__nv_bfloat16>(h_w.size());
+    auto* d_kb  = dev_alloc<__nv_bfloat16>(h_kb.size());
+    auto* d_k8  = dev_alloc<std::uint8_t>(h_kb.size());
+    auto* d_ks  = dev_alloc<float>(n);
+    auto* d_qb  = dev_alloc<__nv_bfloat16>(static_cast<std::size_t>(d) * heads * n_blk);
+    auto* d_wb  = dev_alloc<__nv_bfloat16>(static_cast<std::size_t>(heads) * n_blk);
+    auto* d_lb  = dev_alloc<std::int32_t>(n_blk);
+    auto* d_clb = dev_alloc<std::int32_t>(n_blk);
+    auto* d_flb = dev_alloc<std::int32_t>(n_blk);
+    auto* d_kc  = dev_alloc<__nv_bfloat16>(static_cast<std::size_t>(d) * n_coarse);
+    auto* d_cidx = dev_alloc<std::int32_t>(static_cast<std::size_t>(k_coarse) * n_blk);
+    auto* d_fsc  = dev_alloc<float>(static_cast<std::size_t>(n_cand) * n_blk);
+    auto* d_ib   = dev_alloc<std::int32_t>(static_cast<std::size_t>(k_pool) * n_blk);
+    auto* d_out  = dev_alloc<std::int32_t>(static_cast<std::size_t>(top_k) * T);
+
+    dev_up(d_q, h_q); dev_up(d_w, h_w); dev_up(d_kb, h_kb);
+
+    Tensor tq(d_q, DType::BF16, {d, heads, T});
+    Tensor tw(d_w, DType::BF16, {heads, T});
+    Tensor tkb(d_kb, DType::BF16, {d, n});
+    Tensor tk8(d_k8, DType::FP8_E4M3FN, {d, n});
+    Tensor tks(d_ks, DType::FP32, {n});
+    Tensor tqb(d_qb, DType::BF16, {d, heads, n_blk});
+    Tensor twb(d_wb, DType::BF16, {heads, n_blk});
+    Tensor tlb(d_lb, DType::I32, {n_blk});
+    Tensor tclb(d_clb, DType::I32, {n_blk});
+    Tensor tflb(d_flb, DType::I32, {n_blk});
+    Tensor tkc(d_kc, DType::BF16, {d, n_coarse});
+    Tensor tcidx(d_cidx, DType::I32, {k_coarse, n_blk});
+    Tensor tfsc(d_fsc, DType::FP32, {n_cand, n_blk});
+    Tensor tib(d_ib, DType::I32, {k_pool, n_blk});
+    Tensor tout(d_out, DType::I32, {top_k, T});
+
+    infernix::ops::dsa_quantize_fp8_rows(tkb, tk8, tks);
+    infernix::ops::indexer_pool_q_blk8(tq, tw, tqb, twb, tlb, start_pos, nullptr, &tclb, kG, &tflb, n_cand);
+    infernix::ops::indexer_pool_k_coarse(tk8, tkc, kG, nullptr, &tks);
+
+    // Deterministic strictly-increasing coarse indices < pos0/8 per block.
+    std::vector<std::int32_t> h_cidx(static_cast<std::size_t>(k_coarse) * n_blk, -1);
+    for (int b = 0; b < n_blk; ++b) {
+        const int max_cb = (start_pos + b * 8) / kG;
+        for (int j = 0; j < k_coarse && j < max_cb; ++j) {
+            h_cidx[static_cast<std::size_t>(b) * k_coarse + j] = (j * max_cb) / std::max(k_coarse, 1);
+        }
+    }
+    dev_up(d_cidx, h_cidx);
+    infernix::ops::indexer_scores_gathered(tqb, tk8, twb, tcidx, start_pos, kG, tfsc, heads, d,
+                                           wts_scale, nullptr, &tks);
+    // Test broadcast + remap with synthetic ascending fine slots [0..k_pool-1].
+    std::vector<std::int32_t> h_ib(static_cast<std::size_t>(k_pool) * n_blk);
+    for (int b = 0; b < n_blk; ++b) {
+        for (int j = 0; j < k_pool; ++j) h_ib[static_cast<std::size_t>(b) * k_pool + j] = j;
+    }
+    dev_up(d_ib, h_ib);
+    infernix::ops::indexer_broadcast_blk8_idx(tib, tout, start_pos, nullptr, &tcidx, kG);
+
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        std::fprintf(stderr, "CUDA sync failed (indexer_pool_and_hier)\n");
+        std::exit(1);
+    }
+
+    auto h_k8  = dev_down(d_k8, h_kb.size());
+    auto h_ks  = dev_down(d_ks, n);
+    auto h_qb  = dev_down(d_qb, static_cast<std::size_t>(d) * heads * n_blk);
+    auto h_wb  = dev_down(d_wb, static_cast<std::size_t>(heads) * n_blk);
+    auto h_kc  = dev_down(d_kc, static_cast<std::size_t>(d) * n_coarse);
+    auto h_fsc = dev_down(d_fsc, static_cast<std::size_t>(n_cand) * n_blk);
+    auto h_out = dev_down(d_out, static_cast<std::size_t>(top_k) * T);
+
+    // 1. Oracle for indexer_pool_k_coarse.
+    double k_se = 0.0, k_sr = 0.0;
+    for (int cb = 0; cb < n_coarse; ++cb) {
+        for (int i = 0; i < d; ++i) {
+            double acc = 0.0;
+            for (int g = 0; g < kG; ++g) {
+                const int row = cb * kG + g;
+                acc += static_cast<double>(from_fp8(h_k8[static_cast<std::size_t>(row) * d + i])) *
+                       static_cast<double>(h_ks[row]);
+            }
+            const double ref = acc / kG;
+            const double got = from_bf16(h_kc[static_cast<std::size_t>(cb) * d + i]);
+            k_se += (got - ref) * (got - ref);
+            k_sr += ref * ref;
+        }
+    }
+    const double kc_rms = std::sqrt(k_se / std::max(k_sr, 1e-30));
+
+    // 2. Oracle for indexer_scores_gathered (FP64 exact from stored pooled Q, W, FP8 K+scales).
+    double f_se = 0.0, f_sr = 0.0;
+    for (int b = 0; b < n_blk; ++b) {
+        const int pos0 = start_pos + b * 8;
+        const int tbase = pos0 & ~(kG - 1);
+        const int tcnt  = pos0 & (kG - 1);
+        for (int c = 0; c < n_cand; ++c) {
+            int kid = -1;
+            if (c < k_coarse * kG) {
+                const int cb = h_cidx[static_cast<std::size_t>(b) * k_coarse + (c / kG)];
+                if (cb >= 0 && cb * kG + (c % kG) < pos0) kid = cb * kG + (c % kG);
+            } else {
+                const int toff = c - k_coarse * kG;
+                if (toff < tcnt) kid = tbase + toff;
+            }
+            const float got = h_fsc[static_cast<std::size_t>(b) * n_cand + c];
+            if (kid < 0) {
+                if (!std::isnan(got)) {
+                    std::fprintf(stderr, "FAIL: expected NaN for invalid gathered slot b=%d c=%d\n", b, c);
+                    std::exit(1);
+                }
+                continue;
+            }
+            double acc = 0.0;
+            for (int h = 0; h < heads; ++h) {
+                double dot = 0.0;
+                for (int i = 0; i < d; ++i) {
+                    const double qv = from_bf16(h_qb[(static_cast<std::size_t>(b) * heads + h) * d + i]);
+                    const double kv = static_cast<double>(from_fp8(h_k8[static_cast<std::size_t>(kid) * d + i])) *
+                                      static_cast<double>(h_ks[kid]);
+                    dot += qv * kv;
+                }
+                const double w = from_bf16(to_bf16(from_bf16(h_wb[static_cast<std::size_t>(b) * heads + h]) * wts_scale));
+                acc += std::max(dot, 0.0) * w;
+            }
+            f_se += (got - acc) * (got - acc);
+            f_sr += acc * acc;
+        }
+    }
+    const double fs_rms = std::sqrt(f_se / std::max(f_sr, 1e-30));
+
+    // 3. Strict causality & local-key preservation check on broadcast output.
+    for (int t = 0; t < T; ++t) {
+        const int causal_len = start_pos + t + 1;
+        const int b = t / 8;
+        const int r = t % 8;
+        const int pos0 = start_pos + b * 8;
+        int prev = -1;
+        for (int j = 0; j < top_k; ++j) {
+            const int id = h_out[static_cast<std::size_t>(t) * top_k + j];
+            if (id >= 0) {
+                if (id >= causal_len || id <= prev) {
+                    std::fprintf(stderr, "FAIL: causality/order violated t=%d j=%d id=%d prev=%d clen=%d\n",
+                                 t, j, id, prev, causal_len);
+                    std::exit(1);
+                }
+                prev = id;
+            }
+        }
+        if (causal_len > top_k) {
+            for (int loc = 0; loc <= r; ++loc) {
+                if (h_out[static_cast<std::size_t>(t) * top_k + k_pool + loc] != pos0 + loc) {
+                    std::fprintf(stderr, "FAIL: missing local key t=%d loc=%d\n", t, loc);
+                    std::exit(1);
+                }
+            }
+        }
+    }
+    std::printf("indexer_pool_hier H=%d D=%d n=%d T=%d pos=%d: kc_rms=%.3e fs_rms=%.3e\n", heads, d,
+                n, T, start_pos, kc_rms, fs_rms);
+    if (!std::isfinite(kc_rms) || kc_rms > 1.0e-2 || !std::isfinite(fs_rms) || fs_rms > 1.0e-5) {
+        std::fprintf(stderr, "FAIL: indexer_pool_hier rms out of bounds\n");
+        std::exit(1);
+    }
+
+    cudaFree(d_q); cudaFree(d_w); cudaFree(d_kb); cudaFree(d_k8); cudaFree(d_ks);
+    cudaFree(d_qb); cudaFree(d_wb); cudaFree(d_lb); cudaFree(d_clb); cudaFree(d_flb);
+    cudaFree(d_kc); cudaFree(d_cidx); cudaFree(d_fsc); cudaFree(d_ib); cudaFree(d_out);
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(dsa_fp8) {
@@ -316,8 +502,11 @@ INFERNIX_OP_TEST(dsa_fp8) {
     check_quantize(128, 513);
     check_quantize(256, 513);
     check_indexer_fp8(4, 128, 513, 1);
+    check_indexer_fp8(4, 128, 1029, 4);
     check_indexer_fp8(4, 128, 1029, 17);
     check_indexer_fp8(4, 64, 129, 5);
+    check_indexer_pool_and_hier(4, 128, 512, 35, 259, 64);
+    check_indexer_pool_and_hier(4, 128, 256, 20, 44, 64);
     check_dsa_attn_fp8(256, 16, 256, 4, 256, false);
     check_dsa_attn_fp8(256, 16, 513, 4, 128, true);
     check_dsa_attn_fp8(256, 16, 513, 16, 128, true);

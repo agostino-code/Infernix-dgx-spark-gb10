@@ -60,12 +60,14 @@ int main() {
         check(sel.selected(FastPath::Fp16GdnState), "default selects Fp16GdnState");
         check(!sel.selected(FastPath::Bf16GdnState), "default does not select Bf16GdnState");
         check(sel.selected(FastPath::PromptPv8), "default selects PromptPv8 on fp8-kv/indexer config");
+        check(sel.selected(FastPath::QsaBlk8Pool), "default selects QsaBlk8Pool");
+        check(!sel.selected(FastPath::QsaHier64_16), "QsaHier64_16 opt-in pending qualification");
         check(!sel.request_invariant(), "default fast paths are not request_invariant");
         const auto fwd = sel.forward();
         check(ops::has_route(fwd.prefill_routes, ops::LinearRoutes::Nvfp4A4Pair), "prefill Nvfp4A4Pair");
         check(fwd.router_mma && fwd.screened_lm_head && fwd.expert_a4_prefill &&
                   fwd.batched_decode && fwd.fp16_gdn_state && !fwd.bf16_gdn_state &&
-                  fwd.fp8_kv_cache && fwd.fp8_indexer,
+                  fwd.fp8_kv_cache && fwd.fp8_indexer && fwd.qsa_blk8_pool && !fwd.qsa_hier64_16,
               "default forward flags set");
     }
 
