@@ -7,6 +7,7 @@ set(infernix_op_tests
   window_indices
   moe_experts_vq
   mxfp4_moe
+  sigmoid_router
   vq_ds41_dequant
   swiglu_clamp
   moe_router
@@ -61,6 +62,7 @@ set(infernix_op_family_engram_lookup elementwise)
 set(infernix_op_family_window_indices elementwise)
 set(infernix_op_family_moe_experts_vq elementwise)
 set(infernix_op_family_mxfp4_moe elementwise)
+set(infernix_op_family_sigmoid_router elementwise)
 set(infernix_op_family_vq_ds41_dequant elementwise)
 set(infernix_op_family_swiglu_clamp elementwise)
 set(infernix_op_family_moe_router elementwise)
