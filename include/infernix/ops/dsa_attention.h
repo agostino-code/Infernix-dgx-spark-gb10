@@ -34,7 +34,8 @@ void dsa_attention_maybe_sparse(const Tensor& q, const Tensor& k, const Tensor& 
                                 float scale, cudaStream_t stream = nullptr,
                                 WorkspaceArena* workspace = nullptr,
                                 const Tensor* k_scales = nullptr,
-                                const Tensor* v_scales = nullptr);
+                                const Tensor* v_scales = nullptr,
+                                bool batch_split_attention = false);
 
 /**
  * Row-quantize BF16 [D, T] to FP8 E4M3FN [D, T] with per-row FP32 scales [T] (`scale = max(|row|)/448`).

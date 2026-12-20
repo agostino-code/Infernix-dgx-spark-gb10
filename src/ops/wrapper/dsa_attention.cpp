@@ -11,7 +11,8 @@ namespace infernix::ops {
 void dsa_attention_maybe_sparse(const Tensor& q, const Tensor& k, const Tensor& v,
                                 const Tensor* idx, std::int32_t start_position, Tensor& out,
                                 float scale, cudaStream_t stream, WorkspaceArena* workspace,
-                                const Tensor* k_scales, const Tensor* v_scales) {
+                                const Tensor* k_scales, const Tensor* v_scales,
+                                bool batch_split_attention) {
     if (q.data == nullptr || q.dtype != DType::BF16 || !q.is_contiguous() ||
         out.data == nullptr || out.dtype != DType::BF16 || !out.is_contiguous()) {
         throw std::invalid_argument("dsa_attention: q/out must be contiguous BF16");
@@ -58,7 +59,7 @@ void dsa_attention_maybe_sparse(const Tensor& q, const Tensor& k, const Tensor& 
     }
     if (!std::isfinite(scale)) { throw std::invalid_argument("dsa_attention: scale must be finite"); }
     detail::dsa_attention_launch(q, k, v, idx, start_position, out, scale, stream, workspace,
-                                 k_scales, v_scales);
+                                 k_scales, v_scales, batch_split_attention);
 }
 
 void dsa_quantize_fp8_rows(const Tensor& src_bf16, Tensor& dst_fp8, Tensor& dst_scales,

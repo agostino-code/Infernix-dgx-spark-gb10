@@ -267,6 +267,8 @@ public:
                    "the mtp_h_a allocation");
         check_cuda(cudaMalloc(&d_mtp_h_b, kMaximumConcurrency * static_cast<std::size_t>(H) * 2),
                    "the mtp_h_b allocation");
+        check_cuda(cudaMalloc(&d_prefill_carry, kMaximumConcurrency * static_cast<std::size_t>(H) * 2),
+                   "the prefill_carry allocation");
         mtp_draft_tokens = params.mtp.has_value() ? std::min<std::uint32_t>(options.mtp_draft_tokens, 7U) : 0U;
         ngram_draft_tokens = std::min<std::uint32_t>(options.ngram_draft_tokens, 15U);
         ngram_min_match    = std::clamp<std::uint32_t>(options.ngram_min_match, 4U, 64U);
@@ -344,6 +346,7 @@ public:
         if (d_top_rows != nullptr) cudaFree(d_top_rows);
         if (d_batch_configs != nullptr) cudaFree(d_batch_configs);
         if (d_verify_logits != nullptr) cudaFree(d_verify_logits);
+        if (d_prefill_carry != nullptr) cudaFree(d_prefill_carry);
         if (d_mtp_h_b != nullptr) cudaFree(d_mtp_h_b);
         if (d_mtp_h_a != nullptr) cudaFree(d_mtp_h_a);
         if (d_batch_hidden != nullptr) cudaFree(d_batch_hidden);
@@ -691,7 +694,10 @@ public:
         std::uint32_t reused_tokens = 0;
         PrefixReusePath reuse_path  = PrefixReusePath::Root;
         const std::uint8_t* saved_prefix_hidden = nullptr;
-        std::uint32_t processed = 0;  // prompt tokens consumed (the whole prompt after the prefill)
+        std::uint32_t prefill_cursor = 0;
+        bool prefill_have_carry = false;
+        bool decode_ready = false;
+        std::uint32_t processed = 0;  // prompt suffix tokens consumed so far
         std::int32_t pos = 0;         // the next position the state will consume
         TokenId last = -1;            // the token the next decode consumes (the last accepted output)
         TokenId pending = -1;         // the sampled token of the open pending batch
@@ -786,6 +792,7 @@ public:
     std::uint8_t* d_batch_hidden = nullptr;
     std::uint8_t* d_mtp_h_a = nullptr;
     std::uint8_t* d_mtp_h_b = nullptr;
+    std::uint8_t* d_prefill_carry = nullptr;
     std::uint8_t* d_verify_logits = nullptr;
     void* d_batch_configs = nullptr;
     std::int32_t* d_top_rows = nullptr;
@@ -1249,6 +1256,9 @@ public:
             lane.reuse_path    = PrefixReusePath::Root;
             zero_gdp_state(lane_id.value);
         }
+        lane.prefill_cursor = lane.reused_tokens;
+        lane.prefill_have_carry = false;
+        lane.decode_ready = false;
         check_cuda(cudaMemsetAsync(counts + static_cast<std::size_t>(lane_id.value) * vocab, 0,
                                    static_cast<std::size_t>(vocab) * 4, stream),
                    "the counts zero");
@@ -1293,6 +1303,15 @@ public:
         return out;
     }
 
+    bool other_lane_decoding(std::uint32_t self_idx) const noexcept {
+        for (std::uint32_t i = 0; i < lanes.size(); ++i) {
+            if (i != self_idx && lanes[i].bound && lanes[i].decode_ready && !lanes[i].terminal) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     PrefillProgress advance_prefill(SequenceHandle sequence) {
         PrefillProgress progress;
         Lane& lane = lane_for(sequence);
@@ -1302,89 +1321,96 @@ public:
         progress.summary.prompt_tokens = n;
         progress.summary.reused_prompt_tokens = reused;
         progress.summary.prefix_reuse_path = lane.reuse_path;
-        if (lane.processed != 0) {
+        if (lane.prefill_cursor >= n) {
             throw std::logic_error("nemochonk prefill: the prompt was already prefilled");
         }
         if (n == 0 || n > max_context) {
             throw std::invalid_argument("nemochonk prefill: the prompt is empty or exceeds max_context");
         }
         const std::uint32_t idx = lane_index_of(lane);
+        // IdleWidePrefill: run full prefill_chunk (4096) when idle or on short prompts (<= chunk)
+        // so concurrent short batches enter batched decode immediately at peak prefill speed;
+        // on long prompts (> prefill_chunk) while another lane is decode-ready, step in 2048-token
+        // chunks (~370 ms) so --decode-share interleaves decode rounds without multi-second stalls.
+        const std::uint32_t begin     = lane.prefill_cursor;
+        const std::uint32_t remaining = n - begin;
+        const std::uint32_t step_chunk =
+            (options.fast_paths.idle_wide_prefill && other_lane_decoding(idx) &&
+             remaining > prefill_chunk)
+                ? std::min<std::uint32_t>(prefill_chunk, 2048U)
+                : prefill_chunk;
+        const std::uint32_t count = std::min(step_chunk, remaining);
+        const bool is_final       = (begin + count >= n);
         {
             auto scope = arena->scope();
-            const std::uint32_t remaining = n > reused ? (n - reused) : 0;
-            const std::uint32_t chunk = std::min(std::max<std::uint32_t>(1, remaining), prefill_chunk);
-            Tensor ids_tensor = arena->alloc(DType::I32, {static_cast<std::int32_t>(chunk)});
-            Tensor hidden_tensor = arena->alloc(DType::BF16, {H, static_cast<std::int32_t>(chunk)});
-            Tensor carry_h;
-            if (mtp_draft_tokens > 0 && params.mtp.has_value()) {
-                carry_h = arena->alloc(DType::BF16, {H, 1});
-            }
-            bool have_carry = false;
-            if (reused > 0 && lane.saved_prefix_hidden != nullptr && carry_h.data != nullptr) {
+            Tensor ids_part = arena->alloc(DType::I32, {static_cast<std::int32_t>(count)});
+            Tensor hidden_part = arena->alloc(DType::BF16, {H, static_cast<std::int32_t>(count)});
+            Tensor carry_h(d_prefill_carry + static_cast<std::size_t>(idx) * H * 2, DType::BF16,
+                           {H, 1});
+            if (begin == reused && reused > 0 && lane.saved_prefix_hidden != nullptr &&
+                mtp_draft_tokens > 0 && params.mtp.has_value()) {
                 check_cuda(cudaMemcpyAsync(carry_h.data, lane.saved_prefix_hidden,
                                            static_cast<std::size_t>(H) * 2,
                                            cudaMemcpyDeviceToDevice, stream),
                            "the prefix carry hidden copy");
-                have_carry = true;
+                lane.prefill_have_carry = true;
             }
             auto& st = state_for(idx);
-            std::uint32_t final_count = 0;
-            for (std::uint32_t begin = reused; begin < n; ) {
-                const std::uint32_t count = std::min(chunk, n - begin);
-                final_count = count;
-                Tensor ids_part = ids_tensor.slice(0, 0, static_cast<std::int32_t>(count));
-                Tensor hidden_part = hidden_tensor.slice(1, 0, static_cast<std::int32_t>(count));
-                check_cuda(cudaMemcpyAsync(ids_part.data, lane.prompt.data() + begin,
-                                           static_cast<std::size_t>(count) * sizeof(TokenId),
-                                           cudaMemcpyHostToDevice, stream),
-                           "the prompt ids chunk copy");
-                execution::prefill_forward(params, config, ids_part, hidden_part, nullptr, *arena,
-                                           execution, &st, &moe_side, options.fast_paths);
-                if (mtp_draft_tokens > 0 && params.mtp.has_value()) {
-                    if (have_carry) {
-                        Tensor first_id = ids_part.slice(0, 0, 1);
-                        execution::mtp_append_history(params, config, first_id, carry_h, *arena,
-                                                      execution, st,
-                                                      static_cast<std::int32_t>(begin - 1),
-                                                      options.fast_paths);
-                    }
-                    if (count > 1) {
-                        Tensor next_ids = ids_part.slice(0, 1, static_cast<std::int32_t>(count - 1));
-                        Tensor prev_h = hidden_part.slice(1, 0, static_cast<std::int32_t>(count - 1));
-                        execution::mtp_append_history(params, config, next_ids, prev_h, *arena,
-                                                      execution, st,
-                                                      static_cast<std::int32_t>(begin),
-                                                      options.fast_paths);
-                    }
-                    if (begin + count < n) {
-                        check_cuda(cudaMemcpyAsync(carry_h.data,
-                                                   static_cast<const std::uint8_t*>(hidden_part.data) +
-                                                       static_cast<std::size_t>(count - 1) * H * 2,
-                                                   static_cast<std::size_t>(H) * 2,
-                                                   cudaMemcpyDeviceToDevice, stream),
-                                   "the MTP carry hidden copy");
-                        have_carry = true;
-                    }
+            check_cuda(cudaMemcpyAsync(ids_part.data, lane.prompt.data() + begin,
+                                       static_cast<std::size_t>(count) * sizeof(TokenId),
+                                       cudaMemcpyHostToDevice, stream),
+                       "the prompt ids chunk copy");
+            execution::prefill_forward(params, config, ids_part, hidden_part, nullptr, *arena,
+                                       execution, &st, &moe_side, options.fast_paths);
+            if (mtp_draft_tokens > 0 && params.mtp.has_value()) {
+                if (lane.prefill_have_carry) {
+                    Tensor first_id = ids_part.slice(0, 0, 1);
+                    execution::mtp_append_history(params, config, first_id, carry_h, *arena,
+                                                  execution, st,
+                                                  static_cast<std::int32_t>(begin - 1),
+                                                  options.fast_paths);
                 }
-                begin += count;
-                // Save prefix tap snapshot at prompt end (<= max_cached_tokens) or tap boundary.
-                if (begin <= max_cached_tokens &&
-                    (begin == n || (begin % kTapStep) == 0)) {
-                    std::vector<TokenId> prefix_toks(lane.prompt.begin(),
-                                                     lane.prompt.begin() + begin);
-                    const std::uint8_t* col_ptr =
-                        static_cast<const std::uint8_t*>(hidden_part.data) +
-                        static_cast<std::size_t>(count - 1) * H * 2;
-                    save_prefix_snapshot(idx, prefix_toks, col_ptr, false);
+                if (count > 1) {
+                    Tensor next_ids = ids_part.slice(0, 1, static_cast<std::int32_t>(count - 1));
+                    Tensor prev_h = hidden_part.slice(1, 0, static_cast<std::int32_t>(count - 1));
+                    execution::mtp_append_history(params, config, next_ids, prev_h, *arena,
+                                                  execution, st,
+                                                  static_cast<std::int32_t>(begin),
+                                                  options.fast_paths);
+                }
+                if (!is_final) {
+                    check_cuda(cudaMemcpyAsync(carry_h.data,
+                                               static_cast<const std::uint8_t*>(hidden_part.data) +
+                                                   static_cast<std::size_t>(count - 1) * H * 2,
+                                               static_cast<std::size_t>(H) * 2,
+                                               cudaMemcpyDeviceToDevice, stream),
+                               "the MTP carry hidden copy");
+                    lane.prefill_have_carry = true;
                 }
             }
-            lane.processed = n;
+            const std::uint32_t next_pos = begin + count;
+            lane.prefill_cursor = next_pos;
+            lane.processed += count;
             lane.pos = st.position;
+            progress.processed_prompt_tokens = count;
+            const std::uint8_t* last_col = static_cast<const std::uint8_t*>(hidden_part.data) +
+                                           static_cast<std::size_t>(count - 1) * H * 2;
+            // Save prefix tap snapshot at prompt end (<= max_cached_tokens) or tap boundary.
+            if (next_pos <= max_cached_tokens &&
+                (is_final || (next_pos % kTapStep) == 0)) {
+                std::vector<TokenId> prefix_toks(lane.prompt.begin(),
+                                                 lane.prompt.begin() + next_pos);
+                save_prefix_snapshot(idx, prefix_toks, last_col, false);
+            }
+            if (!is_final) {
+                progress.complete = false;
+                lane.prefill_ns += static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - prefill_start)
+                        .count());
+                return progress;
+            }
             st.mtp_position = st.position > 0 ? st.position - 1 : 0;
-            progress.processed_prompt_tokens = remaining;
-            // The final hidden chunk's last column supplies the sampled logits.
-            const std::uint8_t* last_col = static_cast<const std::uint8_t*>(hidden_tensor.data) +
-                                           static_cast<std::size_t>(final_count - 1) * H * 2;
             if (last_hiddens != nullptr) {
                 check_cuda(cudaMemcpyAsync(last_hiddens + static_cast<std::size_t>(idx) * H * 2,
                                            last_col, static_cast<std::size_t>(H) * 2,
@@ -1420,6 +1446,7 @@ public:
                 sample_lane(idx);
             }
         }
+        lane.decode_ready = true;
         progress.complete = true;
         progress.pending.emplace(make_pending(sequence, lane));
         lane.prefill_ns += static_cast<std::uint64_t>(

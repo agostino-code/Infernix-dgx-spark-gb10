@@ -834,7 +834,8 @@ void dsa_batch_cache_and_attend(const Config& c, std::int32_t lanes, std::int32_
                                 const std::int32_t* positions, const DsaRec& rec,
                                 float* d_scores, std::int32_t* d_lens, std::int32_t* d_idx,
                                 WorkspaceArena& dsa_arena, cudaStream_t stream,
-                                bool qsa_prepare_fused = false) {
+                                bool qsa_prepare_fused = false,
+                                bool batch_split_attention = false) {
     const auto& ac = c.text.attention;
     const auto& ix = c.text.indexer;
     const std::int32_t qh = static_cast<std::int32_t>(ac.heads);
@@ -896,7 +897,7 @@ void dsa_batch_cache_and_attend(const Config& c, std::int32_t lanes, std::int32_
         const Tensor* vs_p = fp8_kv ? &vs_c : nullptr;
         if (n <= static_cast<std::int32_t>(ix.top_k)) {
             ops::dsa_attention_maybe_sparse(q3, k_c, v_c, nullptr, pos, out3, attn_scale, stream,
-                                            &dsa_arena, ks_p, vs_p);
+                                            &dsa_arena, ks_p, vs_p, batch_split_attention);
         } else {
             Tensor lens(d_lens, DType::I32, {tokens_per_lane});
             ops::fill_causal_lens(lens, pos + 1, stream);
@@ -912,7 +913,7 @@ void dsa_batch_cache_and_attend(const Config& c, std::int32_t lanes, std::int32_
             Tensor idx(d_idx, DType::I32, {k_eff, tokens_per_lane});
             ops::indexer_topk(scores, lens, nullptr, idx, k_eff, 0, stream);
             ops::dsa_attention_maybe_sparse(q3, k_c, v_c, &idx, pos, out3, attn_scale, stream,
-                                            &dsa_arena, ks_p, vs_p);
+                                            &dsa_arena, ks_p, vs_p, batch_split_attention);
         }
     }
 }
@@ -1099,7 +1100,7 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
             }
             dsa_batch_cache_and_attend(c, lanes, tokens_per_lane, lstates.data(), positions.data(),
                                        rec, g.d_scores, g.d_lens, g.d_idx, *g.dsa_arena, stream,
-                                       fast.qsa_prepare_fused);
+                                       fast.qsa_prepare_fused, fast.batch_split_attention);
         }
         if (cudaGraphLaunch(g.segments[dsa_count], stream) != cudaSuccess) {
             throw std::runtime_error("nemochonk batch graph: final segment launch failed");
@@ -1361,7 +1362,7 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
                                        rec, static_cast<float*>(d_scores_t.data),
                                        static_cast<std::int32_t*>(d_lens_t.data),
                                        static_cast<std::int32_t*>(d_idx_t.data), arena, stream,
-                                       fast.qsa_prepare_fused);
+                                       fast.qsa_prepare_fused, fast.batch_split_attention);
             project_into(lp.dsa.wo, attn, mixer, arena, stream, fast);
         }
         if (lp.has_ffn) {
@@ -1479,7 +1480,7 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
         }
         dsa_batch_cache_and_attend(c, lanes, 1, mtp_states.data(), positions.data(), g.dsa_record,
                                    g.d_scores, g.d_lens, g.d_idx, *g.dsa_arena, stream,
-                                   fast.qsa_prepare_fused);
+                                   fast.qsa_prepare_fused, fast.batch_split_attention);
         if (cudaGraphLaunch(g.seg_post, stream) != cudaSuccess) {
             throw std::runtime_error("nemochonk mtp graph: post segment launch failed");
         }
@@ -1687,7 +1688,7 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
                                static_cast<float*>(d_sc.data),
                                static_cast<std::int32_t*>(d_ln.data),
                                static_cast<std::int32_t*>(d_ix.data), arena, stream,
-                               fast.qsa_prepare_fused);
+                               fast.qsa_prepare_fused, fast.batch_split_attention);
     Tensor attn_out = alloc_bf16(arena, h, lanes);
     project_into(ml.attention.wo, attn, attn_out, arena, stream, fast);
     ops::residual_add(x, attn_out, stream);

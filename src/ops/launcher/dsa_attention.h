@@ -11,7 +11,8 @@ namespace infernix::ops::detail {
 void dsa_attention_launch(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor* idx,
                           std::int32_t start_position, Tensor& out, float scale,
                           cudaStream_t stream, WorkspaceArena* workspace,
-                          const Tensor* k_scales = nullptr, const Tensor* v_scales = nullptr);
+                          const Tensor* k_scales = nullptr, const Tensor* v_scales = nullptr,
+                          bool batch_split_attention = false);
 void dsa_quantize_fp8_rows_launch(const Tensor& src_bf16, Tensor& dst_fp8, Tensor& dst_scales,
                                   cudaStream_t stream);
 void dsa_append_kvi_fused_launch(const Tensor& k_bf16, const Tensor& v_bf16,
