@@ -15,6 +15,21 @@ void indexer_scores_launch(const Tensor& q, const Tensor& k, const Tensor& wts, 
     (void)multiprocessor_count;
     const std::int32_t n = k.ne[1];
     const std::int32_t columns = q.ne[2];
+    if ((head_dim & 7) == 0 && static_cast<std::int64_t>(heads) * head_dim <= 8192) {
+        constexpr std::int32_t kBlock = 128;
+        const std::size_t q_bytes =
+            static_cast<std::size_t>(heads) * head_dim * sizeof(__nv_bfloat16);
+        const std::size_t smem = q_bytes + static_cast<std::size_t>(heads) * sizeof(float);
+        const pdl::LaunchConfig cfg{dim3(static_cast<std::uint32_t>((n + kBlock - 1) / kBlock),
+                                         static_cast<std::uint32_t>(columns)),
+                                    dim3(kBlock), smem, stream};
+        CUDA_CHECK(pdl::launch_consumer(cfg, indexer_scores_tiled_kernel<kBlock>,
+                                        static_cast<const __nv_bfloat16*>(q.data),
+                                        static_cast<const __nv_bfloat16*>(k.data),
+                                        static_cast<const __nv_bfloat16*>(wts.data), wts_scale,
+                                        static_cast<float*>(out.data), head_dim, heads, n, columns));
+        return;
+    }
     constexpr std::int32_t kBlock = 64;
     const pdl::LaunchConfig cfg{dim3(static_cast<std::uint32_t>((n + kBlock - 1) / kBlock),
                                      static_cast<std::uint32_t>(columns)),

@@ -6,6 +6,7 @@ set(infernix_op_tests
   engram_lookup
   window_indices
   moe_experts_vq
+  mxfp4_moe
   vq_ds41_dequant
   swiglu_clamp
   moe_router
@@ -16,6 +17,7 @@ set(infernix_op_tests
   sparse_attention
   fp4_quant
   compressor
+  dsa_attention
   add_bias
   gelu
   silu_mul
@@ -27,6 +29,7 @@ set(infernix_op_tests
   gated_rmsnorm
   l2norm
   gated_delta_net
+  gdp_scan
   kimi_delta_attention
   causal_conv1d_silu
   layer_norm
@@ -57,6 +60,7 @@ set(infernix_op_family_engram_hash elementwise)
 set(infernix_op_family_engram_lookup elementwise)
 set(infernix_op_family_window_indices elementwise)
 set(infernix_op_family_moe_experts_vq elementwise)
+set(infernix_op_family_mxfp4_moe elementwise)
 set(infernix_op_family_vq_ds41_dequant elementwise)
 set(infernix_op_family_swiglu_clamp elementwise)
 set(infernix_op_family_moe_router elementwise)
@@ -67,6 +71,7 @@ set(infernix_op_family_rope_interleaved elementwise)
 set(infernix_op_family_sparse_attention elementwise)
 set(infernix_op_family_fp4_quant elementwise)
 set(infernix_op_family_compressor elementwise)
+set(infernix_op_family_dsa_attention elementwise)
 set(infernix_op_family_add_bias elementwise)
 set(infernix_op_family_gelu elementwise)
 set(infernix_op_family_silu_mul elementwise)
@@ -78,6 +83,7 @@ set(infernix_op_family_rmsnorm_pack_tail elementwise)
 set(infernix_op_family_gated_rmsnorm elementwise)
 set(infernix_op_family_l2norm elementwise)
 set(infernix_op_family_gated_delta_net recurrent)
+set(infernix_op_family_gdp_scan recurrent)
 set(infernix_op_family_kimi_delta_attention recurrent)
 set(infernix_op_family_causal_conv1d_silu recurrent)
 set(infernix_op_family_layer_norm elementwise)

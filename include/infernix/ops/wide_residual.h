@@ -39,4 +39,14 @@ void wide_residual_write(const Tensor& streams, const Tensor& update, const Tens
                          const Tensor& retention_logit, float max_forget,
                          std::int32_t streams_count, Tensor& out, cudaStream_t stream = nullptr);
 
+/**
+ * Fused wide-residual write followed immediately by read+RMSNorm on the updated streams:
+ * eliminates one full [H, S, T] DRAM read per call. `streams_out` may alias `streams`.
+ */
+void wide_residual_write_read(const Tensor& streams, const Tensor& update,
+                              const Tensor& write_logit, const Tensor& retention_logit,
+                              float max_forget, const Tensor& read_logit, const Tensor& weight,
+                              float eps, std::int32_t streams_count, Tensor& streams_out,
+                              Tensor& read_out, cudaStream_t stream = nullptr);
+
 } // namespace infernix::ops

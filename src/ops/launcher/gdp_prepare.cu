@@ -15,7 +15,7 @@ void launch_linear(std::int64_t n, cudaStream_t stream, void (*kernel)(Args...),
     constexpr std::int32_t kThreads = 256;
     const std::uint32_t blocks = static_cast<std::uint32_t>((n + kThreads - 1) / kThreads);
     const pdl::LaunchConfig cfg{dim3(blocks), dim3(kThreads), 0, stream};
-    CUDA_CHECK(pdl::launch_consumer(cfg, kernel, args...));
+    CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, cfg, kernel, args...));
 }
 
 } // namespace

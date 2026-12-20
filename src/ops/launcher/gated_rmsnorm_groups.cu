@@ -17,7 +17,7 @@ void gated_rmsnorm_groups_launch(const Tensor& x, const Tensor& weight, const Te
     const pdl::LaunchConfig cfg{dim3(static_cast<std::uint32_t>(d / group_size),
                                      static_cast<std::uint32_t>(t)),
                                 dim3(threads), 0, stream};
-    CUDA_CHECK(pdl::launch_consumer(cfg, gated_rmsnorm_groups_kernel,
+    CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, cfg, gated_rmsnorm_groups_kernel,
                                     static_cast<const __nv_bfloat16*>(x.data),
                                     static_cast<const __nv_bfloat16*>(weight.data),
                                     static_cast<const __nv_bfloat16*>(gate.data),

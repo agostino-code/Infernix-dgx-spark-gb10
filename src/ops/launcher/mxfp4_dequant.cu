@@ -10,10 +10,10 @@
 namespace infernix::ops::detail {
 
 void mxfp4_dequant_launch(const Weight& w, Tensor& out, cudaStream_t stream) {
-    const std::int64_t total = static_cast<std::int64_t>(w.n) * (w.k / 32);
-    constexpr std::int32_t kThreads = 256;
-    const std::uint32_t blocks = static_cast<std::uint32_t>((total + kThreads - 1) / kThreads);
-    const pdl::LaunchConfig cfg{dim3(blocks), dim3(kThreads), 0, stream};
+    const std::int32_t chunks = w.k / 8;
+    constexpr std::int32_t kThreads = 128;
+    const std::uint32_t blocks = static_cast<std::uint32_t>((chunks + kThreads - 1) / kThreads);
+    const pdl::LaunchConfig cfg{dim3(blocks, static_cast<std::uint32_t>(w.n)), dim3(kThreads), 0, stream};
     CUDA_CHECK(pdl::launch_consumer(cfg, mxfp4_dequant_kernel,
                                     static_cast<const std::uint8_t*>(w.qdata),
                                     static_cast<const std::uint8_t*>(w.scales),

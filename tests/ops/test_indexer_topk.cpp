@@ -22,6 +22,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -59,12 +60,56 @@ struct Device {
     Device& operator=(const Device&) = delete;
 };
 
+// NaN-aware reference: reachable NaN scores are non-candidates (the repeated-max contract),
+// while positions masked by lens or blocks behave as score -inf and remain candidates.
+std::vector<std::int32_t> nan_aware_oracle(const std::vector<float>& scores,
+                                           const std::vector<std::int32_t>& lens,
+                                           const std::vector<std::uint8_t>* blocks, int clen,
+                                           int T, int topk, int offset, int nb) {
+    std::vector<std::int32_t> out(static_cast<std::size_t>(topk) * T, -1);
+    for (int t = 0; t < T; ++t) {
+        struct Cand {
+            double v;
+            int d;
+        };
+        std::vector<Cand> cand;
+        for (int d = 0; d < clen; ++d) {
+            const float raw = scores[static_cast<std::size_t>(d) +
+                                     static_cast<std::size_t>(clen) * t];
+            const bool blocked =
+                blocks != nullptr &&
+                (*blocks)[static_cast<std::size_t>(d >> 3) + static_cast<std::size_t>(nb) * t] == 0;
+            const bool reachable = d < lens[static_cast<std::size_t>(t)] && !blocked;
+            if (reachable && std::isnan(raw)) continue;
+            cand.push_back({reachable ? static_cast<double>(raw) : -INFINITY, d});
+        }
+        std::sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) {
+            if (a.v != b.v) return a.v > b.v;
+            return a.d < b.d;
+        });
+        const int take = std::min<int>(topk, static_cast<int>(cand.size()));
+        std::vector<int> positions;
+        for (int i = 0; i < take; ++i) positions.push_back(cand[static_cast<std::size_t>(i)].d);
+        std::sort(positions.begin(), positions.end());
+        for (int j = 0; j < take; ++j) {
+            const int pos = positions[static_cast<std::size_t>(j)];
+            out[static_cast<std::size_t>(j) + static_cast<std::size_t>(topk) * t] =
+                pos < lens[static_cast<std::size_t>(t)] ? pos + offset : -1;
+        }
+    }
+    return out;
+}
+
 void run_case(std::uint32_t& state, int clen, int T, int topk, int offset, int ratio,
-              bool use_blocks, bool equal_scores, const std::string& tag) {
+              bool use_blocks, bool equal_scores, const std::string& tag,
+              bool full_lens = false, bool insert_nan = false) {
     std::vector<float> scores(static_cast<std::size_t>(clen) * T);
     for (auto& v : scores) v = equal_scores ? 1.0F : uniform(state) * 2.0F;
+    if (insert_nan) {
+        for (int t = 0; t < T; ++t) scores[static_cast<std::size_t>(clen) * t + t] = NAN;
+    }
     std::vector<std::int32_t> lens(T);
-    for (int t = 0; t < T; ++t) lens[t] = (t + 1) / ratio;
+    for (int t = 0; t < T; ++t) lens[t] = full_lens ? clen : (t + 1) / ratio;
     const int nb = (clen + 7) / 8;
     std::vector<std::uint8_t> blocks;
     if (use_blocks) {
@@ -95,8 +140,12 @@ void run_case(std::uint32_t& state, int clen, int T, int topk, int offset, int r
             check(false, tag + ": cudaMemcpy out");
             return;
         }
-        const auto ref = infernix::ops::test::indexer_topk_oracle(
-            scores, lens, use_blocks ? &blocks : nullptr, clen, T, topk, offset, nb);
+        auto ref = insert_nan
+                       ? nan_aware_oracle(scores, lens, use_blocks ? &blocks : nullptr, clen, T,
+                                          topk, offset, nb)
+                       : infernix::ops::test::indexer_topk_oracle(
+                             scores, lens, use_blocks ? &blocks : nullptr, clen, T, topk, offset,
+                             nb);
         std::size_t bad = 0;
         for (std::size_t i = 0; i < ref.size(); ++i)
             if (got[i] != ref[i]) {
@@ -146,8 +195,17 @@ INFERNIX_OP_TEST(indexer_topk) {
     run_case(state, 1024, 4, 512, 16, 2, false, false, "clen=1024 topk=512");
     run_case(state, 200, 4, 200, 8, 2, true, false, "clen=200 blocks");
     run_case(state, 1024, 4, 512, 16, 2, true, false, "clen=1024 blocks");
+    run_case(state, 1152, 4, 1152, 16, 1, false, false, "clen=1152 full topk", true, true);
+    run_case(state, 2049, 4, 2048, 16, 1, false, false, "clen=2049 near-full topk", true);
+    run_case(state, 2064, 2, 2048, 16, 1, false, true, "clen=2064 near-full ties", true);
+    run_case(state, 2050, 4, 2048, 16, 2, false, false, "clen=2050 near-full short lens");
     run_case(state, 33, 4, 33, 4, 2, false, true, "clen=33 equal scores");
     run_case(state, 200, 8, 100, 8, 2, false, false, "clen=200 topk=100");
+    run_case(state, 2049, 4, 2048, 16, 2, true, false, "clen=2049 radix blocks");
+    run_case(state, 2050, 4, 100, 16, 2, false, false, "clen=2050 radix short lens");
+    run_case(state, 2049, 4, 2048, 16, 2, true, true, "clen=2049 radix blocks ties");
+    run_case(state, 2050, 4, 2048, 16, 1, false, true, "clen=2050 radix NaN ties", true, true);
+    run_case(state, 2049, 4, 2047, 0, 2, true, false, "clen=2049 radix blocks offset 0");
     wrapper_validation();
     if (failures == 0) {
         std::printf("indexer_topk: PASS\n");

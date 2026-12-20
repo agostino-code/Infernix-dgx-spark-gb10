@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/arena.h"
 #include "core/tensor.h"
 
 #include <cuda_runtime.h>
@@ -23,5 +24,17 @@ namespace infernix::ops {
  */
 void dsa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& idx,
                    Tensor& out, float scale, cudaStream_t stream = nullptr);
+
+/**
+ * Same attention with identity causal keys when `idx` is null (all keys `0 .. start_position + t`
+ * are attended without materializing an index tensor).
+ */
+void dsa_attention_maybe_sparse(const Tensor& q, const Tensor& k, const Tensor& v,
+                                const Tensor* idx, std::int32_t start_position, Tensor& out,
+                                float scale, cudaStream_t stream = nullptr,
+                                WorkspaceArena* workspace = nullptr);
+
+/** Fill contiguous I32 `lens[i] = start_value + i` on device (avoids host-stack async memcpy). */
+void fill_causal_lens(Tensor& lens, std::int32_t start_value, cudaStream_t stream = nullptr);
 
 } // namespace infernix::ops

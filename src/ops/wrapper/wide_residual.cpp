@@ -57,4 +57,20 @@ void wide_residual_write(const Tensor& streams, const Tensor& update, const Tens
                                        streams_count, out, stream);
 }
 
+void wide_residual_write_read(const Tensor& streams, const Tensor& update,
+                              const Tensor& write_logit, const Tensor& retention_logit,
+                              float max_forget, const Tensor& read_logit, const Tensor& weight,
+                              float eps, std::int32_t streams_count, Tensor& streams_out,
+                              Tensor& read_out, cudaStream_t stream) {
+    if (streams_count < 1 || streams_count > 8) {
+        throw std::invalid_argument("wide_residual_write_read: streams_count must be in [1, 8]");
+    }
+    if (!(max_forget > 0.0F) || !std::isfinite(max_forget) || !(eps > 0.0F) || !std::isfinite(eps)) {
+        throw std::invalid_argument("wide_residual_write_read: max_forget and eps must be positive and finite");
+    }
+    detail::wide_residual_write_read_launch(streams, update, write_logit, retention_logit,
+                                            max_forget, read_logit, weight, eps, streams_count,
+                                            streams_out, read_out, stream);
+}
+
 } // namespace infernix::ops
