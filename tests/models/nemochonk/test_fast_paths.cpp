@@ -102,6 +102,40 @@ int main() {
                      "Fp16GdnState + Bf16GdnState conflict");
     }
 
+    // 2c. MTP generation selects SampledMtpDrafts, BlockVerification, AdaptiveMtp (on draft_tokens_auto).
+    {
+        EngineOptions opts;
+        opts.fast_paths                    = true;
+        opts.max_concurrency               = 4;
+        opts.speculative.backend           = SpeculativeBackend::Mtp;
+        opts.speculative.draft_tokens_auto = true;
+        const auto sel                     = select_fast_paths(nvfp4_screen, opts);
+        check(sel.selected(FastPath::SampledMtpDrafts), "MTP selects SampledMtpDrafts");
+        check(sel.selected(FastPath::BlockVerification), "MTP selects BlockVerification");
+        check(sel.selected(FastPath::AdaptiveMtp), "MTP auto selects AdaptiveMtp");
+        check(!sel.selected(FastPath::MtpRows), "MTP c=4 keeps MtpRows opt-in");
+        const auto fwd = sel.forward();
+        check(fwd.sampled_mtp_drafts && fwd.block_verification && fwd.adaptive_mtp && !fwd.mtp_rows,
+              "MTP forward speculative flags set");
+    }
+    {
+        EngineOptions opts;
+        opts.fast_paths                    = true;
+        opts.speculative.backend           = SpeculativeBackend::Mtp;
+        opts.speculative.draft_tokens_auto = false;
+        const auto sel                     = select_fast_paths(nvfp4_screen, opts);
+        check(!sel.selected(FastPath::AdaptiveMtp), "fixed draft_tokens omits AdaptiveMtp");
+    }
+    {
+        EngineOptions opts;
+        opts.fast_paths           = false;
+        opts.max_concurrency      = 8;
+        opts.speculative.backend  = SpeculativeBackend::Mtp;
+        opts.fast_path_candidates = {FastPath::MtpRows};
+        const auto sel            = select_fast_paths(nvfp4_screen, opts);
+        check(sel.selected(FastPath::MtpRows) && sel.forward().mtp_rows, "MtpRows opt-in candidate");
+    }
+
     // 3. BF16 artifact without screen skips Nvfp4A4Pair and ScreenedLmHead.
     {
         EngineOptions opts;

@@ -27,7 +27,7 @@ EngineOptions normalize_nemochonk_options(EngineOptions options) {
     refuse(options.purpose == EnginePurpose::CausalScoring, "causal scoring is not supported yet");
     refuse((options.speculative.backend != SpeculativeBackend::None &&
             options.speculative.backend != SpeculativeBackend::Mtp) ||
-               options.speculative.backend_auto || !options.speculative.draft_model.empty(),
+               !options.speculative.draft_model.empty(),
            "only MTP speculative drafting is supported");
     refuse(options.lossless || options.reference, "the lossless route is not supported yet");
     refuse(options.enable_vision, "vision inputs are not supported yet");
@@ -52,9 +52,14 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
     if (!models::nemochonk::is_nemochonk(reader)) {
         throw std::invalid_argument("artifact is not NemoChonkForCausalLM");
     }
-    const EngineOptions options = normalize_nemochonk_options(requested);
+    EngineOptions options = normalize_nemochonk_options(requested);
     models::LoadOptions load_options = models::load_options(options, models::Architecture::NemoChonk);
     auto plan = models::nemochonk::plan_load(reader, load_options);
+    if (options.speculative.backend_auto) {
+        options.speculative.backend_auto = false;
+        options.speculative.backend =
+            plan.config().mtp.has_value() ? SpeculativeBackend::Mtp : SpeculativeBackend::None;
+    }
     const std::uint32_t concurrency =
         std::max<std::uint32_t>(1, std::min<std::uint32_t>(options.max_concurrency,
                                                             models::nemochonk::kMaximumConcurrency));
@@ -66,6 +71,8 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
     if (options.speculative.backend == SpeculativeBackend::Mtp) {
         program_options.mtp_draft_tokens =
             options.speculative.draft_tokens > 0 ? std::min<std::uint32_t>(options.speculative.draft_tokens, 7U) : 3U;
+        program_options.mtp_draft_tokens_auto = options.speculative.draft_tokens_auto;
+        options.speculative.draft_tokens      = program_options.mtp_draft_tokens;
     }
     const bool cand_fp16 = std::find(options.fast_path_candidates.begin(),
                                      options.fast_path_candidates.end(),

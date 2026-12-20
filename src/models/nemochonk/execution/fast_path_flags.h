@@ -41,6 +41,11 @@ struct ForwardFastPaths {
     bool gdn_f16_accumulate = false;
     // batch-split-attention: batch-adaptive split-K in DSA decode attention.
     bool batch_split_attention = false;
+    // Speculative decoding fast paths: sampled MTP drafts, block verification, adaptive K, c=5..8 MTP.
+    bool sampled_mtp_drafts = false;
+    bool block_verification = false;
+    bool adaptive_mtp       = false;
+    bool mtp_rows           = false;
 };
 
 } // namespace infernix::models::nemochonk::execution

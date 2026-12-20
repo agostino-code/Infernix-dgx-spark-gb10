@@ -75,13 +75,15 @@ void mtp_step(const Parameters& p, const Config& c, const Tensor& token, const T
               DeviceExecutionView execution, SequenceState& state,
               const ForwardFastPaths& fast = {});
 
-// Batched multi-lane MTP draft step across `lanes` sequences (`lanes <= 4`), sharing MTP weights,
-// supporting dual-stream MoE, screened-head argmax, and 2-segment CUDA Graph capture/replay.
+// Batched multi-lane MTP draft step across `lanes` sequences (`lanes <= 8`), sharing MTP weights,
+// supporting dual-stream MoE, screened-head argmax or screened top-n logprobs, and 2-segment
+// CUDA Graph capture/replay.
 void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, const Tensor& tokens,
                     const Tensor& prev_hiddens, Tensor& out_hiddens, Tensor* logits,
                     Tensor* screened_out, WorkspaceArena& arena, DeviceExecutionView execution,
                     SequenceState* const* states, MoeSideStream* moe_side = nullptr,
-                    MtpStepGraph* graph = nullptr, const ForwardFastPaths& fast = {});
+                    MtpStepGraph* graph = nullptr, const ForwardFastPaths& fast = {},
+                    Tensor* screened_top_rows = nullptr, Tensor* screened_top_logprobs = nullptr);
 
 void mtp_append_history(const Parameters& p, const Config& c, const Tensor& next_tokens,
                         const Tensor& prev_hiddens, WorkspaceArena& arena,

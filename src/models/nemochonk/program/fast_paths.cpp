@@ -55,6 +55,18 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::GdnConvFused:
     case FastPath::QsaPrepareFused:
     case FastPath::HcI8Residual: return true;
+    case FastPath::SampledMtpDrafts:
+    case FastPath::BlockVerification:
+        return options.purpose == EnginePurpose::Generation &&
+               options.speculative.backend == SpeculativeBackend::Mtp;
+    case FastPath::AdaptiveMtp:
+        return options.purpose == EnginePurpose::Generation &&
+               options.speculative.backend == SpeculativeBackend::Mtp &&
+               options.speculative.draft_tokens_auto;
+    case FastPath::MtpRows:
+        return options.purpose == EnginePurpose::Generation &&
+               options.speculative.backend == SpeculativeBackend::Mtp &&
+               options.max_concurrency > 1;
     default: return false;
     }
 }
@@ -72,6 +84,9 @@ bool fast_path_qualified(FastPath path, const FastPathConfiguration& configurati
     case FastPath::GdnConvFused: return true;
     case FastPath::QsaPrepareFused: return true;
     case FastPath::HcI8Residual: return true;
+    case FastPath::SampledMtpDrafts:
+    case FastPath::BlockVerification:
+    case FastPath::AdaptiveMtp: return true;
     default: return false;
     }
 }
@@ -116,6 +131,10 @@ execution::ForwardFastPaths FastPathSelection::forward() const noexcept {
         .hc_i8_residual        = selected(FastPath::HcI8Residual),
         .gdn_f16_accumulate    = selected(FastPath::GdnF16Accumulate),
         .batch_split_attention = selected(FastPath::BatchSplitAttention),
+        .sampled_mtp_drafts    = selected(FastPath::SampledMtpDrafts),
+        .block_verification    = selected(FastPath::BlockVerification),
+        .adaptive_mtp          = selected(FastPath::AdaptiveMtp),
+        .mtp_rows              = selected(FastPath::MtpRows),
     };
 }
 

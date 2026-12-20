@@ -590,7 +590,7 @@ void moe_routed_into(const Config& c, const MoeParameters& m, const Tensor& shor
     }
 
     Tensor acc = arena.alloc(DType::FP32, {latent, tokens});
-    if (tokens <= 8) {
+    if (tokens <= 16) {
         Tensor act  = alloc_bf16(arena, inter, top_k * tokens);
         Tensor part = alloc_bf16(arena, latent, top_k * tokens);
         ops::mxfp4_moe_batch(routed_in, idx, wt, m.expert_table, experts, top_k, latent, inter,
@@ -960,7 +960,7 @@ void build_gdp_ptr_table(const Config& c, std::int32_t lanes, SequenceState* con
 
 void ensure_batch_graph_scratch(BatchDecodeGraph& g, const Config& c, std::int32_t capacity,
                                 std::int32_t tokens_per_lane, std::int32_t gdp_layers) {
-    if (!g.graph_arena) { g.graph_arena = std::make_unique<DeviceArena>(32ULL << 20); }
+    if (!g.graph_arena) { g.graph_arena = std::make_unique<DeviceArena>(48ULL << 20); }
     if (!g.dsa_arena) { g.dsa_arena = std::make_unique<DeviceArena>(8ULL << 20); }
     if (g.d_gdp_ptrs == nullptr || g.gdp_layers < gdp_layers) {
         if (g.d_gdp_ptrs != nullptr) { cudaFree(g.d_gdp_ptrs); g.d_gdp_ptrs = nullptr; }
@@ -982,7 +982,7 @@ void ensure_batch_graph_scratch(BatchDecodeGraph& g, const Config& c, std::int32
         g.scores_cap = need_scores;
     }
     if (g.d_lens == nullptr) {
-        if (cudaMalloc(&g.d_lens, 8 * sizeof(std::int32_t)) != cudaSuccess) {
+        if (cudaMalloc(&g.d_lens, 16 * sizeof(std::int32_t)) != cudaSuccess) {
             throw std::runtime_error("nemochonk batch graph: d_lens alloc failed");
         }
     }
@@ -1059,7 +1059,7 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
     const std::int32_t streams_count = static_cast<std::int32_t>(t.residual.streams);
     const std::int32_t layers        = static_cast<std::int32_t>(t.num_hidden_layers);
     const std::int32_t vocab         = static_cast<std::int32_t>(t.vocab_size);
-    if (lanes <= 0 || lanes > BatchDecodeGraph::kMaxLanes || tokens_per_lane <= 0 || tokens > 8) {
+    if (lanes <= 0 || lanes > BatchDecodeGraph::kMaxLanes || tokens_per_lane <= 0 || tokens > 16) {
         throw std::invalid_argument("nemochonk batch_trunk_forward: invalid batch geometry");
     }
     if (ids.ne[0] != tokens || hidden.ne[0] != hidden_size || hidden.ne[1] != tokens) {
@@ -1437,7 +1437,8 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
                     const Tensor& prev_hiddens, Tensor& out_hiddens, Tensor* logits,
                     Tensor* screened_out, WorkspaceArena& arena, DeviceExecutionView execution,
                     SequenceState* const* states, MoeSideStream* moe_side, MtpStepGraph* graph,
-                    const ForwardFastPaths& fast) {
+                    const ForwardFastPaths& fast, Tensor* screened_top_rows,
+                    Tensor* screened_top_logprobs) {
     if (!p.mtp.has_value() || p.mtp->layers.empty()) {
         throw std::invalid_argument("nemochonk mtp: MTP parameters are not loaded");
     }
@@ -1469,6 +1470,8 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
     const bool use_side  = (moe_side != nullptr && moe_side->enabled && moe_side->stream != nullptr &&
                             moe_side->arena != nullptr);
     const bool do_screen = (screened_out != nullptr && p.output_head_screen.has_value());
+    const bool do_screen_top = (screened_top_rows != nullptr && screened_top_logprobs != nullptr &&
+                                p.output_head_screen.has_value());
 
     const auto replay_mtp = [&](MtpStepGraph& g) {
         if (cudaGraphLaunch(g.seg_pre, stream) != cudaSuccess) {
@@ -1484,14 +1487,18 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
     };
 
     if (graph != nullptr) {
-        void* logits_ptr   = logits != nullptr ? logits->data : nullptr;
-        void* screened_ptr = do_screen ? screened_out->data : nullptr;
+        void* logits_ptr      = logits != nullptr ? logits->data : nullptr;
+        void* screened_ptr    = do_screen ? screened_out->data : nullptr;
+        void* top_rows_ptr    = do_screen_top ? screened_top_rows->data : nullptr;
+        void* top_lps_ptr     = do_screen_top ? screened_top_logprobs->data : nullptr;
         bool match = graph->seg_pre != nullptr && graph->seg_post != nullptr &&
                      graph->params == &p && graph->lanes == lanes &&
                      graph->use_moe_side == use_side && graph->tokens_ptr == tokens.data &&
                      graph->prev_h_ptr == prev_hiddens.data &&
                      graph->out_h_ptr == out_hiddens.data && graph->logits_ptr == logits_ptr &&
-                     graph->screened_ptr == screened_ptr;
+                     graph->screened_ptr == screened_ptr &&
+                     graph->screened_top_rows == top_rows_ptr &&
+                     graph->screened_top_lps == top_lps_ptr;
         if (match) {
             for (std::int32_t b = 0; b < lanes; ++b) {
                 if (graph->state_keys[b] != states[b]->mtp.k_cache.data) {
@@ -1507,14 +1514,16 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
 
         graph->reset_segments();
         ensure_mtp_graph_scratch(*graph, c, max_cap);
-        graph->params       = &p;
-        graph->lanes        = lanes;
-        graph->use_moe_side = use_side;
-        graph->tokens_ptr   = tokens.data;
-        graph->prev_h_ptr   = prev_hiddens.data;
-        graph->out_h_ptr    = out_hiddens.data;
-        graph->logits_ptr   = logits_ptr;
-        graph->screened_ptr = screened_ptr;
+        graph->params            = &p;
+        graph->lanes             = lanes;
+        graph->use_moe_side      = use_side;
+        graph->tokens_ptr        = tokens.data;
+        graph->prev_h_ptr        = prev_hiddens.data;
+        graph->out_h_ptr         = out_hiddens.data;
+        graph->logits_ptr        = logits_ptr;
+        graph->screened_ptr      = screened_ptr;
+        graph->screened_top_rows = top_rows_ptr;
+        graph->screened_top_lps  = top_lps_ptr;
         for (std::int32_t b = 0; b < lanes; ++b) { graph->state_keys[b] = states[b]->mtp.k_cache.data; }
 
         WorkspaceArena& ga = *graph->graph_arena;
@@ -1601,6 +1610,11 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
                 ops::screened_head_argmax_fp8(out_hiddens, p.output_head.weight,
                                               *p.output_head_screen, vocab,
                                               ops::ScreenedHeadPolicy{}, *screened_out, ga, stream);
+            }
+            if (do_screen_top) {
+                ops::screened_head_top_fp8(out_hiddens, p.output_head.weight,
+                                           *p.output_head_screen, vocab, ops::ScreenedHeadPolicy{},
+                                           *screened_top_rows, *screened_top_logprobs, ga, stream);
             }
             graph->seg_post = end_segment(stream);
             capturing       = false;
@@ -1695,6 +1709,11 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
     if (do_screen) {
         ops::screened_head_argmax_fp8(out_hiddens, p.output_head.weight, *p.output_head_screen,
                                       vocab, ops::ScreenedHeadPolicy{}, *screened_out, arena, stream);
+    }
+    if (do_screen_top) {
+        ops::screened_head_top_fp8(out_hiddens, p.output_head.weight, *p.output_head_screen, vocab,
+                                   ops::ScreenedHeadPolicy{}, *screened_top_rows,
+                                   *screened_top_logprobs, arena, stream);
     }
     for (std::int32_t b = 0; b < lanes; ++b) { states[b]->mtp_position += 1; }
 }

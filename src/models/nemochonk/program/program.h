@@ -282,6 +282,7 @@ struct ProgramOptions {
     std::uint32_t prefill_chunk = 256;
     bool use_cuda_graph         = false;
     std::uint32_t mtp_draft_tokens = 0;
+    bool mtp_draft_tokens_auto  = false;
     execution::ForwardFastPaths fast_paths;
     DiagnosticObserver diagnostics;
 };

@@ -46,7 +46,7 @@ void mxfp4_moe_batch_launch(const Tensor& x, const Tensor& idx, const Tensor& wt
     const std::size_t up_dedup_smem   = static_cast<std::size_t>(4) * latent * sizeof(__nv_bfloat16);
     const std::size_t down_dedup_smem = static_cast<std::size_t>(4) * inter * sizeof(__nv_bfloat16);
     const bool use_dedup =
-        (workspace != nullptr) && (tokens > 1) && (tokens <= 8) && (total <= 80) &&
+        (workspace != nullptr) && (tokens > 1) && (tokens <= 16) && (total <= 160) &&
         (up_dedup_smem <= 49152) && (down_dedup_smem <= 49152);
 
     if (use_dedup) {
@@ -58,8 +58,8 @@ void mxfp4_moe_batch_launch(const Tensor& x, const Tensor& idx, const Tensor& wt
         Tensor wt_eff     = workspace->alloc(DType::FP32, {topk, tokens});
         Tensor u_expert   = workspace->alloc(DType::I32, {total});
         Tensor u_count    = workspace->alloc(DType::I32, {total});
-        Tensor u_slots    = workspace->alloc(DType::I32, {total * 8});
-        Tensor u_toks     = workspace->alloc(DType::I32, {total * 8});
+        Tensor u_slots    = workspace->alloc(DType::I32, {total * 16});
+        Tensor u_toks     = workspace->alloc(DType::I32, {total * 16});
         Tensor num_unique = workspace->alloc(DType::I32, {1});
 
         const pdl::LaunchConfig grp_cfg{dim3(1), dim3(32), 0, stream};

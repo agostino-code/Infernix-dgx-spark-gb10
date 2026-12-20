@@ -82,7 +82,7 @@ struct DecodeGraph {
     DecodeGraph& operator=(const DecodeGraph&) = delete;
 };
 
-// Captured segmented CUDA Graph for batched multi-lane decode/verify (B * T_per_lane <= 8),
+// Captured segmented CUDA Graph for batched multi-lane decode/verify (B * T_per_lane <= 16),
 // owning private graph workspace + GDP pointer tables + split-K DSA scratch so multiple cached
 // graphs never collide.
 struct BatchDecodeGraph {
@@ -129,18 +129,20 @@ struct BatchDecodeGraph {
     void reset_segments() noexcept;
 };
 
-// Captured 2-segment CUDA Graph for batched multi-lane MTP draft steps (B <= 4).
+// Captured 2-segment CUDA Graph for batched multi-lane MTP draft steps (B <= 8).
 struct MtpStepGraph {
     static constexpr std::int32_t kMaxLanes = 8;
 
-    const void* params   = nullptr;
-    std::int32_t lanes   = 0;
-    bool use_moe_side    = false;
-    void* tokens_ptr     = nullptr;
-    void* prev_h_ptr     = nullptr;
-    void* out_h_ptr      = nullptr;
-    void* logits_ptr     = nullptr;
-    void* screened_ptr   = nullptr;
+    const void* params         = nullptr;
+    std::int32_t lanes         = 0;
+    bool use_moe_side          = false;
+    void* tokens_ptr           = nullptr;
+    void* prev_h_ptr           = nullptr;
+    void* out_h_ptr            = nullptr;
+    void* logits_ptr           = nullptr;
+    void* screened_ptr         = nullptr;
+    void* screened_top_rows    = nullptr;
+    void* screened_top_lps     = nullptr;
     std::array<void*, kMaxLanes> state_keys{};
 
     std::unique_ptr<DeviceArena> graph_arena;

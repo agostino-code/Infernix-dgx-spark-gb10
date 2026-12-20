@@ -475,6 +475,8 @@ INFERNIX_OP_TEST(mxfp4_moe) {
     }
     if (run_case(1, false, 11) != 0) return 1;
     if (run_case(5, false, 22) != 0) return 1;
+    if (run_case(12, false, 24) != 0) return 1;
+    if (run_case(16, false, 26) != 0) return 1;
     if (run_case(32, true, 33) != 0) return 1;
     if (run_case(128, true, 44) != 0) return 1;
     // Multi-tile prefill (~150 tokens/expert -> exercises all 4 M-warps of kTileM=128 + split tiles).

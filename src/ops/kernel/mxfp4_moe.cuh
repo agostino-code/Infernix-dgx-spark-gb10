@@ -234,7 +234,7 @@ __global__ void mxfp4_moe_reduce_kernel(const __nv_bfloat16* __restrict__ part,
 }
 
 // SMEM-accelerated single-warp expert deduplication + optional base-preserving draft pruning
-// (`total = topk * tokens <= 80`). Eliminates slow global-memory O(N^2) search.
+// (`total = topk * tokens <= 160`, `tokens <= 16`). Eliminates slow global-memory O(N^2) search.
 __global__ void __launch_bounds__(32)
     mxfp4_moe_group_small_kernel(const std::int32_t* __restrict__ idx,
                                  const float* __restrict__ wt,
@@ -247,14 +247,16 @@ __global__ void __launch_bounds__(32)
                                  std::int32_t experts, std::int32_t topk,
                                  std::int32_t tokens, float draft_prune_cutoff,
                                  std::uint32_t base_token_mask, float route_scale) {
-    __shared__ std::int32_t s_idx[80];
-    __shared__ float s_wt[80];
-    __shared__ std::int32_t s_expert[80];
-    __shared__ std::int32_t s_count[80];
-    __shared__ std::int32_t s_slots[80 * 8];
-    __shared__ std::int32_t s_toks[80 * 8];
-    __shared__ std::uint8_t s_has_base[80];
-    __shared__ float s_wsum[80];
+    constexpr std::int32_t kMaxSlots  = 160;
+    constexpr std::int32_t kMaxPerExp = 16;
+    __shared__ std::int32_t s_idx[kMaxSlots];
+    __shared__ float s_wt[kMaxSlots];
+    __shared__ std::int32_t s_expert[kMaxSlots];
+    __shared__ std::int32_t s_count[kMaxSlots];
+    __shared__ std::int32_t s_slots[kMaxSlots * kMaxPerExp];
+    __shared__ std::int32_t s_toks[kMaxSlots * kMaxPerExp];
+    __shared__ std::uint8_t s_has_base[kMaxSlots];
+    __shared__ float s_wsum[kMaxSlots];
 
     const std::int32_t lane  = static_cast<std::int32_t>(threadIdx.x);
     const std::int32_t total = topk * tokens;
@@ -290,10 +292,10 @@ __global__ void __launch_bounds__(32)
             }
             const std::int32_t c   = s_count[found];
             const std::int32_t tok = flat / topk;
-            if (c < 8) {
-                s_slots[found * 8 + c] = flat;
-                s_toks[found * 8 + c]  = tok;
-                s_count[found]         = c + 1;
+            if (c < kMaxPerExp) {
+                s_slots[found * kMaxPerExp + c] = flat;
+                s_toks[found * kMaxPerExp + c]  = tok;
+                s_count[found]                  = c + 1;
             }
             if (((base_token_mask >> tok) & 1U) != 0U) {
                 s_has_base[found] = 1U;
@@ -316,15 +318,15 @@ __global__ void __launch_bounds__(32)
                         s_expert[out_u] = s_expert[u];
                         s_count[out_u]  = cnt;
                         for (std::int32_t c = 0; c < cnt; ++c) {
-                            s_slots[out_u * 8 + c] = s_slots[u * 8 + c];
-                            s_toks[out_u * 8 + c]  = s_toks[u * 8 + c];
+                            s_slots[out_u * kMaxPerExp + c] = s_slots[u * kMaxPerExp + c];
+                            s_toks[out_u * kMaxPerExp + c]  = s_toks[u * kMaxPerExp + c];
                         }
                     }
                     ++out_u;
                 } else {
                     pruned_flag = 1;
                     for (std::int32_t c = 0; c < cnt; ++c) {
-                        s_wt[s_slots[u * 8 + c]] = 0.0F;
+                        s_wt[s_slots[u * kMaxPerExp + c]] = 0.0F;
                     }
                 }
             }
@@ -355,7 +357,7 @@ __global__ void __launch_bounds__(32)
         u_expert[u] = s_expert[u];
         u_count[u]  = s_count[u];
     }
-    for (std::int32_t i = lane; i < nu * 8; i += 32) {
+    for (std::int32_t i = lane; i < nu * kMaxPerExp; i += 32) {
         u_slots[i] = s_slots[i];
         u_toks[i]  = s_toks[i];
     }
@@ -399,7 +401,7 @@ __global__ void __launch_bounds__(kWarps * 32)
     for (std::int32_t c0 = 0; c0 < count; c0 += 4) {
         const std::int32_t c_cnt = min(4, count - c0);
         for (std::int32_t s = 0; s < c_cnt; ++s) {
-            const std::int32_t tok = u_toks[u * 8 + c0 + s];
+            const std::int32_t tok = u_toks[u * 16 + c0 + s];
             const uint4* src = reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(tok) * latent);
             uint4* dst       = reinterpret_cast<uint4*>(s_x + static_cast<std::int64_t>(s) * latent);
             for (std::int32_t i = tid; i < latent_u4; i += kWarps * 32) {
@@ -411,30 +413,30 @@ __global__ void __launch_bounds__(kWarps * 32)
             if (c_cnt == 1) {
                 float acc[1];
                 mxfp4_row_dot_f16_multi<1>(s_x, p.w1_codes, p.w1_scales, row, latent, acc);
-                if (sub_lane == 0) act[static_cast<std::int64_t>(u_slots[u * 8 + c0]) * inter + row] = emit_up(acc[0]);
+                if (sub_lane == 0) act[static_cast<std::int64_t>(u_slots[u * 16 + c0]) * inter + row] = emit_up(acc[0]);
             } else if (c_cnt == 2) {
                 float acc[2];
                 mxfp4_row_dot_f16_multi<2>(s_x, p.w1_codes, p.w1_scales, row, latent, acc);
                 if (sub_lane == 0) {
-                    act[static_cast<std::int64_t>(u_slots[u * 8 + c0 + 0]) * inter + row] = emit_up(acc[0]);
-                    act[static_cast<std::int64_t>(u_slots[u * 8 + c0 + 1]) * inter + row] = emit_up(acc[1]);
+                    act[static_cast<std::int64_t>(u_slots[u * 16 + c0 + 0]) * inter + row] = emit_up(acc[0]);
+                    act[static_cast<std::int64_t>(u_slots[u * 16 + c0 + 1]) * inter + row] = emit_up(acc[1]);
                 }
             } else if (c_cnt == 3) {
                 float acc[3];
                 mxfp4_row_dot_f16_multi<3>(s_x, p.w1_codes, p.w1_scales, row, latent, acc);
                 if (sub_lane == 0) {
-                    act[static_cast<std::int64_t>(u_slots[u * 8 + c0 + 0]) * inter + row] = emit_up(acc[0]);
-                    act[static_cast<std::int64_t>(u_slots[u * 8 + c0 + 1]) * inter + row] = emit_up(acc[1]);
-                    act[static_cast<std::int64_t>(u_slots[u * 8 + c0 + 2]) * inter + row] = emit_up(acc[2]);
+                    act[static_cast<std::int64_t>(u_slots[u * 16 + c0 + 0]) * inter + row] = emit_up(acc[0]);
+                    act[static_cast<std::int64_t>(u_slots[u * 16 + c0 + 1]) * inter + row] = emit_up(acc[1]);
+                    act[static_cast<std::int64_t>(u_slots[u * 16 + c0 + 2]) * inter + row] = emit_up(acc[2]);
                 }
             } else {
                 float acc[4];
                 mxfp4_row_dot_f16_multi<4>(s_x, p.w1_codes, p.w1_scales, row, latent, acc);
                 if (sub_lane == 0) {
-                    act[static_cast<std::int64_t>(u_slots[u * 8 + c0 + 0]) * inter + row] = emit_up(acc[0]);
-                    act[static_cast<std::int64_t>(u_slots[u * 8 + c0 + 1]) * inter + row] = emit_up(acc[1]);
-                    act[static_cast<std::int64_t>(u_slots[u * 8 + c0 + 2]) * inter + row] = emit_up(acc[2]);
-                    act[static_cast<std::int64_t>(u_slots[u * 8 + c0 + 3]) * inter + row] = emit_up(acc[3]);
+                    act[static_cast<std::int64_t>(u_slots[u * 16 + c0 + 0]) * inter + row] = emit_up(acc[0]);
+                    act[static_cast<std::int64_t>(u_slots[u * 16 + c0 + 1]) * inter + row] = emit_up(acc[1]);
+                    act[static_cast<std::int64_t>(u_slots[u * 16 + c0 + 2]) * inter + row] = emit_up(acc[2]);
+                    act[static_cast<std::int64_t>(u_slots[u * 16 + c0 + 3]) * inter + row] = emit_up(acc[3]);
                 }
             }
         }
@@ -470,7 +472,7 @@ __global__ void __launch_bounds__(kWarps * 32)
     for (std::int32_t c0 = 0; c0 < count; c0 += 4) {
         const std::int32_t c_cnt = min(4, count - c0);
         for (std::int32_t s = 0; s < c_cnt; ++s) {
-            const std::int64_t slot = u_slots[u * 8 + c0 + s];
+            const std::int64_t slot = u_slots[u * 16 + c0 + s];
             const uint4* src = reinterpret_cast<const uint4*>(act + slot * inter);
             uint4* dst       = reinterpret_cast<uint4*>(s_x + static_cast<std::int64_t>(s) * inter);
             for (std::int32_t i = tid; i < inter_u4; i += kWarps * 32) {
@@ -482,30 +484,30 @@ __global__ void __launch_bounds__(kWarps * 32)
             if (c_cnt == 1) {
                 float acc[1];
                 mxfp4_row_dot_f16_multi<1>(s_x, p.w2_codes, p.w2_scales, row, inter, acc);
-                if (sub_lane == 0) part[static_cast<std::int64_t>(u_slots[u * 8 + c0]) * latent + row] = __float2bfloat16_rn(acc[0]);
+                if (sub_lane == 0) part[static_cast<std::int64_t>(u_slots[u * 16 + c0]) * latent + row] = __float2bfloat16_rn(acc[0]);
             } else if (c_cnt == 2) {
                 float acc[2];
                 mxfp4_row_dot_f16_multi<2>(s_x, p.w2_codes, p.w2_scales, row, inter, acc);
                 if (sub_lane == 0) {
-                    part[static_cast<std::int64_t>(u_slots[u * 8 + c0 + 0]) * latent + row] = __float2bfloat16_rn(acc[0]);
-                    part[static_cast<std::int64_t>(u_slots[u * 8 + c0 + 1]) * latent + row] = __float2bfloat16_rn(acc[1]);
+                    part[static_cast<std::int64_t>(u_slots[u * 16 + c0 + 0]) * latent + row] = __float2bfloat16_rn(acc[0]);
+                    part[static_cast<std::int64_t>(u_slots[u * 16 + c0 + 1]) * latent + row] = __float2bfloat16_rn(acc[1]);
                 }
             } else if (c_cnt == 3) {
                 float acc[3];
                 mxfp4_row_dot_f16_multi<3>(s_x, p.w2_codes, p.w2_scales, row, inter, acc);
                 if (sub_lane == 0) {
-                    part[static_cast<std::int64_t>(u_slots[u * 8 + c0 + 0]) * latent + row] = __float2bfloat16_rn(acc[0]);
-                    part[static_cast<std::int64_t>(u_slots[u * 8 + c0 + 1]) * latent + row] = __float2bfloat16_rn(acc[1]);
-                    part[static_cast<std::int64_t>(u_slots[u * 8 + c0 + 2]) * latent + row] = __float2bfloat16_rn(acc[2]);
+                    part[static_cast<std::int64_t>(u_slots[u * 16 + c0 + 0]) * latent + row] = __float2bfloat16_rn(acc[0]);
+                    part[static_cast<std::int64_t>(u_slots[u * 16 + c0 + 1]) * latent + row] = __float2bfloat16_rn(acc[1]);
+                    part[static_cast<std::int64_t>(u_slots[u * 16 + c0 + 2]) * latent + row] = __float2bfloat16_rn(acc[2]);
                 }
             } else {
                 float acc[4];
                 mxfp4_row_dot_f16_multi<4>(s_x, p.w2_codes, p.w2_scales, row, inter, acc);
                 if (sub_lane == 0) {
-                    part[static_cast<std::int64_t>(u_slots[u * 8 + c0 + 0]) * latent + row] = __float2bfloat16_rn(acc[0]);
-                    part[static_cast<std::int64_t>(u_slots[u * 8 + c0 + 1]) * latent + row] = __float2bfloat16_rn(acc[1]);
-                    part[static_cast<std::int64_t>(u_slots[u * 8 + c0 + 2]) * latent + row] = __float2bfloat16_rn(acc[2]);
-                    part[static_cast<std::int64_t>(u_slots[u * 8 + c0 + 3]) * latent + row] = __float2bfloat16_rn(acc[3]);
+                    part[static_cast<std::int64_t>(u_slots[u * 16 + c0 + 0]) * latent + row] = __float2bfloat16_rn(acc[0]);
+                    part[static_cast<std::int64_t>(u_slots[u * 16 + c0 + 1]) * latent + row] = __float2bfloat16_rn(acc[1]);
+                    part[static_cast<std::int64_t>(u_slots[u * 16 + c0 + 2]) * latent + row] = __float2bfloat16_rn(acc[2]);
+                    part[static_cast<std::int64_t>(u_slots[u * 16 + c0 + 3]) * latent + row] = __float2bfloat16_rn(acc[3]);
                 }
             }
         }
