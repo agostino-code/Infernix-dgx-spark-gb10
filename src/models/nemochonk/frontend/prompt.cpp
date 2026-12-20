@@ -1,0 +1,405 @@
+// infernix::models::nemochonk - the Mistral V15 chat encoding (mistral-common's
+// InstructTokenizerV15 + its normalizer): the message normalization, the control-token framing and
+// the reference json.dumps form of the tools, model settings and tool arguments.
+
+#include "models/nemochonk/frontend/prompt.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+namespace infernix::models::nemochonk::frontend {
+namespace {
+
+struct Chunk {
+    bool thinking = false;
+    std::string text;
+};
+
+struct Message {
+    ChatRole role = ChatRole::User;
+    std::vector<Chunk> chunks; // assistant: Think/Text in order; others: Text only
+    std::vector<ToolCall> tool_calls;
+    std::string tool_call_id;
+};
+
+ChatRole canonical_role(ChatRole role) {
+    return role == ChatRole::Developer ? ChatRole::System : role;
+}
+
+std::vector<Message> build_messages(const PromptInput& input, const PromptEncodingOptions& options) {
+    std::vector<Message> out;
+    out.reserve(input.messages.size());
+    for (const ChatMessage& source : input.messages) {
+        Message message;
+        message.role = canonical_role(source.role);
+        if (message.role == ChatRole::Assistant && options.preserve_thinking &&
+            !source.reasoning_content.empty()) {
+            message.chunks.push_back(Chunk{.thinking = true, .text = source.reasoning_content});
+        }
+        for (const MessagePart& part : source.parts) {
+            if (part.kind == MessagePartKind::Text) {
+                message.chunks.push_back(Chunk{.thinking = false, .text = part.text});
+            } else if (part.kind == MessagePartKind::Media) {
+                throw std::invalid_argument("nemochonk frontend: image inputs are not supported yet");
+            } else {
+                throw std::invalid_argument("nemochonk frontend: unsupported message part");
+            }
+        }
+        if (message.role == ChatRole::Assistant) {
+            message.tool_calls = source.tool_calls;
+            if (message.chunks.empty() && message.tool_calls.empty()) {
+                throw std::invalid_argument("nemochonk frontend: an assistant message needs content or tool calls");
+            }
+        } else if (message.role == ChatRole::Tool && source.tool_call_id.empty()) {
+            throw std::invalid_argument("nemochonk frontend: a tool message needs its tool_call_id");
+        }
+        message.tool_call_id = source.tool_call_id;
+        out.push_back(std::move(message));
+    }
+    return out;
+}
+
+// The reference's _aggregate_content_chunks_impl with V15's separators: adjacent text chunks
+// inside one message join with "", text across consecutive messages with "\n\n" (only while a text
+// run is open; a thinking chunk closes it). The result is a list of chunks with text runs merged.
+std::vector<Chunk> coalesce(const std::vector<Message>& group) {
+    std::vector<Chunk> out;
+    std::string text;
+    bool have_text = false;
+    const auto flush = [&]() {
+        if (!have_text) { return; }
+        out.push_back(Chunk{.thinking = false, .text = std::move(text)});
+        text.clear();
+        have_text = false;
+    };
+    for (const Message& message : group) {
+        bool new_message = have_text;
+        for (const Chunk& chunk : message.chunks) {
+            if (chunk.thinking) {
+                flush();
+                out.push_back(chunk);
+                continue;
+            }
+            if (chunk.text.empty()) { continue; }
+            if (!have_text) {
+                text = chunk.text;
+                have_text = true;
+            } else if (new_message) {
+                text += "\n\n";
+                text += chunk.text;
+            } else {
+                text += chunk.text;
+            }
+            new_message = false;
+        }
+    }
+    flush();
+    return out;
+}
+
+// The reference normalizer: consecutive same-role user/assistant messages merge; system messages
+// stay in place, one block each; a tool block's results are stably ordered by the preceding
+// assistant's tool-call ids. The latest call ids accumulate across assistant turns and clear when
+// a tool block ends, as InstructRequestNormalizerV13._aggregate_messages does.
+std::vector<Message> normalize_messages(std::vector<Message> messages) {
+    std::vector<Message> out;
+    std::vector<std::string> latest_call_ids;
+    std::size_t begin = 0;
+    while (begin < messages.size()) {
+        const ChatRole role = messages[begin].role;
+        if (role == ChatRole::System) {
+            out.push_back(std::move(messages[begin]));
+            ++begin;
+            continue;
+        }
+        std::size_t end = begin;
+        while (end < messages.size() && messages[end].role == role) { ++end; }
+        std::vector<Message> group(messages.begin() + static_cast<std::ptrdiff_t>(begin),
+                                   messages.begin() + static_cast<std::ptrdiff_t>(end));
+        if (role == ChatRole::User) {
+            Message merged;
+            merged.role = role;
+            merged.chunks = coalesce(group);
+            out.push_back(std::move(merged));
+        } else if (role == ChatRole::Assistant) {
+            Message merged;
+            merged.role = role;
+            merged.chunks = coalesce(group);
+            for (const Message& message : group) {
+                merged.tool_calls.insert(merged.tool_calls.end(), message.tool_calls.begin(),
+                                         message.tool_calls.end());
+            }
+            for (const ToolCall& call : merged.tool_calls) { latest_call_ids.push_back(call.id); }
+            out.push_back(std::move(merged));
+        } else { // Tool
+            const auto position = [&](const std::string& id) {
+                const auto found = std::find(latest_call_ids.begin(), latest_call_ids.end(), id);
+                return static_cast<std::size_t>(found - latest_call_ids.begin());
+            };
+            std::vector<std::pair<std::size_t, Message>> ordered;
+            ordered.reserve(group.size());
+            for (Message& message : group) {
+                Message result;
+                result.role = role;
+                result.tool_call_id = message.tool_call_id;
+                result.chunks = coalesce({message});
+                ordered.emplace_back(position(message.tool_call_id), std::move(result));
+            }
+            std::stable_sort(ordered.begin(), ordered.end(),
+                             [](const auto& left, const auto& right) { return left.first < right.first; });
+            for (auto& item : ordered) { out.push_back(std::move(item.second)); }
+            latest_call_ids.clear();
+        }
+        begin = end;
+    }
+    return out;
+}
+
+} // namespace
+
+static void dump_json_string(const std::string& value, std::string& out) {
+    out.push_back('"');
+    for (const unsigned char c : value) {
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20) {
+                char buffer[8];
+                std::snprintf(buffer, sizeof buffer, "\\u%04x", static_cast<unsigned int>(c));
+                out += buffer;
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+        }
+    }
+    out.push_back('"');
+}
+
+std::string python_json_dump(const Json& value) {
+    std::string out;
+    switch (value.type()) {
+    case Json::value_t::null: out = "null"; break;
+    case Json::value_t::boolean: out = value.get<bool>() ? "true" : "false"; break;
+    case Json::value_t::number_integer:
+    case Json::value_t::number_unsigned: out = value.dump(); break;
+    case Json::value_t::number_float: out = value.dump(); break;
+    case Json::value_t::string: dump_json_string(value.get<std::string>(), out); break;
+    case Json::value_t::array: {
+        out.push_back('[');
+        bool first = true;
+        for (const Json& item : value) {
+            if (!first) { out += ", "; }
+            first = false;
+            out += python_json_dump(item);
+        }
+        out.push_back(']');
+        break;
+    }
+    case Json::value_t::object: {
+        out.push_back('{');
+        bool first = true;
+        for (const auto& [key, item] : value.items()) {
+            if (!first) { out += ", "; }
+            first = false;
+            dump_json_string(key, out);
+            out += ": ";
+            out += python_json_dump(item);
+        }
+        out.push_back('}');
+        break;
+    }
+    default: throw std::invalid_argument("nemochonk prompt: unsupported JSON value");
+    }
+    return out;
+}
+
+namespace {
+
+// The reference's Tool.from_openai + Tool.model_dump(exclude={"function": {"strict": True}}):
+// the tool keeps type and function; the function keeps name, description (default "") and
+// parameters (default {}), in that order; unknown members and strict are dropped.
+std::string tools_json(const std::vector<std::string>& tool_jsons) {
+    Json tools = Json::array();
+    for (const std::string& source : tool_jsons) {
+        Json tool;
+        try {
+            tool = Json::parse(source);
+        } catch (const nlohmann::json::exception& error) {
+            throw std::invalid_argument(std::string("nemochonk frontend: malformed tool JSON: ") + error.what());
+        }
+        if (!tool.is_object()) {
+            throw std::invalid_argument("nemochonk frontend: a tool declaration must be a JSON object");
+        }
+        if (!tool.contains("function")) {
+            Json wrapped = Json::object();
+            wrapped["type"]     = "function";
+            wrapped["function"] = std::move(tool);
+            tool                = std::move(wrapped);
+        }
+        if (!tool.contains("function") || !tool["function"].is_object()) {
+            throw std::invalid_argument("nemochonk frontend: a tool declaration needs a function object");
+        }
+        const Json& function = tool["function"];
+        if (!function.contains("name") || !function["name"].is_string()) {
+            throw std::invalid_argument("nemochonk frontend: a tool function needs a string name");
+        }
+        Json out     = Json::object();
+        out["type"]  = "function";
+        Json normalized = Json::object();
+        normalized["name"] = function["name"].get<std::string>();
+        if (function.contains("description") && !function["description"].is_null()) {
+            if (!function["description"].is_string()) {
+                throw std::invalid_argument("nemochonk frontend: a tool description must be a string");
+            }
+            normalized["description"] = function["description"].get<std::string>();
+        } else {
+            normalized["description"] = std::string();
+        }
+        if (function.contains("parameters") && !function["parameters"].is_null()) {
+            if (!function["parameters"].is_object()) {
+                throw std::invalid_argument("nemochonk frontend: tool parameters must be a JSON object");
+            }
+            normalized["parameters"] = function["parameters"];
+        } else {
+            normalized["parameters"] = Json::object();
+        }
+        out["function"] = std::move(normalized);
+        tools.push_back(std::move(out));
+    }
+    return python_json_dump(tools);
+}
+
+// The reference's _normalize_json_content + _prepare_function_call: an empty argument string is
+// "{}", a valid JSON value is rendered with Python's json.dumps, and anything else is a string.
+std::string normalized_arguments(const std::string& source) {
+    if (source.empty()) { return "{}"; }
+    try {
+        return python_json_dump(Json::parse(source));
+    } catch (const nlohmann::json::exception&) {
+        return python_json_dump(Json(source));
+    }
+}
+
+class Encoder {
+public:
+    Encoder(const FrontendResources& resources, PromptEncodingOptions options, EncodedPrompt& out)
+        : resources_(resources), options_(std::move(options)), out_(out) {}
+
+    void encode(const PromptInput& input) {
+        const std::vector<Message> messages = normalize_messages(build_messages(input, options_));
+        const auto first_user = std::find_if(messages.begin(), messages.end(), [](const Message& m) {
+            return m.role == ChatRole::User;
+        });
+        control(resources_.controls.bos);
+        for (auto it = messages.begin(); it != messages.end(); ++it) {
+            switch (it->role) {
+            case ChatRole::System: encode_system(*it); break;
+            case ChatRole::User: encode_user(*it, it == first_user, input); break;
+            case ChatRole::Assistant: encode_assistant(*it); break;
+            case ChatRole::Tool: encode_tool(*it); break;
+            case ChatRole::Developer: break; // canonicalized in build_messages
+            }
+        }
+    }
+
+private:
+    const FrontendResources& resources_;
+    PromptEncodingOptions options_;
+    EncodedPrompt& out_;
+    bool writing_ = false;
+
+    void control(int id) {
+        out_.ids.push_back(id);
+        out_.generated.push_back(writing_ ? 1U : 0U);
+    }
+
+    void text(std::string_view source) {
+        const std::vector<int> ids =
+            resources_.tokenizer->encode(source, {.parse_added_tokens = false});
+        for (const int id : ids) {
+            out_.ids.push_back(id);
+            out_.generated.push_back(writing_ ? 1U : 0U);
+        }
+    }
+
+    void encode_chunks(const std::vector<Chunk>& chunks, bool allow_thinking) {
+        for (const Chunk& chunk : chunks) {
+            if (chunk.thinking) {
+                if (!allow_thinking) {
+                    throw std::invalid_argument("nemochonk frontend: unexpected reasoning chunk");
+                }
+                control(resources_.controls.begin_think);
+                text(chunk.text);
+                control(resources_.controls.end_think);
+            } else {
+                text(chunk.text);
+            }
+        }
+    }
+
+    void encode_system(const Message& message) {
+        control(resources_.controls.begin_system);
+        encode_chunks(message.chunks, false);
+        control(resources_.controls.end_system);
+    }
+
+    void encode_user(const Message& message, bool first_user, const PromptInput& input) {
+        if (first_user) {
+            if (!input.options.tool_jsons.empty()) {
+                control(resources_.controls.begin_tools);
+                text(tools_json(input.options.tool_jsons));
+                control(resources_.controls.end_tools);
+            }
+            Json settings = Json::object();
+            settings["reasoning_effort"] = options_.reasoning_effort;
+            control(resources_.controls.begin_model_settings);
+            text(python_json_dump(settings));
+            control(resources_.controls.end_model_settings);
+        }
+        control(resources_.controls.begin_inst);
+        encode_chunks(message.chunks, false);
+        control(resources_.controls.end_inst);
+    }
+
+    void encode_assistant(const Message& message) {
+        writing_ = true;
+        encode_chunks(message.chunks, true);
+        for (const ToolCall& call : message.tool_calls) {
+            control(resources_.controls.tool_calls);
+            text(call.name);
+            control(resources_.controls.args);
+            text(normalized_arguments(call.arguments_json));
+        }
+        control(resources_.controls.eos);
+        writing_ = false;
+    }
+
+    void encode_tool(const Message& message) {
+        control(resources_.controls.begin_tool_results);
+        encode_chunks(message.chunks, false);
+        control(resources_.controls.end_tool_results);
+    }
+};
+
+} // namespace
+
+EncodedPrompt encode_prompt(const PromptInput& input, const FrontendResources& resources,
+                            const PromptEncodingOptions& options) {
+    if (!resources.tokenizer) {
+        throw std::invalid_argument("nemochonk frontend: the tokenizer resource is missing");
+    }
+    EncodedPrompt out;
+    Encoder(resources, options, out).encode(input);
+    return out;
+}
+
+} // namespace infernix::models::nemochonk::frontend

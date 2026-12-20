@@ -1,0 +1,99 @@
+// infernix::ops - NemoChonk DSA sparse MQA attention launcher.
+#include "ops/launcher/dsa_attention.h"
+
+#include "ops/kernel/dsa_attention.cuh"
+#include "core/device.h"
+#include "core/pdl.cuh"
+
+#include <algorithm>
+#include <cstdint>
+
+namespace infernix::ops::detail {
+namespace {
+
+__global__ void fill_causal_lens_kernel(std::int32_t* __restrict__ lens, std::int32_t start_value,
+                                        std::int32_t count) {
+    const std::int32_t i = static_cast<std::int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < count) { lens[i] = start_value + i; }
+}
+
+} // namespace
+
+void fill_causal_lens_launch(Tensor& lens, std::int32_t start_value, cudaStream_t stream) {
+    const std::int32_t count = lens.ne[0];
+    if (count <= 0) return;
+    constexpr std::int32_t kThreads = 128;
+    const std::uint32_t blocks = static_cast<std::uint32_t>((count + kThreads - 1) / kThreads);
+    fill_causal_lens_kernel<<<blocks, kThreads, 0, stream>>>(static_cast<std::int32_t*>(lens.data),
+                                                             start_value, count);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void dsa_attention_launch(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor* idx,
+                          std::int32_t start_position, Tensor& out, float scale,
+                          cudaStream_t stream, WorkspaceArena* workspace) {
+    const std::int32_t d = q.ne[0], heads = q.ne[1], tokens = q.ne[2];
+    const std::int32_t n = k.ne[1];
+    const std::int32_t topk = idx != nullptr ? idx->ne[0] : n;
+
+    if (d == dsa_flash_detail::kD && heads == dsa_flash_detail::kH) {
+        const std::int32_t active_keys = idx != nullptr ? topk : n;
+        const bool use_splitk =
+            (workspace != nullptr) && (tokens <= 8) && (active_keys > 64);
+        if (use_splitk) {
+            const std::int32_t splits =
+                std::min<std::int32_t>(16, (active_keys + 63) / 64);
+            auto scope = workspace->scope();
+            Tensor part_o = workspace->alloc(DType::FP32, {d, heads, tokens, splits});
+            Tensor part_m = workspace->alloc(DType::FP32, {heads, tokens, splits});
+            Tensor part_l = workspace->alloc(DType::FP32, {heads, tokens, splits});
+            const pdl::LaunchConfig cfg{
+                dim3(static_cast<std::uint32_t>(tokens), static_cast<std::uint32_t>(splits)),
+                dim3(dsa_flash_detail::kThreads), 0, stream};
+            CUDA_CHECK(pdl::launch_with(
+                pdl::Dependency::Serialized, cfg, dsa_flash_mqa_256x16_kernel<true>,
+                static_cast<const __nv_bfloat16*>(q.data),
+                static_cast<const __nv_bfloat16*>(k.data),
+                static_cast<const __nv_bfloat16*>(v.data),
+                idx != nullptr ? static_cast<const std::int32_t*>(idx->data) : nullptr,
+                start_position, static_cast<__nv_bfloat16*>(out.data),
+                static_cast<float*>(part_o.data), static_cast<float*>(part_m.data),
+                static_cast<float*>(part_l.data), tokens, n, topk, splits, scale));
+            const pdl::LaunchConfig merge_cfg{
+                dim3(static_cast<std::uint32_t>(tokens), static_cast<std::uint32_t>(heads)),
+                dim3(dsa_flash_detail::kD), 0, stream};
+            CUDA_CHECK(pdl::launch_with(
+                pdl::Dependency::Serialized, merge_cfg, dsa_flash_mqa_splitk_merge_kernel,
+                static_cast<const float*>(part_o.data), static_cast<const float*>(part_m.data),
+                static_cast<const float*>(part_l.data),
+                static_cast<__nv_bfloat16*>(out.data), tokens, splits));
+            return;
+        }
+        const pdl::LaunchConfig cfg{
+            dim3(static_cast<std::uint32_t>(tokens)), dim3(dsa_flash_detail::kThreads), 0, stream};
+        CUDA_CHECK(pdl::launch_with(
+            pdl::Dependency::Serialized, cfg, dsa_flash_mqa_256x16_kernel<false>,
+            static_cast<const __nv_bfloat16*>(q.data),
+            static_cast<const __nv_bfloat16*>(k.data),
+            static_cast<const __nv_bfloat16*>(v.data),
+            idx != nullptr ? static_cast<const std::int32_t*>(idx->data) : nullptr,
+            start_position, static_cast<__nv_bfloat16*>(out.data), nullptr, nullptr, nullptr,
+            tokens, n, topk, 1, scale));
+        return;
+    }
+
+    constexpr std::int32_t kThreads = 256;
+    const std::size_t smem = static_cast<std::size_t>(topk) * sizeof(float);
+    const pdl::LaunchConfig cfg{dim3(static_cast<std::uint32_t>(tokens), static_cast<std::uint32_t>(heads)),
+                                dim3(kThreads), smem, stream};
+    CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, cfg, dsa_attention_kernel<kThreads>,
+                                    static_cast<const __nv_bfloat16*>(q.data),
+                                    static_cast<const __nv_bfloat16*>(k.data),
+                                    static_cast<const __nv_bfloat16*>(v.data),
+                                    idx != nullptr ? static_cast<const std::int32_t*>(idx->data) : nullptr,
+                                    start_position,
+                                    static_cast<__nv_bfloat16*>(out.data), d, heads, tokens, n, topk,
+                                    scale));
+}
+
+} // namespace infernix::ops::detail

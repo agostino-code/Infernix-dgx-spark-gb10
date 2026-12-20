@@ -177,11 +177,20 @@ void launch_nvfp4_a4_residual_quantize(const Tensor& x, const Weight& weight,
         case Nvfp4Activation512Geometry::kInputRows:
             launch_residual<Nvfp4Activation512Geometry, kTerms>(x, weight, workspace, layout, stream);
             return;
+        case Nvfp4Activation768Geometry::kInputRows:
+            launch_residual<Nvfp4Activation768Geometry, kTerms>(x, weight, workspace, layout, stream);
+            return;
+        case Nvfp4Activation1536Geometry::kInputRows:
+            launch_residual<Nvfp4Activation1536Geometry, kTerms>(x, weight, workspace, layout, stream);
+            return;
         case Nvfp4Activation2048Geometry::kInputRows:
             launch_residual<Nvfp4Activation2048Geometry, kTerms>(x, weight, workspace, layout, stream);
             return;
         case Nvfp4Activation2560Geometry::kInputRows:
             launch_residual<Nvfp4Activation2560Geometry, kTerms>(x, weight, workspace, layout, stream);
+            return;
+        case Nvfp4Activation3072Geometry::kInputRows:
+            launch_residual<Nvfp4Activation3072Geometry, kTerms>(x, weight, workspace, layout, stream);
             return;
         case Nvfp4Activation4096Geometry::kInputRows:
             launch_residual<Nvfp4Activation4096Geometry, kTerms>(x, weight, workspace, layout, stream);
@@ -191,6 +200,9 @@ void launch_nvfp4_a4_residual_quantize(const Tensor& x, const Weight& weight,
             return;
         case Nvfp4Activation6144Geometry::kInputRows:
             launch_residual<Nvfp4Activation6144Geometry, kTerms>(x, weight, workspace, layout, stream);
+            return;
+        case Nvfp4Activation12288Geometry::kInputRows:
+            launch_residual<Nvfp4Activation12288Geometry, kTerms>(x, weight, workspace, layout, stream);
             return;
         case Nvfp4Activation17408Geometry::kInputRows:
             launch_residual<Nvfp4Activation17408Geometry, kTerms>(x, weight, workspace, layout, stream);

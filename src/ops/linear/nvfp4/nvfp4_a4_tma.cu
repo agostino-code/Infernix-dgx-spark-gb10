@@ -143,11 +143,20 @@ void launch_nvfp4_a4_residual_tma_linear(const Nvfp4A4Operands& p, __nv_bfloat16
     case 512:
         launch_residual<512>(p, output, stream);
         return;
+    case 768:
+        launch_residual<768>(p, output, stream);
+        return;
+    case 1536:
+        launch_residual<1536>(p, output, stream);
+        return;
     case 2048:
         launch_residual<2048>(p, output, stream);
         return;
     case 2560:
         launch_residual<2560>(p, output, stream);
+        return;
+    case 3072:
+        launch_residual<3072>(p, output, stream);
         return;
     case 4096:
         launch_residual<4096>(p, output, stream);
@@ -157,6 +166,9 @@ void launch_nvfp4_a4_residual_tma_linear(const Nvfp4A4Operands& p, __nv_bfloat16
         return;
     case 6144:
         launch_residual<6144, kTmaAllL2_256B>(p, output, stream);
+        return;
+    case 12288:
+        launch_residual<12288>(p, output, stream);
         return;
     case 17408:
         launch_residual<17408>(p, output, stream);
@@ -171,11 +183,20 @@ void launch_nvfp4_a4_residual_tma_linear_r64(const Nvfp4A4Operands& p, __nv_bflo
     case 512:
         launch_residual_r64<512>(p, output, stream);
         return;
+    case 768:
+        launch_residual_r64<768>(p, output, stream);
+        return;
+    case 1536:
+        launch_residual_r64<1536>(p, output, stream);
+        return;
     case 2048:
         launch_residual_r64<2048>(p, output, stream);
         return;
     case 2560:
         launch_residual_r64<2560>(p, output, stream);
+        return;
+    case 3072:
+        launch_residual_r64<3072>(p, output, stream);
         return;
     case 4096:
         launch_residual_r64<4096>(p, output, stream);
@@ -185,6 +206,9 @@ void launch_nvfp4_a4_residual_tma_linear_r64(const Nvfp4A4Operands& p, __nv_bflo
         return;
     case 6144:
         launch_residual_r64<6144, kTmaAllL2_256B>(p, output, stream);
+        return;
+    case 12288:
+        launch_residual_r64<12288>(p, output, stream);
         return;
     case 17408:
         launch_residual_r64<17408>(p, output, stream);
