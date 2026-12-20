@@ -14,6 +14,7 @@
 #include "infernix/ops/top_logprobs.h"
 #include "models/nemochonk/execution/decode.h"
 #include "models/nemochonk/execution/forward.h"
+#include "models/nemochonk/execution/vision_tower.h"
 #include "models/qwen3_5/program/ngram_proposer.h"
 
 #include <algorithm>
@@ -25,9 +26,18 @@
 namespace infernix::models::nemochonk {
 namespace detail {
 
+struct ImageTag {
+    std::uint32_t first_token  = 0;
+    std::uint32_t token_count  = 0;
+    std::uint64_t content_hash = 0;
+    friend bool operator==(const ImageTag&, const ImageTag&) noexcept = default;
+};
+
 struct QuoteImpl {};
 struct ResumeStateImpl {
     std::vector<TokenId> tokens;
+    std::vector<PreparedVisionImage> images;
+    std::vector<ImageTag> image_tags;
     std::uint32_t prompt_len              = 0;
     std::uint32_t generated               = 0;
     TokenId last                          = -1;
@@ -47,6 +57,8 @@ struct ResumeStateImpl {
 
 struct BasePlanImpl {
     std::vector<TokenId> tokens;
+    std::vector<PreparedVisionImage> images;
+    std::vector<ImageTag> image_tags;
     runtime::ResolvedExecutionOptions options;
     runtime::RequestPlanSummary summary;
 };
@@ -230,8 +242,17 @@ public:
                 ssm_dtype, fp8_kv, fp8_ik));
         }
         const std::uint32_t workspace_columns = std::min(max_context, prefill_chunk);
-        const std::uint64_t forward_bytes =
+        std::uint64_t forward_bytes =
             forward_workspace_bytes(config, workspace_columns, max_context);
+        if (options.enable_vision && config.vision.has_value()) {
+            const std::uint32_t max_p = options.vision_max_patches > 0
+                                            ? options.vision_max_patches
+                                            : (config.vision->max_image_size / config.vision->patch_size) *
+                                                  (config.vision->max_image_size / config.vision->patch_size);
+            forward_bytes = std::max(
+                forward_bytes,
+                execution::vision_workspace_bytes(config, static_cast<std::int32_t>(max_p)));
+        }
         const std::uint32_t spec_max_k = std::min<std::uint32_t>(
             15U, std::max<std::uint32_t>(7U, std::max(options.mtp_draft_tokens,
                                                       options.ngram_draft_tokens)));
@@ -347,6 +368,12 @@ public:
     }
 
     ~ProgramImpl() {
+        for (auto& lane : lanes) {
+            if (lane.vision_emb_buf != nullptr) {
+                cudaFree(lane.vision_emb_buf);
+                lane.vision_emb_buf = nullptr;
+            }
+        }
         for (auto& snap : prefix_cache) {
             if (snap.gdp_buf != nullptr) cudaFree(snap.gdp_buf);
             if (snap.tail_kv_buf != nullptr) cudaFree(snap.tail_kv_buf);
@@ -496,6 +523,7 @@ public:
 
     struct PrefixSnapshot {
         std::vector<TokenId> tokens;
+        std::vector<ImageTag> image_tags;
         bool is_endpoint             = false;
         std::uint64_t lru_tick       = 0;
         std::vector<std::uint32_t> block_ids;
@@ -507,12 +535,61 @@ public:
         std::uint8_t* last_hidden_buf = nullptr;
     };
 
+    static std::vector<ImageTag> build_image_tags(const std::vector<PreparedVisionImage>& imgs) {
+        std::vector<ImageTag> out;
+        out.reserve(imgs.size());
+        for (const auto& img : imgs) {
+            out.push_back(ImageTag{img.first_token, img.token_count, img.content_hash});
+        }
+        return out;
+    }
+
+    static std::vector<ImageTag> tags_for_prefix(const std::vector<ImageTag>& tags, std::uint32_t len) {
+        std::vector<ImageTag> out;
+        for (const auto& t : tags) {
+            if (t.first_token < len) { out.push_back(t); }
+        }
+        return out;
+    }
+
+    static bool tags_cut_mid_image(const std::vector<ImageTag>& tags, std::uint32_t len) noexcept {
+        for (const auto& t : tags) {
+            if (t.first_token < len && len < t.first_token + t.token_count) { return true; }
+        }
+        return false;
+    }
+
+    static bool tags_match_prefix(const std::vector<ImageTag>& a, const std::vector<ImageTag>& b,
+                                  std::uint32_t len) noexcept {
+        std::size_t ia = 0, ib = 0;
+        while (true) {
+            const bool has_a = ia < a.size() && a[ia].first_token < len;
+            const bool has_b = ib < b.size() && b[ib].first_token < len;
+            if (!has_a && !has_b) { return true; }
+            if (has_a != has_b || !(a[ia] == b[ib])) { return false; }
+            ++ia;
+            ++ib;
+        }
+    }
+
     static std::uint64_t hash_block_step(std::uint64_t prev_hash, std::uint32_t block_index,
-                                         const TokenId* toks, std::uint32_t count) noexcept {
+                                         const TokenId* toks, std::uint32_t count,
+                                         const std::vector<ImageTag>& tags = {}) noexcept {
         std::uint64_t h = prev_hash ^ (static_cast<std::uint64_t>(block_index) * 0x9E3779B97F4A7C15ULL);
         for (std::uint32_t i = 0; i < count; ++i) {
             std::uint64_t x = static_cast<std::uint64_t>(static_cast<std::uint32_t>(toks[i])) +
                               0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+            x ^= x >> 30;
+            x *= 0xBF58476D1CE4E5B9ULL;
+            x ^= x >> 27;
+            x *= 0x94D049BB133111EBULL;
+            h ^= x ^ (x >> 31);
+        }
+        const std::uint32_t block_end = (block_index + 1U) * kPrefixBlockToks;
+        for (const auto& t : tags) {
+            if (t.first_token >= block_end) { break; }
+            std::uint64_t x = t.content_hash ^ (static_cast<std::uint64_t>(t.first_token) << 32) ^
+                              static_cast<std::uint64_t>(t.token_count);
             x ^= x >> 30;
             x *= 0xBF58476D1CE4E5B9ULL;
             x ^= x >> 27;
@@ -621,6 +698,7 @@ public:
         if (snap_idx >= prefix_cache.size()) return;
         release_snapshot_blocks(prefix_cache[snap_idx]);
         prefix_cache[snap_idx].tokens.clear();
+        prefix_cache[snap_idx].image_tags.clear();
         prefix_cache[snap_idx].lru_tick = 0;
         ++prefix_cache_epoch_;
     }
@@ -703,9 +781,12 @@ public:
         if (!options.context_cache_enabled) return;
         const std::uint32_t len = static_cast<std::uint32_t>(toks.size());
         if (len == 0 || len > max_cached_tokens || last_h_ptr == nullptr) return;
+        const auto& lane_tags = lanes[lane_index].image_tags;
+        if (tags_cut_mid_image(lane_tags, len)) return;
+        const std::vector<ImageTag> prefix_tags = tags_for_prefix(lane_tags, len);
         // Reuse existing exact-match slot if present (zero KV copy!).
         for (auto& s : prefix_cache) {
-            if (s.tokens == toks) {
+            if (s.tokens == toks && s.image_tags == prefix_tags) {
                 s.lru_tick = ++prefix_lru_clock;
                 s.is_endpoint = s.is_endpoint || is_endpoint;
                 for (std::uint32_t bid : s.block_ids) {
@@ -744,7 +825,7 @@ public:
         for (std::uint32_t b = 0; b < num_blocks; ++b) {
             const std::uint64_t prev_h = rolling_hash;
             rolling_hash = hash_block_step(prev_h, b, toks.data() + b * kPrefixBlockToks,
-                                           kPrefixBlockToks);
+                                           kPrefixBlockToks, prefix_tags);
             const std::uint32_t bid = acquire_kv_block(
                 lane_index, b, rolling_hash, prev_h, toks.data() + b * kPrefixBlockToks);
             if (bid == UINT32_MAX) {
@@ -759,6 +840,7 @@ public:
         }
 
         target->tokens      = toks;
+        target->image_tags  = prefix_tags;
         target->is_endpoint = is_endpoint;
         target->lru_tick    = ++prefix_lru_clock;
         target->block_ids   = std::move(new_blocks);
@@ -851,6 +933,12 @@ public:
         std::uint64_t epoch = 0;
         std::vector<TokenId> prompt;
         std::vector<TokenId> history_tokens;
+        std::vector<PreparedVisionImage> images;
+        std::vector<ImageTag> image_tags;
+        std::uint8_t* vision_emb_buf = nullptr;
+        std::size_t vision_emb_cap   = 0;
+        std::vector<std::uint32_t> vision_emb_offsets;
+        bool vision_encoded = false;
         std::uint32_t reused_tokens = 0;
         PrefixReusePath reuse_path  = PrefixReusePath::Root;
         const std::uint8_t* saved_prefix_hidden = nullptr;
@@ -1355,6 +1443,8 @@ public:
         }
         auto base = std::make_unique<BasePlanImpl>();
         base->tokens = std::move(data->token_ids);
+        base->images = std::move(data->images);
+        base->image_tags = build_image_tags(base->images);
         base->options = ro;
         base->summary.prompt_tokens = n;
         base->summary.requested_output_tokens = ro.requested_output_tokens;
@@ -1374,6 +1464,7 @@ public:
         if (!options.context_cache_enabled || (base == nullptr && resume == nullptr)) return {root};
         const ResumeStateImpl* rs = ContractAccess::resume(resume);
         const std::vector<TokenId>& req = rs != nullptr ? rs->tokens : base->impl_->tokens;
+        const std::vector<ImageTag>& req_tags = rs != nullptr ? rs->image_tags : base->impl_->image_tags;
         const bool allow_exact = (rs != nullptr);
         std::uint32_t best_len = 0;
         bool best_endpoint     = false;
@@ -1384,7 +1475,9 @@ public:
             if (!options.fast_paths.free_cache_resume && (slen % kTapStep) != 0 && !s.is_endpoint) {
                 continue;
             }
-            if (std::equal(s.tokens.begin(), s.tokens.end(), req.begin())) {
+            if (tags_cut_mid_image(req_tags, slen)) continue;
+            if (std::equal(s.tokens.begin(), s.tokens.end(), req.begin()) &&
+                tags_match_prefix(s.image_tags, req_tags, slen)) {
                 best_len      = slen;
                 best_endpoint = s.is_endpoint;
             }
@@ -1411,21 +1504,26 @@ public:
         const BasePlanImpl& b = *base.impl_;
         const ResumeStateImpl* rs = ContractAccess::resume(resume);
         Lane& lane = lanes[lane_id.value];
+        free_lane_vision(lane);
+        const std::uint64_t next_epoch = lane.epoch + 1;
         lane = Lane{};
         lane.bound = true;
-        lane.epoch += 1;
+        lane.epoch = next_epoch;
         lane.prompt = b.tokens;
         lane.history_tokens = rs != nullptr ? rs->tokens : b.tokens;
+        lane.images = rs != nullptr ? rs->images : b.images;
+        lane.image_tags = rs != nullptr ? rs->image_tags : b.image_tags;
         lane.options = b.options;
         lane.seed = b.options.sampling.seed;
         lane.reused_tokens = source.reused_tokens;
         lane.reuse_path    = source.reuse_path;
         bool restored = false;
-        if (source.reused_tokens > 0) {
+        if (source.reused_tokens > 0 && !tags_cut_mid_image(lane.image_tags, source.reused_tokens)) {
             for (auto& s : prefix_cache) {
                 if (s.tokens.size() == source.reused_tokens &&
                     s.tokens.size() <= lane.history_tokens.size() &&
-                    std::equal(s.tokens.begin(), s.tokens.end(), lane.history_tokens.begin())) {
+                    std::equal(s.tokens.begin(), s.tokens.end(), lane.history_tokens.begin()) &&
+                    tags_match_prefix(s.image_tags, lane.image_tags, source.reused_tokens)) {
                     restore_prefix_snapshot(lane_id.value, s);
                     restored = true;
                     break;
@@ -1524,6 +1622,8 @@ public:
             const std::uint32_t take_len =
                 std::min<std::uint32_t>(frontier, static_cast<std::uint32_t>(lane.history_tokens.size()));
             rs->tokens.assign(lane.history_tokens.begin(), lane.history_tokens.begin() + take_len);
+            rs->images     = lane.images;
+            rs->image_tags = lane.image_tags;
             rs->prompt_len                    = static_cast<std::uint32_t>(lane.prompt.size());
             rs->generated                     = lane.generated;
             rs->last                          = lane.last;
@@ -1548,6 +1648,7 @@ public:
             if (!rs->tokens.empty() && h_ptr != nullptr && rs->tokens.size() <= max_cached_tokens) {
                 save_prefix_snapshot(pausing_lane, rs->tokens, h_ptr, false);
             }
+            free_lane_vision(lane);
             lane.bound        = false;
             lane.decode_ready = false;
             lane.replaying    = false;
@@ -1590,6 +1691,119 @@ public:
         return out;
     }
 
+    void free_lane_vision(Lane& lane) noexcept {
+        if (lane.vision_emb_buf != nullptr) {
+            cudaFree(lane.vision_emb_buf);
+            lane.vision_emb_buf = nullptr;
+            lane.vision_emb_cap = 0;
+        }
+        lane.vision_emb_offsets.clear();
+        lane.vision_encoded = false;
+    }
+
+    void ensure_lane_vision_encoded(Lane& lane, std::uint32_t from_pos) {
+        if (lane.images.empty() || lane.vision_encoded) { return; }
+        lane.vision_emb_offsets.assign(lane.images.size(), UINT32_MAX);
+        std::uint64_t total_nm = 0;
+        for (std::size_t i = 0; i < lane.images.size(); ++i) {
+            const auto& img = lane.images[i];
+            if (img.first_token + img.token_count <= from_pos) { continue; }
+            lane.vision_emb_offsets[i] = static_cast<std::uint32_t>(total_nm);
+            total_nm += static_cast<std::uint64_t>(img.merged_tokens());
+        }
+        if (total_nm == 0) {
+            lane.vision_encoded = true;
+            return;
+        }
+        const std::size_t need = static_cast<std::size_t>(total_nm) * static_cast<std::size_t>(H) * 2U;
+        if (need > lane.vision_emb_cap) {
+            if (lane.vision_emb_buf != nullptr) {
+                cudaFree(lane.vision_emb_buf);
+                lane.vision_emb_buf = nullptr;
+                lane.vision_emb_cap = 0;
+            }
+            check_cuda(cudaMalloc(&lane.vision_emb_buf, need), "the vision embeddings alloc");
+            lane.vision_emb_cap = need;
+        }
+        for (std::size_t i = 0; i < lane.images.size(); ++i) {
+            const std::uint32_t off = lane.vision_emb_offsets[i];
+            if (off == UINT32_MAX) { continue; }
+            const auto& img = lane.images[i];
+            const std::int32_t nm = img.merged_tokens();
+            Tensor img_out(lane.vision_emb_buf + static_cast<std::size_t>(off) * H * 2U,
+                           DType::BF16, {H, nm});
+            execution::VisionImageInput input{
+                .patch_height = img.patch_height,
+                .patch_width  = img.patch_width,
+                .patches      = *img.patches,
+            };
+            execution::encode_vision_image(params, config, input, img_out, *arena, stream);
+        }
+        lane.vision_encoded = true;
+    }
+
+    std::optional<execution::VisionOverlay>
+    build_chunk_vision_overlay(const Lane& lane, std::uint32_t begin, std::uint32_t count,
+                               WorkspaceArena& a) {
+        if (lane.images.empty() || lane.vision_emb_buf == nullptr || count == 0) {
+            return std::nullopt;
+        }
+        const std::uint32_t end = begin + count;
+        std::vector<std::int32_t> h_idx;
+        std::vector<std::uint32_t> h_src;
+        for (std::size_t i = 0; i < lane.images.size(); ++i) {
+            const auto& img         = lane.images[i];
+            const std::uint32_t off = i < lane.vision_emb_offsets.size() ? lane.vision_emb_offsets[i] : UINT32_MAX;
+            if (off == UINT32_MAX) { continue; }
+            if (img.first_token + img.token_count <= begin || img.first_token >= end) { continue; }
+            const std::int32_t hm = img.merged_height();
+            const std::int32_t wm = img.merged_width();
+            for (std::int32_t r = 0; r < hm; ++r) {
+                const std::uint32_t row_tok0 = img.first_token + static_cast<std::uint32_t>(r * (wm + 1));
+                const std::uint32_t row_emb0 = off + static_cast<std::uint32_t>(r * wm);
+                for (std::int32_t c = 0; c < wm; ++c) {
+                    const std::uint32_t tok_pos = row_tok0 + static_cast<std::uint32_t>(c);
+                    if (tok_pos >= begin && tok_pos < end) {
+                        h_idx.push_back(static_cast<std::int32_t>(tok_pos - begin));
+                        h_src.push_back(row_emb0 + static_cast<std::uint32_t>(c));
+                    }
+                }
+            }
+        }
+        if (h_idx.empty()) { return std::nullopt; }
+        const std::int32_t v = static_cast<std::int32_t>(h_idx.size());
+        Tensor d_idx         = a.alloc(DType::I32, {v});
+        check_cuda(cudaMemcpyAsync(d_idx.data, h_idx.data(), static_cast<std::size_t>(v) * sizeof(std::int32_t),
+                                   cudaMemcpyHostToDevice, stream),
+                   "the vision overlay indices copy");
+        bool contiguous = true;
+        for (std::int32_t j = 1; j < v; ++j) {
+            if (h_src[j] != h_src[j - 1] + 1U) {
+                contiguous = false;
+                break;
+            }
+        }
+        Tensor emb;
+        if (contiguous) {
+            emb = Tensor(lane.vision_emb_buf + static_cast<std::size_t>(h_src[0]) * H * 2U,
+                         DType::BF16, {H, v});
+        } else {
+            emb = a.alloc(DType::BF16, {H, v});
+            std::int32_t j = 0;
+            while (j < v) {
+                std::int32_t run = 1;
+                while (j + run < v && h_src[j + run] == h_src[j + run - 1] + 1U) { ++run; }
+                check_cuda(cudaMemcpyAsync(
+                               static_cast<std::uint8_t*>(emb.data) + static_cast<std::size_t>(j) * H * 2U,
+                               lane.vision_emb_buf + static_cast<std::size_t>(h_src[j]) * H * 2U,
+                               static_cast<std::size_t>(run) * H * 2U, cudaMemcpyDeviceToDevice, stream),
+                           "the vision overlay gather copy");
+                j += run;
+            }
+        }
+        return execution::VisionOverlay{.embeddings = emb, .indices = d_idx};
+    }
+
     bool other_lane_decoding(std::uint32_t self_idx) const noexcept {
         for (std::uint32_t i = 0; i < lanes.size(); ++i) {
             if (i != self_idx && lanes[i].bound && lanes[i].decode_ready && !lanes[i].terminal) {
@@ -1628,6 +1842,7 @@ public:
                 : prefill_chunk;
         const std::uint32_t count = std::min(step_chunk, remaining);
         const bool is_final       = (begin + count >= n);
+        ensure_lane_vision_encoded(lane, begin);
         {
             auto scope = arena->scope();
             Tensor ids_part = arena->alloc(DType::I32, {static_cast<std::int32_t>(count)});
@@ -1647,23 +1862,29 @@ public:
                                        static_cast<std::size_t>(count) * sizeof(TokenId),
                                        cudaMemcpyHostToDevice, stream),
                        "the prompt ids chunk copy");
+            const auto vision_ov = build_chunk_vision_overlay(lane, begin, count, *arena);
             execution::prefill_forward(params, config, ids_part, hidden_part, nullptr, *arena,
-                                       execution, &st, &moe_side, options.fast_paths);
+                                       execution, &st, &moe_side, options.fast_paths,
+                                       vision_ov ? &(*vision_ov) : nullptr);
             if (mtp_draft_tokens > 0 && params.mtp.has_value()) {
                 if (lane.prefill_have_carry) {
                     Tensor first_id = ids_part.slice(0, 0, 1);
+                    const auto first_ov = build_chunk_vision_overlay(lane, begin, 1, *arena);
                     execution::mtp_append_history(params, config, first_id, carry_h, *arena,
                                                   execution, st,
                                                   static_cast<std::int32_t>(begin - 1),
-                                                  options.fast_paths);
+                                                  options.fast_paths,
+                                                  first_ov ? &(*first_ov) : nullptr);
                 }
                 if (count > 1) {
                     Tensor next_ids = ids_part.slice(0, 1, static_cast<std::int32_t>(count - 1));
                     Tensor prev_h = hidden_part.slice(1, 0, static_cast<std::int32_t>(count - 1));
+                    const auto next_ov = build_chunk_vision_overlay(lane, begin + 1, count - 1, *arena);
                     execution::mtp_append_history(params, config, next_ids, prev_h, *arena,
                                                   execution, st,
                                                   static_cast<std::int32_t>(begin),
-                                                  options.fast_paths);
+                                                  options.fast_paths,
+                                                  next_ov ? &(*next_ov) : nullptr);
                 }
                 if (!is_final) {
                     check_cuda(cudaMemcpyAsync(carry_h.data,
@@ -1697,6 +1918,7 @@ public:
                         .count());
                 return progress;
             }
+            free_lane_vision(lane);
             st.mtp_position = st.position > 0 ? st.position - 1 : 0;
             if (last_hiddens != nullptr) {
                 check_cuda(cudaMemcpyAsync(last_hiddens + static_cast<std::size_t>(idx) * H * 2,
@@ -2744,6 +2966,7 @@ public:
                         lane.speculative_full_rounds_by_length.begin() + mtp_draft_tokens);
                 }
             }
+            free_lane_vision(lane);
             lane.bound = false;
             lane.terminal = true;
             out.status = runtime::ConsumeStatus::Consumed;
@@ -2757,6 +2980,7 @@ public:
         try {
             Lane& lane = lane_for(sequence);
             lane_timings(lane, out.timings);
+            free_lane_vision(lane);
             lane.bound = false;
             out.status = runtime::ConsumeStatus::Consumed;
         } catch (...) {
@@ -2766,6 +2990,7 @@ public:
     }
     void release_all() noexcept {
         for (Lane& lane : lanes) {
+            free_lane_vision(lane);
             lane.bound = false;
             lane.decode_ready = false;
             lane.replaying = false;
@@ -2891,6 +3116,7 @@ public:
                 : prefill_chunk;
         const std::uint32_t count = std::min(step_chunk, remaining);
         const bool is_final       = (begin + count >= lane.replay_target);
+        ensure_lane_vision_encoded(lane, begin);
         {
             auto scope = arena->scope();
             Tensor ids_part    = arena->alloc(DType::I32, {static_cast<std::int32_t>(count)});
@@ -2910,23 +3136,29 @@ public:
                                        static_cast<std::size_t>(count) * sizeof(TokenId),
                                        cudaMemcpyHostToDevice, stream),
                        "the replay ids chunk copy");
+            const auto vision_ov = build_chunk_vision_overlay(lane, begin, count, *arena);
             execution::prefill_forward(params, config, ids_part, hidden_part, nullptr, *arena,
-                                       execution, &st, &moe_side, options.fast_paths);
+                                       execution, &st, &moe_side, options.fast_paths,
+                                       vision_ov ? &(*vision_ov) : nullptr);
             if (mtp_draft_tokens > 0 && params.mtp.has_value()) {
                 if (lane.replay_have_carry) {
                     Tensor first_id = ids_part.slice(0, 0, 1);
+                    const auto first_ov = build_chunk_vision_overlay(lane, begin, 1, *arena);
                     execution::mtp_append_history(params, config, first_id, carry_h, *arena,
                                                   execution, st,
                                                   static_cast<std::int32_t>(begin - 1),
-                                                  options.fast_paths);
+                                                  options.fast_paths,
+                                                  first_ov ? &(*first_ov) : nullptr);
                 }
                 if (count > 1) {
                     Tensor next_ids = ids_part.slice(0, 1, static_cast<std::int32_t>(count - 1));
                     Tensor prev_h = hidden_part.slice(1, 0, static_cast<std::int32_t>(count - 1));
+                    const auto next_ov = build_chunk_vision_overlay(lane, begin + 1, count - 1, *arena);
                     execution::mtp_append_history(params, config, next_ids, prev_h, *arena,
                                                   execution, st,
                                                   static_cast<std::int32_t>(begin),
-                                                  options.fast_paths);
+                                                  options.fast_paths,
+                                                  next_ov ? &(*next_ov) : nullptr);
                 }
                 if (!is_final) {
                     check_cuda(cudaMemcpyAsync(carry_h.data,
@@ -3001,8 +3233,18 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
             static_cast<std::int32_t>(text.vocab_size),
             ops::SpeculativeAcceptExecutionEnvelope{.block_verification = true}, 1,
             static_cast<std::int32_t>(spec_max_k), 1, static_cast<std::int32_t>(concurrency)));
-    plan.workspace = forward_workspace_bytes(config, workspace_columns, options.max_context) +
-                     sample_bytes;
+    std::uint64_t forward_bytes =
+        forward_workspace_bytes(config, workspace_columns, options.max_context);
+    if (options.enable_vision && config.vision.has_value()) {
+        const std::uint32_t max_p = options.vision_max_patches > 0
+                                        ? options.vision_max_patches
+                                        : (config.vision->max_image_size / config.vision->patch_size) *
+                                              (config.vision->max_image_size / config.vision->patch_size);
+        forward_bytes = std::max(
+            forward_bytes,
+            execution::vision_workspace_bytes(config, static_cast<std::int32_t>(max_p)));
+    }
+    plan.workspace = forward_bytes + sample_bytes;
     plan.io = io_bytes(concurrency, static_cast<std::uint32_t>(text.vocab_size),
                        static_cast<std::uint32_t>(text.hidden_size), text.head_fp32 ? 4U : 2U);
     return plan;

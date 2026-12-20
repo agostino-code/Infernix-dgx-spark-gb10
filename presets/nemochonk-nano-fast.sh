@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Fast GB10 serving launcher for NemoChonk-Nano-95B-A7B-Preview NVFP4 (recipes/nemochonk-nano-fastest.toml):
 # 8 lanes at 262,144 max context (512K shared block-paged prefix KV pool), 16,384-token prefill chunks,
-# 1-term NVFP4 TMA A4 + MoE A4 OMMA, FP8 KV + indexer, FP16 GDP, INT8 wide residual, adaptive MTP + n-gram.
+# Pixtral + Mistral3 patch_merge vision (--vision), 1-term NVFP4 TMA A4 + MoE A4 OMMA, FP8 KV + indexer,
+# FP16 GDP, INT8 wide residual, adaptive MTP + n-gram.
 set -euo pipefail
 
 _presets_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

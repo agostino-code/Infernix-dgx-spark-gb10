@@ -206,7 +206,7 @@ MtpLayerWeights bind_mtp_layer(Bindings& b, const Config& c, std::uint32_t layer
     return out;
 }
 
-TextWeights bind_text(Bindings& b, const Config& c) {
+TextWeights bind_text(Bindings& b, const Config& c, bool load_vision) {
     const auto& t = c.text;
     TextWeights out;
     out.token_embedding        = b.direct("text/token_embedding", {t.vocab_size, t.hidden_size}, QType::BF16);
@@ -231,7 +231,7 @@ TextWeights bind_text(Bindings& b, const Config& c) {
         mtp.hidden_norm      = b.direct("mtp/hidden_norm", {t.hidden_size}, QType::BF16);
         out.mtp = std::move(mtp);
     }
-    if (c.vision) {
+    if (load_vision && c.vision) {
         const auto& v = *c.vision;
         const std::uint64_t vh = v.hidden_size;
         VisionWeights vision;
@@ -309,7 +309,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     out->config  = parse_config(reader.directory(), options);
     artifact::Binder binder(reader);
     Bindings bindings(binder);
-    out->weights = bind_text(bindings, out->config);
+    out->weights = bind_text(bindings, out->config, out->options.vision);
     out->pending = std::move(bindings.weights);
     out->resources = bind_resources(binder, out->config);
     out->materialization = std::move(binder).finish();

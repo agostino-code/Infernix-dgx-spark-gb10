@@ -5,7 +5,9 @@
 #include "models/nemochonk/frontend/prompt.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -16,11 +18,12 @@ namespace {
 struct Chunk {
     bool thinking = false;
     std::string text;
+    std::optional<std::size_t> image_index;
 };
 
 struct Message {
     ChatRole role = ChatRole::User;
-    std::vector<Chunk> chunks; // assistant: Think/Text in order; others: Text only
+    std::vector<Chunk> chunks; // assistant: Think/Text in order; user/system/tool: Text/Image
     std::vector<ToolCall> tool_calls;
     std::string tool_call_id;
 };
@@ -29,7 +32,8 @@ ChatRole canonical_role(ChatRole role) {
     return role == ChatRole::Developer ? ChatRole::System : role;
 }
 
-std::vector<Message> build_messages(const PromptInput& input, const PromptEncodingOptions& options) {
+std::vector<Message> build_messages(const PromptInput& input, const PromptEncodingOptions& options,
+                                    std::vector<const OwnedMedia*>& media_parts) {
     std::vector<Message> out;
     out.reserve(input.messages.size());
     for (const ChatMessage& source : input.messages) {
@@ -43,7 +47,17 @@ std::vector<Message> build_messages(const PromptInput& input, const PromptEncodi
             if (part.kind == MessagePartKind::Text) {
                 message.chunks.push_back(Chunk{.thinking = false, .text = part.text});
             } else if (part.kind == MessagePartKind::Media) {
-                throw std::invalid_argument("nemochonk frontend: image inputs are not supported yet");
+                if (!options.vision.has_value()) {
+                    throw RequestError(RequestErrorKind::InvalidMedia,
+                                       "nemochonk: image inputs require --vision");
+                }
+                if (part.media.kind != MediaKind::Image) {
+                    throw RequestError(RequestErrorKind::InvalidMedia,
+                                       "nemochonk: only image inputs are supported");
+                }
+                const std::size_t idx = media_parts.size();
+                media_parts.push_back(&part.media);
+                message.chunks.push_back(Chunk{.thinking = false, .text = {}, .image_index = idx});
             } else {
                 throw std::invalid_argument("nemochonk frontend: unsupported message part");
             }
@@ -78,7 +92,7 @@ std::vector<Chunk> coalesce(const std::vector<Message>& group) {
     for (const Message& message : group) {
         bool new_message = have_text;
         for (const Chunk& chunk : message.chunks) {
-            if (chunk.thinking) {
+            if (chunk.thinking || chunk.image_index.has_value()) {
                 flush();
                 out.push_back(chunk);
                 continue;
@@ -295,7 +309,9 @@ public:
         : resources_(resources), options_(std::move(options)), out_(out) {}
 
     void encode(const PromptInput& input) {
-        const std::vector<Message> messages = normalize_messages(build_messages(input, options_));
+        media_parts_.clear();
+        const std::vector<Message> messages =
+            normalize_messages(build_messages(input, options_, media_parts_));
         const auto first_user = std::find_if(messages.begin(), messages.end(), [](const Message& m) {
             return m.role == ChatRole::User;
         });
@@ -315,6 +331,7 @@ private:
     const FrontendResources& resources_;
     PromptEncodingOptions options_;
     EncodedPrompt& out_;
+    std::vector<const OwnedMedia*> media_parts_;
     bool writing_ = false;
 
     void control(int id) {
@@ -333,6 +350,36 @@ private:
 
     void encode_chunks(const std::vector<Chunk>& chunks, bool allow_thinking) {
         for (const Chunk& chunk : chunks) {
+            if (chunk.image_index.has_value()) {
+                const auto m_start = std::chrono::steady_clock::now();
+                const OwnedMedia& media = *media_parts_[*chunk.image_index];
+                const std::uint32_t first = static_cast<std::uint32_t>(out_.ids.size());
+                if (options_.inspect_media_only) {
+                    const PixtralImageGrid grid = inspect_pixtral_image_grid(
+                        media, *options_.vision, options_.vision_max_merged_tokens, options_.checkpoint);
+                    const int hm = grid.patch_height / grid.merge_size;
+                    const int wm = grid.patch_width / grid.merge_size;
+                    for (int r = 0; r < hm; ++r) {
+                        for (int c = 0; c < wm; ++c) { control(resources_.controls.image); }
+                        control(r + 1 < hm ? resources_.controls.image_break : resources_.controls.image_end);
+                    }
+                } else {
+                    PreparedVisionImage img = process_pixtral_image(
+                        media, *options_.vision, options_.vision_max_merged_tokens, options_.checkpoint);
+                    img.first_token = first;
+                    const int hm    = img.merged_height();
+                    const int wm    = img.merged_width();
+                    for (int r = 0; r < hm; ++r) {
+                        for (int c = 0; c < wm; ++c) { control(resources_.controls.image); }
+                        control(r + 1 < hm ? resources_.controls.image_break : resources_.controls.image_end);
+                    }
+                    img.token_count = static_cast<std::uint32_t>(out_.ids.size()) - first;
+                    out_.images.push_back(std::move(img));
+                }
+                out_.media_preprocess_seconds +=
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - m_start).count();
+                continue;
+            }
             if (chunk.thinking) {
                 if (!allow_thinking) {
                     throw std::invalid_argument("nemochonk frontend: unexpected reasoning chunk");

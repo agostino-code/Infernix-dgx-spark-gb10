@@ -54,3 +54,9 @@ infernix_add_test(infernix_nemochonk_engine_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_real.cpp"
   LIBRARIES infernix_engine infernix_model_loading)
 set_tests_properties(infernix_nemochonk_engine_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
+
+# NemoChonk Pixtral + patch_merge vision tower, Mistral V15 token grid, and prefix-cache isolation.
+infernix_add_test(infernix_nemochonk_vision_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_real.cpp"
+  LIBRARIES infernix_model_loading infernix_media_decode)
+set_tests_properties(infernix_nemochonk_vision_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)

@@ -95,7 +95,7 @@ struct VisionLayerParameters {
 
 struct VisionParameters {
     Tensor ln_pre;
-    Weight patch_conv; // BF16 [hidden, channels, patch, patch] (stored row-major [hidden, C*p*p])
+    LinearParameters patch_conv; // BF16 [hidden, C*patch*patch] zero-copy 2D view of [hidden, C, p, p]
     std::vector<VisionLayerParameters> layers;
     LinearParameters patch_merger;
     Tensor pre_mm_projector_norm;

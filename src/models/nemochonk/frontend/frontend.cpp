@@ -20,6 +20,10 @@ PromptSummary PreparedPrompt::summary() const {
         out.prompt_tokens = static_cast<std::uint32_t>(data_->token_ids.size());
         out.opens_reasoning = data_->opens_reasoning;
         out.starts_in_reasoning = false;
+        out.has_media = !data_->images.empty();
+        for (const PreparedVisionImage& img : data_->images) {
+            out.media.push_back(MediaGeometry{img.source_width, img.source_height});
+        }
     }
     return out;
 }
@@ -28,7 +32,10 @@ PromptPreparationStats PreparedPrompt::preparation_stats() const noexcept {
     PromptPreparationStats out;
     if (data_) {
         out.seconds = data_->tokenize_seconds;
-        out.tokenize_seconds = data_->tokenize_seconds;
+        out.tokenize_seconds = std::max(0.0, data_->tokenize_seconds - data_->media_preprocess_seconds);
+        out.media_preprocess_seconds = data_->media_preprocess_seconds;
+        out.media_preprocess_work_seconds = data_->media_preprocess_seconds;
+        out.media_items = data_->images.size();
     }
     return out;
 }
@@ -51,10 +58,27 @@ std::string reasoning_effort_value(const std::optional<ReasoningEffort>& effort)
     throw std::invalid_argument("nemochonk frontend: reasoning_effort must be low, high or max");
 }
 
-frontend::PromptEncodingOptions encoding_options(const PromptInput& input) {
+frontend::PromptEncodingOptions encoding_options(const PromptInput& input,
+                                                 const FrontendOptions& fopt,
+                                                 const PreparationControl& control = {},
+                                                 bool inspect_only = false) {
     frontend::PromptEncodingOptions options;
-    options.preserve_thinking = input.options.preserve_thinking.value_or(false);
-    options.reasoning_effort  = reasoning_effort_value(input.options.reasoning_effort);
+    options.preserve_thinking        = input.options.preserve_thinking.value_or(false);
+    options.reasoning_effort         = reasoning_effort_value(input.options.reasoning_effort);
+    options.vision                   = fopt.vision;
+    options.vision_max_merged_tokens = fopt.vision_max_merged_tokens;
+    options.inspect_media_only       = inspect_only;
+    const auto cancellation = control.cancellation;
+    const auto deadline     = control.deadline;
+    options.checkpoint      = [cancellation, deadline]() {
+        if (cancellation.requested()) {
+            throw RequestError(RequestErrorKind::Cancelled, "nemochonk frontend: request cancelled");
+        }
+        if (deadline != std::chrono::steady_clock::time_point{} &&
+            std::chrono::steady_clock::now() >= deadline) {
+            throw RequestError(RequestErrorKind::QueueTimeout, "nemochonk frontend: preparation timed out");
+        }
+    };
     return options;
 }
 
@@ -77,21 +101,35 @@ Frontend::Frontend(const FrontendResources& resources, FrontendOptions options) 
 }
 
 PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& control) const {
-    (void)control;
     const auto start = std::chrono::steady_clock::now();
-    const frontend::PromptEncodingOptions options = encoding_options(input);
+    const frontend::PromptEncodingOptions options = encoding_options(input, impl_->options, control, false);
     frontend::EncodedPrompt encoded = frontend::encode_prompt(input, impl_->resources, options);
     auto data = std::make_unique<PreparedPromptData>();
     data->token_ids = std::move(encoded.ids);
+    data->images    = std::move(encoded.images);
     data->opens_reasoning = false;
     data->reusable = true;
+    data->media_preprocess_seconds = encoded.media_preprocess_seconds;
     data->tokenize_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     return PreparedPrompt(std::move(data));
 }
 
 std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl& control) const {
-    return static_cast<std::uint32_t>(prepare(std::move(input), control).token_ids().size());
+    const frontend::PromptEncodingOptions options = encoding_options(input, impl_->options, control, true);
+    frontend::EncodedPrompt encoded = frontend::encode_prompt(input, impl_->resources, options);
+    return static_cast<std::uint32_t>(encoded.ids.size());
+}
+
+VisionImageBudget Frontend::vision_image_budget() const noexcept {
+    if (!impl_->options.vision.has_value()) { return {}; }
+    const VisionConfig& vc    = *impl_->options.vision;
+    const std::uint64_t cell  = static_cast<std::uint64_t>(vc.patch_size) * vc.spatial_merge_size;
+    const std::uint64_t max_m = impl_->options.vision_max_merged_tokens;
+    return {.prompt_tokens = impl_->options.max_context,
+            .token_edge    = static_cast<std::uint32_t>(cell),
+            .min_pixels    = cell * cell,
+            .max_pixels    = max_m * cell * cell};
 }
 
 PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids, bool allow_prefix_identity) const {
@@ -114,7 +152,7 @@ std::string Frontend::detokenize_bytes(std::span<const TokenId> token_ids) const
 }
 
 ChatTokens Frontend::tokenize_chat(PromptInput input) const {
-    const frontend::PromptEncodingOptions options = encoding_options(input);
+    const frontend::PromptEncodingOptions options = encoding_options(input, impl_->options);
     frontend::EncodedPrompt encoded = frontend::encode_prompt(input, impl_->resources, options);
     ChatTokens out;
     out.ids = std::move(encoded.ids);

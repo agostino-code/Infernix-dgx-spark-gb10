@@ -286,6 +286,8 @@ struct ProgramOptions {
     std::uint32_t ngram_draft_tokens = 0;
     std::uint32_t ngram_min_match    = 12;
     bool context_cache_enabled       = true;
+    bool enable_vision               = false;
+    std::uint32_t vision_max_patches = 0;
     execution::ForwardFastPaths fast_paths;
     DiagnosticObserver diagnostics;
 };

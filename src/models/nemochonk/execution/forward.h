@@ -17,6 +17,13 @@ struct MoeSideStream;
 struct BatchDecodeGraph;
 struct MtpStepGraph;
 
+// Vision embedding overlay for a prefill/MTP chunk: replaces `emb[:, indices[i]]` with
+// `embeddings[:, i]` right after token embedding gather.
+struct VisionOverlay {
+    Tensor embeddings; // contiguous BF16 [hidden_size, count]
+    Tensor indices;    // contiguous device I32 [count] in [0, chunk_tokens)
+};
+
 // Recorded per-layer GDP window for single-launch multi-layer replay after speculative verify.
 // All pointers are caller-owned device buffers; `window_stride` is the max verify tokens (<= 16).
 struct GdpReplayRecord {
@@ -46,7 +53,7 @@ struct GdpReplayRecord {
 void prefill_forward(const Parameters& p, const Config& c, const Tensor& ids, Tensor& hidden,
                      Tensor* logits, WorkspaceArena& arena, DeviceExecutionView execution,
                      SequenceState* state = nullptr, MoeSideStream* moe_side = nullptr,
-                     const ForwardFastPaths& fast = {});
+                     const ForwardFastPaths& fast = {}, const VisionOverlay* vision = nullptr);
 
 void verify_forward(const Parameters& p, const Config& c, const Tensor& ids, Tensor& hidden,
                     Tensor* logits, WorkspaceArena& arena, DeviceExecutionView execution,
@@ -88,6 +95,7 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
 void mtp_append_history(const Parameters& p, const Config& c, const Tensor& next_tokens,
                         const Tensor& prev_hiddens, WorkspaceArena& arena,
                         DeviceExecutionView execution, SequenceState& state,
-                        std::int32_t start_pos, const ForwardFastPaths& fast = {});
+                        std::int32_t start_pos, const ForwardFastPaths& fast = {},
+                        const VisionOverlay* vision = nullptr);
 
 } // namespace infernix::models::nemochonk::execution

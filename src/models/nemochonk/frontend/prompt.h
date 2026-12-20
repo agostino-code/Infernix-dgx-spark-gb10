@@ -7,11 +7,15 @@
 // `[ARGS]` tool calls, `[TOOL_RESULTS]` tool turns, and the assistant `</s>`.
 
 #include "infernix/types.h"
+#include "models/nemochonk/config.h"
+#include "models/nemochonk/frontend/image.h"
 #include "models/nemochonk/frontend/resources.h"
 
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -25,6 +29,8 @@ struct EncodedPrompt {
     // 1 for the tokens the model writes (assistant content, tool calls and the EOS), 0 for the
     // template and the user/system/tool text.
     std::vector<std::uint8_t> generated;
+    std::vector<PreparedVisionImage> images;
+    double media_preprocess_seconds = 0.0;
 };
 
 struct PromptEncodingOptions {
@@ -33,6 +39,13 @@ struct PromptEncodingOptions {
     // The [MODEL_SETTINGS] reasoning_effort value: the request's (low/high/max) or the model's
     // default "high".
     std::string reasoning_effort = "high";
+    // When set (--vision), image media parts are decoded, resized, normalized, and expanded into
+    // Mistral V15 [IMG] / [IMG_BREAK] / [IMG_END] token grids.
+    std::optional<VisionConfig> vision;
+    std::uint32_t vision_max_merged_tokens = 3025;
+    // When true (count_tokens), inspect image geometry without pixel decode/resize/patchify.
+    bool inspect_media_only = false;
+    std::function<void()> checkpoint;
 };
 
 // Render and tokenize the prompt. The message sequence is normalized as the reference does:

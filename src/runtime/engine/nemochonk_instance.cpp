@@ -30,7 +30,6 @@ EngineOptions normalize_nemochonk_options(EngineOptions options) {
                !options.speculative.draft_model.empty(),
            "only MTP speculative drafting is supported");
     refuse(options.lossless || options.reference, "the lossless route is not supported yet");
-    refuse(options.enable_vision, "vision inputs are not supported yet");
     if (options.prefill_chunk == 0) { options.prefill_chunk = 4096; }
     if (options.max_concurrency == 0) { options.max_concurrency = 1; }
     return options;
@@ -39,9 +38,20 @@ EngineOptions normalize_nemochonk_options(EngineOptions options) {
 NemoChonkInstance::NemoChonkInstance(std::unique_ptr<models::nemochonk::Model> source,
                                      const EngineOptions& options)
     : model(std::move(source)), parameters(*model),
-      frontend(model->resources(), models::nemochonk::FrontendOptions{
-                                       .max_context = options.max_context,
-                                       .thinking_budget_message = options.thinking_budget_message}),
+      frontend(model->resources(),
+               models::nemochonk::FrontendOptions{
+                   .max_context              = options.max_context,
+                   .thinking_budget_message  = options.thinking_budget_message,
+                   .vision                   = options.enable_vision ? model->config().vision : std::nullopt,
+                   .vision_max_merged_tokens = [&]() -> std::uint32_t {
+                       if (!options.enable_vision || !model->config().vision.has_value()) { return 0; }
+                       const auto& vc        = *model->config().vision;
+                       const std::uint32_t m = vc.max_image_size / (vc.patch_size * vc.spatial_merge_size);
+                       const std::uint32_t native_max = m * m;
+                       return options.vision_max_merged_tokens > 0
+                                  ? std::min(options.vision_max_merged_tokens, native_max)
+                                  : native_max;
+                   }()}),
       capacity(options.max_context) {}
 
 NemoChonkInstance::~NemoChonkInstance() = default;
@@ -55,6 +65,9 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
     EngineOptions options = normalize_nemochonk_options(requested);
     models::LoadOptions load_options = models::load_options(options, models::Architecture::NemoChonk);
     auto plan = models::nemochonk::plan_load(reader, load_options);
+    if (options.enable_vision && !plan.config().vision.has_value()) {
+        throw std::invalid_argument("NemoChonk: --vision requires an artifact converted with the vision component");
+    }
     if (options.speculative.backend_auto) {
         options.speculative.backend_auto = false;
         options.speculative.backend =
@@ -84,6 +97,17 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
     program_options.ngram_draft_tokens    = options.speculative.ngram_draft_tokens;
     program_options.ngram_min_match       = std::clamp<std::uint32_t>(options.speculative.ngram_min_match, 4U, 64U);
     program_options.context_cache_enabled = options.context_cache.enabled;
+    program_options.enable_vision         = options.enable_vision && plan.config().vision.has_value();
+    if (program_options.enable_vision) {
+        const auto& vc              = *plan.config().vision;
+        const std::uint32_t max_e   = vc.max_image_size / vc.patch_size;
+        const std::uint32_t native_p = max_e * max_e;
+        const std::uint32_t cap_p   = options.vision_max_merged_tokens > 0
+                                          ? options.vision_max_merged_tokens * vc.spatial_merge_size *
+                                                vc.spatial_merge_size
+                                          : native_p;
+        program_options.vision_max_patches = std::min(native_p, cap_p);
+    }
     const bool cand_fp16 = std::find(options.fast_path_candidates.begin(),
                                      options.fast_path_candidates.end(),
                                      FastPath::Fp16GdnState) != options.fast_path_candidates.end();

@@ -42,6 +42,20 @@ LinearParameters linear(const Model& model, WeightId id, bool allow_a8 = true) {
     return out;
 }
 
+LinearParameters linear_2d_view(const Model& model, WeightId id,
+                                std::int32_t rows, std::int32_t cols) {
+    WeightView view = model.weight(id).view;
+    view.shape      = {static_cast<std::uint64_t>(rows), static_cast<std::uint64_t>(cols)};
+    LinearParameters out;
+    try {
+        out.weight = device_native_weight(view);
+    } catch (const std::exception& error) {
+        throw std::runtime_error(model.weight(id).name + ": " + error.what());
+    }
+    out.policy = ops::LinearPolicy::A16Only;
+    return out;
+}
+
 Weight weight(const Model& model, WeightId id) {
     try {
         return device_native_weight(model.weight(id).view);
@@ -242,34 +256,31 @@ Parameters::Parameters(const Model& model) : config_(&model.config()) {
         this->mtp = std::move(mtp);
     }
     if (w.vision && c.vision) {
-        // The vision tower's parameters are bound but not yet composed (the 4-D patch conv is not
-        // a 2-D native Weight); the trunk's execution does not read them.
-        if (false) {
-        const auto& v = *c.vision;
-        const auto vh = static_cast<std::int32_t>(v.hidden_size);
+        const auto& v          = *c.vision;
+        const auto vh          = static_cast<std::int32_t>(v.hidden_size);
+        const auto patch_feats = static_cast<std::int32_t>(v.num_channels * v.patch_size * v.patch_size);
         VisionParameters vision;
-        vision.ln_pre = tensor(model, w.vision->ln_pre, {vh});
-        vision.patch_conv = weight(model, w.vision->patch_conv);
+        vision.ln_pre     = tensor(model, w.vision->ln_pre, {vh});
+        vision.patch_conv = linear_2d_view(model, w.vision->patch_conv, vh, patch_feats);
         vision.layers.resize(v.num_hidden_layers);
         for (std::uint32_t i = 0; i < v.num_hidden_layers; ++i) {
-            const auto& lw = w.vision->layers[i];
-            auto& out = vision.layers[i];
-            out.attention_wq = linear(model, lw.attention_wq);
-            out.attention_wk = linear(model, lw.attention_wk);
-            out.attention_wv = linear(model, lw.attention_wv);
-            out.attention_wo = linear(model, lw.attention_wo);
-            out.attention_norm = tensor(model, lw.attention_norm, {vh});
-            out.ffn_norm = tensor(model, lw.ffn_norm, {vh});
-            out.feed_forward_w1 = linear(model, lw.feed_forward_w1);
-            out.feed_forward_w2 = linear(model, lw.feed_forward_w2);
-            out.feed_forward_w3 = linear(model, lw.feed_forward_w3);
+            const auto& lw       = w.vision->layers[i];
+            auto& out            = vision.layers[i];
+            out.attention_wq     = linear(model, lw.attention_wq, false);
+            out.attention_wk     = linear(model, lw.attention_wk, false);
+            out.attention_wv     = linear(model, lw.attention_wv, false);
+            out.attention_wo     = linear(model, lw.attention_wo, false);
+            out.attention_norm   = tensor(model, lw.attention_norm, {vh});
+            out.ffn_norm         = tensor(model, lw.ffn_norm, {vh});
+            out.feed_forward_w1  = linear(model, lw.feed_forward_w1, false);
+            out.feed_forward_w2  = linear(model, lw.feed_forward_w2, false);
+            out.feed_forward_w3  = linear(model, lw.feed_forward_w3, false);
         }
-        vision.patch_merger = linear(model, w.vision->patch_merger);
+        vision.patch_merger          = linear(model, w.vision->patch_merger, false);
         vision.pre_mm_projector_norm = tensor(model, w.vision->pre_mm_projector_norm, {vh});
-        vision.adapter_in = linear(model, w.vision->adapter_in);
-        vision.adapter_out = linear(model, w.vision->adapter_out);
-        this->vision = std::move(vision);
-        }
+        vision.adapter_in            = linear(model, w.vision->adapter_in, false);
+        vision.adapter_out           = linear(model, w.vision->adapter_out, false);
+        this->vision                 = std::move(vision);
     }
 }
 

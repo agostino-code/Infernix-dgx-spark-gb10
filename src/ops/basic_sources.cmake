@@ -75,6 +75,7 @@ target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/launcher/gdp_scan.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/column_gather.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/gated_rmsnorm_groups.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/launcher/pixtral_vision.cu"
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/indexer_scores.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/indexer_topk.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/mxfp4_dequant.cpp"
@@ -88,4 +89,5 @@ target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/gdp_scan.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/column_gather.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/gated_rmsnorm_groups.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/wrapper/pixtral_vision.cpp"
 )

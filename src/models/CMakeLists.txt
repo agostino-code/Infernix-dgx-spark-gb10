@@ -1,7 +1,9 @@
 # Immutable loading and mutable execution have separate compile owners.
 add_library(infernix_model_loading STATIC registry.cpp ablate/binding.cpp bf16_packing.cpp q8_weights.cpp w4_weights.cpp)
 infernix_internal_includes(infernix_model_loading)
-target_link_libraries(infernix_model_loading PUBLIC infernix_artifact infernix_text infernix_ops)
+target_link_libraries(infernix_model_loading
+  PUBLIC infernix_artifact infernix_text infernix_ops infernix_runtime_support
+  PRIVATE infernix_media_decode)
 
 add_library(infernix_model_runtime STATIC ablate/parameters.cpp output_text.cpp)
 infernix_internal_includes(infernix_model_runtime)

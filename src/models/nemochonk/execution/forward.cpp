@@ -22,6 +22,7 @@
 #include "infernix/ops/mxfp4_moe.h"
 #include "infernix/ops/residual_add.h"
 #include "infernix/ops/rmsnorm.h"
+#include "infernix/ops/scatter.h"
 #include "infernix/ops/screened_head.h"
 #include "infernix/ops/sigmoid_router.h"
 #include "infernix/ops/wide_residual.h"
@@ -664,7 +665,7 @@ void run_trunk_forward(const Parameters& p, const Config& c, const Tensor& ids, 
                        Tensor* logits, WorkspaceArena& arena, DeviceExecutionView execution,
                        SequenceState* state, std::int32_t start_position,
                        GdpReplayRecord* replay = nullptr, MoeSideStream* moe_side = nullptr,
-                       const ForwardFastPaths& fast = {}) {
+                       const ForwardFastPaths& fast = {}, const VisionOverlay* vision = nullptr) {
     const auto& t = c.text;
     const cudaStream_t stream = execution.stream;
     const std::int32_t tokens = ids.ne[0];
@@ -701,6 +702,9 @@ void run_trunk_forward(const Parameters& p, const Config& c, const Tensor& ids, 
         auto escope = arena.scope();
         Tensor emb  = alloc_bf16(arena, hidden_size, tokens);
         ops::embedding(ids, p.token_embedding, emb, stream);
+        if (vision != nullptr && vision->indices.ne[0] > 0) {
+            ops::scatter(vision->embeddings, vision->indices, emb, stream);
+        }
         const auto& l0    = p.layers[0];
         const Tensor* rd2 = l0.is_moe ? &l0.moe.shortcut_reader : nullptr;
         const Tensor* w2  = l0.is_moe ? &l0.moe.shortcut_norm : nullptr;
@@ -1027,13 +1031,14 @@ void ensure_mtp_graph_scratch(MtpStepGraph& g, const Config& c, std::int32_t cap
 
 void prefill_forward(const Parameters& p, const Config& c, const Tensor& ids, Tensor& hidden,
                      Tensor* logits, WorkspaceArena& arena, DeviceExecutionView execution,
-                     SequenceState* state, MoeSideStream* moe_side, const ForwardFastPaths& fast) {
+                     SequenceState* state, MoeSideStream* moe_side, const ForwardFastPaths& fast,
+                     const VisionOverlay* vision) {
     const std::int32_t start_position = state != nullptr ? state->position : 0;
     if (state != nullptr && (start_position < 0 || start_position + ids.ne[0] > state->capacity)) {
         throw std::invalid_argument("nemochonk prefill: sequence exceeds state capacity");
     }
     run_trunk_forward(p, c, ids, hidden, logits, arena, execution, state, start_position, nullptr,
-                      moe_side, fast);
+                      moe_side, fast, vision);
 }
 
 void verify_forward(const Parameters& p, const Config& c, const Tensor& ids, Tensor& hidden,
@@ -1730,7 +1735,8 @@ void mtp_step(const Parameters& p, const Config& c, const Tensor& token, const T
 void mtp_append_history(const Parameters& p, const Config& c, const Tensor& next_tokens,
                         const Tensor& prev_hiddens, WorkspaceArena& arena,
                         DeviceExecutionView execution, SequenceState& state,
-                        std::int32_t start_pos, const ForwardFastPaths& fast) {
+                        std::int32_t start_pos, const ForwardFastPaths& fast,
+                        const VisionOverlay* vision) {
     if (!p.mtp.has_value() || p.mtp->layers.empty()) { return; }
     const std::int32_t tokens = next_tokens.ne[0];
     if (tokens <= 0) { return; }
@@ -1752,6 +1758,9 @@ void mtp_append_history(const Parameters& p, const Config& c, const Tensor& next
     auto scope = arena.scope();
     Tensor emb = alloc_bf16(arena, h, tokens);
     ops::embedding(next_tokens, p.token_embedding, emb, stream);
+    if (vision != nullptr && vision->indices.ne[0] > 0) {
+        ops::scatter(vision->embeddings, vision->indices, emb, stream);
+    }
 
     Tensor emb_norm = alloc_bf16(arena, h, tokens);
     Tensor hid_norm = alloc_bf16(arena, h, tokens);

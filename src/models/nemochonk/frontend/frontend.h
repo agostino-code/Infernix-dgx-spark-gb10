@@ -5,6 +5,8 @@
 // prefills, and the output session of the turn (frontend/output_session.h).
 
 #include "infernix/types.h"
+#include "models/nemochonk/config.h"
+#include "models/nemochonk/frontend/image.h"
 #include "models/nemochonk/frontend/output_session.h"
 #include "models/nemochonk/frontend/prompt.h"
 #include "models/nemochonk/frontend/resources.h"
@@ -12,6 +14,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -23,14 +26,19 @@ struct FrontendOptions {
     std::uint32_t max_context = 8192;
     // The message injected before [/THINK] when a request's thinking budget is reached.
     std::string thinking_budget_message;
+    // Set when --vision is enabled and the artifact carries the vision component.
+    std::optional<VisionConfig> vision;
+    std::uint32_t vision_max_merged_tokens = 3025;
 };
 
 struct PreparedPromptData {
     std::vector<TokenId> token_ids;
+    std::vector<PreparedVisionImage> images;
     bool reusable = true;
     // The Mistral format never leaves the template's thinking opener at the prompt's end.
     bool opens_reasoning = false;
     double tokenize_seconds = 0.0;
+    double media_preprocess_seconds = 0.0;
 };
 
 class PreparedPrompt {
@@ -81,7 +89,7 @@ public:
     [[nodiscard]] const StopPolicy& default_stop_policy() const noexcept { return stop_policy_; }
     [[nodiscard]] const ModelSamplingDefaults& sampling_defaults() const noexcept { return sampling_defaults_; }
     [[nodiscard]] ChatTemplateRoleSupport chat_template_role_support() const noexcept { return {}; }
-    [[nodiscard]] VisionImageBudget vision_image_budget() const noexcept { return {}; }
+    [[nodiscard]] VisionImageBudget vision_image_budget() const noexcept;
     [[nodiscard]] MediaCacheSummary media_cache_summary() const noexcept { return {}; }
     void warm_constraints() const {}
 

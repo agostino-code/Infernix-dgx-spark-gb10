@@ -106,7 +106,7 @@ drafter under `models/Inkling-2-Mini-Infernix/` and exports `INFERNIX_DRAFT_EXPE
 
 | Script | Recipe | Use |
 |---|---|---|
-| `nemochonk-nano-fast.sh` | `nemochonk-nano-fastest.toml` | eight lanes at 262,144 max context (512K shared block-paged prefix KV pool), 16,384 prefill chunks, adaptive MTP + SuffixAutomaton n-gram |
+| `nemochonk-nano-fast.sh` | `nemochonk-nano-fastest.toml` | eight lanes at 262,144 max context (512K shared block-paged prefix KV pool), `--vision` (Pixtral + Mistral3 `patch_merge`), 16,384 prefill chunks, adaptive MTP + SuffixAutomaton n-gram |
 
 ```bash
 ./tools/download_models.sh --nemochonk-nano
