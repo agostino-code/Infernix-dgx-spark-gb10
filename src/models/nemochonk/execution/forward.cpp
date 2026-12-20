@@ -307,9 +307,12 @@ void gdp_attention_batched(const Config& c, const GdpParameters& g, const Tensor
     }
 
     Tensor compact = alloc_bf16(arena, vd, vh, tokens);
+    const DType ssm_dtype = fast.fp16_gdn_state
+                                ? DType::FP16
+                                : (fast.bf16_gdn_state ? DType::BF16 : DType::FP32);
     ops::gdp_scan_batched_lanes(scfg, lanes, tokens_per_lane, q_norm, k_norm,
                                 vc.view({vd, vh * h, tokens}), decay, beta, ssm_ptrs,
-                                recording ? nullptr : ssm_ptrs, compact, stream);
+                                recording ? nullptr : ssm_ptrs, compact, stream, ssm_dtype);
 
     Tensor flat = compact.view({vd * vh, tokens});
     Tensor y = alloc_bf16(arena, vd * vh, tokens);
@@ -1244,7 +1247,7 @@ void commit_gdp_replay(const GdpReplayRecord& replay, std::int32_t kept, cudaStr
     scfg.q_scale     = 1.0F / std::sqrt(static_cast<float>(replay.key_dim));
     ops::gdp_commit_multilayer(scfg, replay.gdp_layers, kept, replay.window_stride,
                                replay.k_norm_rec, replay.v_out_rec, replay.decay_rec,
-                               replay.beta_rec, replay.d_ssm_ptrs, stream);
+                               replay.beta_rec, replay.d_ssm_ptrs, stream, replay.ssm_dtype);
 }
 
 void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, const Tensor& tokens,

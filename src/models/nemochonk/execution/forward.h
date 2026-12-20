@@ -29,6 +29,7 @@ struct GdpReplayRecord {
     std::int32_t householder   = 0;
     std::int32_t key_dim       = 0;
     std::int32_t value_dim     = 0;
+    DType ssm_dtype            = DType::FP32;
     std::uint16_t* q_in_rec    = nullptr; // [q_width, window_stride, gdp_layers] BF16
     std::uint16_t* k_in_rec    = nullptr; // [k_width, window_stride, gdp_layers] BF16
     std::uint16_t* v_in_rec    = nullptr; // [v_width, window_stride, gdp_layers] BF16

@@ -7,6 +7,7 @@
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/engine_plan.h"
 
+#include <algorithm>
 #include <chrono>
 #include <stdexcept>
 #include <string>
@@ -66,6 +67,14 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
         program_options.mtp_draft_tokens =
             options.speculative.draft_tokens > 0 ? std::min<std::uint32_t>(options.speculative.draft_tokens, 7U) : 3U;
     }
+    const bool cand_fp16 = std::find(options.fast_path_candidates.begin(),
+                                     options.fast_path_candidates.end(),
+                                     FastPath::Fp16GdnState) != options.fast_path_candidates.end();
+    const bool cand_bf16 = std::find(options.fast_path_candidates.begin(),
+                                     options.fast_path_candidates.end(),
+                                     FastPath::Bf16GdnState) != options.fast_path_candidates.end();
+    program_options.fast_paths.fp16_gdn_state = options.fast_paths || cand_fp16;
+    program_options.fast_paths.bf16_gdn_state = cand_bf16;
     const models::nemochonk::ProgramDevicePlan device_plan =
         models::nemochonk::Program::plan_device(program_options, plan.config());
     if (planned != nullptr) {

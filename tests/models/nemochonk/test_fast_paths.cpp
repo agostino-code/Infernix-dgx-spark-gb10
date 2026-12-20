@@ -57,11 +57,31 @@ int main() {
         check(sel.selected(FastPath::ScreenedLmHead), "default selects ScreenedLmHead");
         check(sel.selected(FastPath::BatchedDecode), "default selects BatchedDecode");
         check(sel.selected(FastPath::ExpertA4Residual), "default selects ExpertA4Residual");
+        check(sel.selected(FastPath::Fp16GdnState), "default selects Fp16GdnState");
+        check(!sel.selected(FastPath::Bf16GdnState), "default does not select Bf16GdnState");
         check(!sel.request_invariant(), "default fast paths are not request_invariant");
         const auto fwd = sel.forward();
         check(ops::has_route(fwd.prefill_routes, ops::LinearRoutes::Nvfp4A4Pair), "prefill Nvfp4A4Pair");
-        check(fwd.router_mma && fwd.screened_lm_head && fwd.expert_a4_prefill && fwd.batched_decode,
+        check(fwd.router_mma && fwd.screened_lm_head && fwd.expert_a4_prefill &&
+                  fwd.batched_decode && fwd.fp16_gdn_state && !fwd.bf16_gdn_state,
               "default forward flags set");
+    }
+
+    // 2b. Fp16GdnState alone on reproducible keeps request_invariant() == true; Fp16+Bf16 throws.
+    {
+        EngineOptions opts;
+        opts.fast_paths           = false;
+        opts.fast_path_candidates = {FastPath::Fp16GdnState};
+        const auto sel = select_fast_paths(nvfp4_screen, opts);
+        check(sel.selected(FastPath::Fp16GdnState), "candidate Fp16GdnState selected");
+        check(sel.request_invariant(), "Fp16GdnState alone stays request_invariant");
+    }
+    {
+        EngineOptions opts;
+        opts.fast_paths           = false;
+        opts.fast_path_candidates = {FastPath::Fp16GdnState, FastPath::Bf16GdnState};
+        check_throws([&] { (void)select_fast_paths(nvfp4_screen, opts); },
+                     "Fp16GdnState + Bf16GdnState conflict");
     }
 
     // 3. BF16 artifact without screen skips Nvfp4A4Pair and ScreenedLmHead.

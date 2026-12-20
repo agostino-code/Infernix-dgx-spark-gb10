@@ -7,6 +7,7 @@
 #include "ops/op_tester.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -617,6 +618,161 @@ void run_batched_lanes_case(int lanes, int tokens_per_lane) {
     }
 }
 
+void run_fp16_state_case(int tokens, bool use_wy48) {
+    constexpr int kHeads = 24;
+    constexpr int kK     = 128;
+    constexpr int kV     = 64;
+    constexpr int kH     = 3;
+    const float q_scale  = 1.0F / std::sqrt(static_cast<float>(kK));
+
+    std::mt19937 rng(909 + tokens * 17 + (use_wy48 ? 1 : 0));
+    std::normal_distribution<float> nd(0.0F, 0.4F);
+    std::uniform_real_distribution<float> ud(-1.0F, 1.0F);
+
+    std::vector<__nv_bfloat16> h_q(static_cast<std::size_t>(kK) * kHeads * tokens);
+    std::vector<__nv_bfloat16> h_k(static_cast<std::size_t>(kK) * kHeads * kH * tokens);
+    std::vector<__nv_bfloat16> h_v(static_cast<std::size_t>(kV) * kHeads * kH * tokens);
+    std::vector<__nv_bfloat16> h_a(static_cast<std::size_t>(kHeads) * tokens);
+    std::vector<__nv_bfloat16> h_b(static_cast<std::size_t>(kHeads) * kH * tokens);
+    std::vector<__nv_bfloat16> h_alog(kHeads), h_dt(kHeads);
+    const std::size_t s_elems = static_cast<std::size_t>(kK) * kV * kHeads;
+    std::vector<float> h_s0_f32(s_elems);
+    std::vector<__half> h_s0_f16(s_elems);
+    for (auto& x : h_q) x = to_bf16(nd(rng));
+    for (auto& x : h_k) x = to_bf16(nd(rng));
+    for (auto& x : h_v) x = to_bf16(nd(rng));
+    for (auto& x : h_a) x = to_bf16(ud(rng));
+    for (auto& x : h_b) x = to_bf16(ud(rng));
+    for (auto& x : h_alog) x = to_bf16(-0.5F + 0.3F * ud(rng));
+    for (auto& x : h_dt) x = to_bf16(-1.0F + 0.3F * ud(rng));
+    for (std::size_t i = 0; i < s_elems; ++i) {
+        const float v = nd(rng) * 0.25F;
+        h_s0_f16[i]   = __float2half_rn(v);
+        h_s0_f32[i]   = __half2float(h_s0_f16[i]); // exact widened FP16 initial state
+    }
+
+    infernix::ops::GdpScanConfig cfg;
+    cfg.heads = kHeads; cfg.key_dim = kK; cfg.value_dim = kV; cfg.householder = kH;
+    cfg.q_scale = q_scale;
+
+    auto* d_q       = dev_alloc<__nv_bfloat16>(h_q.size());
+    auto* d_k       = dev_alloc<__nv_bfloat16>(h_k.size());
+    auto* d_v       = dev_alloc<__nv_bfloat16>(h_v.size());
+    auto* d_a       = dev_alloc<__nv_bfloat16>(h_a.size());
+    auto* d_b       = dev_alloc<__nv_bfloat16>(h_b.size());
+    auto* d_alog    = dev_alloc<__nv_bfloat16>(h_alog.size());
+    auto* d_dt      = dev_alloc<__nv_bfloat16>(h_dt.size());
+    auto* d_qn      = dev_alloc<float>(h_q.size());
+    auto* d_kn      = dev_alloc<float>(h_k.size());
+    auto* d_decay   = dev_alloc<float>(h_a.size());
+    auto* d_beta    = dev_alloc<float>(h_b.size());
+    auto* d_s0_f32  = dev_alloc<float>(s_elems);
+    auto* d_s1_f32  = dev_alloc<float>(s_elems);
+    auto* d_s0_f16  = dev_alloc<__half>(s_elems);
+    auto* d_s1_f16  = dev_alloc<__half>(s_elems);
+    auto* d_s_bat   = dev_alloc<__half>(s_elems);
+    auto* d_s_com   = dev_alloc<__half>(s_elems);
+    auto* d_o_f32   = dev_alloc<__nv_bfloat16>(static_cast<std::size_t>(kV) * kHeads * tokens);
+    auto* d_o_f16   = dev_alloc<__nv_bfloat16>(static_cast<std::size_t>(kV) * kHeads * tokens);
+    auto* d_o_bat   = dev_alloc<__nv_bfloat16>(static_cast<std::size_t>(kV) * kHeads * tokens);
+    auto* d_ptr_bat = dev_alloc<std::uint64_t>(1);
+    auto* d_ptr_com = dev_alloc<std::uint64_t>(1);
+
+    dev_upload(d_q, h_q); dev_upload(d_k, h_k); dev_upload(d_v, h_v);
+    dev_upload(d_a, h_a); dev_upload(d_b, h_b); dev_upload(d_alog, h_alog); dev_upload(d_dt, h_dt);
+    dev_upload(d_s0_f32, h_s0_f32);
+    dev_upload(d_s0_f16, h_s0_f16);
+    dev_upload(d_s_bat, h_s0_f16);
+    dev_upload(d_s_com, h_s0_f16);
+    const std::vector<std::uint64_t> h_pbat{reinterpret_cast<std::uint64_t>(d_s_bat)};
+    const std::vector<std::uint64_t> h_pcom{reinterpret_cast<std::uint64_t>(d_s_com)};
+    dev_upload(d_ptr_bat, h_pbat);
+    dev_upload(d_ptr_com, h_pcom);
+
+    Tensor qc(d_q, DType::BF16, {kK, kHeads, tokens});
+    Tensor kc(d_k, DType::BF16, {kK, kHeads * kH, tokens});
+    Tensor vc(d_v, DType::BF16, {kV, kHeads * kH, tokens});
+    Tensor ta(d_a, DType::BF16, {kHeads, tokens});
+    Tensor tb(d_b, DType::BF16, {kHeads * kH, tokens});
+    Tensor talog(d_alog, DType::BF16, {kHeads});
+    Tensor tdt(d_dt, DType::BF16, {kHeads});
+    Tensor tqn(d_qn, DType::FP32, {kK, kHeads, tokens});
+    Tensor tkn(d_kn, DType::FP32, {kK, kHeads * kH, tokens});
+    Tensor tdecay(d_decay, DType::FP32, {kHeads, tokens});
+    Tensor tbeta(d_beta, DType::FP32, {kHeads * kH, tokens});
+    Tensor ts0_f32(d_s0_f32, DType::FP32, {kK, kV, kHeads});
+    Tensor ts1_f32(d_s1_f32, DType::FP32, {kK, kV, kHeads});
+    Tensor ts0_f16(d_s0_f16, DType::FP16, {kK, kV, kHeads});
+    Tensor ts1_f16(d_s1_f16, DType::FP16, {kK, kV, kHeads});
+    Tensor to_f32(d_o_f32, DType::BF16, {kV, kHeads, tokens});
+    Tensor to_f16(d_o_f16, DType::BF16, {kV, kHeads, tokens});
+    Tensor to_bat(d_o_bat, DType::BF16, {kV, kHeads, tokens});
+
+    infernix::DeviceArena arena(64ULL << 20);
+    infernix::ops::gdp_prepare_native(cfg, qc, kc, ta, tb, talog, tdt, tqn, tkn, tdecay, tbeta);
+    if (use_wy48) {
+        infernix::ops::gdp_prefill_fused_native(cfg, qc, kc, vc, ta, tb, talog, tdt, ts0_f32,
+                                                ts1_f32, to_f32, arena, nullptr);
+        infernix::ops::gdp_prefill_fused_native(cfg, qc, kc, vc, ta, tb, talog, tdt, ts0_f16,
+                                                ts1_f16, to_f16, arena, nullptr);
+    } else {
+        infernix::ops::gdp_scan_native(cfg, tqn, tkn, vc, tdecay, tbeta, ts0_f32, ts1_f32, &to_f32);
+        infernix::ops::gdp_scan_native(cfg, tqn, tkn, vc, tdecay, tbeta, ts0_f16, ts1_f16, &to_f16);
+        infernix::ops::gdp_scan_batched_lanes(cfg, 1, tokens, tqn, tkn, vc, tdecay, tbeta,
+                                              d_ptr_bat, d_ptr_bat, to_bat, nullptr, DType::FP16);
+        infernix::ops::gdp_commit_multilayer(cfg, 1, tokens, tokens, d_kn, d_v, d_decay, d_beta,
+                                             d_ptr_com, nullptr, DType::FP16);
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        std::fprintf(stderr, "CUDA sync failed (fp16_state)\n");
+        std::exit(1);
+    }
+
+    const std::size_t o_elems = static_cast<std::size_t>(kV) * kHeads * tokens;
+    auto go_f32 = dev_download(d_o_f32, o_elems);
+    auto go_f16 = dev_download(d_o_f16, o_elems);
+    auto gs_f32 = dev_download(d_s1_f32, s_elems);
+    auto gs_f16 = dev_download(d_s1_f16, s_elems);
+
+    // Since initial FP16 state was widened identically into FP32, outputs must be BIT-EXACT
+    // and final FP16 state must match round-to-FP16(gs_f32) exactly!
+    if (std::memcmp(go_f32.data(), go_f16.data(), o_elems * 2) != 0) {
+        std::fprintf(stderr, "FAIL: fp16_state T=%d wy48=%d output mismatch vs widened FP32\n",
+                     tokens, use_wy48 ? 1 : 0);
+        std::exit(1);
+    }
+    double max_s_diff = 0.0;
+    for (std::size_t i = 0; i < s_elems; ++i) {
+        const float expected = __half2float(__float2half_rn(std::clamp(gs_f32[i], -65504.0F, 65504.0F)));
+        const float got      = __half2float(gs_f16[i]);
+        max_s_diff           = std::max(max_s_diff, std::abs(static_cast<double>(got - expected)));
+    }
+    if (max_s_diff != 0.0) {
+        std::fprintf(stderr, "FAIL: fp16_state T=%d wy48=%d state rounding diff %.3e\n", tokens,
+                     use_wy48 ? 1 : 0, max_s_diff);
+        std::exit(1);
+    }
+    if (!use_wy48) {
+        auto go_bat = dev_download(d_o_bat, o_elems);
+        auto gs_bat = dev_download(d_s_bat, s_elems);
+        auto gs_com = dev_download(d_s_com, s_elems);
+        if (std::memcmp(go_bat.data(), go_f16.data(), o_elems * 2) != 0 ||
+            std::memcmp(gs_bat.data(), gs_f16.data(), s_elems * 2) != 0 ||
+            std::memcmp(gs_com.data(), gs_f16.data(), s_elems * 2) != 0) {
+            std::fprintf(stderr, "FAIL: fp16_state batched/commit mismatch\n");
+            std::exit(1);
+        }
+    }
+    std::printf("fp16_state T=%d wy48=%d: bit-exact output & exact FP16-rounded state\n", tokens,
+                use_wy48 ? 1 : 0);
+
+    cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_a); cudaFree(d_b);
+    cudaFree(d_alog); cudaFree(d_dt); cudaFree(d_qn); cudaFree(d_kn); cudaFree(d_decay);
+    cudaFree(d_beta); cudaFree(d_s0_f32); cudaFree(d_s1_f32); cudaFree(d_s0_f16);
+    cudaFree(d_s1_f16); cudaFree(d_s_bat); cudaFree(d_s_com); cudaFree(d_o_f32);
+    cudaFree(d_o_f16); cudaFree(d_o_bat); cudaFree(d_ptr_bat); cudaFree(d_ptr_com);
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(gdp_scan) {
@@ -632,6 +788,8 @@ INFERNIX_OP_TEST(gdp_scan) {
     run_wy48_fused_case(128, false);
     run_wy48_fused_case(300, true);
     run_batched_lanes_case(3, 4);
+    run_fp16_state_case(4, false);
+    run_fp16_state_case(300, true);
     std::printf("PASS: test_gdp_scan\n");
     return 0;
 }

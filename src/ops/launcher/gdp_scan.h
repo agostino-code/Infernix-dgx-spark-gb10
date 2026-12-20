@@ -25,7 +25,7 @@ void gdp_scan_batched_lanes_launch(const GdpScanConfig& cfg, std::int32_t lanes,
                                    const Tensor& k_norm, const Tensor& v, const Tensor& decay,
                                    const Tensor& beta, const std::uint64_t* ssm_in_ptrs,
                                    const std::uint64_t* ssm_out_ptrs, Tensor& out,
-                                   cudaStream_t stream);
+                                   cudaStream_t stream, DType ssm_dtype = DType::FP32);
 
 void gdp_conv1d_silu_batched_lanes_launch(std::int32_t lanes, std::int32_t tokens_per_lane,
                                           const Tensor& x, const Tensor& weight,
@@ -37,7 +37,7 @@ void gdp_commit_multilayer_launch(const GdpScanConfig& cfg, std::int32_t layers,
                                   std::int32_t kept, std::int32_t window_stride,
                                   const void* k_norm_rec, const void* v_rec, const void* decay_rec,
                                   const void* beta_rec, const std::uint64_t* ssm_ptrs,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream, DType ssm_dtype = DType::FP32);
 
 void gdp_conv_commit_multilayer_launch(std::int32_t layers, std::int32_t width, std::int32_t taps,
                                        std::int32_t kept, std::int32_t window_stride,

@@ -59,7 +59,7 @@ void gdp_scan_batched_lanes(const GdpScanConfig& cfg, std::int32_t lanes,
                             const Tensor& k_norm, const Tensor& v, const Tensor& decay,
                             const Tensor& beta, const std::uint64_t* ssm_in_ptrs,
                             const std::uint64_t* ssm_out_ptrs, Tensor& out,
-                            cudaStream_t stream = nullptr);
+                            cudaStream_t stream = nullptr, DType ssm_dtype = DType::FP32);
 
 // Batched multi-lane 4-tap depthwise causal conv1d + SiLU across `lanes` sequences (`T_total =
 // lanes * tokens_per_lane`). When `rec_ptrs != nullptr`, copies pre-conv inputs to `rec_ptrs[b]`
@@ -76,7 +76,8 @@ void gdp_conv1d_silu_batched_lanes(std::int32_t lanes, std::int32_t tokens_per_l
 void gdp_commit_multilayer(const GdpScanConfig& cfg, std::int32_t layers, std::int32_t kept,
                            std::int32_t window_stride, const void* k_norm_rec, const void* v_rec,
                            const void* decay_rec, const void* beta_rec,
-                           const std::uint64_t* ssm_ptrs, cudaStream_t stream = nullptr);
+                           const std::uint64_t* ssm_ptrs, cudaStream_t stream = nullptr,
+                           DType ssm_dtype = DType::FP32);
 
 // Commit the 3-tap causal conv states across `layers` GDP layers from the recorded pre-conv
 // window inputs (`in_rec` BF16 [width, window_stride, layers]) in one launch.

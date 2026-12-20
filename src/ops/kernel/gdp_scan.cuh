@@ -5,6 +5,7 @@
 #include "ops/common/mma.cuh"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 
 #include <cstdint>
 
@@ -28,7 +29,79 @@ __device__ __forceinline__ float softplusf(float x) {
     return x > 20.0F ? x : log1pf(expf(x));
 }
 
+__device__ __forceinline__ __half float_to_half_sat(float v) {
+    return __float2half_rn(fminf(fmaxf(v, -65504.0F), 65504.0F));
+}
+
+template <typename StateT>
+__device__ __forceinline__ float4 load_state4(const StateT* ptr);
+
+template <>
+__device__ __forceinline__ float4 load_state4<float>(const float* ptr) {
+    return *reinterpret_cast<const float4*>(ptr);
+}
+
+template <>
+__device__ __forceinline__ float4 load_state4<__half>(const __half* ptr) {
+    const uint2 raw   = *reinterpret_cast<const uint2*>(ptr);
+    const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
+    const float2 lo   = __half22float2(h2[0]);
+    const float2 hi   = __half22float2(h2[1]);
+    return make_float4(lo.x, lo.y, hi.x, hi.y);
+}
+
+template <>
+__device__ __forceinline__ float4 load_state4<__nv_bfloat16>(const __nv_bfloat16* ptr) {
+    const uint2 raw          = *reinterpret_cast<const uint2*>(ptr);
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+    const float2 lo          = __bfloat1622float2(b2[0]);
+    const float2 hi          = __bfloat1622float2(b2[1]);
+    return make_float4(lo.x, lo.y, hi.x, hi.y);
+}
+
+template <typename StateT>
+__device__ __forceinline__ void store_state4(StateT* ptr, float4 v);
+
+template <>
+__device__ __forceinline__ void store_state4<float>(float* ptr, float4 v) {
+    *reinterpret_cast<float4*>(ptr) = v;
+}
+
+template <>
+__device__ __forceinline__ void store_state4<__half>(__half* ptr, float4 v) {
+    __half2 h2[2];
+    h2[0] = __halves2half2(float_to_half_sat(v.x), float_to_half_sat(v.y));
+    h2[1] = __halves2half2(float_to_half_sat(v.z), float_to_half_sat(v.w));
+    *reinterpret_cast<uint2*>(ptr) = *reinterpret_cast<const uint2*>(h2);
+}
+
+template <>
+__device__ __forceinline__ void store_state4<__nv_bfloat16>(__nv_bfloat16* ptr, float4 v) {
+    __nv_bfloat162 b2[2];
+    b2[0] = __floats2bfloat162_rn(v.x, v.y);
+    b2[1] = __floats2bfloat162_rn(v.z, v.w);
+    *reinterpret_cast<uint2*>(ptr) = *reinterpret_cast<const uint2*>(b2);
+}
+
 } // namespace gdp_scan_detail
+
+template <typename StateT>
+__global__ void __launch_bounds__(256)
+    gdp_state_widen_to_fp32_kernel(const StateT* __restrict__ src, float* __restrict__ dst,
+                                   std::int64_t n4) {
+    const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    *reinterpret_cast<float4*>(dst + i * 4) = gdp_scan_detail::load_state4(src + i * 4);
+}
+
+template <typename StateT>
+__global__ void __launch_bounds__(256)
+    gdp_state_narrow_from_fp32_kernel(const float* __restrict__ src, StateT* __restrict__ dst,
+                                      std::int64_t n4) {
+    const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    gdp_scan_detail::store_state4(dst + i * 4, *reinterpret_cast<const float4*>(src + i * 4));
+}
 
 // One block per token (256 threads = 8 warps):
 //   - Warps cooperatively L2-normalize all q ([heads]) and k ([heads * H]) 128-wide vectors
@@ -86,16 +159,17 @@ __global__ void __launch_bounds__(256)
     }
 }
 
-// One warp owns one (head, v_row) row of the FP32 state S[K=128, V, heads] (4 floats per lane).
-// Executes all `tokens` steps with `kH` Householder reflections directly in registers.
-template <int kH>
+// One warp owns one (head, v_row) row of the state S[K=128, V, heads] (4 elements per lane).
+// Widens StateT (float / __half / __nv_bfloat16) to FP32 registers, executes all `tokens` steps
+// with `kH` Householder reflections in FP32, and stores once to StateT.
+template <int kH, typename StateT = float>
 __device__ __forceinline__ void gdp_scan_warp(const float* __restrict__ q_norm,
                                               const float* __restrict__ k_norm,
                                               const __nv_bfloat16* __restrict__ v,
                                               const float* __restrict__ decay,
                                               const float* __restrict__ beta,
-                                              const float* __restrict__ ssm_in,
-                                              float* __restrict__ ssm_out,
+                                              const StateT* __restrict__ ssm_in,
+                                              StateT* __restrict__ ssm_out,
                                               __nv_bfloat16* __restrict__ out,
                                               std::int32_t heads, std::int32_t v_dim,
                                               std::int32_t tokens, float q_scale) {
@@ -107,7 +181,7 @@ __device__ __forceinline__ void gdp_scan_warp(const float* __restrict__ q_norm,
     const std::int32_t v_row = row % v_dim;
 
     const std::int64_t s_off = static_cast<std::int64_t>(row) * gdp_scan_detail::kKeyDim + lane * 4;
-    const float4 sv = *reinterpret_cast<const float4*>(ssm_in + s_off);
+    const float4 sv = gdp_scan_detail::load_state4(ssm_in + s_off);
     float s0 = sv.x, s1 = sv.y, s2 = sv.z, s3 = sv.w;
 
     const std::int64_t kh_stride = static_cast<std::int64_t>(heads) * kH;
@@ -147,24 +221,24 @@ __device__ __forceinline__ void gdp_scan_warp(const float* __restrict__ q_norm,
     }
 
     if (ssm_out != nullptr) {
-        *reinterpret_cast<float4*>(ssm_out + s_off) = make_float4(s0, s1, s2, s3);
+        gdp_scan_detail::store_state4(ssm_out + s_off, make_float4(s0, s1, s2, s3));
     }
 }
 
-template <int kH>
+template <int kH, typename StateT = float>
 __global__ void __launch_bounds__(gdp_scan_detail::kScanWarps * 32)
     gdp_scan_native_kernel(const float* __restrict__ q_norm, const float* __restrict__ k_norm,
                            const __nv_bfloat16* __restrict__ v, const float* __restrict__ decay,
-                           const float* __restrict__ beta, const float* __restrict__ ssm_in,
-                           float* __restrict__ ssm_out, __nv_bfloat16* __restrict__ out,
+                           const float* __restrict__ beta, const StateT* __restrict__ ssm_in,
+                           StateT* __restrict__ ssm_out, __nv_bfloat16* __restrict__ out,
                            std::int32_t heads, std::int32_t v_dim, std::int32_t tokens,
                            float q_scale) {
-    gdp_scan_warp<kH>(q_norm, k_norm, v, decay, beta, ssm_in, ssm_out, out, heads, v_dim, tokens,
-                      q_scale);
+    gdp_scan_warp<kH, StateT>(q_norm, k_norm, v, decay, beta, ssm_in, ssm_out, out, heads, v_dim,
+                              tokens, q_scale);
 }
 
 // Replay `kept` tokens across all GDP layers (`blockIdx.y`) in ONE launch (no output writes).
-template <int kH>
+template <int kH, typename StateT = float>
 __global__ void __launch_bounds__(gdp_scan_detail::kScanWarps * 32)
     gdp_commit_multilayer_kernel(const float* __restrict__ k_norm_rec,
                                  const __nv_bfloat16* __restrict__ v_rec,
@@ -174,15 +248,15 @@ __global__ void __launch_bounds__(gdp_scan_detail::kScanWarps * 32)
                                  std::int32_t heads, std::int32_t v_dim, std::int32_t kept,
                                  std::int32_t window_stride) {
     const std::int32_t layer = static_cast<std::int32_t>(blockIdx.y);
-    float* ssm = reinterpret_cast<float*>(ssm_ptrs[layer]);
+    StateT* ssm = reinterpret_cast<StateT*>(ssm_ptrs[layer]);
     const std::int64_t layer_t = static_cast<std::int64_t>(layer) * window_stride;
     const std::int64_t kh_stride = static_cast<std::int64_t>(heads) * kH;
-    gdp_scan_warp<kH>(nullptr,
-                      k_norm_rec + layer_t * kh_stride * gdp_scan_detail::kKeyDim,
-                      v_rec + layer_t * kh_stride * v_dim,
-                      decay_rec + layer_t * heads,
-                      beta_rec + layer_t * kh_stride,
-                      ssm, ssm, nullptr, heads, v_dim, kept, 0.0F);
+    gdp_scan_warp<kH, StateT>(nullptr,
+                              k_norm_rec + layer_t * kh_stride * gdp_scan_detail::kKeyDim,
+                              v_rec + layer_t * kh_stride * v_dim,
+                              decay_rec + layer_t * heads,
+                              beta_rec + layer_t * kh_stride,
+                              ssm, ssm, nullptr, heads, v_dim, kept, 0.0F);
 }
 
 // Update the (taps - 1)-column conv state across `layers` GDP layers in one launch.
@@ -210,15 +284,15 @@ __global__ void __launch_bounds__(256)
 // SMEM-chunked 2-v_row/warp GDP prefill scan for V_dim % 16 == 0.
 // Stages C=8 tokens of q_norm/k_norm/v/decay/beta in SMEM (~17 KiB), cutting global q/k reads
 // by 16x vs gdp_scan_native_kernel while keeping exact FP32 recurrence state.
-template <int kH>
+template <int kH, typename StateT = float>
 __global__ void __launch_bounds__(256)
     gdp_scan_prefill_chunked_kernel(const float* __restrict__ q_norm,
                                     const float* __restrict__ k_norm,
                                     const __nv_bfloat16* __restrict__ v,
                                     const float* __restrict__ decay,
                                     const float* __restrict__ beta,
-                                    const float* __restrict__ ssm_in,
-                                    float* __restrict__ ssm_out,
+                                    const StateT* __restrict__ ssm_in,
+                                    StateT* __restrict__ ssm_out,
                                     __nv_bfloat16* __restrict__ out,
                                     std::int32_t heads, std::int32_t v_dim,
                                     std::int32_t tokens, float q_scale) {
@@ -247,8 +321,8 @@ __global__ void __launch_bounds__(256)
     const std::int64_t kh_stride = static_cast<std::int64_t>(heads) * kH;
     const std::int64_t s_off0    = (static_cast<std::int64_t>(head) * v_dim + v0) * kK + k_off;
     const std::int64_t s_off1    = (static_cast<std::int64_t>(head) * v_dim + v1) * kK + k_off;
-    float4 sv0 = *reinterpret_cast<const float4*>(ssm_in + s_off0);
-    float4 sv1 = *reinterpret_cast<const float4*>(ssm_in + s_off1);
+    float4 sv0 = gdp_scan_detail::load_state4(ssm_in + s_off0);
+    float4 sv1 = gdp_scan_detail::load_state4(ssm_in + s_off1);
 
     for (std::int32_t t0 = 0; t0 < tokens; t0 += kChunk) {
         const std::int32_t c_len = min(kChunk, tokens - t0);
@@ -330,14 +404,14 @@ __global__ void __launch_bounds__(256)
         __syncthreads();
     }
 
-    *reinterpret_cast<float4*>(ssm_out + s_off0) = sv0;
-    *reinterpret_cast<float4*>(ssm_out + s_off1) = sv1;
+    gdp_scan_detail::store_state4(ssm_out + s_off0, sv0);
+    gdp_scan_detail::store_state4(ssm_out + s_off1, sv1);
 }
 
 // ============================================================================
 // Batched multi-lane GDP scan & 4-tap depthwise causal conv1d + SiLU.
 // ============================================================================
-template <int kH>
+template <int kH, typename StateT = float>
 __global__ void __launch_bounds__(gdp_scan_detail::kScanWarps * 32)
     gdp_scan_batched_lanes_kernel(const float* __restrict__ q_norm,
                                   const float* __restrict__ k_norm,
@@ -352,17 +426,17 @@ __global__ void __launch_bounds__(gdp_scan_detail::kScanWarps * 32)
     const std::int32_t lane_idx  = static_cast<std::int32_t>(blockIdx.y);
     const std::int64_t t_base    = static_cast<std::int64_t>(lane_idx) * tokens_per_lane;
     const std::int64_t kh_stride = static_cast<std::int64_t>(heads) * kH;
-    const float* ssm_in          = reinterpret_cast<const float*>(ssm_in_ptrs[lane_idx]);
-    float* ssm_out =
-        ssm_out_ptrs != nullptr ? reinterpret_cast<float*>(ssm_out_ptrs[lane_idx]) : nullptr;
-    gdp_scan_warp<kH>(q_norm + t_base * heads * gdp_scan_detail::kKeyDim,
-                      k_norm + t_base * kh_stride * gdp_scan_detail::kKeyDim,
-                      v + t_base * kh_stride * v_dim,
-                      decay + t_base * heads,
-                      beta + t_base * kh_stride,
-                      ssm_in, ssm_out,
-                      out != nullptr ? (out + t_base * heads * v_dim) : nullptr,
-                      heads, v_dim, tokens_per_lane, q_scale);
+    const StateT* ssm_in         = reinterpret_cast<const StateT*>(ssm_in_ptrs[lane_idx]);
+    StateT* ssm_out =
+        ssm_out_ptrs != nullptr ? reinterpret_cast<StateT*>(ssm_out_ptrs[lane_idx]) : nullptr;
+    gdp_scan_warp<kH, StateT>(q_norm + t_base * heads * gdp_scan_detail::kKeyDim,
+                              k_norm + t_base * kh_stride * gdp_scan_detail::kKeyDim,
+                              v + t_base * kh_stride * v_dim,
+                              decay + t_base * heads,
+                              beta + t_base * kh_stride,
+                              ssm_in, ssm_out,
+                              out != nullptr ? (out + t_base * heads * v_dim) : nullptr,
+                              heads, v_dim, tokens_per_lane, q_scale);
 }
 
 // Batched multi-lane 4-tap depthwise causal conv1d + SiLU (`weight` [width, 4], `state` [width, 3]).

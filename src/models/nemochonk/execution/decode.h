@@ -30,9 +30,11 @@ struct SequenceState {
     std::int32_t mtp_position = 0;
 };
 
-[[nodiscard]] std::size_t sequence_state_bytes(const TextConfig& t, std::int32_t capacity);
+[[nodiscard]] std::size_t sequence_state_bytes(const TextConfig& t, std::int32_t capacity,
+                                               DType ssm_dtype = DType::FP32);
 [[nodiscard]] SequenceState sequence_state_view(const TextConfig& t, std::int32_t capacity,
-                                                std::uint8_t* base);
+                                                std::uint8_t* base,
+                                                DType ssm_dtype = DType::FP32);
 
 // Optional non-blocking side stream + private workspace for overlapping shortcut-routed MoE
 // with GDP/DSA + shared FFN (100% CUDA-Graph capturable via fork/join events).

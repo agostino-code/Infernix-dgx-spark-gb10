@@ -180,9 +180,13 @@ public:
         max_context = options.max_context;
         concurrency = std::max<std::uint32_t>(1, std::min<std::uint32_t>(options.max_concurrency, kMaximumConcurrency));
         prefill_chunk = std::max<std::uint32_t>(1, options.prefill_chunk);
+        const DType ssm_dtype = options.fast_paths.fp16_gdn_state
+                                    ? DType::FP16
+                                    : (options.fast_paths.bf16_gdn_state ? DType::BF16 : DType::FP32);
         // State capacity follows the full request window; prompt activation/workspace storage
         // follows the bounded prefill chunk. DSA still needs one max-context-by-256 score tile.
-        state_bytes = execution::sequence_state_bytes(text, static_cast<std::int32_t>(max_context));
+        state_bytes =
+            execution::sequence_state_bytes(text, static_cast<std::int32_t>(max_context), ssm_dtype);
         lanes.resize(concurrency);
         h_configs.resize(concurrency);
 
@@ -190,8 +194,8 @@ public:
         check_cuda(cudaMalloc(&state_base, state_bytes * concurrency), "the state allocation");
         states.reserve(concurrency);
         for (std::uint32_t i = 0; i < concurrency; ++i) {
-            states.push_back(execution::sequence_state_view(text, static_cast<std::int32_t>(max_context),
-                                                           state_base + state_bytes * i));
+            states.push_back(execution::sequence_state_view(
+                text, static_cast<std::int32_t>(max_context), state_base + state_bytes * i, ssm_dtype));
         }
         const std::uint32_t workspace_columns = std::min(max_context, prefill_chunk);
         const std::uint64_t forward_bytes =
@@ -322,6 +326,9 @@ public:
             rec.householder   = hh;
             rec.key_dim       = kd;
             rec.value_dim     = vd;
+            rec.ssm_dtype     = options.fast_paths.fp16_gdn_state
+                                    ? DType::FP16
+                                    : (options.fast_paths.bf16_gdn_state ? DType::BF16 : DType::FP32);
             const std::size_t lt = static_cast<std::size_t>(gl) * ws;
             rec.q_in_rec  = static_cast<std::uint16_t*>(alloc_dev(lt * qw * 2, "gdp q_in_rec"));
             rec.k_in_rec  = static_cast<std::uint16_t*>(alloc_dev(lt * kw * 2, "gdp k_in_rec"));
@@ -1781,7 +1788,12 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
     ProgramDevicePlan plan;
     const std::uint32_t concurrency =
         std::max<std::uint32_t>(1, std::min<std::uint32_t>(options.max_concurrency, kMaximumConcurrency));
-    plan.state = execution::sequence_state_bytes(text, static_cast<std::int32_t>(options.max_context)) * concurrency;
+    const DType ssm_dtype = options.fast_paths.fp16_gdn_state
+                                ? DType::FP16
+                                : (options.fast_paths.bf16_gdn_state ? DType::BF16 : DType::FP32);
+    plan.state = execution::sequence_state_bytes(text, static_cast<std::int32_t>(options.max_context),
+                                                 ssm_dtype) *
+                 concurrency;
     const std::uint32_t workspace_columns = std::min(options.max_context,
                                                      std::max<std::uint32_t>(1, options.prefill_chunk));
     plan.workspace = forward_workspace_bytes(config, workspace_columns, options.max_context) +

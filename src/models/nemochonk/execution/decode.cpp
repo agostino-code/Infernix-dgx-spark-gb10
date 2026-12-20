@@ -92,10 +92,11 @@ std::size_t aligned(std::size_t bytes) { return (bytes + kAlignment - 1) & ~(kAl
 
 } // namespace
 
-std::size_t sequence_state_bytes(const TextConfig& t, std::int32_t capacity) {
+std::size_t sequence_state_bytes(const TextConfig& t, std::int32_t capacity, DType ssm_dtype) {
     if (capacity <= 0) {
         throw std::invalid_argument("nemochonk state: the capacity must be positive");
     }
+    const std::size_t ssm_elem_bytes = (ssm_dtype == DType::FP16 || ssm_dtype == DType::BF16) ? 2U : 4U;
     const std::size_t cap = static_cast<std::size_t>(capacity);
     std::size_t bytes     = 0;
     for (std::uint32_t layer = 0; layer < t.num_hidden_layers; ++layer) {
@@ -104,7 +105,7 @@ std::size_t sequence_state_bytes(const TextConfig& t, std::int32_t capacity) {
             bytes += aligned(std::size_t{g.key_width()} * 3 * 2);  // q_conv (the last 3 inputs)
             bytes += aligned(std::size_t{g.k_width()} * 3 * 2);    // k_conv
             bytes += aligned(std::size_t{g.v_width()} * 3 * 2);    // v_conv
-            bytes += aligned(std::size_t{128} * g.value_head_dim * g.value_heads * 4); // ssm
+            bytes += aligned(std::size_t{128} * g.value_head_dim * g.value_heads * ssm_elem_bytes); // ssm
         } else {
             bytes += aligned(std::size_t{t.attention.key_width()} * cap * 2);  // k_cache
             bytes += aligned(std::size_t{t.attention.key_width()} * cap * 2);  // v_cache
@@ -118,7 +119,8 @@ std::size_t sequence_state_bytes(const TextConfig& t, std::int32_t capacity) {
     return aligned(bytes);
 }
 
-SequenceState sequence_state_view(const TextConfig& t, std::int32_t capacity, std::uint8_t* base) {
+SequenceState sequence_state_view(const TextConfig& t, std::int32_t capacity, std::uint8_t* base,
+                                  DType ssm_dtype) {
     if (base == nullptr) { throw std::invalid_argument("nemochonk state: null backing buffer"); }
     if (capacity <= 0) {
         throw std::invalid_argument("nemochonk state: the capacity must be positive");
@@ -140,8 +142,8 @@ SequenceState sequence_state_view(const TextConfig& t, std::int32_t capacity, st
             state_layer.q_conv = next(DType::BF16, {static_cast<std::int32_t>(g.key_width()), 3});
             state_layer.k_conv = next(DType::BF16, {static_cast<std::int32_t>(g.k_width()), 3});
             state_layer.v_conv = next(DType::BF16, {static_cast<std::int32_t>(g.v_width()), 3});
-            state_layer.ssm = next(DType::FP32, {128, static_cast<std::int32_t>(g.value_head_dim),
-                                                 static_cast<std::int32_t>(g.value_heads)});
+            state_layer.ssm = next(ssm_dtype, {128, static_cast<std::int32_t>(g.value_head_dim),
+                                               static_cast<std::int32_t>(g.value_heads)});
         } else {
             state_layer.k_cache = next(DType::BF16, {static_cast<std::int32_t>(t.attention.key_width()),
                                                      capacity});

@@ -22,6 +22,145 @@ int gdp_wy48_mode() {
     return mode;
 }
 
+void widen_state_to_fp32(const Tensor& src, float* dst, std::int64_t elems, cudaStream_t stream) {
+    const std::int64_t n4 = elems / 4;
+    const unsigned blocks = static_cast<unsigned>((n4 + 255) / 256);
+    if (src.dtype == DType::FP16) {
+        gdp_state_widen_to_fp32_kernel<__half><<<blocks, 256, 0, stream>>>(
+            static_cast<const __half*>(src.data), dst, n4);
+    } else if (src.dtype == DType::BF16) {
+        gdp_state_widen_to_fp32_kernel<__nv_bfloat16><<<blocks, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(src.data), dst, n4);
+    } else {
+        throw std::invalid_argument("gdp_scan: unexpected narrow state dtype");
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void narrow_state_from_fp32(const float* src, Tensor& dst, std::int64_t elems, cudaStream_t stream) {
+    const std::int64_t n4 = elems / 4;
+    const unsigned blocks = static_cast<unsigned>((n4 + 255) / 256);
+    if (dst.dtype == DType::FP16) {
+        gdp_state_narrow_from_fp32_kernel<__half><<<blocks, 256, 0, stream>>>(
+            src, static_cast<__half*>(dst.data), n4);
+    } else if (dst.dtype == DType::BF16) {
+        gdp_state_narrow_from_fp32_kernel<__nv_bfloat16><<<blocks, 256, 0, stream>>>(
+            src, static_cast<__nv_bfloat16*>(dst.data), n4);
+    } else {
+        throw std::invalid_argument("gdp_scan: unexpected narrow state dtype");
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <typename StateT>
+void launch_scan_native_typed(const GdpScanConfig& cfg, const Tensor& q_norm, const Tensor& k_norm,
+                              const Tensor& v, const Tensor& decay, const Tensor& beta,
+                              const Tensor& ssm_in, Tensor& ssm_out, __nv_bfloat16* out_ptr,
+                              std::int32_t tokens, cudaStream_t stream) {
+    if (tokens >= 16 && (cfg.value_dim % 16) == 0 && cfg.householder == 3) {
+        const unsigned blocks = static_cast<unsigned>(cfg.heads * (cfg.value_dim / 16));
+        gdp_scan_prefill_chunked_kernel<3, StateT><<<blocks, 256, 0, stream>>>(
+            static_cast<const float*>(q_norm.data),
+            static_cast<const float*>(k_norm.data),
+            static_cast<const __nv_bfloat16*>(v.data),
+            static_cast<const float*>(decay.data),
+            static_cast<const float*>(beta.data),
+            static_cast<const StateT*>(ssm_in.data),
+            static_cast<StateT*>(ssm_out.data),
+            out_ptr, cfg.heads, cfg.value_dim, tokens, cfg.q_scale);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    const std::int32_t total_rows = cfg.heads * cfg.value_dim;
+    const unsigned blocks =
+        static_cast<unsigned>((total_rows + gdp_scan_detail::kScanWarps - 1) /
+                              gdp_scan_detail::kScanWarps);
+    constexpr unsigned threads = static_cast<unsigned>(gdp_scan_detail::kScanWarps * 32);
+    const auto launch = [&](auto kernel) {
+        kernel<<<blocks, threads, 0, stream>>>(
+            static_cast<const float*>(q_norm.data),
+            static_cast<const float*>(k_norm.data),
+            static_cast<const __nv_bfloat16*>(v.data),
+            static_cast<const float*>(decay.data),
+            static_cast<const float*>(beta.data),
+            static_cast<const StateT*>(ssm_in.data),
+            static_cast<StateT*>(ssm_out.data),
+            out_ptr, cfg.heads, cfg.value_dim, tokens, cfg.q_scale);
+    };
+    switch (cfg.householder) {
+    case 1: launch(gdp_scan_native_kernel<1, StateT>); break;
+    case 2: launch(gdp_scan_native_kernel<2, StateT>); break;
+    case 3: launch(gdp_scan_native_kernel<3, StateT>); break;
+    case 4: launch(gdp_scan_native_kernel<4, StateT>); break;
+    default: throw std::invalid_argument("gdp_scan_native: householder must be in [1, 4]");
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <typename StateT>
+void launch_batched_lanes_typed(const GdpScanConfig& cfg, std::int32_t lanes,
+                                std::int32_t tokens_per_lane, const Tensor& q_norm,
+                                const Tensor& k_norm, const Tensor& v, const Tensor& decay,
+                                const Tensor& beta, const std::uint64_t* ssm_in_ptrs,
+                                const std::uint64_t* ssm_out_ptrs, Tensor& out,
+                                cudaStream_t stream) {
+    const std::int32_t total_rows = cfg.heads * cfg.value_dim;
+    const unsigned blocks_x =
+        static_cast<unsigned>((total_rows + gdp_scan_detail::kScanWarps - 1) /
+                              gdp_scan_detail::kScanWarps);
+    const dim3 grid(blocks_x, static_cast<unsigned>(lanes));
+    constexpr unsigned threads = static_cast<unsigned>(gdp_scan_detail::kScanWarps * 32);
+    const auto launch = [&](auto kernel) {
+        kernel<<<grid, threads, 0, stream>>>(
+            static_cast<const float*>(q_norm.data),
+            static_cast<const float*>(k_norm.data),
+            static_cast<const __nv_bfloat16*>(v.data),
+            static_cast<const float*>(decay.data),
+            static_cast<const float*>(beta.data),
+            ssm_in_ptrs, ssm_out_ptrs,
+            static_cast<__nv_bfloat16*>(out.data),
+            cfg.heads, cfg.value_dim, tokens_per_lane, cfg.q_scale);
+    };
+    switch (cfg.householder) {
+    case 1: launch(gdp_scan_batched_lanes_kernel<1, StateT>); break;
+    case 2: launch(gdp_scan_batched_lanes_kernel<2, StateT>); break;
+    case 3: launch(gdp_scan_batched_lanes_kernel<3, StateT>); break;
+    case 4: launch(gdp_scan_batched_lanes_kernel<4, StateT>); break;
+    default: throw std::invalid_argument("gdp_scan_batched_lanes: householder must be in [1, 4]");
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <typename StateT>
+void launch_commit_multilayer_typed(const GdpScanConfig& cfg, std::int32_t layers,
+                                    std::int32_t kept, std::int32_t window_stride,
+                                    const void* k_norm_rec, const void* v_rec,
+                                    const void* decay_rec, const void* beta_rec,
+                                    const std::uint64_t* ssm_ptrs, cudaStream_t stream) {
+    const std::int32_t total_rows = cfg.heads * cfg.value_dim;
+    const unsigned blocks_x =
+        static_cast<unsigned>((total_rows + gdp_scan_detail::kScanWarps - 1) /
+                              gdp_scan_detail::kScanWarps);
+    const dim3 grid(blocks_x, static_cast<unsigned>(layers));
+    constexpr unsigned threads = static_cast<unsigned>(gdp_scan_detail::kScanWarps * 32);
+    const auto launch = [&](auto kernel) {
+        kernel<<<grid, threads, 0, stream>>>(
+            static_cast<const float*>(k_norm_rec),
+            static_cast<const __nv_bfloat16*>(v_rec),
+            static_cast<const float*>(decay_rec),
+            static_cast<const float*>(beta_rec),
+            ssm_ptrs, cfg.heads, cfg.value_dim, kept, window_stride);
+    };
+    switch (cfg.householder) {
+    case 1: launch(gdp_commit_multilayer_kernel<1, StateT>); break;
+    case 2: launch(gdp_commit_multilayer_kernel<2, StateT>); break;
+    case 3: launch(gdp_commit_multilayer_kernel<3, StateT>); break;
+    case 4: launch(gdp_commit_multilayer_kernel<4, StateT>); break;
+    default: throw std::invalid_argument("gdp_commit_multilayer: householder must be in [1, 4]");
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace
 
 void gdp_prepare_native_launch(const GdpScanConfig& cfg, const Tensor& qc, const Tensor& kc,
@@ -85,8 +224,20 @@ void gdp_scan_native_launch(const GdpScanConfig& cfg, const Tensor& q_norm, cons
         const auto* v_base     = static_cast<const __nv_bfloat16*>(v.data);
         const auto* decay_base = static_cast<const float*>(decay.data);
         const auto* beta_base  = static_cast<const float*>(beta.data);
-        const auto* s_in_ptr   = static_cast<const float*>(ssm_in.data);
-        auto* s_out_ptr        = static_cast<float*>(ssm_out.data);
+        const bool narrow_state = (ssm_in.dtype != DType::FP32);
+        const std::int64_t state_elems =
+            static_cast<std::int64_t>(cfg.heads) * gdp_wy48_detail::kValueDim * gdp_wy48_detail::kQkDim;
+        auto state_scope = workspace->scope();
+        Tensor state_f32;
+        if (narrow_state) {
+            state_f32 = workspace->alloc(DType::FP32,
+                                         {gdp_wy48_detail::kQkDim, gdp_wy48_detail::kValueDim, cfg.heads});
+            widen_state_to_fp32(ssm_in, static_cast<float*>(state_f32.data), state_elems, stream);
+        }
+        const float* s_in_ptr =
+            narrow_state ? static_cast<const float*>(state_f32.data) : static_cast<const float*>(ssm_in.data);
+        float* s_out_ptr =
+            narrow_state ? static_cast<float*>(state_f32.data) : static_cast<float*>(ssm_out.data);
         const std::int64_t kh_stride = static_cast<std::int64_t>(cfg.heads) * cfg.householder;
 
         for (std::int32_t off = 0; off < tokens; off += kSubTokens) {
@@ -122,47 +273,22 @@ void gdp_scan_native_launch(const GdpScanConfig& cfg, const Tensor& q_norm, cons
                 ws_entries, cur_s_in, s_out_ptr, cur_out, cfg.heads, sub, num_chunks, cfg.q_scale);
             CUDA_CHECK(cudaGetLastError());
         }
+        if (narrow_state) {
+            narrow_state_from_fp32(s_out_ptr, ssm_out, state_elems, stream);
+        }
         return;
     }
 
-    if (tokens >= 16 && (cfg.value_dim % 16) == 0 && cfg.householder == 3) {
-        const unsigned blocks = static_cast<unsigned>(cfg.heads * (cfg.value_dim / 16));
-        gdp_scan_prefill_chunked_kernel<3><<<blocks, 256, 0, stream>>>(
-            static_cast<const float*>(q_norm.data),
-            static_cast<const float*>(k_norm.data),
-            static_cast<const __nv_bfloat16*>(v.data),
-            static_cast<const float*>(decay.data),
-            static_cast<const float*>(beta.data),
-            static_cast<const float*>(ssm_in.data),
-            static_cast<float*>(ssm_out.data),
-            out_ptr, cfg.heads, cfg.value_dim, tokens, cfg.q_scale);
-        CUDA_CHECK(cudaGetLastError());
-        return;
+    if (ssm_in.dtype == DType::FP16) {
+        launch_scan_native_typed<__half>(cfg, q_norm, k_norm, v, decay, beta, ssm_in, ssm_out,
+                                         out_ptr, tokens, stream);
+    } else if (ssm_in.dtype == DType::BF16) {
+        launch_scan_native_typed<__nv_bfloat16>(cfg, q_norm, k_norm, v, decay, beta, ssm_in,
+                                                ssm_out, out_ptr, tokens, stream);
+    } else {
+        launch_scan_native_typed<float>(cfg, q_norm, k_norm, v, decay, beta, ssm_in, ssm_out,
+                                        out_ptr, tokens, stream);
     }
-    const std::int32_t total_rows = cfg.heads * cfg.value_dim;
-    const unsigned blocks =
-        static_cast<unsigned>((total_rows + gdp_scan_detail::kScanWarps - 1) /
-                              gdp_scan_detail::kScanWarps);
-    constexpr unsigned threads = static_cast<unsigned>(gdp_scan_detail::kScanWarps * 32);
-    const auto launch = [&](auto kernel) {
-        kernel<<<blocks, threads, 0, stream>>>(
-            static_cast<const float*>(q_norm.data),
-            static_cast<const float*>(k_norm.data),
-            static_cast<const __nv_bfloat16*>(v.data),
-            static_cast<const float*>(decay.data),
-            static_cast<const float*>(beta.data),
-            static_cast<const float*>(ssm_in.data),
-            static_cast<float*>(ssm_out.data),
-            out_ptr, cfg.heads, cfg.value_dim, tokens, cfg.q_scale);
-    };
-    switch (cfg.householder) {
-    case 1: launch(gdp_scan_native_kernel<1>); break;
-    case 2: launch(gdp_scan_native_kernel<2>); break;
-    case 3: launch(gdp_scan_native_kernel<3>); break;
-    case 4: launch(gdp_scan_native_kernel<4>); break;
-    default: throw std::invalid_argument("gdp_scan_native: householder must be in [1, 4]");
-    }
-    CUDA_CHECK(cudaGetLastError());
 }
 
 void gdp_prefill_fused_native_launch(const GdpScanConfig& cfg, const Tensor& qc, const Tensor& kc,
@@ -216,8 +342,20 @@ void gdp_prefill_fused_native_launch(const GdpScanConfig& cfg, const Tensor& qc,
     const auto* bl_base  = static_cast<const __nv_bfloat16*>(beta_logits.data);
     const auto* alog_ptr = static_cast<const __nv_bfloat16*>(a_log.data);
     const auto* dtb_ptr  = static_cast<const __nv_bfloat16*>(dt_bias.data);
-    const auto* s_in_ptr = static_cast<const float*>(ssm_in.data);
-    auto* s_out_ptr      = static_cast<float*>(ssm_out.data);
+    const bool narrow_state = (ssm_in.dtype != DType::FP32);
+    const std::int64_t state_elems =
+        static_cast<std::int64_t>(cfg.heads) * gdp_wy48_detail::kValueDim * gdp_wy48_detail::kQkDim;
+    auto state_scope = workspace.scope();
+    Tensor state_f32;
+    if (narrow_state) {
+        state_f32 = workspace.alloc(DType::FP32,
+                                    {gdp_wy48_detail::kQkDim, gdp_wy48_detail::kValueDim, cfg.heads});
+        widen_state_to_fp32(ssm_in, static_cast<float*>(state_f32.data), state_elems, stream);
+    }
+    const float* s_in_ptr =
+        narrow_state ? static_cast<const float*>(state_f32.data) : static_cast<const float*>(ssm_in.data);
+    float* s_out_ptr =
+        narrow_state ? static_cast<float*>(state_f32.data) : static_cast<float*>(ssm_out.data);
     auto* out_ptr        = static_cast<__nv_bfloat16*>(out.data);
     const std::int64_t kh_stride = static_cast<std::int64_t>(cfg.heads) * cfg.householder;
 
@@ -252,6 +390,9 @@ void gdp_prefill_fused_native_launch(const GdpScanConfig& cfg, const Tensor& qc,
             ws_entries, cur_s_in, s_out_ptr, cur_out, cfg.heads, sub, num_chunks, cfg.q_scale);
         CUDA_CHECK(cudaGetLastError());
     }
+    if (narrow_state) {
+        narrow_state_from_fp32(s_out_ptr, ssm_out, state_elems, stream);
+    }
 }
 
 void gdp_scan_batched_lanes_launch(const GdpScanConfig& cfg, std::int32_t lanes,
@@ -259,32 +400,18 @@ void gdp_scan_batched_lanes_launch(const GdpScanConfig& cfg, std::int32_t lanes,
                                    const Tensor& k_norm, const Tensor& v, const Tensor& decay,
                                    const Tensor& beta, const std::uint64_t* ssm_in_ptrs,
                                    const std::uint64_t* ssm_out_ptrs, Tensor& out,
-                                   cudaStream_t stream) {
-    const std::int32_t total_rows = cfg.heads * cfg.value_dim;
-    const unsigned blocks_x =
-        static_cast<unsigned>((total_rows + gdp_scan_detail::kScanWarps - 1) /
-                              gdp_scan_detail::kScanWarps);
-    const dim3 grid(blocks_x, static_cast<unsigned>(lanes));
-    constexpr unsigned threads = static_cast<unsigned>(gdp_scan_detail::kScanWarps * 32);
-    const auto launch = [&](auto kernel) {
-        kernel<<<grid, threads, 0, stream>>>(
-            static_cast<const float*>(q_norm.data),
-            static_cast<const float*>(k_norm.data),
-            static_cast<const __nv_bfloat16*>(v.data),
-            static_cast<const float*>(decay.data),
-            static_cast<const float*>(beta.data),
-            ssm_in_ptrs, ssm_out_ptrs,
-            static_cast<__nv_bfloat16*>(out.data),
-            cfg.heads, cfg.value_dim, tokens_per_lane, cfg.q_scale);
-    };
-    switch (cfg.householder) {
-    case 1: launch(gdp_scan_batched_lanes_kernel<1>); break;
-    case 2: launch(gdp_scan_batched_lanes_kernel<2>); break;
-    case 3: launch(gdp_scan_batched_lanes_kernel<3>); break;
-    case 4: launch(gdp_scan_batched_lanes_kernel<4>); break;
-    default: throw std::invalid_argument("gdp_scan_batched_lanes: householder must be in [1, 4]");
+                                   cudaStream_t stream, DType ssm_dtype) {
+    if (ssm_dtype == DType::FP16) {
+        launch_batched_lanes_typed<__half>(cfg, lanes, tokens_per_lane, q_norm, k_norm, v, decay,
+                                           beta, ssm_in_ptrs, ssm_out_ptrs, out, stream);
+    } else if (ssm_dtype == DType::BF16) {
+        launch_batched_lanes_typed<__nv_bfloat16>(cfg, lanes, tokens_per_lane, q_norm, k_norm, v,
+                                                  decay, beta, ssm_in_ptrs, ssm_out_ptrs, out,
+                                                  stream);
+    } else {
+        launch_batched_lanes_typed<float>(cfg, lanes, tokens_per_lane, q_norm, k_norm, v, decay,
+                                          beta, ssm_in_ptrs, ssm_out_ptrs, out, stream);
     }
-    CUDA_CHECK(cudaGetLastError());
 }
 
 void gdp_conv1d_silu_batched_lanes_launch(std::int32_t lanes, std::int32_t tokens_per_lane,
@@ -307,30 +434,18 @@ void gdp_commit_multilayer_launch(const GdpScanConfig& cfg, std::int32_t layers,
                                   std::int32_t kept, std::int32_t window_stride,
                                   const void* k_norm_rec, const void* v_rec, const void* decay_rec,
                                   const void* beta_rec, const std::uint64_t* ssm_ptrs,
-                                  cudaStream_t stream) {
+                                  cudaStream_t stream, DType ssm_dtype) {
     if (layers <= 0 || kept <= 0) return;
-    const std::int32_t total_rows = cfg.heads * cfg.value_dim;
-    const unsigned blocks_x =
-        static_cast<unsigned>((total_rows + gdp_scan_detail::kScanWarps - 1) /
-                              gdp_scan_detail::kScanWarps);
-    const dim3 grid(blocks_x, static_cast<unsigned>(layers));
-    constexpr unsigned threads = static_cast<unsigned>(gdp_scan_detail::kScanWarps * 32);
-    const auto launch = [&](auto kernel) {
-        kernel<<<grid, threads, 0, stream>>>(
-            static_cast<const float*>(k_norm_rec),
-            static_cast<const __nv_bfloat16*>(v_rec),
-            static_cast<const float*>(decay_rec),
-            static_cast<const float*>(beta_rec),
-            ssm_ptrs, cfg.heads, cfg.value_dim, kept, window_stride);
-    };
-    switch (cfg.householder) {
-    case 1: launch(gdp_commit_multilayer_kernel<1>); break;
-    case 2: launch(gdp_commit_multilayer_kernel<2>); break;
-    case 3: launch(gdp_commit_multilayer_kernel<3>); break;
-    case 4: launch(gdp_commit_multilayer_kernel<4>); break;
-    default: throw std::invalid_argument("gdp_commit_multilayer: householder must be in [1, 4]");
+    if (ssm_dtype == DType::FP16) {
+        launch_commit_multilayer_typed<__half>(cfg, layers, kept, window_stride, k_norm_rec, v_rec,
+                                               decay_rec, beta_rec, ssm_ptrs, stream);
+    } else if (ssm_dtype == DType::BF16) {
+        launch_commit_multilayer_typed<__nv_bfloat16>(cfg, layers, kept, window_stride, k_norm_rec,
+                                                      v_rec, decay_rec, beta_rec, ssm_ptrs, stream);
+    } else {
+        launch_commit_multilayer_typed<float>(cfg, layers, kept, window_stride, k_norm_rec, v_rec,
+                                              decay_rec, beta_rec, ssm_ptrs, stream);
     }
-    CUDA_CHECK(cudaGetLastError());
 }
 
 void gdp_conv_commit_multilayer_launch(std::int32_t layers, std::int32_t width, std::int32_t taps,

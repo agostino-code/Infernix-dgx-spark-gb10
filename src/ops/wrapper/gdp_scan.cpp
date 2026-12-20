@@ -25,6 +25,10 @@ void gdp_scan_native(const GdpScanConfig& cfg, const Tensor& q_norm, const Tenso
         cfg.householder > 4) {
         throw std::invalid_argument("gdp_scan_native: invalid config");
     }
+    if (ssm_in.dtype != ssm_out.dtype ||
+        (ssm_in.dtype != DType::FP32 && ssm_in.dtype != DType::FP16 && ssm_in.dtype != DType::BF16)) {
+        throw std::invalid_argument("gdp_scan_native: ssm_in/ssm_out must have matching FP32/FP16/BF16 dtype");
+    }
     detail::gdp_scan_native_launch(cfg, q_norm, k_norm, v, decay, beta, ssm_in, ssm_out, out,
                                    stream, workspace);
 }
@@ -38,6 +42,10 @@ void gdp_prefill_fused_native(const GdpScanConfig& cfg, const Tensor& qc, const 
         cfg.householder > 4) {
         throw std::invalid_argument("gdp_prefill_fused_native: invalid config");
     }
+    if (ssm_in.dtype != ssm_out.dtype ||
+        (ssm_in.dtype != DType::FP32 && ssm_in.dtype != DType::FP16 && ssm_in.dtype != DType::BF16)) {
+        throw std::invalid_argument("gdp_prefill_fused_native: ssm_in/ssm_out must have matching FP32/FP16/BF16 dtype");
+    }
     detail::gdp_prefill_fused_native_launch(cfg, qc, kc, v, a, beta_logits, a_log, dt_bias, ssm_in,
                                             ssm_out, out, workspace, stream);
 }
@@ -46,13 +54,15 @@ void gdp_scan_batched_lanes(const GdpScanConfig& cfg, std::int32_t lanes,
                             std::int32_t tokens_per_lane, const Tensor& q_norm,
                             const Tensor& k_norm, const Tensor& v, const Tensor& decay,
                             const Tensor& beta, const std::uint64_t* ssm_in_ptrs,
-                            const std::uint64_t* ssm_out_ptrs, Tensor& out, cudaStream_t stream) {
+                            const std::uint64_t* ssm_out_ptrs, Tensor& out, cudaStream_t stream,
+                            DType ssm_dtype) {
     if (cfg.key_dim != 128 || cfg.heads <= 0 || cfg.value_dim <= 0 || cfg.householder < 1 ||
-        cfg.householder > 4 || lanes <= 0 || tokens_per_lane <= 0) {
+        cfg.householder > 4 || lanes <= 0 || tokens_per_lane <= 0 ||
+        (ssm_dtype != DType::FP32 && ssm_dtype != DType::FP16 && ssm_dtype != DType::BF16)) {
         throw std::invalid_argument("gdp_scan_batched_lanes: invalid arguments");
     }
     detail::gdp_scan_batched_lanes_launch(cfg, lanes, tokens_per_lane, q_norm, k_norm, v, decay,
-                                          beta, ssm_in_ptrs, ssm_out_ptrs, out, stream);
+                                          beta, ssm_in_ptrs, ssm_out_ptrs, out, stream, ssm_dtype);
 }
 
 void gdp_conv1d_silu_batched_lanes(std::int32_t lanes, std::int32_t tokens_per_lane,
@@ -70,13 +80,14 @@ void gdp_conv1d_silu_batched_lanes(std::int32_t lanes, std::int32_t tokens_per_l
 void gdp_commit_multilayer(const GdpScanConfig& cfg, std::int32_t layers, std::int32_t kept,
                            std::int32_t window_stride, const void* k_norm_rec, const void* v_rec,
                            const void* decay_rec, const void* beta_rec,
-                           const std::uint64_t* ssm_ptrs, cudaStream_t stream) {
+                           const std::uint64_t* ssm_ptrs, cudaStream_t stream, DType ssm_dtype) {
     if (cfg.key_dim != 128 || cfg.heads <= 0 || cfg.value_dim <= 0 || cfg.householder < 1 ||
-        cfg.householder > 4) {
+        cfg.householder > 4 ||
+        (ssm_dtype != DType::FP32 && ssm_dtype != DType::FP16 && ssm_dtype != DType::BF16)) {
         throw std::invalid_argument("gdp_commit_multilayer: invalid config");
     }
     detail::gdp_commit_multilayer_launch(cfg, layers, kept, window_stride, k_norm_rec, v_rec,
-                                         decay_rec, beta_rec, ssm_ptrs, stream);
+                                         decay_rec, beta_rec, ssm_ptrs, stream, ssm_dtype);
 }
 
 void gdp_conv_commit_multilayer(std::int32_t layers, std::int32_t width, std::int32_t taps,

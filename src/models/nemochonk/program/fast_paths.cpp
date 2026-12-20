@@ -47,6 +47,8 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
         return options.purpose == EnginePurpose::Generation && configuration.has_screened_head;
     case FastPath::BatchedDecode: return options.purpose == EnginePurpose::Generation;
     case FastPath::ExpertA4Residual: return true;
+    case FastPath::Fp16GdnState:
+    case FastPath::Bf16GdnState: return true;
     default: return false;
     }
 }
@@ -58,6 +60,7 @@ bool fast_path_qualified(FastPath path, const FastPathConfiguration& configurati
     case FastPath::ScreenedLmHead: return configuration.has_screened_head;
     case FastPath::BatchedDecode: return true;
     case FastPath::ExpertA4Residual: return true;
+    case FastPath::Fp16GdnState: return true;
     default: return false;
     }
 }
