@@ -104,10 +104,6 @@ int main() {
         }
         const SequenceHandle sequence = *bound.sequence;
         const std::vector<ExecutionUnit> units = {ExecutionUnit{sequence, ExecutionUnitKind::Prefill, 0}};
-        if (!program.reserve_units(units).reserved) {
-            std::fprintf(stderr, "FAIL: the unit reservation failed\n");
-            return 1;
-        }
         // The output session: the turn's decoder.
         StopPolicy stop;
         stop.include_model_defaults = true;
@@ -115,13 +111,32 @@ int main() {
         (void)session.validate_generation_capacity(12);
         std::string text;
         int rounds = 0;
-        PrefillProgress progress = program.advance_prefill(sequence);
-        if (!progress.complete || !progress.pending.has_value()) {
+        std::size_t prefill_chunks = 0;
+        std::size_t prefilled_tokens = 0;
+        std::optional<PendingBatch> current;
+        for (;;) {
+            if (!program.reserve_units(units).reserved) {
+                std::fprintf(stderr, "FAIL: the unit reservation failed\n");
+                return 1;
+            }
+            PrefillProgress progress = program.advance_prefill(sequence);
+            ++prefill_chunks;
+            prefilled_tokens += progress.processed_prompt_tokens;
+            if (progress.complete) {
+                if (progress.pending.has_value()) {
+                    current.emplace(std::move(*progress.pending));
+                }
+                break;
+            }
+            if (progress.processed_prompt_tokens == 0 || prefill_chunks > prepared.token_ids().size()) {
+                std::fprintf(stderr, "FAIL: chunked prefill made no progress\n");
+                return 1;
+            }
+        }
+        if (!current.has_value() || prefilled_tokens != prepared.token_ids().size()) {
             std::fprintf(stderr, "FAIL: the prefill did not complete with a pending batch\n");
             return 1;
         }
-        std::optional<PendingBatch> current;
-        current.emplace(std::move(*progress.pending));
         for (;;) {
             PendingBatch batch = std::move(*current);
             current.reset();

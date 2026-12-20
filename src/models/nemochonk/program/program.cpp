@@ -3035,13 +3035,16 @@ PrefillProgress Program::advance_prefill(SequenceHandle sequence, runtime::Execu
 PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHandle> sequences,
                                                     runtime::ExecutionTiming*, runtime::TokenMaskProvider*) {
     PrefillGroupProgress out;
-    for (const SequenceHandle& s : sequences) {
-        out.lanes.push_back(impl_->advance_prefill(s));
-        out.lanes.back().pending.reset();
-        out.completed.push_back(static_cast<std::uint32_t>(out.lanes.size() - 1));
-    }
-    if (!sequences.empty()) {
-        out.pending.emplace(impl_->make_pending(sequences.front(), impl_->lane_for(sequences.front())));
+    for (std::size_t i = 0; i < sequences.size(); ++i) {
+        PrefillProgress step = impl_->advance_prefill(sequences[i]);
+        if (step.complete) {
+            out.completed.push_back(static_cast<std::uint32_t>(i));
+            if (step.pending.has_value() && !out.pending.has_value()) {
+                out.pending.emplace(std::move(*step.pending));
+            }
+        }
+        step.pending.reset();
+        out.lanes.push_back(std::move(step));
     }
     return out;
 }
