@@ -1,0 +1,12 @@
+# Mistral 5 Nano / NemoChonk on DGX Spark GB10: one lane at the model's native 1M context.
+# This preset uses greedy decoding because the current NemoChonk MTP path is greedy-only.
+# K=4 was the fastest measured fixed MTP window on the local NVFP4-trunk/MXFP4 artifact.
+model = "models/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix.infernix"
+max-context = 1048576
+max-concurrency = 1
+prefill-chunk = 16384
+default-max-tokens = 65536
+reasoning-effort = "high"
+greedy = true
+spec = "mtp"
+draft-tokens = 4

@@ -1,5 +1,9 @@
 # Qwen4 Presets
 
+For Mistral 5 Nano / NemoChonk on GB10, see the [native 1M-context, single-lane preset](#mistral-5-nano).
+Unlike the Qwen4 launchers, that preset uses a standalone recipe whose `model` key names the local
+artifact; set `RECIPE` to use a different model/configuration.
+
 Main ships five Qwen4-35B-A3B presets. All use the public FastQ-RHT16 target (21.2 GiB plus its
 n-gram volume) and a DFlash2 companion installed by [`../install.sh`](../install.sh):
 
@@ -90,3 +94,26 @@ at c=8 is lower. No new quality/KL gate was run for the T=0.6/no-DRY or fp8-KV v
 The `_qwen4_35b_common.sh` helper is internal launcher code, not a user-facing preset. The
 `qwen3.8`, uncensored, Inkling 2 and experimental preset launchers remain removed from Main;
 `qwen4-35b-a3b-fast.sh` runs the upstream Qwen3.8/Qwen4 speed recipe.
+
+## Mistral 5 Nano
+
+[`mistral5-nano-1m-1lane.sh`](mistral5-nano-1m-1lane.sh) starts the local
+`NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix` artifact with a native 1,048,576-token request
+window, one lane, 16,384-token prefill chunks and greedy MTP K=4. Greedy is explicit because the
+current NemoChonk MTP path only runs for temperature zero; a request that overrides sampling falls
+back to ordinary decode. K=4 is the fastest fixed draft measured on the local artifact. Image input
+is not supported by this Engine route yet.
+
+```bash
+./presets/mistral5-nano-1m-1lane.sh --plan
+./presets/mistral5-nano-1m-1lane.sh
+```
+
+The recipe targets
+`models/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix.infernix`.
+Override `BINARY` or `RECIPE` in the environment; custom recipes must include their `model` path.
+On the idle GB10 used for validation, `--plan` reports 51.7 GiB weights, 11.3 GiB lane state,
+3.19 GiB workspace, and 74.2 GiB total required including the 8 GiB OS reserve; 32.2 GiB remained
+in the unified pool. The real Program test processed a 16-token prompt over multiple chunks and
+completed MTP generation. A full 1M-token prefill has not yet been run, so this preset has a passing
+memory plan and chunk-state test, not a measured full-window throughput or quality result.

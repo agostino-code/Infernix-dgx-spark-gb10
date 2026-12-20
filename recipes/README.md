@@ -1,11 +1,11 @@
 # Recipe configurations
 
-Ready-to-use `infernix-serve --config` recipes for the Qwen3.8-Flash-Next **FastQ-RHT16** artifact and
-the Qwen4-35B-A3B **NVFP4 FastQ-RHT16** artifact on DGX Spark GB10 (128 GB unified LPDDR5X). They are
-TOML objects whose keys are the long option names without the leading `--`; the artifact path and the
-n-gram volume stay on the command line. The Main presets in [`presets/`](../presets/README.md)
-start the Qwen4 global, speed-first and multilane configurations; the other recipes are manual
-`--config` configurations.
+Ready-to-use `infernix-serve --config` recipes for Qwen3.8-Flash-Next **FastQ-RHT16**, Qwen4-35B-A3B
+**NVFP4 FastQ-RHT16**, and Mistral 5 Nano / NemoChonk on DGX Spark GB10 (128 GB unified LPDDR5X).
+They are TOML objects whose keys are the long option names without the leading `--`. Most recipes
+take the artifact path on the command line; the Mistral 5 Nano recipe names its artifact with the
+`model` key because its single-file launcher uses config-only invocation. See the [Mistral preset
+notes](../presets/README.md#mistral-5-nano).
 
 ```bash
 MODEL=models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16.infernix
