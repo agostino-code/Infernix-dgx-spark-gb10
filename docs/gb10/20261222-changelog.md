@@ -1,0 +1,107 @@
+# GB10 Changelog — 2026-12-22 (Upstream Muse tree drafting and wide-call port)
+
+## 1. Commit range & accounting
+
+- **Branch**: `port/muse-tree` (base `12ebaed13`; this branch had already ported
+  `6155c44f2`, `47f03175e`, `f68771ab4` and `d01979a7e`).
+- **Upstream reference**: `wallawalla47/infernix` commit `0bf675de5`
+  (`perf(muse): a tree of drafts for every request, faster wide calls and shared snapshots`).
+- **Diff**: `98` tracked files changed (`+5,591 / -2,086`) plus this changelog;
+  `cuda-kernel-toolkit/` is intentionally excluded from file enumeration.
+- **Not ported from the same upstream day**: `cd1dcae2b` (four-tap DFlash2 blocks),
+  `0978e8e71` (Nano ops), `f07b01cea` / `b2de3ae29` / `7032dba94` (Mistral 5 program and
+  CPU kernels), `41315ffd6` (NVFP4 exact recent-key window), `8fd8f9f87` (window-aware host
+  snapshots), `986a0cd2d` (remove `vq2`) and `f27dca9d4` (packed NVFP4 row decode).
+  This port therefore adapts `0bf675de5` directly to the local interfaces instead of
+  pulling in those prerequisites.
+
+## 2. Architectural rationale ("Why")
+
+1. **GB10 (`sm_121a`, 48 SMs, 128 GiB unified LPDDR5X UMA)**:
+   - The Muse Glimmer NVFP4 shape registrations stay in the local consolidated
+     `src/ops/linear/nvfp4/shapes/muse_glimmer.cu` (the upstream tree uses six separate
+     `n<N>_k<K>.cu` files) and retain the local GB10 schedule ladders.
+   - The new `AllowA4Residual` routes use the local row-major activation-code /
+     tile-contiguous-scale layout expected by `nvfp4_a4_tma.cuh`, not the upstream
+     tile-contiguous code layout; the column-terms encoder was adapted accordingly.
+   - `nvfp4_linear_invariant_ring` is used only for the two attention projections
+     (`[8704,6656]`, `[6656,4096]`), matching their upstream registration; the calibrated
+     MLP shapes have no invariant route.
+2. **Preserved local contracts where upstream had moved on**:
+   - The local `TokenMaskProvider` interface is the older three-argument `fill(...)`;
+     `generation.cpp` keeps that call while taking the new tree-draw logic.
+   - The local `models::dflash2::Geometry` has a single `projections` format and no
+     `conv_taps`/`outputs` fields (the upstream commit assumes the four-tap DFlash2 API);
+     Muse's geometry keeps `projections = NVFP4` and gains only `mlp_terms_from = 17`.
+   - The local `linear_dynamic_grouped_conv_add` contract gained the upstream `LinearPolicy`
+     parameter for the NVFP4 projection. The local width limit is 24 (matching the existing
+     test and workspace query); the upstream `16` limit in `resolve_plan` had been lost in an
+     earlier local merge and is restored.
+3. **Static-A4 refusal scoped to the calibrated MLP shapes**: only `[39936,6656]` and
+   `[6656,19968]` carry ModelOpt's static W4A4 input scale; the attention and drafter shapes
+   also carry a multiplier-form `input_scale` and must remain callable under `A16Only` /
+   residual routes.
+4. **Stack gate**: the new `rg16_linear` head tiles and Muse tree-attention instantiations
+   spill 8-96 bytes per thread; their measured GB10 values are recorded in
+   `tools/cuda_stack/cuda_stack_allowlist.json`. The local `rows::join_kernel` was rewritten
+   with an unrolled parameter-bank scan to eliminate its 104-byte local array before adding
+   the new allowlist entries.
+
+## 3. Subsystem breakdown
+
+| Subsystem | Action | Key files & mechanisms |
+|---|---|---|
+| Muse model (`src/models/muse_glimmer/**`, `src/models/dflash2/**`) | `A`/`M` | `program/draft_tree.h`, `program/prompt_group.h` (new); `program/{draft_policy,generation,program,program.h,prefix,score,state,trees,transactions}.cpp/h`, `execution/{dflash2_drafter,target_attention_mma,text_kernels,trunk}.cpp` and headers, `frontend`, `vision`, `geometry.h`; DFlash2 `backbone.{cpp,h}` adds `mlp_policy`/`mlp_terms_from`. |
+| Ops & quantization (`src/ops/**`, `include/infernix/ops/**`) | `A`/`M` | New `candidate_selector_lattice.cu`, `common/softcap.cuh`, `nvfp4_column_terms.cuh`, `nvfp4_column_terms_tma.cu`, `nvfp4_invariant_ring.cuh`; extended `candidate_selector`, `rg16_linear` head tiles, `token_penalties`, `dynamic_grouped_conv` policy plumbing, NVFP4 dispatch residual routes, Muse shape residual/invariant registrations, `nvfp4_codec.cuh` / `nvfp4_a4_quantize.cuh` helpers, `rows/rows.cu` join fix. |
+| Runtime & serving (`src/runtime/**`, `src/serve/**`, `apps/cli/**`) | `M` | Muse instance accepts the new tree semantics (`--draft-tree-nodes` bounds a request's columns; `--ngram-tree-nodes` refused), prefix index, operational log, CLI/serve help text; engine option validation caps tree nodes at `kSpeculativeTreeMaxNodes`. |
+| Text & tools (`src/text/**`, `tools/**`) | `M` | Jinja region helpers, `tools/cuda_stack/cuda_stack_allowlist.json` (21 reviewed entries). |
+| Tests (`tests/**`) | `A`/`M` | New `test_candidate_selector_lattice.cpp` and `test_nvfp4_muse.cpp`; fixture support for ModelOpt multiplier-form NVFP4 (`make_nvfp4_mul_weight`); updated dynamic-conv/penalty/rg16/prefix-index tests and `tests.cmake` registrations. |
+
+## 4. Verification on GB10 (`sm_121a`)
+
+- **Build**: `ninja -C build-native -j $(nproc) infernix infernix-serve infernix_ops_linear_test
+  infernix_ops_sampling_test infernix_ops_recurrent_test infernix_ops_linear_fused_test
+  infernix_cli_options_test infernix_engine_options_test infernix_prefix_cache_index_test`
+  succeeds.
+- **Oracle/behavior tests (all PASS, run outside the tool's GPU-restricting sandbox)**:
+  - `infernix_linear_nvfp4_muse_test` (new; attention A16/invariant, static W4A4, A4
+    residual terms and drafter routes against FP64 oracles, width invariance).
+  - `infernix_linear_nvfp4_a16_test`, `infernix_linear_nvfp4_a4_test`,
+    `infernix_nvfp4_a16_slice_ring_test`, `infernix_linear_add_nvfp4_test`,
+    `infernix_linear_swiglu_nvfp4_test`.
+  - `infernix_linear_dynamic_grouped_conv_add_test`, `infernix_dynamic_grouped_conv_prepare_test`.
+  - `infernix_candidate_selector_lattice_test`, `infernix_candidate_selector_test`,
+    `infernix_token_penalties_test`, `infernix_rg16_linear_test`.
+  - `infernix_prefix_cache_index_test`, `infernix_engine_options_test`,
+    `infernix_cli_options_test`.
+- **Stack gate**: `infernix_cuda_stack_check` PASS (`11,702` kernels checked, 0 over allowance).
+- **End-to-end smoke**: `infernix` CLI on `Muse-Glimmer-1.5-30B-NVFP4-Infernix` with
+  `spec = "dflash2"` and `draft-tokens = "auto"` at `max-context 4096`, `int8` KV,
+  `prefill-chunk 512`: startup, prefill and decode completed; the trace reported
+  `9`/`7` tree rounds and accepted tokens (`finish reason: output-limit`).
+- **Not run / open**:
+  - `infernix_serve_options_test` does not compile in this tree for an unrelated
+    pre-existing reason (`ServeOptions::claude_code_usage_compat` is missing from the local
+    struct while the test references it); the CLI/engine option tests pass.
+  - No full CUDA quality gate (WikiText PPL/KL), no `--reproducible` / `--lossless`
+    re-check and no throughput A/B were run for this port. The new residual routes change
+    Muse fast-path arithmetic versus the previous A16 fallback; the oracle test qualifies
+    the Op contract, not model-level quality.
+  - The upstream Muse test suite is not registered in the local CMake test list; the
+    product binary was exercised by the real-model CLI smoke instead.
+
+## 5. Rebase conflict resolution policy
+
+- `src/ops/linear/nvfp4/shapes/muse_glimmer.cu`: keep the local consolidated shape file,
+  GB10 schedule ladders and static-A4 refusal rules; add upstream residual/invariant routes
+  and map them to the local TMA layout.
+- `src/ops/linear/nvfp4/nvfp4_dispatch.cpp` / `nvfp4_codec.cuh` / `nvfp4_a4_quantize.cuh`:
+  retain the local pair/RHT16 routes and add the upstream residual-plane helpers.
+- `src/models/dflash2/backbone.h` and `src/models/muse_glimmer/**`: preserve the local
+  DFlash2 interface (no `conv_taps` / `outputs`) and the local `TokenMaskProvider` signature;
+  take the upstream tree-drafting, prompt-group and sampling logic.
+- `src/runtime/engine/{model_instance,muse_glimmer_instance}.cpp` and `serve_options.cpp`:
+  keep the local option surface and validation, adding only the upstream tree semantics and
+  diagnostics.
+- `tools/cuda_stack/cuda_stack_allowlist.json`: update only the reviewed new symbols with
+  the measured `sm_121a` stack/local usage; do not copy the upstream Windows/RTX 5090 list.

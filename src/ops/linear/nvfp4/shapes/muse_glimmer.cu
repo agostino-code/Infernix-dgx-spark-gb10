@@ -2,6 +2,8 @@
 #include "ops/linear/nvfp4/nvfp4_launch.cuh"
 #include "ops/linear/nvfp4/nvfp4_instances.cuh"
 #include "ops/linear/nvfp4/nvfp4_static_a4.h"
+#include "ops/linear/nvfp4/nvfp4_column_terms.cuh"
+#include "ops/linear/nvfp4/nvfp4_invariant_ring.cuh"
 
 namespace infernix::ops::detail {
 namespace {
@@ -31,7 +33,12 @@ struct MuseGlimmerNvfp4Shape {
     }
 
     static void launch_a16(const Tensor& x, const Weight& w, Tensor& y, cudaStream_t stream) {
-        refuse_nvfp4_static_a4_as_a16(w);
+        // A statically calibrated MLP matrix (Muse's W4A4 MLP) must never silently run as A16.
+        // The attention and drafter shapes also carry ModelOpt's multiplier input_scale, so only
+        // the calibrated MLP shapes refuse a policy that does not admit 4-bit activations.
+        if constexpr ((N == 39936 && K == 6656) || (N == 6656 && K == 19968)) {
+            refuse_nvfp4_static_a4_as_a16(w);
+        }
         select_a16(x.ne[1])(x, w, y, stream);
     }
 
@@ -83,7 +90,56 @@ struct MuseGlimmerNvfp4Shape {
         if (tokens <= 16)
             return nvfp4_linear_a16_sliced_k_dyn<Geometry, Nvfp4SlicedInstance<16, 8, 2, 2>>(
                 x, w, y, stream);
+        if (tokens <= 128) return nvfp4_linear_invariant_ring<Geometry, 8>(x, w, y, stream);
         nvfp4_linear_a16_sliced_k_dyn<Geometry, Nvfp4SlicedInstance<64, 8, 1>>(x, w, y, stream);
+    }
+
+    // AllowA4Residual (nvfp4_column_terms.cuh): the DFlash2 drafter's blocks of several lanes and the
+    // prompt calls of the weights-only quantization routes.
+    static void launch_residual(const Tensor& x, const Weight& w, Tensor& y, WorkspaceArena& workspace,
+                                cudaStream_t stream) {
+        if constexpr ((N == 8704 && K == 6656) || (N == 6656 && K == 4096)) {
+            constexpr int kK = K;
+            const int tokens = x.ne[1];
+            auto scope       = workspace.scope();
+            const auto terms = allocate_nvfp4_column_terms(workspace, tokens, kK, kNvfp4ColumnTerms);
+            if (tokens > 128) {
+                launch_nvfp4_column_terms_encode<kK, kNvfp4ColumnTerms, kNvfp4ColumnTermsTiled>(x, terms, stream);
+                return launch_nvfp4_column_terms_tma(w, terms, y, stream);
+            }
+            launch_nvfp4_column_terms_encode<kK, kNvfp4ColumnTerms>(x, terms, stream);
+            using Tile16 = Nvfp4TermsTile<kNvfp4ColumnTerms, 16, 64, 256, 1, 4, 3, 2>;
+            using Tile32 = Nvfp4TermsTile<kNvfp4ColumnTerms, 32, 64, 256, 2, 4, 2, 2>;
+            using Tile64 = Nvfp4TermsTile<kNvfp4ColumnTerms, 64, 64, 256, 4, 2, 2, 1>;
+            if (tokens <= 16) return launch_nvfp4_column_terms_gemm<kK, Tile16>(w, terms, y, stream);
+            if (tokens <= 32) return launch_nvfp4_column_terms_gemm<kK, Tile32>(w, terms, y, stream);
+            launch_nvfp4_column_terms_gemm<kK, Tile64>(w, terms, y, stream);
+        } else if constexpr ((N == 39936 && K == 6656) || (N == 6656 && K == 19968)) {
+            refuse_nvfp4_static_a4_as_a16(w);
+            constexpr int kK = K;
+            const int tokens = x.ne[1];
+            auto scope       = workspace.scope();
+            const auto terms = allocate_nvfp4_column_terms(workspace, tokens, kK, kNvfp4ColumnTerms);
+            if (tokens > 64) {
+                launch_nvfp4_column_terms_encode<kK, kNvfp4ColumnTerms, kNvfp4ColumnTermsTiled>(x, terms, stream);
+                return launch_nvfp4_column_terms_tma(w, terms, y, stream);
+            }
+            launch_nvfp4_column_terms_encode<kK, kNvfp4ColumnTerms>(x, terms, stream);
+            launch_nvfp4_column_terms_gemm<kK, Nvfp4TermsTile<kNvfp4ColumnTerms, 64, 64, 256, 4, 2, 2, 1>>(
+                w, terms, y, stream);
+        } else if constexpr (N == 6656 && K == 33280) {
+            constexpr int kK = K;
+            auto scope       = workspace.scope();
+            const auto terms = allocate_nvfp4_column_terms(workspace, x.ne[1], kK, kNvfp4ColumnTerms);
+            launch_nvfp4_column_terms_encode<kK, kNvfp4ColumnTerms, kNvfp4ColumnTermsTiled>(x, terms, stream);
+            launch_nvfp4_column_terms_tma(w, terms, y, stream);
+        }
+    }
+
+    static std::size_t residual_bytes(std::int32_t tokens) {
+        WorkspaceLayoutBuilder layout;
+        (void)allocate_nvfp4_column_terms(layout, tokens, K, kNvfp4ColumnTerms);
+        return layout.peak_bytes(1);
     }
 
     static bool uses_a4(std::int32_t, std::int32_t) { return A4; }
@@ -98,8 +154,20 @@ struct MuseGlimmerNvfp4Shape {
                                nullptr,                                                            \
                                0,                                                                  \
                                nullptr,                                                            \
-                               ((K % 512) == 0) ? MuseGlimmerNvfp4Shape<N, K, A4>::launch_invariant \
-                                                : nullptr};
+                               ((N == 8704 && K == 6656) || (N == 6656 && K == 4096))               \
+                                   ? MuseGlimmerNvfp4Shape<N, K, A4>::launch_invariant              \
+                                   : nullptr,                                                       \
+                               false,                                                              \
+                               ((N == 8704 && K == 6656) || (N == 6656 && K == 4096) ||            \
+                                (N == 39936 && K == 6656) || (N == 6656 && K == 19968) ||           \
+                                (N == 6656 && K == 33280))                                          \
+                                   ? MuseGlimmerNvfp4Shape<N, K, A4>::launch_residual               \
+                                   : nullptr,                                                       \
+                               ((N == 8704 && K == 6656) || (N == 6656 && K == 4096) ||            \
+                                (N == 39936 && K == 6656) || (N == 6656 && K == 19968) ||           \
+                                (N == 6656 && K == 33280))                                          \
+                                   ? MuseGlimmerNvfp4Shape<N, K, A4>::residual_bytes                \
+                                   : nullptr};
 
 } // namespace
 

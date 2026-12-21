@@ -75,6 +75,8 @@ std::size_t nvfp4_linear_workspace_capacity_bytes(std::int32_t n, std::int32_t k
         throw std::invalid_argument("nvfp4 linear workspace: invalid token interval");
     const auto& shape = resolve_shape(n, k, policy);
     if (column_invariant(policy)) return 0;
+    if (allows_a4_residual(policy) && shape.residual != nullptr)
+        return shape.residual_bytes(max_tokens);
     const std::size_t a4 = allows_a4(policy) && shape.uses_a4(min_tokens, max_tokens)
                                ? nvfp4_a4_workspace_capacity_bytes(max_tokens, k)
                                : 0;
@@ -94,6 +96,12 @@ void nvfp4_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPo
     const auto& shape = resolve_shape(weight.n, weight.k, policy);
     if (column_invariant(policy)) {
         shape.invariant(x, weight, out, stream);
+        return;
+    }
+    if (allows_a4_residual(policy) && shape.residual != nullptr) {
+        if (workspace == nullptr)
+            throw std::invalid_argument("nvfp4 A4 residual linear requires caller workspace");
+        shape.residual(x, weight, out, *workspace, stream);
         return;
     }
     if (uses_pair(shape, policy, routes, x.ne[1])) {
