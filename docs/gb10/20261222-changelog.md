@@ -1,17 +1,20 @@
-# GB10 Changelog — 2026-12-22 (Upstream Muse tree drafting and wide-call port)
+# GB10 Changelog — 2026-12-22 (Upstream Muse tree drafting, wide-call and packed NVFP4 KV port)
 
 ## 1. Commit range & accounting
 
 - **Branch**: `port/muse-tree` (base `12ebaed13`; this branch had already ported
   `6155c44f2`, `47f03175e`, `f68771ab4` and `d01979a7e`).
-- **Upstream reference**: `wallawalla47/infernix` commit `0bf675de5`
+- **Upstream references**: `wallawalla47/infernix` commits `0bf675de5`
   (`perf(muse): a tree of drafts for every request, faster wide calls and shared snapshots`).
 - **Diff**: `98` tracked files changed (`+5,591 / -2,086`) plus this changelog;
   `cuda-kernel-toolkit/` is intentionally excluded from file enumeration.
+- **Follow-up commit**: `f27dca9d4` (`perf(kv-cache): decode packed nvfp4 KV rows for
+  Inkling 2 and Muse Glimmer`) changes `3` files (`+90 / -8`) plus one reviewed stack
+  allowlist entry (`tools/cuda_stack/cuda_stack_allowlist.json`).
 - **Not ported from the same upstream day**: `cd1dcae2b` (four-tap DFlash2 blocks),
   `0978e8e71` (Nano ops), `f07b01cea` / `b2de3ae29` / `7032dba94` (Mistral 5 program and
   CPU kernels), `41315ffd6` (NVFP4 exact recent-key window), `8fd8f9f87` (window-aware host
-  snapshots), `986a0cd2d` (remove `vq2`) and `f27dca9d4` (packed NVFP4 row decode).
+  snapshots) and `986a0cd2d` (remove `vq2`).
   This port therefore adapts `0bf675de5` directly to the local interfaces instead of
   pulling in those prerequisites.
 
@@ -46,15 +49,20 @@
    `tools/cuda_stack/cuda_stack_allowlist.json`. The local `rows::join_kernel` was rewritten
    with an unrolled parameter-bank scan to eliminate its 104-byte local array before adding
    the new allowlist entries.
+5. **Packed NVFP4 KV decode (`f27dca9d4`)**: `kv_decode16` now decodes an NVFP4 row's pairs
+   through the exact packed conversions (`nvfp4_scaled_pair_bf16` for keys,
+   `kv_cache_nvfp4_dequant_f16x16` for values) instead of one FP32 rounding per value. The
+   products are exact, so no bit changes. On GB10 this adds one reviewed 24-byte-stack
+   attention instantiation (`KvCodec::Nvfp4`, non-split tree attention) to the allowlist.
 
 ## 3. Subsystem breakdown
 
 | Subsystem | Action | Key files & mechanisms |
 |---|---|---|
 | Muse model (`src/models/muse_glimmer/**`, `src/models/dflash2/**`) | `A`/`M` | `program/draft_tree.h`, `program/prompt_group.h` (new); `program/{draft_policy,generation,program,program.h,prefix,score,state,trees,transactions}.cpp/h`, `execution/{dflash2_drafter,target_attention_mma,text_kernels,trunk}.cpp` and headers, `frontend`, `vision`, `geometry.h`; DFlash2 `backbone.{cpp,h}` adds `mlp_policy`/`mlp_terms_from`. |
-| Ops & quantization (`src/ops/**`, `include/infernix/ops/**`) | `A`/`M` | New `candidate_selector_lattice.cu`, `common/softcap.cuh`, `nvfp4_column_terms.cuh`, `nvfp4_column_terms_tma.cu`, `nvfp4_invariant_ring.cuh`; extended `candidate_selector`, `rg16_linear` head tiles, `token_penalties`, `dynamic_grouped_conv` policy plumbing, NVFP4 dispatch residual routes, Muse shape residual/invariant registrations, `nvfp4_codec.cuh` / `nvfp4_a4_quantize.cuh` helpers, `rows/rows.cu` join fix. |
+| Ops & quantization (`src/ops/**`, `include/infernix/ops/**`) | `A`/`M` | New `candidate_selector_lattice.cu`, `common/softcap.cuh`, `nvfp4_column_terms.cuh`, `nvfp4_column_terms_tma.cu`, `nvfp4_invariant_ring.cuh`, `inkling2/kv_nvfp4_piece.cuh`; extended `candidate_selector`, `rg16_linear` head tiles, `token_penalties`, `dynamic_grouped_conv` policy plumbing, NVFP4 dispatch residual routes, Muse shape residual/invariant registrations, `nvfp4_codec.cuh` / `nvfp4_a4_quantize.cuh` helpers, `rows/rows.cu` join fix, `kv_codec.cuh` packed NVFP4 decode. |
 | Runtime & serving (`src/runtime/**`, `src/serve/**`, `apps/cli/**`) | `M` | Muse instance accepts the new tree semantics (`--draft-tree-nodes` bounds a request's columns; `--ngram-tree-nodes` refused), prefix index, operational log, CLI/serve help text; engine option validation caps tree nodes at `kSpeculativeTreeMaxNodes`. |
-| Text & tools (`src/text/**`, `tools/**`) | `M` | Jinja region helpers, `tools/cuda_stack/cuda_stack_allowlist.json` (21 reviewed entries). |
+| Text & tools (`src/text/**`, `tools/**`) | `M` | Jinja region helpers, `tools/cuda_stack/cuda_stack_allowlist.json` (21 reviewed entries; plus 1 for the packed NVFP4 follow-up). |
 | Tests (`tests/**`) | `A`/`M` | New `test_candidate_selector_lattice.cpp` and `test_nvfp4_muse.cpp`; fixture support for ModelOpt multiplier-form NVFP4 (`make_nvfp4_mul_weight`); updated dynamic-conv/penalty/rg16/prefix-index tests and `tests.cmake` registrations. |
 
 ## 4. Verification on GB10 (`sm_121a`)
@@ -72,6 +80,8 @@
   - `infernix_linear_dynamic_grouped_conv_add_test`, `infernix_dynamic_grouped_conv_prepare_test`.
   - `infernix_candidate_selector_lattice_test`, `infernix_candidate_selector_test`,
     `infernix_token_penalties_test`, `infernix_rg16_linear_test`.
+  - `infernix_inkling2_kv_decode_test` (exhaustive packed NVFP4 key/value decode oracle;
+    the new `kv_nvfp4_piece.cuh` path).
   - `infernix_prefix_cache_index_test`, `infernix_engine_options_test`,
     `infernix_cli_options_test`.
 - **Stack gate**: `infernix_cuda_stack_check` PASS (`11,702` kernels checked, 0 over allowance).
@@ -105,3 +115,5 @@
   diagnostics.
 - `tools/cuda_stack/cuda_stack_allowlist.json`: update only the reviewed new symbols with
   the measured `sm_121a` stack/local usage; do not copy the upstream Windows/RTX 5090 list.
+- `src/ops/inkling2/kv_codec.cuh` / `kv_nvfp4_piece.cuh`: preserve the local DR-501
+  codec changes and add the packed NVFP4 decoder from upstream `f27dca9d4`.
