@@ -1470,7 +1470,7 @@ of the in-tree harness, so a result is comparable outside this repository:
 ```bash
 # The server must run with --reproducible --no-prefix-reuse: the reproducible route fixes the
 # computation, and disabling the prefix cache keeps a repeated request on the same path.
-./presets/qwen4-35b-a3b-1m-1lane.sh --reproducible --no-prefix-reuse
+./presets/qwen4-35b-a3b.sh --reproducible --no-prefix-reuse
 ./bench/run_external_suite.sh /tmp/external_suite --tasks ifeval --limit 10
 
 # The full tasks and the BFCL arm:
@@ -1488,7 +1488,7 @@ server with `--no-prefix-reuse` (plus an explicit `--kv-capacity` and without `-
 which the recipe's prefix cache owns), or let the script restart it between the runs:
 
 ```bash
-INFERNIX_SERVER_RESTART_CMD='pkill -f apps/infernix-serve; nohup ./presets/qwen4-35b-a3b-1m-1lane.sh --reproducible >/tmp/restart.log 2>&1 &' \
+INFERNIX_SERVER_RESTART_CMD='pkill -f apps/infernix-serve; nohup ./presets/qwen4-35b-a3b.sh --reproducible >/tmp/restart.log 2>&1 &' \
   ./bench/run_external_suite.sh /tmp/external_suite --tasks ifeval --limit 10
 ```
 
