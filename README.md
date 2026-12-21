@@ -16,11 +16,13 @@ A from-scratch C++20/CUDA single-GPU inference engine retuned for the **NVIDIA D
 | Model | Architecture | Artifact / Download | Notes |
 |---|---|---|---|
 | **Qwen3.8-Flash-Next** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ](https://huggingface.co/eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ) | `FastQ-RHT16` (`69.999 GiB`), `--vision`, `--expert-a4-activations`, PLE n-gram volume, MTP. |
-| **Qwen4-35B-A3B** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix) | `FastQ-RHT16` (`21.2 GiB`), `--vision`, `--expert-a4-activations`, PLE n-gram volume, MTP, DFlash2. |
+| **Qwen4-35B-A3B** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix) | `FastQ-RHT16` (`21.2 GiB`), `--vision`, `--expert-a4-activations`, `--ban-cjk`, PLE n-gram volume, DFlash2-IncoAI drafter (`./presets/qwen4-35b-a3b.sh`; DSpine2 selectable with `QWEN4_SPEC=dspine`); optional Multilingual-Fix LoRA (`QWEN4_LORA=1`). |
 | **Qwen4-35B-A3B (Dense8)** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen4-35B-A3B-NVFP4-Dense8-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-Dense8-Infernix) | `Dense8` (`21.8 GiB`), `--vision`, W4A16 two-term A4R experts, PLE n-gram volume, MTP, DFlash2. |
-| **Qwen4-35B-A3B DFlash2** | `Qwen4ExpForCausalLM` (draft) | [eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix) | Companion DFlash2 draft artifact (`525 MiB`) for `Qwen4-35B-A3B` via `--spec dflash2 --draft-model`. |
-| **Inkling 2 Mini** | — | [wallawalla47/Inkling-2-Mini-Infernix](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix) | Pre-converted `.infernix` artifact. |
-| **NemoChonk-Nano-95B-A7B-Preview** | `NemoChonkForCausalLM` | [agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix](https://huggingface.co/agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix) | NVFP4 / MXFP4 MoE (`53.5 GiB`, 2 parts), `--vision` (Pixtral + Mistral3 `patch_merge`), FP8 KV & indexer (`PromptPv8`), FP16 GDP, MTP + SuffixAutomaton n-gram, `262K` context (`./tools/download_models.sh --nemochonk-nano`). |
+| **Qwen4-35B-A3B drafters** | `Qwen4ExpForCausalLM` (draft) | [agostino-code/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix](https://huggingface.co/agostino-code/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix), [wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix) | Companion draft artifacts for `Qwen4-35B-A3B` via `--spec dflash2 --draft-model` (default) / `--spec dspine --draft-model`; both fetched by `./tools/download_models.sh --qwen4`. |
+| **Qwen4-35B-A3B Multilingual-Fix LoRA** | PEFT adapter (`lm_head`) | [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) | Optional `peft/` adapter (`peft/adapter_config.json` + `peft/adapter_model.safetensors`) fetched by `--qwen4`; off by default, enable with `QWEN4_LORA=1` (preset scale `0.8`). |
+| **Muse Glimmer 1.5 30B** | Muse Glimmer | [wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix](https://huggingface.co/wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix) | NVFP4 single-file artifact (`19.3 GB`) with text, vision tower and DFlash2 drafter; 1M-token context, INT8 KV (`./presets/muse-glimmer.sh`). |
+| **Inkling 2 Mini** | — | [wallawalla47/Inkling-2-Mini-Infernix](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix) | Pre-converted `.infernix` artifact plus DFlash2 drafter. |
+| **NemoChonk-Nano-95B-A7B-Preview** | `NemoChonkForCausalLM` | [agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix](https://huggingface.co/agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix) | NVFP4 / MXFP4 MoE (`53.5 GiB`, 2 parts), `--vision` (Pixtral + Mistral3 `patch_merge`), FP8 KV & indexer (`PromptPv8`), FP16 GDP, MTP + SuffixAutomaton n-gram, `262K` context (`./presets/nemochonk-nano.sh`). |
 | **Qwen3.5 / Qwen3.6 / Qwen3.8** | `Qwen3_5ForCausalLM`, `Qwen3_5MoeForCausalLM` | [huggingface.co/wallawalla47](https://huggingface.co/wallawalla47) | Dense and MoE checkpoints. |
 
 Other `.infernix` artifacts for **Qwen3.5**, **Qwen3.6**, and **Qwen3.8** can be found at [https://huggingface.co/wallawalla47](https://huggingface.co/wallawalla47).
@@ -37,6 +39,27 @@ sudo apt-get update && sudo apt-get install -y \
   libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
   libcurl4-openssl-dev
 ```
+
+Install the model downloader once with `python3 -m pip install huggingface_hub` (provides `hf`).
+
+### One-command install (server + models)
+
+```bash
+./install.sh                         # build infernix-serve and download all models into models/
+./install.sh --model qwen4           # build + download one model selection
+./install.sh --models muse-glimmer,nemochonk-nano
+./install.sh --build-only            # build infernix-serve only
+./install.sh --models-only           # download/verify only
+./install.sh --check --model qwen4   # verify the binary and selected artifacts, then exit
+./install.sh --dest /data/models --jobs 16
+```
+
+`install.sh` accepts `--model`/`--models` with `qwen38fn`, `qwen4`, `inkling2`,
+`nemochonk-nano`, `muse-glimmer`, or `all` (the default). It configures `build-native` for
+`sm_121a`, builds `infernix-serve`, downloads the selected artifacts with
+[`tools/download_models.sh`](tools/download_models.sh), and verifies their sizes. See the
+[installation and model download guide](docs/installation.md) for the artifact table, resume/HTTPS
+options, and per-model launch commands.
 
 ### Build
 
@@ -70,31 +93,43 @@ See [Qwen3.8-Flash-Next Guide](docs/qwen3_8-flash-next.md) and [HTTP Serving](do
 ### Serving Recipes & Launch Presets
 
 Ready-to-use server configurations live in [`recipes/`](recipes/README.md): TOML files read by
-`infernix-serve --config`, one per window and concurrency plan for `Qwen3.8-Flash-Next`,
-`Qwen4-35B-A3B`, and Inkling 2 Mini. Each recipe fixes the KV dtype, expert activation policy,
-context window, lane count, prefill chunk, n-gram cache, and speculation profile. The scripts in
-[`presets/`](presets/README.md) start the server with one recipe and its matching artifact:
+`infernix-serve --config`. The scripts in [`presets/`](presets/README.md) start the server with one
+recipe and its matching artifact. There is one launcher per downloadable model; Qwen3.8-Flash-Next
+uses the download name `qwen38fn` and keeps Eugene's 4-lane native-window profile:
+
+| Model | Launch preset | Recipe |
+|---|---|---|
+| Qwen4-35B-A3B (FastQ-RHT16 + DFlash2-IncoAI; DSpine2 optional) | `presets/qwen4-35b-a3b.sh` | `recipes/qwen4-35b-a3b.toml` |
+| Muse Glimmer 1.5 30B (NVFP4, text + vision + DFlash2) | `presets/muse-glimmer.sh` | `recipes/muse-glimmer-1.5-30b.toml` |
+| NemoChonk-Nano-95B-A7B-Preview (NVFP4/MXFP4) | `presets/nemochonk-nano.sh` | `recipes/nemochonk-nano.toml` |
+| Qwen3.8-Flash-Next FastQ-RHT16 (`qwen38fn`) | `presets/qwen38fn.sh` | `recipes/qwen38fn.toml` |
+| Inkling 2 Mini | `presets/inkling2-mini.sh` | `recipes/inkling2-mini.toml` |
 
 ```bash
-ninja -C build-native infernix-serve
+# Qwen4-35B-A3B: 8 lanes, 262K context, 524K shared FP8 KV pool, DFlash2-IncoAI, --ban-cjk
+./presets/qwen4-35b-a3b.sh
 
-# Qwen4-35B-A3B (FastQ-RHT16): one session at the full native 1M-token window
-./presets/qwen4-35b-a3b-1m-1lane.sh
+# Same, with the optional Multilingual-Fix lm_head LoRA (off by default)
+QWEN4_LORA=1 ./presets/qwen4-35b-a3b.sh
 
-# Qwen3.8-Flash-Next (FastQ-RHT16): four sessions sharing a 524K-token KV pool, on port 8000
-PORT=8000 ./presets/qwen3.8-fastq-262k-4lane-524k-pool.sh
+# DSpine2 alternative to the default DFlash2-IncoAI drafter
+QWEN4_SPEC=dspine ./presets/qwen4-35b-a3b.sh
 
-# NemoChonk-Nano-95B-A7B-Preview (NVFP4/MXFP4): 8 lanes at 262K context (512K shared prefix KV pool)
-./tools/download_models.sh --nemochonk-nano
-HOST=0.0.0.0 PORT=8080 ./presets/nemochonk-nano-fast.sh
+# Muse Glimmer 1.5 30B: 4 lanes, 1M context, INT8 KV, DFlash2, vision
+./presets/muse-glimmer.sh
+
+# NemoChonk-Nano-95B-A7B-Preview: 8 lanes, 262K context, 524K shared FP8 KV pool, vision, MTP + n-gram
+./presets/nemochonk-nano.sh
+
+# Qwen3.8-Flash-Next (FastQ-RHT16): four sessions sharing a 524K-token INT8 KV pool, on port 8000
+PORT=8000 ./presets/qwen38fn.sh
 ```
 
 The presets resolve artifacts from `<repo>/models` by default. To serve from a shared model
-directory, set `MODELS_DIR`, or point `MODEL` and `NGRAM` at the artifact and n-gram volume
-directly:
+directory, set `MODELS_DIR`, or point `MODEL`/`NGRAM`/`DRAFT` at the artifact files directly:
 
 ```bash
-MODELS_DIR=/opt/etc/models ./presets/qwen4-35b-a3b-262k-1lane.sh
+MODELS_DIR=/opt/etc/models ./presets/qwen4-35b-a3b.sh
 ```
 
 Recipes can also be invoked without a preset. The artifact and n-gram volume always go on the
@@ -104,7 +139,7 @@ command line; the TOML keys are the long option names without the leading `--`:
 INFERNIX_EXPERTS_ON_GPU=1 \
 ./build-native/apps/infernix-serve /path/to/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix.infernix \
   --ngram-volume /path/to/Qwen4-35B-A3B-NVFP4-Infernix.infernix.ngram \
-  --config recipes/qwen4-35b-a3b-1m-1lane.toml
+  --config recipes/qwen4-35b-a3b.toml
 ```
 
 Command-line options override the recipe file, but a flag set in the file cannot be turned off
@@ -115,15 +150,27 @@ workspace) before any weights load — useful for multi-lane plans near the unif
 
 Infernix supports loading a single Hugging Face PEFT LoRA adapter at startup via `--lora` and scaling its strength with `--lora-scale` (default `1.0`).
 
-For `Qwen4-35B-A3B`, the [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) adapter (`lm_head`, rank 29, 16 MiB VRAM) eliminates Simplified Chinese Hanzi leakage in non-Chinese languages (such as Thai, Korean, Japanese, and European languages) and works alongside DFlash2 speculative decoding without decode slowdown. Pass the `peft/` folder (containing `adapter_config.json` and `adapter_model.safetensors`, not the `.gguf` file):
+For `Qwen4-35B-A3B`, the [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) adapter (`lm_head`, rank 37 per its `adapter_config.json`, ~18 MB weights) eliminates Simplified Chinese Hanzi leakage in non-Chinese languages (such as Thai, Korean, Japanese, and European languages) and works alongside DSpine2/DFlash2 speculative decoding without decode slowdown. The preset leaves it **off by default**; `./tools/download_models.sh --qwen4` fetches the two `peft/` files into `models/Qwen4-35B-A3B-Multilingual-Fix-LoRA/peft/`:
 
 ```bash
-./build-native/apps/infernix /path/to/Qwen4-35B-A3B-NVFP4-Infernix.infernix \
-  --spec dflash2 --draft-model /path/to/Qwen4-35B-A3B-DFlash2-Infernix.infernix \
-  --draft-tokens auto \
-  --lora /path/to/Qwen4-35B-A3B-Multilingual-LORA \
+# Preset: uses the downloaded peft/ folder at scale 0.8
+QWEN4_LORA=1 ./presets/qwen4-35b-a3b.sh
+
+# Or pass another adapter folder and scale
+QWEN4_LORA=/path/to/peft QWEN4_LORA_SCALE=0.8 ./presets/qwen4-35b-a3b.sh
+```
+
+`--ban-cjk` stays enabled either way (it is set in the Qwen4 recipe/preset). With an `lm_head` adapter the preset omits `--fast-path screened-lm-head`, which cannot combine with a `--lora` adapter on `lm_head` (`INFERNIX_TIERED_LM_HEAD` also backs off automatically). Direct binary invocation works the same way:
+
+```bash
+./build-native/apps/infernix-serve /path/to/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix.infernix \
+  --ngram-volume /path/to/Qwen4-35B-A3B-NVFP4-Infernix.infernix.ngram \
+  --config recipes/qwen4-35b-a3b.toml \
+  --draft-model /path/to/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix.infernix \
+  --ban-cjk \
+  --lora /path/to/Qwen4-35B-A3B-Multilingual-Fix-LoRA/peft \
   --lora-scale 0.8 \
-  --prompt "..."
+  --host 127.0.0.1 --port 8080
 ```
 
 > **Tip:** `--lora-scale 0.8` was measured as the lowest scale that eliminates Simplified Chinese Hanzi leakage on multilingual prompts while minimizing logit perturbation relative to the unadapted base model. Both `infernix` and `infernix-serve` accept `--lora` and `--lora-scale`.
@@ -171,11 +218,13 @@ Measured on `Qwen3.8-Flash-Next` (`FastQ-RHT16`, `int8` KV cache, `68.8 GiB` GPU
 > **Note:** Documentation for the DGX Spark build is in progress. Join the [Discord channel](https://discord.gg/4c5ZJ8rjtw) with any questions.
 
 **User Guides**
+- [Installation & Model Downloads](docs/installation.md)
 - [CLI Guide](docs/cli.md)
 - [HTTP Serving & API Reference](docs/serving.md)
 - [Serving Recipes](recipes/README.md)
 - [Launch Presets](presets/README.md)
 - [Qwen3.8-Flash-Next Guide](docs/qwen3_8-flash-next.md)
+- [Muse Glimmer 1.5 30B Guide](docs/muse-glimmer.md)
 - [Weight Conversion Guide](docs/weight-conversion.md)
 - [Perplexity & Quality Evaluation](docs/perplexity.md)
 
