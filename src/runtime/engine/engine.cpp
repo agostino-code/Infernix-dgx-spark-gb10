@@ -641,6 +641,10 @@ EnginePlan Engine::plan(EngineOptions engine_options) {
     EngineOptions options             = normalize_options(std::move(engine_options), architecture);
     DeviceContext device              = initialize_device(options);
     EnginePlan plan;
+    if (architecture == models::Architecture::MuseGlimmer) {
+        (void)runtime::construct_muse_glimmer(options, device, &plan);
+        return plan;
+    }
     if (architecture == models::Architecture::NemoChonk) {
         (void)runtime::construct_nemochonk(options, device, &plan);
         return plan;
