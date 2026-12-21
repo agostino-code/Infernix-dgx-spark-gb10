@@ -106,3 +106,8 @@ infernix_add_test(infernix_http_stream_refusals_test
 infernix_add_test(infernix_http_transport_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_transport.cpp"
   LIBRARIES infernix_serve)
+
+# cpp-httplib's worker pool under injected allocation failures (RX-1014): refused or retained jobs, no termination.
+infernix_add_test(infernix_http_thread_pool_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_thread_pool.cpp"
+  LIBRARIES infernix_serve)
