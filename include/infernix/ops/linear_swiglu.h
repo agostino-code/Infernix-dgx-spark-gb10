@@ -131,6 +131,9 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, W
  */
 inline constexpr std::int32_t kRoundedMlpFusedMinTokens = 256;
 [[nodiscard]] bool rounded_mlp_fused_nvfp4_eligible(const Weight& gate_up, const Weight& down, std::int32_t tokens);
+// Whether this build links the fused op. False on this branch (the Muse Glimmer MLP's fused kernel
+// is not ported yet), so callers with prompt-width calls take the split path instead of throwing.
+[[nodiscard]] bool rounded_mlp_fused_nvfp4_linked() noexcept;
 // For every T up to max_tokens; 0 below kRoundedMlpFusedMinTokens.
 [[nodiscard]] std::size_t rounded_mlp_fused_nvfp4_workspace_bytes(std::int32_t max_tokens);
 void rounded_mlp_fused_nvfp4(const Tensor& x, const Weight& gate_up, const Weight& down, Tensor& out, WorkspaceArena& ws,

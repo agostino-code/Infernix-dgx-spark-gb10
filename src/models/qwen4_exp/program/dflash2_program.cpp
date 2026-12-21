@@ -12,10 +12,50 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace infernix::models::qwen4_exp::detail {
+
+namespace {
+
+// A/B calibration override for the one-row DSpine2 tail gates; unset/invalid keeps {3,4}.
+std::optional<std::vector<std::int32_t>> dspine_tail_gates_override() {
+    static const std::optional<std::vector<std::int32_t>> gates = [] {
+        const char* raw = std::getenv("INFERNIX_DSPINE_TAIL_GATES");
+        if (raw == nullptr) { return std::optional<std::vector<std::int32_t>>{}; }
+        const std::string text(raw);
+        if (text.empty() || text == "0" || text == "none") {
+            return std::optional<std::vector<std::int32_t>>{std::vector<std::int32_t>{}};
+        }
+        std::vector<std::int32_t> out;
+        std::size_t start = 0;
+        try {
+            while (start < text.size()) {
+                const std::size_t comma = text.find(',', start);
+                const std::string item =
+                    text.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+                const int value = std::stoi(item);
+                if (value < 1 || value >= ops::kDSpine2Rows || (!out.empty() && value <= out.back())) {
+                    return std::optional<std::vector<std::int32_t>>{};
+                }
+                out.push_back(value);
+                if (comma == std::string::npos) { break; }
+                start = comma + 1;
+            }
+        } catch (...) {
+            return std::optional<std::vector<std::int32_t>>{};
+        }
+        return std::optional<std::vector<std::int32_t>>{out};
+    }();
+    return gates;
+}
+
+} // namespace
 
 void ProgramImpl::allocate_dflash2(std::int32_t lanes, std::uint64_t& allocated) {
     dflash_io_ = plan_.dflash_io;
@@ -59,7 +99,7 @@ void ProgramImpl::create_dflash2_drafter() {
 }
 
 execution::DFlash2ProposalCall ProgramImpl::dflash2_proposal_call(std::int32_t batch) {
-    const std::int32_t K = dflash_k_, W = K + 1;
+    const std::int32_t K = dspine2_propose_k(batch), W = K + 1;
     constexpr std::int32_t C = ops::kSparseSpeculativeCandidates;
     return {.anchors       = Tensor(dflash_device(dflash_io_.anchors), DType::I32, {batch}),
             .frontiers     = Tensor(dflash_device(dflash_io_.frontiers), DType::I32, {batch}),
@@ -76,8 +116,9 @@ execution::DFlash2ProposalCall ProgramImpl::dflash2_proposal_call(std::int32_t b
             .confidence    = Tensor(dflash_device(dflash_io_.confidence), DType::FP32, {K, batch})};
 }
 
-std::span<const std::int32_t> ProgramImpl::tail_gates(std::int32_t batch) const noexcept {
+std::span<const std::int32_t> ProgramImpl::tail_gates(std::int32_t batch) const {
     if (!plan_.dspine2 || batch != 1 || !options_.auto_draft_length) { return {}; }
+    if (const auto gates = dspine_tail_gates_override(); gates.has_value()) { return *gates; }
     return kTailGates;
 }
 
@@ -108,7 +149,7 @@ void ProgramImpl::run_proposal(std::int32_t batch) {
 void ProgramImpl::dflash2_propose(std::span<const std::uint32_t> lanes, const std::function<void()>& while_drafting) {
     const cudaStream_t s = device_.stream;
     const auto batch     = static_cast<std::int32_t>(lanes.size());
-    const std::int32_t K = dflash_k_, W = K + 1;
+    const std::int32_t K = dspine2_propose_k(batch), W = K + 1;
     // Each row's block starts at its unprocessed anchor; the ring holds every earlier position. The
     // selector draws a sampled row's drafts with its seed (verify uploads the configs again, with
     // grammar masks, after this round's synchronize).
@@ -183,6 +224,7 @@ std::pair<std::size_t, std::size_t> ProgramImpl::dflash2_verify_planes(std::int3
                                                                         bool tree_round) {
     const cudaStream_t s     = device_.stream;
     constexpr std::int32_t C = ops::kSparseSpeculativeCandidates;
+    const std::int32_t proposal_k = dspine2_propose_k(batch);
     bool copies              = false;
     bool stitched            = false;
     for (std::int32_t b = 0; b < batch; ++b) {
@@ -190,13 +232,13 @@ std::pair<std::size_t, std::size_t> ProgramImpl::dflash2_verify_planes(std::int3
         stitched = stitched || (!from_ngram_[b] && stitched_ngram_[b] && !drafts_[b].empty());
     }
     // Row b's plane j stands at (b * K + j) * C in both layouts when batch == 1 or K is the proposal's.
-    if (!tree_round && !copies && !stitched && (batch == 1 || K == dflash_k_)) {
+    if (!tree_round && !copies && !stitched && (batch == 1 || K == proposal_k)) {
         return {dflash_io_.candidates, dflash_io_.q};
     }
     if (!tree_round && !copies && !stitched) {
         for (const auto [from, to] : {std::pair{dflash_io_.candidates, dflash_io_.verify_candidates},
                                       std::pair{dflash_io_.q, dflash_io_.verify_q}}) {
-            CUDA_CHECK(cudaMemcpy2DAsync(dflash_device(to), 4ULL * C * K, dflash_device(from), 4ULL * C * dflash_k_,
+            CUDA_CHECK(cudaMemcpy2DAsync(dflash_device(to), 4ULL * C * K, dflash_device(from), 4ULL * C * proposal_k,
                                          4ULL * C * K, static_cast<std::size_t>(batch), cudaMemcpyDeviceToDevice, s));
         }
         return {dflash_io_.verify_candidates, dflash_io_.verify_q};
@@ -212,7 +254,7 @@ std::pair<std::size_t, std::size_t> ProgramImpl::dflash2_verify_planes(std::int3
         const std::int32_t neural_n =
             from_ngram_[b] ? 0 : (stitched_ngram_[b] ? neural_draft_count_[b] : n);
         if (neural_n > 0) {
-            const std::size_t from = static_cast<std::size_t>(b) * dflash_k_ * C;
+            const std::size_t from = static_cast<std::size_t>(b) * proposal_k * C;
             CUDA_CHECK(cudaMemcpyAsync(dflash_device(dflash_io_.verify_candidates + row),
                                        dflash_device(dflash_io_.candidates + from), 4ULL * C * neural_n,
                                        cudaMemcpyDeviceToDevice, s));

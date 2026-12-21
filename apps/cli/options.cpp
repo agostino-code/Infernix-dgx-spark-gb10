@@ -650,7 +650,9 @@ Options parse_options(int argc, char** argv) {
             options.sampling.top_p = parse_float(value(arg), "top-p", 0.0F, 1.0F);
         } else if (arg == "--top-k") {
             const std::uint32_t top_k = parse_u32(value(arg), "top-k", true);
-            if (top_k > 20) { throw std::invalid_argument("--top-k must be in [0,20]"); }
+            // The Engine enforces the model's resolved limit (20, or 64 for Muse Glimmer 1.5);
+            // the CLI accepts both so Muse's default top_k=64 is not rejected before the model.
+            if (top_k > 64) { throw std::invalid_argument("--top-k must be in [0,64]"); }
             options.sampling.top_k = static_cast<std::int32_t>(top_k);
         } else if (arg == "--min-p") {
             options.sampling.min_p = parse_float(value(arg), "min-p", 0.0F, 1.0F);

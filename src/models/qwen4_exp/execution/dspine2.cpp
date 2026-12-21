@@ -32,9 +32,6 @@ std::int32_t dim(std::uint64_t v) { return static_cast<std::int32_t>(v); }
 template <class A>
 constexpr bool kRuns = std::is_same_v<A, WorkspaceArena>;
 
-// Pass 1 through the head's screen: up to 128 rows a column rescored exactly.
-constexpr ops::ScreenedHeadPolicy kPassOnePolicy{.margin = 5.0F, .rescored = 128};
-
 // The workspace a linear of a drafter shape may take, whatever the companion's formats (BF16, Q8_G32, NVFP4; A16).
 std::size_t linear_pad(std::int32_t n, std::int32_t k, std::int32_t columns) {
     std::size_t most = 0;
@@ -104,8 +101,12 @@ DSpine2::DSpine2(const Parameters& parameters, const DSpine2Config& config, Devi
     }
     ring_ = ops::DSpine2Ring{ring.k.data, ring.v.data, static_cast<std::int32_t>(ring.capacity),
                              static_cast<std::int32_t>(ring.padded_capacity)};
-    if (config_.candidates != 64 && config_.candidates != 128) {
-        throw std::invalid_argument("Qwen4Exp DSpine2: the pass-1 candidates must be 64 or 128");
+    if (config_.candidates != 64 && config_.candidates != 128 && config_.candidates != 256) {
+        throw std::invalid_argument("Qwen4Exp DSpine2: the pass-1 candidates must be 64, 128 or 256");
+    }
+    if (config_.candidates > 128 && !parameters_.output_head_screen.has_value() &&
+        !parameters_.draft_head.screen.has_value()) {
+        throw std::invalid_argument("Qwen4Exp DSpine2: 256 pass-1 candidates require a screened head");
     }
     block_tables_ = kv.block_tables;
     for (const std::uint32_t layer : kQsaLayers) {
@@ -173,6 +174,7 @@ void DSpine2::pass_one_listed(const Tensor& hidden, std::int32_t ranks, Tensor& 
     const Weight& head   = parameters_.output_head_q8 ? parameters_.output_head_q8->weight : none;
     const Tensor bf16    = parameters_.output_head_q8 ? Tensor{} : parameters_.output_head;
     const std::int32_t N = hidden.ne[1];
+    const ops::ScreenedHeadPolicy policy{.margin = 5.0F, .rescored = static_cast<unsigned long long>(ranks)};
     for (std::int32_t c0 = 0; c0 < N; c0 += ops::kScreenedHeadMaxColumns) {
         const std::int32_t n = std::min(ops::kScreenedHeadMaxColumns, N - c0);
         Tensor r = rows.slice(1, c0, n), l = logits.slice(1, c0, n);
@@ -180,11 +182,11 @@ void DSpine2::pass_one_listed(const Tensor& hidden, std::int32_t ranks, Tensor& 
         if (proposal.screen) {
             Tensor none_listed;
             ops::screened_head_rows(hidden.slice(1, c0, n), Tensor{}, none, *proposal.screen, head_rows(), ranks,
-                                    kPassOnePolicy, r, none_listed, c, workspace, s);
+                                    policy, r, none_listed, c, workspace, s);
             continue;
         }
         ops::screened_head_rows(hidden.slice(1, c0, n), bf16, head, *parameters_.output_head_screen,
-                                dim(parameters_.model.resources().public_token_count), ranks, kPassOnePolicy, r, l, c,
+                                dim(parameters_.model.resources().public_token_count), ranks, policy, r, l, c,
                                 workspace, s);
     }
     if (proposal.screen) {
@@ -280,6 +282,8 @@ propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, const ProposeIo
     Proposal<A> P{arena, p, s, eps};
     constexpr bool run = kRuns<A>;
     const std::int32_t N = R * B, S6 = 6 * B;
+    const ops::ScreenedHeadPolicy screen_policy{.margin = 5.0F,
+                                                .rescored = static_cast<unsigned long long>(K)};
     const auto L = [&](const Tensor& x, const Weight* w, std::int32_t n, Tensor& out) { P.linear(x, w, n, out); };
     // The projections an elementwise step follows: `plain` holds the bare projection where the two run apart.
     using Finish         = ops::DSpine2Finish;
@@ -647,11 +651,11 @@ propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, const ProposeIo
     const bool listed    = head_listed != nullptr;
     const bool pass_fork = run && listed && side != nullptr;
     if (listed || !run) {
-        Tensor rows   = P.alloc(DType::I32, {kPassOnePolicy.rescored, N});
-        Tensor lg     = P.alloc(DType::FP32, {kPassOnePolicy.rescored, N});
+        Tensor rows   = P.alloc(DType::I32, {screen_policy.rescored, N});
+        Tensor lg     = P.alloc(DType::FP32, {screen_policy.rescored, N});
         Tensor counts = P.alloc(DType::I32, {N});
         const DeviceSpan head_span =
-            arena.alloc_bytes(ops::screened_head_workspace_bytes(vocab, ops::kScreenedHeadMaxColumns, kPassOnePolicy));
+            arena.alloc_bytes(ops::screened_head_workspace_bytes(vocab, ops::kScreenedHeadMaxColumns, screen_policy));
         if constexpr (run) {
             if (listed) {
                 WorkspaceArena head_arena(head_span);
@@ -673,7 +677,7 @@ propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, const ProposeIo
             (*head_logits)(hnf, logits);
         } else {
             auto inner = arena.scope();
-            (void)arena.alloc_bytes(ops::screened_head_workspace_bytes(vocab, ops::kScreenedHeadMaxColumns, kPassOnePolicy));
+            (void)arena.alloc_bytes(ops::screened_head_workspace_bytes(vocab, ops::kScreenedHeadMaxColumns, screen_policy));
         }
         const std::size_t bytes = ops::dspine2_topk_scratch_bytes(valid_rows, N, K);
         const DeviceSpan sc     = arena.alloc_bytes(std::max<std::size_t>(bytes, 1));

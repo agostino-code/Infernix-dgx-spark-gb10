@@ -1494,7 +1494,8 @@ INFERNIX_OP_TEST(dspine2) {
         failures += test_tail_input(2, Format::Q8, true);
         failures += test_add_norm(2, true) + test_add_norm(2, false);
         failures += test_tail_attention(2);
-        failures += test_pick(4, false) + test_pick(4, true) + test_pick(2, true, 128) + test_pick(3, false, 128);
+        failures += test_pick(4, false) + test_pick(4, true) + test_pick(2, true, 128) + test_pick(3, false, 128) +
+                    test_pick(2, false, 256) + test_pick(3, true, 256);
     } catch (const std::exception& error) {
         std::cerr << "dspine2 threw: " << error.what() << '\n';
         return 1;

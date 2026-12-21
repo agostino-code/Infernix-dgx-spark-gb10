@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <string>
 
@@ -469,6 +470,18 @@ DSpine2Config parse_dspine2_config(const artifact::Directory& directory, const T
         }
         DSpine2Config out;
         out.rms_norm_eps = positive_float(value, "rms_norm_eps");
+        if (const char* raw = std::getenv("INFERNIX_DSPINE_CANDIDATES"); raw != nullptr) {
+            const std::string candidates(raw);
+            if (candidates == "64") {
+                out.candidates = 64;
+            } else if (candidates == "128") {
+                out.candidates = 128;
+            } else if (candidates == "256") {
+                out.candidates = 256;
+            } else {
+                throw ArtifactError("INFERNIX_DSPINE_CANDIDATES must be 64, 128 or 256");
+            }
+        }
         return out;
     } catch (const std::exception& error) {
         throw ArtifactError(std::string("DSpine2 drafter config: ") + error.what());
