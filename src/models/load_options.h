@@ -40,6 +40,7 @@ struct LoadOptions {
     std::filesystem::path lora;
     float lora_scale = 1.0F;
     std::filesystem::path ablate;
+    bool dynamic_lora = false;
     // Qwen4Exp: the artifact's 2-bit screens (--screen-heads). proposal_head_screen binds
     // screen/proposal_head when present for MTP --lm-head-draft (artifacts without it load as before).
     // lm_head_screen optionally binds screen/output_head when present and screenable (set by the
@@ -154,6 +155,7 @@ struct LoadOptions {
             .lora                     = options.lora_path,
             .lora_scale               = options.lora_scale,
             .ablate                   = options.ablate_sidecar_path,
+            .dynamic_lora             = options.dynamic_lora,
             // The screens are Qwen4Exp's (a Qwen3.5 Program compares these options with its loaded ones).
             .proposal_head_screen     = architecture == Architecture::Qwen4Exp &&
                                     options.purpose == EnginePurpose::Generation &&

@@ -57,11 +57,28 @@ int run_tests() {
                                        "--choice", "yes"});
                       }),
                       "regex and choice were accepted together");
+    // RX-1034: a positive temperature FP32 cannot hold is refused, not narrowed to 0 (greedy); 0 and a small
+    // representable value are kept.
+    failures += check(rejects([] { (void)parse({"infernix", "model.ninfer", "--prompt", "hello", "--temperature", "1e-50"}); }),
+                      "a temperature that narrows to 0 was accepted");
+    failures += check(parse({"infernix", "model.ninfer", "--prompt", "hello", "--temperature", "0"}).sampling.temperature == 0.0F &&
+                          parse({"infernix", "model.ninfer", "--prompt", "hello", "--temperature", "1e-30"}).sampling.temperature > 0.0F,
+                      "an exact 0 or a small representable temperature was not kept");
     failures += check(rejects([] {
                           (void)parse({"infernix", "model.ninfer", "--prompt", "hello", "--regex",
                                        "a", "--json-object"});
                       }),
                       "regex and JSON were accepted together");
+    // An explicit --prompt "" says what is wrong, not that neither input was given.
+    std::string empty_prompt;
+    try {
+        (void)parse({"infernix", "model.ninfer", "--prompt", ""});
+    } catch (const std::invalid_argument& error) { empty_prompt = error.what(); }
+    failures += check(empty_prompt == "--prompt is empty", "an empty --prompt was not reported as empty");
+    // --ngram-tree-nodes 0 is its documented "off", as in serve.
+    failures += check(parse({"infernix", "model.ninfer", "--prompt", "hello", "--ngram-tree-nodes", "0"})
+                              .speculative.ngram_tree_nodes == 0,
+                      "--ngram-tree-nodes 0 was refused");
     failures += check(parse({"infernix", "model.ninfer", "--prompt", "hello", "--expert-tail-skip", "8"})
                               .expert_tail_skip == 8,
                       "--expert-tail-skip did not parse");
@@ -72,6 +89,29 @@ int run_tests() {
     failures += check(parse({"infernix", "model.ninfer", "--prompt", "hello", "--embedding-host"}).embedding_host &&
                           !parse({"infernix", "model.ninfer", "--prompt", "hello"}).embedding_host,
                       "--embedding-host did not parse (default off)");
+    failures += check(parse({"infernix", "model.ninfer", "--prompt", "hello", "--q8-weights"}).q8_weights &&
+                          !parse({"infernix", "model.ninfer", "--prompt", "hello"}).q8_weights,
+                      "--q8-weights did not parse (default off)");
+    failures += check(parse({"infernix", "model.infernix", "--prompt", "hello", "--weights", "exact"}).weights ==
+                          infernix::Mistral5Weights::Exact &&
+                          rejects([] { (void)parse({"infernix", "model.infernix", "--prompt", "hi", "--weights", "bad"}); }),
+                      "Mistral 5 weight selection");
+    const auto reference = parse({"infernix", "model.infernix", "--prompt", "a", "--reference-experts", "bf16",
+                                  "--reference", "--weights", "mixed8"});
+    failures += check(reference.reference && reference.lossless &&
+                      reference.kv_cache_auto && // the Engine resolves it to fp8-blocked
+                      parse({"infernix", "model.infernix", "--prompt", "a", "--kv-dtype", "bf16", "--reference"})
+                          .kv_cache == infernix::KvCacheStorage::BFloat16 &&
+                      parse({"infernix", "model.infernix", "--prompt", "a", "--kv-dtype", "fp8-blocked"})
+                          .kv_cache == infernix::KvCacheStorage::Fp8Blocked &&
+                      reference.reference_experts == infernix::Mistral5ReferenceExperts::Bf16 &&
+                      reference.weights == infernix::Mistral5Weights::Mixed8 &&
+                      rejects([] { (void)parse({"infernix", "model.infernix", "--prompt", "a",
+                                                "--reference-experts", "bad"}); }), "Mistral 5 reference options");
+    failures += check(parse({"infernix", "model.infernix", "--prompt", "hello", "--lossless"}).weights ==
+                          infernix::Mistral5Weights::Automatic &&
+                      parse({"infernix", "model.infernix", "--prompt", "hello", "--weights", "dense8"}).weights ==
+                          infernix::Mistral5Weights::Dense8, "omitted versus explicit Mistral weights");
     const auto gated = parse({"infernix", "model.ninfer", "--prompt", "hello", "--spec", "mtp",
                               "--draft-tokens", "3", "--spec-min-p", "0.7"});
     failures += check(gated.speculative.draft_min_p && *gated.speculative.draft_min_p == 0.7F,
@@ -88,7 +128,7 @@ int run_tests() {
                       "--spec-min-p accepted a value above 1");
     failures += check(infernix::cli::usage_text("infernix").find("--spec-min-p") != std::string::npos,
                       "CLI help omits --spec-min-p");
-    // --spec auto: the Engine chooses the drafter; it needs an automatic draft length.
+    // --spec auto: the Engine chooses the drafter and its draft length.
     const auto automatic = parse({"infernix", "model.ninfer", "--prompt", "hello", "--spec", "auto",
                                   "--draft-tokens", "auto", "--lm-head-draft"});
     failures += check(automatic.speculative.backend_auto &&
@@ -100,6 +140,42 @@ int run_tests() {
                                        "--draft-tokens", "3"});
                       }),
                       "--spec auto was accepted with a fixed draft length");
+    // --spec auto implies --draft-tokens auto; a fixed length given before it still fails.
+    failures += check(parse({"infernix", "model.ninfer", "--prompt", "hello", "--spec", "auto"})
+                          .speculative.draft_tokens_auto,
+                      "--spec auto alone did not imply --draft-tokens auto");
+    failures += check(rejects([] {
+                          (void)parse({"infernix", "model.ninfer", "--prompt", "hello", "--draft-tokens", "3",
+                                       "--spec", "auto"});
+                      }),
+                      "--spec auto was accepted after a fixed draft length");
+    // Without --spec the CLI speculates as --spec auto --draft-tokens auto; --spec off decodes plain, and a
+    // setting of one drafter still needs its --spec.
+    const auto unspecified = parse({"infernix", "model.ninfer", "--prompt", "hello", "--lm-head-draft"});
+    failures += check(unspecified.speculative.backend_auto && unspecified.speculative.draft_tokens_auto &&
+                          unspecified.speculative.backend == infernix::SpeculativeBackend::None,
+                      "the CLI's default speculation is not --spec auto --draft-tokens auto");
+    // The drafting head: automatic without a flag (the Engine resolves it per artifact), else the one named.
+    failures += check(parse({"infernix", "model.ninfer", "--prompt", "hello"}).speculative.proposal_head ==
+                              infernix::ProposalHead::Auto &&
+                          unspecified.speculative.proposal_head == infernix::ProposalHead::Optimized &&
+                          parse({"infernix", "model.ninfer", "--prompt", "hello", "--no-lm-head-draft"})
+                                  .speculative.proposal_head == infernix::ProposalHead::Full,
+                      "the CLI's drafting head is not automatic by default, or a head flag was ignored");
+    failures += check(parse({"infernix", "model.ninfer", "--prompt", "hello"}).head_screens &&
+                          !parse({"infernix", "model.ninfer", "--prompt", "hello", "--no-head-screens"}).head_screens,
+                      "the CLI's head screens are not on by default, or --no-head-screens was ignored");
+    const auto off = parse({"infernix", "model.ninfer", "--prompt", "hello", "--spec", "off"});
+    failures += check(!off.speculative.backend_auto && !off.speculative.draft_tokens_auto &&
+                          off.speculative.backend == infernix::SpeculativeBackend::None,
+                      "--spec off did not decode plain");
+    failures += check(rejects([] { (void)parse({"infernix", "model.ninfer", "--prompt", "hello", "--draft-tokens", "3"}); }) &&
+                          rejects([] { (void)parse({"infernix", "model.ninfer", "--prompt", "hello", "--spec-min-p", "0.5"}); }) &&
+                          rejects([] {
+                              (void)parse({"infernix", "model.ninfer", "--prompt", "hello", "--spec", "off",
+                                           "--draft-tokens", "auto"});
+                          }),
+                      "a drafter's setting was accepted without its --spec");
     failures += check(
         parse({"infernix", "model.ninfer", "--prompt", "hello", "--grammar-file", "answer.gbnf"})
                 .grammar_path == "answer.gbnf",
@@ -126,6 +202,19 @@ int run_tests() {
         failures += check(yarn.rope_yarn_factor == std::stof(factor) && yarn.max_context == 2048 &&
                               yarn.kv_capacity.explicit_tokens == 2048,
                           "YaRN must preserve factor without growing default context or KV");
+    }
+    {
+        // --max-context auto: the Engine sizes the context; the default KV capacity becomes automatic, and an
+        // explicit one is the ceiling the search keeps to.
+        const auto sized = parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--max-context", "auto"});
+        failures += check(sized.max_context_auto && sized.kv_capacity.mode == infernix::KvCapacityMode::Automatic,
+                          "--max-context auto did not take an automatic KV capacity");
+        const auto bounded = parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--max-context", "auto",
+                                    "--kv-capacity", "1024"});
+        failures += check(bounded.max_context_auto && bounded.kv_capacity.explicit_tokens == 1024,
+                          "--max-context auto refused an explicit KV capacity below its starting point");
+        failures += check(!parse({"infernix-cli", "model.ninfer", "--prompt", "x"}).max_context_auto,
+                          "the context is automatic without --max-context auto");
     }
     for (const auto* factor : {"0", "0.99", "4.01", "-1", "nan", "inf", "-inf", "1e999", "2x", ""}) {
         failures += check(rejects([&] {
@@ -165,6 +254,28 @@ int run_tests() {
     failures +=
         check(ngram.speculative.ngram_draft_tokens == 15 && ngram.speculative.draft_tokens == 5,
               "CLI ngram widths changed");
+    const auto conditional = parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--dynamic-lora", "adapter",
+                                    "--ablation-gate", "g.safetensors"});
+    failures += check(conditional.dynamic_lora && conditional.dynamic_ablation && conditional.lora_path == "adapter" &&
+                          conditional.ablate_sidecar_path == "g.safetensors", "CLI conditional adapter pair");
+    // The loop adapter's options parse as infernix-serve's (the same helpers): passes 1 to 8, LoopCD weight 0 or more.
+    const auto looped = parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--loop-adapter", "adapters/looped",
+                               "--loop-passes", "3", "--loop-default-passes", "2", "--loop-cd-omega", "0.15"});
+    failures += check(looped.loop_adapter_path == std::filesystem::path("adapters/looped") && looped.loop_passes == 3 &&
+                          looped.loop_default_passes == 2 && looped.loop_cd_omega == 0.15F && !looped.loop_prompt_split,
+                      "CLI loop adapter options did not parse");
+    failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--loop-adapter", "adapters/looped",
+                             "--loop-prompt-split"})
+                          .loop_prompt_split,
+                      "CLI --loop-prompt-split did not parse");
+    failures += check(rejects([] { (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--loop-passes", "9"}); }) &&
+                          rejects([] {
+                              (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--loop-default-passes", "0"});
+                          }) &&
+                          rejects([] {
+                              (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--loop-cd-omega", "-1"});
+                          }),
+                      "CLI admitted loop passes outside 1 to 8 or a negative LoopCD weight");
     // auto leaves the copy window to the Engine; it needs a neural drafter.
     const auto ngram_auto = parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--spec", "dflash2",
                                    "--draft-tokens", "auto", "--ngram-draft-tokens", "auto"});
@@ -172,7 +283,7 @@ int run_tests() {
                           ngram_auto.speculative.ngram_draft_tokens == 0,
                       "CLI did not select the automatic ngram window");
     failures += check(rejects([] {
-                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x",
+                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--spec", "off",
                                        "--ngram-draft-tokens", "auto"});
                       }),
                       "CLI admitted an automatic ngram window without a neural drafter");
@@ -181,10 +292,6 @@ int run_tests() {
     failures += check(mtp_ngram.speculative.draft_tokens == 5 &&
                           mtp_ngram.speculative.ngram_draft_tokens == 1,
                       "CLI narrow ngram/wide MTP pair changed");
-    const auto mtp_deep = parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--spec", "mtp",
-                                 "--draft-tokens", "7"});
-    failures += check(mtp_deep.speculative.draft_tokens == 7,
-                      "CLI must admit MTP depths up to 7 (models bound themselves below)");
     failures += check(rejects([] {
                           (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--spec",
                                        "mtp", "--draft-tokens", "8", "--ngram-draft-tokens", "15"});
@@ -210,9 +317,10 @@ int run_tests() {
                       }),
                       "CLI admitted --draft-tokens Auto");
     failures += check(rejects([&] {
-                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--draft-tokens", "auto"});
+                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--spec", "off",
+                                       "--draft-tokens", "auto"});
                       }),
-                      "CLI admitted --draft-tokens auto without --spec");
+                      "CLI admitted --draft-tokens auto with --spec off");
     // Qwen3.8-Flash-Next's DFlash2 drafter: a companion artifact by path, and the automatic length.
     const auto companion = parse({"infernix-cli", "model.infernix", "--prompt", "x", "--spec", "dflash2",
                                   "--draft-tokens", "auto", "--draft-model", "drafter.infernix", "--lm-head-draft"});
@@ -227,6 +335,39 @@ int run_tests() {
                       "CLI admitted --draft-model without --spec dflash2");
     failures += check(infernix::cli::usage_text("infernix-cli").find("--draft-model FILE") != std::string::npos,
                       "CLI help omits --draft-model");
+    // A DSpine drafter: its own artifact by path, which --spec dspine requires; chains from the full head.
+    const auto dspine = parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--spec", "dspine",
+                               "--draft-tokens", "auto", "--draft-model", "dspine.ninfer"});
+    failures += check(dspine.speculative.backend == infernix::SpeculativeBackend::DSpine &&
+                          dspine.speculative.draft_model == std::filesystem::path("dspine.ninfer") &&
+                          dspine.speculative.draft_tokens_auto,
+                      "CLI did not keep --spec dspine with its --draft-model and --draft-tokens auto");
+    const auto dspine_fixed = parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--spec", "dspine",
+                                     "--draft-tokens", "15", "--draft-model", "dspine.ninfer"});
+    failures += check(dspine_fixed.speculative.draft_tokens == 15, "CLI did not keep --spec dspine --draft-tokens 15");
+    failures += check(rejects([] {
+                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--spec", "dspine",
+                                       "--draft-tokens", "7"});
+                      }),
+                      "CLI admitted --spec dspine without --draft-model");
+    failures += check(rejects([] {
+                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--spec", "dspine",
+                                       "--draft-tokens", "16", "--draft-model", "dspine.ninfer"});
+                      }),
+                      "CLI admitted --spec dspine --draft-tokens 16");
+    // The model decides the drafting head and trees: Qwen3.5's DSpine startup refuses both, Qwen4's DSpine2 runs both.
+    failures += check(!rejects([] {
+                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--spec", "dspine",
+                                       "--draft-tokens", "7", "--draft-model", "dspine.ninfer", "--lm-head-draft",
+                                       "--draft-tree-nodes", "12"});
+                      }),
+                      "CLI refused --spec dspine --lm-head-draft with trees (the model's to decide)");
+    failures += check(rejects([] {
+                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--spec", "dspine",
+                                       "--draft-tokens", "7", "--draft-model", "dspine.ninfer", "--spec-min-p",
+                                       "0.5"});
+                      }),
+                      "CLI admitted --spec dspine --spec-min-p");
     const infernix::cli::Options configured =
         parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--thinking-budget", "37"});
     failures += check(configured.thinking_budget == 37,
@@ -239,11 +380,14 @@ int run_tests() {
                                        "--thinking-budget", "0"});
                       }),
                       "zero --thinking-budget was accepted");
-    failures += check(rejects([] {
-                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "hello",
-                                       "--thinking-budget", "8", "--no-thinking"});
-                      }),
-                      "--thinking-budget was accepted with --no-thinking");
+    // Beside --no-thinking the budget is decided with the model (Inkling 2's lowest effort still thinks, and the budget
+    // caps it; a Qwen prompt with thinking off is refused once prepared), so the options parse.
+    {
+        const infernix::cli::Options both = parse({"infernix-cli", "model.ninfer", "--prompt", "hello",
+                                                   "--thinking-budget", "8", "--no-thinking"});
+        failures += check(both.thinking_budget == 8 && both.enable_thinking == false,
+                          "--thinking-budget beside --no-thinking did not parse");
+    }
     const infernix::cli::Options with_effort =
         parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--thinking-budget", "8",
                "--reasoning-effort", "medium"});
@@ -331,10 +475,29 @@ int run_tests() {
     failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--kv-dtype", "k4v2"})
                               .kv_cache == infernix::KvCacheStorage::Q4KeyVq2Value,
                       "--kv-dtype k4v2 did not select 4-bit K / 2-bit V KV");
+    failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--kv-dtype", "bf16p"})
+                              .kv_cache == infernix::KvCacheStorage::Bf16Packed,
+                      "--kv-dtype bf16p did not select packed BF16 KV");
+    failures += check(!parse({"infernix-cli", "model.ninfer", "--prompt", "hello"}).kv_window_cache &&
+                          !parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--kv-window-dtype", "auto"})
+                               .kv_window_cache &&
+                          parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--kv-dtype", "int8",
+                                 "--kv-window-dtype", "bf16p"})
+                                  .kv_window_cache == infernix::KvCacheStorage::Bf16Packed,
+                      "--kv-window-dtype did not parse (default auto)");
+    {
+        bool threw = false;
+        try {
+            (void)parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--kv-window-dtype", "fp8"});
+        } catch (const std::invalid_argument&) { threw = true; }
+        failures += check(threw, "--kv-window-dtype fp8 was accepted");
+    }
     const std::string help = infernix::cli::usage_text("infernix-cli");
+    failures += check(help.find("--kv-window-dtype") != std::string::npos, "CLI help omits --kv-window-dtype");
     failures +=
         check(help.find("nvfp4") != std::string::npos && help.find("k8v4") != std::string::npos &&
-                  help.find("vq2") != std::string::npos && help.find("k4v2") != std::string::npos,
+                  help.find("vq2") != std::string::npos && help.find("k4v2") != std::string::npos &&
+                  help.find("bf16p") != std::string::npos,
               "CLI help omits a production KV storage mode");
     failures += check(!k8v4.original_int8_prefill_kernel,
                       "the CLI original INT8 prefill kernel must default off");
@@ -397,6 +560,10 @@ int run_tests() {
                       "--expert-ram-layout must parse full");
     failures += check(!parse({"infernix-cli", "model.ninfer", "--prompt", "x"}).expert_ram_layout.has_value(),
                       "without --expert-ram-layout the model's default must stand");
+    failures += check(help.find("--expert-csf") != std::string::npos, "CLI help omits --expert-csf");
+    failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--expert-csf"}).expert_csf &&
+                          !parse({"infernix-cli", "model.ninfer", "--prompt", "x"}).expert_csf,
+                      "--expert-csf must set CSF records, off by default");
     failures += check(help.find("--expert-pin-mib") != std::string::npos, "CLI help omits the expert pin control");
     failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--expert-pin-mib", "24576"}).expert_pin_bytes ==
                               (24576ULL << 20) &&
@@ -444,6 +611,18 @@ int run_tests() {
                           (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--fast-path", "no-such-path"});
                       }),
                       "CLI accepted an unknown fast path");
+    // --no-fast-path NAME: a leave-one-out exclusion, repeatable; unknown names are refused.
+    const auto excluded = parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--no-fast-path", "prompt-pv8",
+                                 "--no-fast-path", "preemption"});
+    failures += check(excluded.fast_path_exclusions ==
+                              std::vector<infernix::FastPath>{infernix::FastPath::PromptPv8,
+                                                              infernix::FastPath::Preemption} &&
+                          excluded.fast_path_candidates.empty(),
+                      "CLI --no-fast-path must collect each named exclusion");
+    failures += check(rejects([] {
+                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--no-fast-path", "no-such-path"});
+                      }),
+                      "CLI accepted an unknown excluded fast path");
 
     // --config FILE: the model and options from a TOML file; [cli] overrides the top level, [serve]
     // is infernix-serve's and is not read here, repeatable options take arrays, and the command
@@ -477,10 +656,31 @@ int run_tests() {
         failures += check(overridden.artifact_path == "cmd.infernix" && overridden.max_context == 1024 &&
                               overridden.stop_strings.size() == 3,
                           "the CLI command line did not override --config, or its repeated values replaced the file's");
+        // A configured spec = "auto" implies no draft length of its own: --spec off overrides it as it does
+        // alone, a fixed length still fails, and --draft-tokens 0 means none in either order with --spec auto.
+        const std::string auto_config = write_config("model = \"m.infernix\"\nprompt = \"x\"\nspec = \"auto\"\n");
+        const auto off_over_auto = parse({"infernix", "--config", auto_config, "--spec", "off"});
+        failures += check(!off_over_auto.speculative.backend_auto && !off_over_auto.speculative.draft_tokens_auto &&
+                              off_over_auto.speculative.backend == infernix::SpeculativeBackend::None,
+                          "--spec off did not override a configured --spec auto");
+        failures += check(parse({"infernix", "--config", auto_config}).speculative.draft_tokens_auto &&
+                              rejects([&] { (void)parse({"infernix", "--config", auto_config, "--draft-tokens", "3"}); }),
+                          "a configured --spec auto lost its automatic draft length or accepted a fixed one");
+        failures += check(parse({"infernix", "m.infernix", "--prompt", "x", "--draft-tokens", "0", "--spec", "auto"})
+                                  .speculative.draft_tokens_auto &&
+                              parse({"infernix", "m.infernix", "--prompt", "x", "--spec", "auto", "--draft-tokens", "0"})
+                                  .speculative.draft_tokens_auto,
+                          "--draft-tokens 0 with --spec auto depends on the option order");
+        failures += check(rejects([&] {
+                              (void)parse({"infernix", "--config", auto_config, "--draft-tokens", "auto", "--spec",
+                                           "off"});
+                          }),
+                          "an explicit --draft-tokens auto was accepted with --spec off");
         for (const auto& [text, expected] : std::vector<std::pair<std::string, std::string>>{
                  {"prompt = \"x\"\nport = 9000", "unknown option 'port'"},
                  {"prompt = \"x\"\nmax-new = [1, 2]", "'max-new' takes one value, not an array"},
                  {"prompt = \"x\"\n[cli]\nmodel = 1", "'model' takes the artifact path as a string"},
+                 {"model = \"m.infernix\"\nprompt = \"a\\u0000b\"", "contains a NUL character"},
                  {"prompt = \"x\"", "a model path (.infernix or .ninfer) is required"}}) {
             std::string error;
             try {

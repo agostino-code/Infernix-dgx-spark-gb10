@@ -3,8 +3,6 @@
 #include "artifact/views.h"
 #include "core/arena.h"
 #include "core/device.h"
-#include "core/temporary_switches.h"
-#include "core/nvtx.h"
 #include "infernix/ops/linear.h"
 #include "infernix/ops/linear_swiglu.h"
 #include "infernix/ops/rmsnorm.h"
@@ -83,13 +81,8 @@ std::size_t linear_bytes(int rows) {
 }
 
 // Whether a call of `rows` columns runs the MLP's two projections and the SwiGLU between them as separate launches: an
-// adapter's terms need the values between them, and a build without the fused op (this branch) must split rather than
-// call the unlinked kernel. When the fused op is linked the prompt-width threshold returns.
-bool split_mlp(std::uint32_t rows, bool lora) {
-    return lora || temporary_switches::flag("INFERNIX_TMP_MUSE_SPLIT_MLP") ||
-           rows < static_cast<std::uint32_t>(ops::kRoundedMlpFusedMinTokens) ||
-           !ops::rounded_mlp_fused_nvfp4_linked();
-}
+// adapter's terms need the values between them.
+bool split_mlp(std::uint32_t rows, bool lora) { return lora || rows < static_cast<std::uint32_t>(ops::kRoundedMlpFusedMinTokens); }
 
 Scratch layout(std::uint32_t rows, std::size_t attention_bytes, bool lora) {
     if (rows == 0 || rows > static_cast<std::uint32_t>(residual_rms::kMaxRows)) {
@@ -154,6 +147,8 @@ TextTrunk::TextTrunk(const TextBindings& binding, const artifact::MaterializedAr
     }
     if (lora != nullptr && route.lossless) { lossless_lora_.emplace(*lora); }
     if (lora != nullptr && !route.lossless) { lora_.emplace(*lora); }
+    dynamic_lora_ = ablate && ablate->gate_only();
+    if (dynamic_lora_ && !lora) { throw std::logic_error("Muse Glimmer: a standalone gate needs its LoRA"); }
     ablate_ = prepare_ablate(ablate, kTargetLayers, kTargetHiddenSize);
 }
 
@@ -204,9 +199,15 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
     const float eps    = static_cast<float>(config_.rms_norm_eps);
     WorkspaceArena scratch(DeviceSpan{p + s.linear, s.bytes - s.linear});
     const Policy dense = call.terms ? Policy::AllowA4Residual : Policy::A16ColumnInvariant; // as fast as A16Only at every width
+    const bool apply_lora = lora_ && (!dynamic_lora_ || call.selection != TrunkCall::Selection::Stock);
+    ops::LoraLaneMask lanes{};
+    if (dynamic_lora_ && call.selection == TrunkCall::Selection::ByLane) {
+        if (!call.cut_lanes || brief) { throw std::logic_error("Muse: conditional LoRA needs complete lane rows"); }
+        lanes = {call.cut_lanes, w.lanes(), static_cast<std::int32_t>(call.width)};
+    }
     // --lora: the adapter's terms of the projection just run.
     const auto adapt = [&](std::uint32_t layer, LoraSite site, const Tensor& from, Tensor& to) {
-        if (lora_) { lora_->add(layer, site, from, to, stream); }
+        if (apply_lora) { lora_->add(layer, site, from, to, stream, lanes); }
     };
     // --ablate: what the sidecar takes out of a layer's normed branch before it joins x.
     using Lane         = AblateParameters::Lane;
@@ -235,7 +236,6 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
         ops::rmsnorm(x, layers_[0].input_norm, eps, true, normed, stream);
     }
     for (std::uint32_t i = call.begin; i < call.end; ++i) {
-        const nvtx::ScopedRange layer_range(nvtx::Name::MuseLayer, nvtx::Category::Prefill, i);
         const Layer& layer   = layers_[i];
         const bool global    = target_global_layer(i);
         const bool trial     = (wide || call.paths != nullptr) && !global;
@@ -312,17 +312,14 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
         ops::linear(context, layer.output, branch, dense, scratch, stream);
         adapt(i, LoraSite::AttentionOutput, context, branch);
         residual(layer.post_attention_norm, layer.mlp_norm, cut_of(i, Lane::Attn));
-        {
-            const nvtx::ScopedRange mlp_range(nvtx::Name::MuseMlp, nvtx::Category::Prefill, i);
-            if (!split_mlp(live, lora_.has_value())) {
-                ops::rounded_mlp_fused_nvfp4(normed, layer.gate_up, layer.down, branch, scratch, stream);
-            } else {
-                ops::linear(normed, layer.gate_up, gate_up, Policy::AllowA4, scratch, stream);
-                adapt(i, LoraSite::MlpInput, normed, gate_up);
-                kernels::swiglu(gate_up, activated, stream);
-                ops::linear(activated, layer.down, branch, Policy::AllowA4, scratch, stream);
-                adapt(i, LoraSite::MlpOutput, activated, branch);
-            }
+        if (!split_mlp(live, apply_lora)) {
+            ops::rounded_mlp_fused_nvfp4(normed, layer.gate_up, layer.down, branch, scratch, stream);
+        } else {
+            ops::linear(normed, layer.gate_up, gate_up, Policy::AllowA4, scratch, stream);
+            adapt(i, LoraSite::MlpInput, normed, gate_up);
+            kernels::swiglu(gate_up, activated, stream);
+            ops::linear(activated, layer.down, branch, Policy::AllowA4, scratch, stream);
+            adapt(i, LoraSite::MlpOutput, activated, branch);
         }
         const ops::DirectionCut cut = cut_of(i, Lane::Mlp);
         if (i + 1 < kTargetLayers) {
