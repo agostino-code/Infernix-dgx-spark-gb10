@@ -281,7 +281,7 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             throw ArtifactError("--spec dspine needs the DSpine2 drafter artifact: name it with --draft-model FILE");
         }
         if (options.dflash2() && options.draft_model.empty()) {
-            throw ArtifactError("--spec dflash2 needs the DFlash2 companion artifact (--draft-model FILE)");
+            throw ArtifactError("--spec dflash2 needs the drafter's companion artifact (--draft-model FILE)");
         }
         if (!options.dflash2() && !options.dspine() && !options.draft_model.empty()) {
             throw ArtifactError("--draft-model is the DFlash2 or DSpine2 drafter: it needs --spec dflash2 or dspine");

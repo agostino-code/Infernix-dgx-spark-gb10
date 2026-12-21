@@ -97,7 +97,7 @@ check_qwen38fn() {
 
 check_qwen4() {
     local ok=0
-    check_file "$QWEN4_DIR/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix.infernix" 22827107584 "Qwen4-35B-A3B artifact" || ok=1
+    check_file "$QWEN4_DIR/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix.infernix" 22827107584 "Qwen4-35B-A3B target artifact" || ok=1
     check_file "$QWEN4_DIR/Qwen4-35B-A3B-NVFP4-Infernix.infernix.ngram" 20480462848 "Qwen4-35B-A3B n-gram volume" || ok=1
     check_file "$QWEN4_DIR/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix.infernix.conversion.json" 645576 "Qwen4-35B-A3B conversion report" || ok=1
     check_file "$QWEN4_DRAFT_DIR/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix.infernix" 549501440 "Qwen4 DFlash2-IncoAI drafter" || ok=1

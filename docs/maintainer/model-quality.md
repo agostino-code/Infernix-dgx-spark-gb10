@@ -331,6 +331,14 @@ route may ship and what it must show. 6.1 defines the routes and how a fast path
 6.8 record the paths and the exact-route changes with their evidence. The model-level quality
 standard a path is certified against is under revision and is not published here.
 
+**Terminology in this record.** "bit-identical" means the named comparison's outputs (an Op, a
+kernel, a hidden vector, or a named replay) have equal bits; it is not a promise that two different
+verification widths, tree shapes, artifacts or engine builds produce the same hidden state.
+"0-TV" means the proposal-law equivalence, greedy replay, or Monte-Carlo TVD bound stated with the
+claim, not universal equality across verification widths. ALDRISE V8.0 §4.4 shows that changing a
+verifier width changes accumulation order, so width/tree changes are numerical fast paths and need
+the qualification this section defines.
+
 ### 6.1 The reproducible route and the fast paths
 
 - **The reproducible route** (called the exact route until 2026-10-21; the dated records below keep

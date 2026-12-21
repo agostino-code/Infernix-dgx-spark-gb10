@@ -297,11 +297,14 @@ enum class FastPath : std::uint8_t {
     // 8-bit FP8 E4M3 Hyper-Connection residual stream H for wide prefill (>= 2048 columns): halves
     // residual DRAM bandwidth across HC/MoE sub-layers.
     HcI8Residual,
+    // Qwen4-35B-A3B with Q8 dense weights: wide dense prefill projections on int8 tensor cores
+    // with two int8 limbs per 32 activation values; decode and verification stay exact.
+    Q8DualInt8,
     PromptA4Residual,
     PromptInt8Scores,
 };
 
-inline constexpr std::array<FastPath, 50> kFastPaths{
+inline constexpr std::array<FastPath, 51> kFastPaths{
     FastPath::PromptPv8,           FastPath::DecodeSplit64,
     FastPath::Q8SlicedK,           FastPath::GdnConvFused,
     FastPath::QsaPrepareFused,     FastPath::Fp8A8Pair,
@@ -327,6 +330,7 @@ inline constexpr std::array<FastPath, 50> kFastPaths{
     FastPath::UniverTrees,         FastPath::GdnTreeClosedForm,
     FastPath::GumbelSampling, FastPath::MtpRows,
     FastPath::QsaBlk8Pool, FastPath::QsaHier64_16, FastPath::HcI8Residual,
+    FastPath::Q8DualInt8,
     FastPath::PromptA4Residual, FastPath::PromptInt8Scores};
 
 [[nodiscard]] constexpr const char* fast_path_name(FastPath path) noexcept {
@@ -379,6 +383,7 @@ inline constexpr std::array<FastPath, 50> kFastPaths{
     case FastPath::QsaBlk8Pool: return "qsa-blk8-pool";
     case FastPath::QsaHier64_16: return "qsa-hier64-16";
     case FastPath::HcI8Residual: return "hc-i8-residual";
+    case FastPath::Q8DualInt8: return "q8-dual-int8";
     case FastPath::PromptA4Residual: return "prompt-a4-residual";
     case FastPath::PromptInt8Scores: return "prompt-int8-scores";
     }

@@ -1,8 +1,27 @@
 set(infernix_op_tests
+  act_quant
+  embedding_q4k
+  engram_gate
+  engram_hash
+  engram_lookup
+  window_indices
+  moe_experts_vq
+  vq_ds41_dequant
+  swiglu_clamp
+  moe_router
+  indexer_candidate_blocks
+  indexer_topk
+  indexer_scores
+  rope_interleaved
+  sparse_attention
+  fp4_quant
+  compressor
+  dsa_attention
   add_bias
   gelu
   silu_mul
   residual_add
+  hc_mean
   sigmoid_mul
   rmsnorm
   rmsnorm_pack_tail
@@ -30,17 +49,40 @@ set(infernix_op_tests
   top_logprobs
   token_constraint
   position
-  ple)
+  ple
+  mhc)
+set(infernix_op_family_act_quant elementwise)
+set(infernix_op_family_embedding_q4k elementwise)
+set(infernix_op_family_engram_gate elementwise)
+set(infernix_op_family_engram_hash elementwise)
+set(infernix_op_family_engram_lookup elementwise)
+set(infernix_op_family_window_indices elementwise)
+set(infernix_op_family_moe_experts_vq elementwise)
+set(infernix_op_family_mxfp4_moe elementwise)
+set(infernix_op_family_sigmoid_router elementwise)
+set(infernix_op_family_vq_ds41_dequant elementwise)
+set(infernix_op_family_swiglu_clamp elementwise)
+set(infernix_op_family_moe_router elementwise)
+set(infernix_op_family_indexer_candidate_blocks elementwise)
+set(infernix_op_family_indexer_topk elementwise)
+set(infernix_op_family_indexer_scores elementwise)
+set(infernix_op_family_rope_interleaved elementwise)
+set(infernix_op_family_sparse_attention elementwise)
+set(infernix_op_family_fp4_quant elementwise)
+set(infernix_op_family_compressor elementwise)
+set(infernix_op_family_dsa_attention elementwise)
 set(infernix_op_family_add_bias elementwise)
 set(infernix_op_family_gelu elementwise)
 set(infernix_op_family_silu_mul elementwise)
 set(infernix_op_family_residual_add elementwise)
+set(infernix_op_family_hc_mean elementwise)
 set(infernix_op_family_sigmoid_mul elementwise)
 set(infernix_op_family_rmsnorm elementwise)
 set(infernix_op_family_rmsnorm_pack_tail elementwise)
 set(infernix_op_family_gated_rmsnorm elementwise)
 set(infernix_op_family_l2norm elementwise)
 set(infernix_op_family_gated_delta_net recurrent)
+set(infernix_op_family_gdp_scan recurrent)
 set(infernix_op_family_kimi_delta_attention recurrent)
 set(infernix_op_family_causal_conv1d_silu recurrent)
 set(infernix_op_family_layer_norm elementwise)
@@ -63,6 +105,7 @@ set(infernix_op_family_top_logprobs sampling)
 set(infernix_op_family_token_constraint sampling)
 set(infernix_op_family_position elementwise)
 set(infernix_op_family_ple elementwise)
+set(infernix_op_family_mhc elementwise)
 foreach(op IN LISTS infernix_op_tests)
   infernix_add_family_op_test(infernix_${op}_test FAMILY ${infernix_op_family_${op}}
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_${op}.cpp"
@@ -124,6 +167,12 @@ infernix_add_family_op_test(infernix_fp8_row_f32_test FAMILY projection
 infernix_add_family_op_test(infernix_rg16_linear_test FAMILY projection
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_rg16_linear.cu"
   LIBRARIES infernix_ops)
+# The q8-dual-int8 GEMM at Qwen4-35B-A3B's dense prefill shapes: outputs against FP64 sums over
+# independently decoded weights, token invariance across sub-calls and non-finite tokens.
+infernix_add_family_op_test(infernix_q8_dual_int8_test FAMILY projection
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q8_dual_int8.cu"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_q8_dual_int8_test PROPERTIES TIMEOUT 1200 RUN_SERIAL TRUE)
 # GGUF block projections against an independent exact oracle (every ggml format, K, width).
 infernix_add_family_op_test(infernix_ggml_linear_test FAMILY projection
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ggml_linear.cpp"

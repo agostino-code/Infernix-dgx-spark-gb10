@@ -1282,6 +1282,7 @@ def qwen4_35b_a3b_dspine2_nvfp4_mlp(model, recipe, sources):
 
 RECIPES = {
     "qwen3_6_27b": qwen3_6_27b,
+    "deepseek_v41": deepseek_v41,
     "qwen3_6_27b_nvfp4": qwen3_6_27b_nvfp4,
     "qwen3_8_27b": qwen3_8_27b,
     "qwen3_8_27b_q6": qwen3_8_27b_q6,

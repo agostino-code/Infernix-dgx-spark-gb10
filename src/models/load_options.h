@@ -87,7 +87,13 @@ struct LoadOptions {
 
     [[nodiscard]] bool dspine() const noexcept { return speculative == SpeculativeBackend::DSpine; }
 
-    [[nodiscard]] bool masked_draft() const noexcept { return dflash() || dflash2() || dspine(); }
+    [[nodiscard]] bool dspark() const noexcept {
+        return speculative == SpeculativeBackend::DSpark;
+    }
+
+    [[nodiscard]] bool masked_draft() const noexcept {
+        return dflash() || dflash2() || dspine() || dspark();
+    }
 
     [[nodiscard]] bool proposal_enabled() const noexcept {
         return purpose == EnginePurpose::Generation && speculative != SpeculativeBackend::None &&
@@ -115,7 +121,7 @@ struct LoadOptions {
 
 [[nodiscard]] constexpr bool is_masked_draft_backend(SpeculativeBackend backend) noexcept {
     return backend == SpeculativeBackend::DFlash || backend == SpeculativeBackend::DFlash2 ||
-           backend == SpeculativeBackend::DSpine;
+           backend == SpeculativeBackend::DSpine || backend == SpeculativeBackend::DSpark;
 }
 
 [[nodiscard]] constexpr bool is_sparse_draft_backend(SpeculativeBackend backend) noexcept {

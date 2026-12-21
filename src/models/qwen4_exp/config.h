@@ -29,6 +29,8 @@ struct AttentionConfig {
     std::uint32_t kv_heads = 0;
     std::uint32_t head_dim = 0;
 
+    bool operator==(const AttentionConfig&) const = default;
+
     [[nodiscard]] std::uint32_t query_width() const noexcept { return heads * head_dim; }
     [[nodiscard]] std::uint32_t key_width() const noexcept { return kv_heads * head_dim; }
 };

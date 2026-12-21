@@ -13,8 +13,11 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <array>
 #include <map>
 #include <stdexcept>
 #include <utility>
@@ -571,8 +574,9 @@ std::uint64_t LoadPlan::dspine2_table_bytes() const {
 const LoraBinding* LoadPlan::lora() const { return impl_->lora ? &*impl_->lora : nullptr; }
 
 std::uint64_t LoadPlan::device_bytes() const {
-    return impl_->materialization.device_capacity_bytes +
-           (impl_->draft_materialization ? impl_->draft_materialization->device_capacity_bytes : 0);
+    std::uint64_t bytes = impl_->materialization.device_capacity_bytes +
+                          (impl_->draft_materialization ? impl_->draft_materialization->device_capacity_bytes : 0);
+    return bytes;
 }
 
 std::uint32_t LoadPlan::public_token_count() const {
@@ -918,7 +922,8 @@ Model::Model(Config config, LoadOptions options, TextWeights weights, std::vecto
              std::optional<qwen3_5::VisionOverlayAssets> overlay_vision, artifact::MaterializedArtifact backing,
              std::optional<ExpertStore> expert_store, std::optional<artifact::MaterializedArtifact> draft_backing,
              std::optional<LoraBinding> lora)
-    : backing_(std::move(backing)), draft_backing_(std::move(draft_backing)), expert_store_(std::move(expert_store)),
+    : backing_(std::move(backing)), draft_backing_(std::move(draft_backing)),
+      expert_store_(std::move(expert_store)),
       config_(std::move(config)), options_(options),
       weights_(std::move(weights)), bound_(std::move(bound)), banks_(std::move(banks)),
       resources_(std::move(resources)), info_(std::move(info)), overlay_vision_(std::move(overlay_vision)),
@@ -956,7 +961,10 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
         weight.name   = item.reference.name;
         weight.policy = item.policy;
         if (item.reference.residency != Residency::Values) {
-            weight.view = artifact::bind_view(item.reference, draft_backing && i >= data->draft_first ? *draft_backing : backing);
+            const artifact::MaterializedArtifact* chosen = &backing;
+            if (draft_backing && i >= data->draft_first) { chosen = &*draft_backing; }
+            const artifact::MaterializedArtifact& src_backing = *chosen;
+            weight.view = artifact::bind_view(item.reference, src_backing);
         } else {
             weight.view.shape = item.reference.shape;
         }
@@ -1060,7 +1068,8 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                                             std::move(data->weights), std::move(bound),
                                             std::move(banks), std::move(data->resources),
                                             std::move(data->info), std::move(overlay), std::move(backing),
-                                            std::move(store), std::move(draft_backing), std::move(data->lora)));
+                                            std::move(store), std::move(draft_backing),
+                                            std::move(data->lora)));
 }
 
 std::unique_ptr<Model> load_model(const std::filesystem::path& path, LoadOptions options,

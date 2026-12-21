@@ -27,6 +27,24 @@ A from-scratch C++20/CUDA single-GPU inference engine retuned for the **NVIDIA D
 
 Other `.infernix` artifacts for **Qwen3.5**, **Qwen3.6**, and **Qwen3.8** can be found at [https://huggingface.co/wallawalla47](https://huggingface.co/wallawalla47).
 
+### Download
+
+[`tools/download_models.sh`](tools/download_models.sh) fetches the artifacts above into `models/` (or `--dest`):
+
+```bash
+./tools/download_models.sh                            # every artifact
+./tools/download_models.sh --qwen                     # Qwen3.8-Flash-Next FastQ-RHT16 + its n-gram volume
+./tools/download_models.sh --qwen4                    # Qwen4-35B-A3B NVFP4 FastQ-RHT16 + n-gram volume + DFlash2-IncoAI and DFlash2-Infernix drafters
+./tools/download_models.sh --qwen38fn-uncensored      # Qwen3.8-Flash-Next abliterated (Huihui)
+./tools/download_models.sh --inkling2                 # Inkling 2 Mini + its DFlash2 drafter
+./tools/download_models.sh --check                    # verify what is present; download nothing
+DEST=/data/models ./tools/download_models.sh --qwen4   # another destination
+```
+
+Each flag names the model it fetches. The uncensored flag names its base model (`--qwen38fn-uncensored`)
+on purpose: another uncensored model gets a flag of its own rather than widening this one, so a
+download never mixes artifacts from different models.
+
 ## Quick Start
 
 ### Prerequisites
@@ -38,6 +56,7 @@ sudo apt-get update && sudo apt-get install -y \
   build-essential cmake ninja-build pkg-config \
   libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
   libcurl4-openssl-dev
+python3 -m pip install --user huggingface_hub
 ```
 
 Install the model downloader once with `python3 -m pip install huggingface_hub` (provides `hf`).
@@ -72,23 +91,28 @@ ninja -C build-native -j "$(nproc)" infernix-serve infernix_bench
 
 ### Run
 
-Start the server with any `.infernix` artifact:
+Start a Qwen4 preset:
 
 ```bash
-./build-native/apps/infernix-serve /path/to/model.infernix \
-  --chat-template tools/chat_templates/qwen3_8.jinja \
-  --host 0.0.0.0 --port 8000
+./presets/qwen4-35b-a3b-global.sh
+./presets/qwen4-35b-a3b-dflash2-infernix.sh
+./presets/qwen4-35b-a3b-speed-single.sh
+./presets/qwen4-35b-a3b-multilane.sh
+./presets/qwen4-35b-a3b-fast.sh
 ```
 
-Or launch the `Qwen3.8-Flash-Next` (`FastQ-RHT16`) or `Qwen4-35B-A3B` (`FastQ-RHT16`, `Dense8`) preset via [`tools/run_qwen3.8_fn.sh`](tools/run_qwen3.8_fn.sh) or [`tools/run_qwen4_35b.sh`](tools/run_qwen4_35b.sh):
+The first is the global single-lane agentic preset: Qwen4-35B-A3B FastQ-RHT16 with DFlash2-IncoAI,
+n-gram 31, `lm-head-draft`, a 1,048,576-token window and fp8 KV. `qwen4-35b-a3b-speed-single.sh`
+is the single-lane speed-first variant (T=0.6, DRY off), `qwen4-35b-a3b-multilane.sh` is the
+8-lane concurrency configuration and `qwen4-35b-a3b-fast.sh` the faster 8-lane profile.
+`qwen4-35b-a3b-dflash2-infernix.sh` is the same global single-lane profile with the
+DFlash2-Infernix drafter. Set
+`HOST`/`PORT`, `MODELS_DIR`, or pass `infernix-serve` options after the script. See
+[`presets/README.md`](presets/README.md) for the caveats and llama-benchy results.
 
-```bash
-./tools/run_qwen3.8_fn.sh fastq
-./tools/run_qwen4_35b.sh --variant dense8
-SPEC_BACKEND=dflash2 ./tools/run_qwen4_35b.sh --variant dense8
-```
-
-See [Qwen3.8-Flash-Next Guide](docs/qwen3_8-flash-next.md) and [HTTP Serving](docs/serving.md) for concurrency queueing (`--pending-timeout-ms`, `--max-pending-requests`), PLE cache sizing (`--ngram-cache-mib`), and `INFERNIX_DRAFT_EXPERT_PRUNE`.
+See [HTTP Serving](docs/serving.md) for concurrency queueing (`--pending-timeout-ms`,
+`--max-pending-requests`), PLE cache sizing (`--ngram-cache-mib`), and
+`INFERNIX_DRAFT_EXPERT_PRUNE`.
 
 ### Serving Recipes & Launch Presets
 
@@ -174,6 +198,23 @@ QWEN4_LORA=/path/to/peft QWEN4_LORA_SCALE=0.8 ./presets/qwen4-35b-a3b.sh
 ```
 
 > **Tip:** `--lora-scale 0.8` was measured as the lowest scale that eliminates Simplified Chinese Hanzi leakage on multilingual prompts while minimizing logit perturbation relative to the unadapted base model. Both `infernix` and `infernix-serve` accept `--lora` and `--lora-scale`.
+
+`lm_head` adapters cannot combine with the tiered/screened LM head: startup refuses
+`--fast-path screened-lm-head` with a `--lora` adapter. **The Qwen4 presets apply this adapter by
+default**: `./install.sh` (through `tools/download_models.sh --qwen4`) downloads it into `models/`,
+and every preset launcher runs with the Multilingual-Fix LoRA unless you opt out. `LORA` names the
+PEFT folder (or the safetensors file), `LORA_SCALE` its strength (default `0.8`), and a non-empty
+`LORA` turns the tiered head off automatically. Set `LORA=` (empty) to run a preset without the
+adapter, or `LORA=/path` to point at a different one:
+
+```bash
+./presets/qwen4-35b-a3b-global.sh                            # Multilingual-Fix LoRA on (default)
+LORA= ./presets/qwen4-35b-a3b-global.sh                      # opt out: run without the adapter
+LORA=models/other/peft ./presets/qwen4-35b-a3b-global.sh     # a different adapter
+```
+
+To fetch the adapter manually: `hf download LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA peft
+--local-dir models/Qwen4-35B-A3B-Multilingual-Fix-LoRA`.
 
 ### RTX 5090 (`sm_120a`, x86-64)
 
