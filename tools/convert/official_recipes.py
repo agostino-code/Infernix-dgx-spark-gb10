@@ -1053,6 +1053,55 @@ def qwen4_35b_a3b_rht16_all(model, recipe, sources):
             )
 
 
+def _dspine2(model, recipe, *, projections, mlp):
+    """Tencent's Qwen4-35B-A3B DSpine2 drafter (tools/convert/dspine2.py)."""
+    if set(model.components) != {"dspine2"}:
+        raise ValueError("this recipe converts a DSpine2 drafter (a Qwen4DSpine2DraftModel checkpoint)")
+    for name, parameter in model.parameters.items():
+        if not parameter.projection:
+            continue
+        format = mlp if name.endswith(("/mlp/gate_up", "/mlp/down")) else projections
+        if format == "nvfp4":
+            recipe.assign(name, format="nvfp4", method=nvfp4_mse, activation_policy="A16Only")
+        elif format != "bf16":
+            _assign(recipe, name, format)
+
+
+_DSPINE2_NVFP4_SHAPES = {
+    (8192, 2048), (10240, 2048), (4224, 2048), (10496, 2048), (2048, 4096), (2048, 12288),
+    (3072, 4096), (2048, 2048), (4096, 6144), (6144, 2048), (2560, 2048), (1536, 2048),
+    (12288, 2048), (2048, 6144),
+}
+
+
+def qwen4_35b_a3b_dspine2_nvfp4(model, recipe, sources):
+    """The DSpine2 drafter with NVFP4 registered shapes at A16Only (MSE scales) and smaller ones Q8."""
+    if set(model.components) != {"dspine2"}:
+        raise ValueError("this recipe converts a DSpine2 drafter (a Qwen4DSpine2DraftModel checkpoint)")
+    for name, parameter in model.parameters.items():
+        if not parameter.projection:
+            continue
+        if tuple(parameter.shape) in _DSPINE2_NVFP4_SHAPES:
+            recipe.assign(name, format="nvfp4", method=nvfp4_mse, activation_policy="A16Only")
+        else:
+            _assign(recipe, name, Q8)
+
+
+def qwen4_35b_a3b_dspine2_bf16(model, recipe, sources):
+    """The DSpine2 drafter's BF16 checkpoint values, every projection as stored (1.25 GB)."""
+    _dspine2(model, recipe, projections="bf16", mlp="bf16")
+
+
+def qwen4_35b_a3b_dspine2_q8(model, recipe, sources):
+    """The DSpine2 drafter with every projection q8_g32_fp16."""
+    _dspine2(model, recipe, projections=Q8, mlp=Q8)
+
+
+def qwen4_35b_a3b_dspine2_nvfp4_mlp(model, recipe, sources):
+    """The DSpine2 drafter with its layers' MLP NVFP4 at 16-bit activations and every other projection Q8."""
+    _dspine2(model, recipe, projections=Q8, mlp="nvfp4")
+
+
 RECIPES = {
     "qwen3_6_27b": qwen3_6_27b,
     "qwen3_6_27b_nvfp4": qwen3_6_27b_nvfp4,
@@ -1080,4 +1129,8 @@ RECIPES = {
     "qwen3_8_flash_next_gsq_rco_iq3s": qwen3_8_flash_next_gsq_rco_iq3s,
     "qwen3_8_flash_next_dflash2": qwen3_8_flash_next_dflash2,
     "qwen3_8_flash_next_nvfp4_w4dense": qwen3_8_flash_next_nvfp4_w4dense,
+    "qwen4_35b_a3b_dspine2_bf16": qwen4_35b_a3b_dspine2_bf16,
+    "qwen4_35b_a3b_dspine2_q8": qwen4_35b_a3b_dspine2_q8,
+    "qwen4_35b_a3b_dspine2_nvfp4_mlp": qwen4_35b_a3b_dspine2_nvfp4_mlp,
+    "qwen4_35b_a3b_dspine2_nvfp4": qwen4_35b_a3b_dspine2_nvfp4,
 }

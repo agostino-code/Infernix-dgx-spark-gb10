@@ -74,6 +74,7 @@
   "__nv_static__attention_prompt_cu__ZN8infernix3ops8inkling252_GLOBAL__N__attention_prompt_cu_97539b8a23attention_prompt_kernelILb0EEEvNS1_13AttentionArgsENS2_11PromptTilesE": {"stack": 48, "local": 0},
   "__nv_static__attention_prompt_cu__ZN8infernix3ops8inkling252_GLOBAL__N__attention_prompt_cu_97539b8a23attention_prompt_kernelILb1EEEvNS1_13AttentionArgsENS2_11PromptTilesE": {"stack": 48, "local": 0},
   "__nv_static__dspark_cu__ZN8infernix3ops8inkling241_GLOBAL__N__dspark_cu_9b90e1f613rotate_kernelENS1_16DSparkRotateArgsE": {"stack": 32, "local": 0},
+  "__nv_static__dspine2_kernels_cu__ZN8infernix3ops_GLOBAL__N__dspine2_kernels_cu18qsa_prepare_kernelEPK13__nv_bfloat16iS4_PKiS4_S4_S4_fPS2_S7_": {"stack": 32, "local": 0, "stl": 4, "ldl": 3},
   "__nv_static__lossless_attention_cu__ZN8infernix3ops_GLOBAL__N__lossless_attention_cu16attention_kernelILi1EEEvNS1_4ArgsE": {"stack": 120, "local": 0},
   "__nv_static__lossless_attention_cu__ZN8infernix3ops_GLOBAL__N__lossless_attention_cu16attention_kernelILi2EEEvNS1_4ArgsE": {"stack": 120, "local": 0},
   "__nv_static__lossless_attention_cu__ZN8infernix3ops_GLOBAL__N__lossless_attention_cu17codec_pack_kernelENS1_4ArgsEiPiS3_PsPhS3_Pj": {"stack": 128, "local": 0},

@@ -65,6 +65,7 @@ DeviceContext initialize_device(const EngineOptions& options) {
 EngineOptions normalize_options(EngineOptions engine_options, models::Architecture& architecture) {
     bool offloaded_experts = false;
     std::optional<models::qwen3_5::BundledDrafters> drafters;
+    bool dspine2_draft_model = false;
     bool inkling2 = false, inkling2_drafter = false;
     std::vector<std::filesystem::path> inkling2_companions;
     try {
@@ -86,6 +87,13 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
         const artifact::Reader reader(engine_options.artifact_path);
         if (runtime::artifact_is_qwen4_exp(reader)) {
             architecture = models::Architecture::Qwen4Exp;
+            const SpeculativeOptions& speculative = engine_options.speculative;
+            if (speculative.backend_auto && !speculative.draft_model.empty()) {
+                try {
+                    dspine2_draft_model =
+                        artifact::Reader(speculative.draft_model).directory().components.contains("dspine2");
+                } catch (const std::exception&) {}
+            }
         } else {
             offloaded_experts = runtime::artifact_offloads_experts(reader);
         }
@@ -93,7 +101,8 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
     } catch (const std::exception&) {}
     runtime::validate_engine_options(engine_options, architecture, offloaded_experts);
     if (drafters) {
-        runtime::resolve_auto_speculative_backend(engine_options, architecture, offloaded_experts, *drafters);
+        runtime::resolve_auto_speculative_backend(engine_options, architecture, offloaded_experts, *drafters,
+                                                  dspine2_draft_model);
     }
     // On integrated GPUs (NVIDIA GB10, 24 MiB L2), Qwen4Exp's fused MoE down accumulator
     // ([2048, chunk] BF16) fits inside L2 at chunk = 4,096 (~7.5k tok/s) but spills at 16,384 (~5.3k).
