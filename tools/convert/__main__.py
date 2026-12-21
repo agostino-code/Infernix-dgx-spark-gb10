@@ -108,8 +108,7 @@ def main(argv=None):
         "--model",
         type=Path,
         required=False,
-        help="primary checkpoint/config and default resources (DeepSeek-V4.1 is GGUF-only; "
-        "every other family requires it)",
+        help="primary checkpoint/config and default resources",
     )
     parser.add_argument(
         "--recipe",
@@ -208,19 +207,9 @@ def main(argv=None):
         raise ValueError("select the base source with --model")
     overrides = _pairs(args.resource, "resource")
     with ExitStack() as stack:
-        # DeepSeek-V4.1 is GGUF-only (the 1214 VQ release has no safetensors checkpoint), so its
-        # base config comes from the GGUF metadata; every other family keeps --model.
-        from .deepseek_v41 import gguf_base_config as _ds41_base_config
-        if args.model:
-            base = stack.enter_context(SafetensorsSource(args.model))
-        elif args.gguf:
-            from .sources.gguf_raw import GgufStore as _ProbeStore
-
-            _probe = _ProbeStore(args.gguf)
-            base = type("GGUFBase", (), {"config": _ds41_base_config(_probe), "path": Path(args.gguf[0])})()
-            _probe.close()
-        else:
-            raise ValueError("--model (a safetensors checkpoint) or --gguf (a DeepSeek-V4.1 VQ release) is required")
+        if not args.model:
+            raise ValueError("--model (a checkpoint/config) is required")
+        base = stack.enter_context(SafetensorsSource(args.model))
         sources = SourceInputs(base, paths, stack)
         if dspine2.is_dspine2(base.config):
             if (
@@ -260,10 +249,6 @@ def main(argv=None):
             from .sources.gguf_raw import GgufStore
 
             gguf_store = stack.enter_context(GgufStore(args.gguf))
-        from .deepseek_v41 import is_deepseek_v41 as _is_ds41
-        deepseek = _is_ds41(base.config)
-        if deepseek and gguf_store is None:
-            raise ValueError("a DeepSeek-V4.1 import requires --gguf (the 1214 VQ release)")
         mmproj = None
         if args.mmproj is not None:
             if gguf_store is None or not qwen4:

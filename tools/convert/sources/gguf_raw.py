@@ -121,29 +121,9 @@ def _parse(path: Path) -> tuple[dict, list[GgufTensor]]:
         infos.append((name, dims, kind, offset))
     alignment = int(metadata.get("general.alignment", 32))
     data_start = (cursor.at + alignment - 1) // alignment * alignment
-    # The 1214 DeepSeek-V4.1 release stores its routed experts as DQVL v3 blobs under ggml type 42
-    # ("VQBLOB"), which collides with Q2_0's id but is a flat byte array, not 64-element blocks. In
-    # a deepseek4/v41_flash file, read id 42 as a raw span (one byte per element) so the store can
-    # parse the file and expose the dense tensors; the converter imports the blob verbatim (design
-    # §4). Every other model keeps Q2_0's block geometry for id 42.
-    deepseek_v41 = (
-        metadata.get("general.architecture") == "deepseek4"
-        or metadata.get("deepseek4.variant") == "v41_flash"
-    )
     tensors = []
     for name, dims, kind, offset in infos:
         total = prod(dims)
-        if deepseek_v41 and kind == 42:
-            tensors.append(GgufTensor(name, dims, kind, path, data_start + offset, total, raw_span=True))
-            continue
-        if deepseek_v41 and kind == 44:
-            # FP8_32X32 (the Engram wkv and MTP projections): an e4m3 plane of rows*cols bytes plus
-            # a ue8m0 scale plane of ceil(rows/32)*ceil(cols/32) bytes (ggml order: dims = [cols,
-            # rows]). Two planes, not a fixed block, so size it directly (reference ggml_nbytes).
-            cols, rows = int(dims[0]), int(dims[1])
-            nbytes = rows * cols + ((rows + 31) // 32) * ((cols + 31) // 32)
-            tensors.append(GgufTensor(name, dims, kind, path, data_start + offset, nbytes, raw_span=True))
-            continue
         elems, size = block_geometry(kind)
         if total % elems:
             raise ValueError(f"{path}: {name} is not whole blocks")
