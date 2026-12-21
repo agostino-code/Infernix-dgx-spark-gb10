@@ -42,13 +42,19 @@ struct ScreenedHeadPolicy {
     const float* audit_exact_logits = nullptr;
 };
 
-// Columns the screened heads (screened_head_top, screened_head_logits) serve in one call (1..16).
-inline constexpr std::int32_t kScreenedHeadMaxColumns = 16;
+// Columns a screened head serves in one call (1..64).
+inline constexpr std::int32_t kScreenedHeadMaxColumns = 64;
 // The head widths screened_head_top and screened_head_logits are built for: 2,560 (Qwen3.8-Flash-Next) and 2,048
 // (Qwen4-35B-A3B). A model of another width keeps its heads unscreened.
 [[nodiscard]] constexpr bool screened_head_width(std::int32_t hidden) noexcept { return hidden == 2560 || hidden == 2048; }
-// The ranks screened_head_top returns per column (1..4).
-inline constexpr std::int32_t kScreenedHeadMaxRanks = 4;
+// The ranks screened_head_top returns per column (1..16).
+inline constexpr std::int32_t kScreenedHeadMaxRanks = 16;
+
+/**
+ * Number of CTAs the screen launches for `head_rows`, `columns` and `hidden` on the current device.
+ */
+[[nodiscard]] int screened_head_screen_grid(std::int32_t head_rows, std::int32_t columns,
+                                            std::int32_t hidden = 2560);
 
 /**
  * Caller-owned transient capacity of screened_head_top and screened_head_logits for every column
@@ -79,8 +85,8 @@ inline constexpr std::int32_t kScreenedHeadMaxRanks = 4;
  *   tokens[t] = row_ids[rows[0,t]].
  *
  * Logical shapes:
- *   x BF16 [K, T] with K = 2560 and T in [1, 16]; head and screen [R, K] with R a positive multiple
- *   of 16; 1 <= valid_rows <= R; rows I32 [n, T], logprobs FP32 [n, T], n = ranks in [1, 4]; row_ids
+ *   x BF16 [K, T] with K in {2048, 2560, 3072} and T in [1, 64]; head and screen [R, K] with R a positive multiple
+ *   of 16; 1 <= valid_rows <= R; rows I32 [n, T], logprobs FP32 [n, T], n = ranks in [1, 16]; row_ids
  *   I32 [R] and tokens I32 [T], both empty or both present.
  *
  * Supported domain:
@@ -144,7 +150,7 @@ void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight
 /**
  * screened_head_logits' rescored rows alone, without the logits of the others: per column t, the rows
  * P_t as screened_head_logits chooses them but with at least `ranks` of them (the screen's largest
- * listed scores, at most policy.rescored), and their exact logits.
+ * listed scores, at most policy.rescored), and their exact logits (or empty logits to list P_t alone).
  *
  * Logical shapes:
  *   x, head and screen as for screened_head_logits; rows I32 [cap, T], logits FP32 [cap, T] and
@@ -274,14 +280,31 @@ void screened_head_compact(const Tensor& x, const Tensor& bf16_head, const Weigh
                            Tensor& compact_logits, Tensor& compact_counts, WorkspaceArena& workspace,
                            cudaStream_t stream);
 
+/**
+ * Quantize a row-scaled FP8 E4M3FN (`FP8_E4M3FN_ROW_BF16`) [R, K] head (K in {2048, 2560, 3072},
+ * R % 16 == 0) into a row-split `q2_g64_fp16` 2-bit screen on GPU.
+ */
 void build_fp8_screen_q2_g64(const Weight& fp8_head, void* qdata_out, void* scales_out,
                              cudaStream_t stream = nullptr);
 
+/**
+ * Screened greedy argmax over a row-scaled FP8 E4M3FN head (`x` BF16 [K, T], T in [1, 64],
+ * K in {2048, 2560, 3072}): screens all R rows via the 2-bit `q2_g64_fp16` copy, rescores the
+ * top `<= policy.rescored` candidate rows with exact FP8 dot products, and writes each column's
+ * argmax token ID into `token_out` I32 [T].
+ */
 void screened_head_argmax_fp8(const Tensor& x, const Weight& fp8_head, const Weight& screen,
                               std::int32_t valid_rows, const ScreenedHeadPolicy& policy,
                               Tensor& token_out, WorkspaceArena& workspace,
                               cudaStream_t stream = nullptr);
 
+/**
+ * Screened top-n rows and approximate log-probabilities over a row-scaled FP8 E4M3FN head
+ * (`x` BF16 [K, T], T in [1, 64], K in {2048, 2560, 3072}, n in [1, 16]): screens all R rows via
+ * the 2-bit `q2_g64_fp16` copy, rescores the top `<= policy.rescored` candidates with exact FP8
+ * dot products, and emits the top-n distinct row IDs (`rows_out` I32 [n, T]) and normalized
+ * rescored log-probabilities (`logprobs_out` FP32 [n, T]) in descending score order.
+ */
 void screened_head_top_fp8(const Tensor& x, const Weight& fp8_head, const Weight& screen,
                            std::int32_t valid_rows, const ScreenedHeadPolicy& policy,
                            Tensor& rows_out, Tensor& logprobs_out, WorkspaceArena& workspace,

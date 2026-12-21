@@ -286,9 +286,17 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
         CUDA_CHECK(cudaEventCreateWithFlags(&split_ready_, cudaEventDisableTiming | cudaEventBlockingSync));
         CUDA_CHECK(cudaEventCreateWithFlags(&guess_ready_, cudaEventDisableTiming | cudaEventBlockingSync));
     }
-    if (const auto& dflash2 = parameters_.model.config().dflash2) {
+    if (const auto& dspine2 = parameters_.model.config().dspine2) {
+        const DFlash2Config taps  = dspine2_round_config(*dspine2);
+        draft_taps_               = taps.target_layer_ids;
+        draft_taps_from_attn_mix_ = true;
+        dspine2_                  = true;
+        feature_rows_             = dim(taps.feature_width(config_.hidden_size));
+        dspine2_index_first_      = config_.compact_layer_indices.at(23);
+    } else if (const auto& dflash2 = parameters_.model.config().dflash2) {
         draft_taps_               = dflash2->target_layer_ids;
         draft_taps_from_attn_mix_ = dflash2->causal;
+        feature_rows_             = dim(dflash2->feature_width(config_.hidden_size));
         if (draft_taps_from_attn_mix_) {
             for (const std::uint32_t tap : draft_taps_) {
                 if (tap + 1U >= config_.num_hidden_layers) {
@@ -654,7 +662,7 @@ void Forward::capture_draft_attn_mix(std::uint32_t layer, const Tensor& xa, cons
     const std::int32_t H = dim(config_.hidden_size), T = xa.ne[1], n = features.ne[1];
     if (n <= 0) { return; }
     if (n > T || xa.dtype != DType::BF16 || features.dtype != DType::BF16 || xa.ne[0] != H ||
-        features.ne[0] != H * static_cast<std::int32_t>(taps.size())) {
+        features.ne[0] != feature_rows_) {
         throw std::invalid_argument("Qwen4Exp forward: drafter attn mix features do not match xa");
     }
     const std::int32_t tap_idx = static_cast<std::int32_t>(it - taps.begin());
@@ -685,6 +693,23 @@ Tensor Forward::mixer(std::uint32_t layer, const ForwardBatch& batch, const Tens
         return gdn(std::get<GdnParameters>(block.mixer), xa, compact, batch);
     }
     // A verification call records the raw index keys for the tail commit.
+    Tensor iq_out;
+    std::int32_t iq_col = 0;
+    if (dspine2_ && batch.draft_features.data != nullptr && compact >= dspine2_index_first_) {
+        const std::int32_t idx     = static_cast<std::int32_t>(compact - dspine2_index_first_);
+        const std::int32_t n       = batch.draft_features.ne[1];
+        const std::int32_t iq_rows = dim(config_.qsa.index_heads * config_.qsa.index_head_dim);
+        const std::int32_t row     = 8 * dim(config_.hidden_size) + idx * iq_rows;
+        if (n > T || batch.draft_features.dtype != DType::BF16 || batch.draft_features.ne[0] != feature_rows_ ||
+            row + iq_rows > feature_rows_) {
+            throw std::invalid_argument("Qwen4Exp forward: DSpine2 index-query features do not match the call");
+        }
+        iq_out = Tensor(static_cast<std::byte*>(batch.draft_features.data) + 2ULL * static_cast<std::size_t>(row),
+                        DType::BF16, {iq_rows, n});
+        iq_out.nb[1] = batch.draft_features.nb[1];
+        iq_out.nb[2] = iq_out.nb[3] = iq_out.nb[1] * iq_out.ne[1];
+        iq_col = T - n;
+    }
     const AttentionCall call{.layer       = kv_.layers.at(compact),
                              .tails       = state_.qsa_tails.at(compact),
                              .key_records = batch.verify != nullptr
@@ -701,7 +726,9 @@ Tensor Forward::mixer(std::uint32_t layer, const ForwardBatch& batch, const Tens
                              .width            = batch.width,
                              .tree_rows        = (batch.verify != nullptr && batch.verify->tree_rows.data != nullptr)
                                                      ? &batch.verify->tree_rows
-                                                     : nullptr};
+                                                     : nullptr,
+                             .index_query_out    = iq_out,
+                             .index_query_column = iq_col};
     return attention(std::get<AttentionParameters>(block.mixer), xa, call);
 }
 
@@ -838,8 +865,34 @@ void Forward::finish(const ForwardBatch& batch, Tensor& residual, Tensor* logits
         Tensor gathered = work_.alloc(DType::BF16, {W, batch.logit_columns.ne[0]});
         ops::gather_columns(residual, batch.logit_columns, gathered, s);
         last = mix(parameters_.final_mixer, gathered, nullptr);
+        if (dspine2_ && batch.draft_features.data != nullptr) {
+            const std::int32_t n     = batch.draft_features.ne[1];
+            const std::int32_t count = std::min(n, last.ne[1]);
+            if (count > 0) {
+                const std::int32_t src_col = last.ne[1] - count;
+                const std::int32_t dst_col = n - count;
+                auto* dst = static_cast<std::byte*>(batch.draft_features.data) +
+                            2ULL * static_cast<std::size_t>(7 * H) +
+                            static_cast<std::size_t>(dst_col) * static_cast<std::size_t>(batch.draft_features.nb[1]);
+                CUDA_CHECK(cudaMemcpy2DAsync(dst, static_cast<std::size_t>(batch.draft_features.nb[1]),
+                                             static_cast<const std::byte*>(last.data) +
+                                                 static_cast<std::size_t>(src_col) * static_cast<std::size_t>(last.nb[1]),
+                                             static_cast<std::size_t>(last.nb[1]), 2ULL * static_cast<std::size_t>(H),
+                                             static_cast<std::size_t>(count), cudaMemcpyDeviceToDevice, s));
+            }
+        }
     } else {
         Tensor final_x = mix(parameters_.final_mixer, residual, nullptr);
+        if (dspine2_ && batch.draft_features.data != nullptr) {
+            const std::int32_t n    = batch.draft_features.ne[1];
+            const std::int32_t from = final_x.ne[1] - n;
+            auto* dst = static_cast<std::byte*>(batch.draft_features.data) + 2ULL * static_cast<std::size_t>(7 * H);
+            CUDA_CHECK(cudaMemcpy2DAsync(dst, static_cast<std::size_t>(batch.draft_features.nb[1]),
+                                         static_cast<const std::byte*>(final_x.data) +
+                                             static_cast<std::size_t>(from) * static_cast<std::size_t>(final_x.nb[1]),
+                                         static_cast<std::size_t>(final_x.nb[1]), 2ULL * static_cast<std::size_t>(H),
+                                         static_cast<std::size_t>(n), cudaMemcpyDeviceToDevice, s));
+        }
         last           = work_.alloc(DType::BF16, {H, batch.logit_columns.ne[0]});
         ops::gather_columns(final_x, batch.logit_columns, last, s);
     }
@@ -1423,6 +1476,18 @@ Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, const A
         ops::qsa_pool_keys(ik, p.index_key_norm, call.tails, layer, qsa_batch, geometry, s, call.tree_rows);
         if (call.kv_only) { return Tensor{}; }
         ops::qsa_index_query(iq, p.index_query_norm, call.rope_positions, geometry, s);
+        if (call.index_query_out.data != nullptr) {
+            const Tensor& dst           = call.index_query_out;
+            const std::int32_t n        = dst.ne[1], from = call.index_query_column;
+            const std::size_t row_bytes = 2ULL * static_cast<std::size_t>(config_.qsa.index_heads * config_.qsa.index_head_dim);
+            if (dst.dtype != DType::BF16 || dst.ne[0] != dim(config_.qsa.index_heads * config_.qsa.index_head_dim) ||
+                from < 0 || from + n > T || static_cast<std::size_t>(iq.nb[2]) != row_bytes) {
+                throw std::invalid_argument("Qwen4Exp forward: index-query capture does not match the call");
+            }
+            CUDA_CHECK(cudaMemcpy2DAsync(dst.data, static_cast<std::size_t>(dst.nb[1]),
+                                         static_cast<const std::byte*>(iq.data) + static_cast<std::size_t>(from) * row_bytes,
+                                         row_bytes, row_bytes, static_cast<std::size_t>(n), cudaMemcpyDeviceToDevice, s));
+        }
     }
 
     Tensor out = work_.alloc(DType::BF16, {D, dim(a.heads), T});

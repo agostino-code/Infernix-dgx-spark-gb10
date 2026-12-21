@@ -1036,9 +1036,11 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // Flash-Next's decode is already request-invariant at every batch, so the batched-decode and
     // attention paths have nothing to change.
     case FastPath::AdaptiveSpeculation: return options.speculative.backend == SpeculativeBackend::Mtp;
-    // The same two-row rounds with the DFlash2 drafter: its own entry, since a configuration's
+    // The same two-row rounds with the DFlash2 or DSpine2 drafter: its own entry, since a configuration's
     // qualification names no drafter and adaptive-speculation's MTP verdicts do not cover it.
-    case FastPath::DFlash2Pairs: return options.speculative.backend == SpeculativeBackend::DFlash2;
+    case FastPath::DFlash2Pairs:
+        return options.speculative.backend == SpeculativeBackend::DFlash2 ||
+               options.speculative.backend == SpeculativeBackend::DSpine;
     // Qwen4-35B-A3B's MTP rounds of two or more rows: the 2,048-hidden geometry with the bundled MTP drafter and
     // more than one resident lane (a round of one row is plain decode).
     case FastPath::MtpRows:
@@ -1136,14 +1138,16 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // Every Flash-Next artifact's 36 GDN layers.
     case FastPath::Fp16GdnState:
     case FastPath::Bf16GdnState: return true;
-    // Chains whose drafts carry their proposal laws: DFlash2's (--draft-model) and
+    // Chains whose drafts carry their proposal laws: DFlash2's/DSpine2's (--draft-model) and
     // MTP's under sampled-mtp-drafts.
     case FastPath::BlockVerification:
         return options.speculative.backend == SpeculativeBackend::DFlash2 ||
+               options.speculative.backend == SpeculativeBackend::DSpine ||
                options.speculative.backend == SpeculativeBackend::Mtp;
     case FastPath::UniverTrees:
         return options.purpose == EnginePurpose::Generation &&
                (options.speculative.backend == SpeculativeBackend::DFlash2 ||
+                options.speculative.backend == SpeculativeBackend::DSpine ||
                 options.speculative.backend == SpeculativeBackend::Mtp) &&
                (configuration.kv == KvCacheStorage::BFloat16 || configuration.kv == KvCacheStorage::Int8Group64 ||
                 configuration.kv == KvCacheStorage::Fp8E4M3Row256 || configuration.kv == KvCacheStorage::Nvfp4Group16 ||

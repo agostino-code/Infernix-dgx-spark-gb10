@@ -447,6 +447,10 @@ private:
         const Tensor& table_rows;
         std::int32_t batch = 0, width = 0;
         const Tensor* tree_rows = nullptr;
+        // BF16 view [index rows, n] at its nb[1] pitch (or empty): the prepared index queries of the call's columns
+        // [index_query_column, index_query_column + n).
+        Tensor index_query_out;
+        std::int32_t index_query_column = 0;
     };
     Tensor attention(const AttentionParameters& p, const Tensor& x, const AttentionCall& call);
     // `route_columns` >= 0: a layer walk's grouped call, whose route log keeps its last that many
@@ -481,6 +485,11 @@ private:
     ops::PreparedRope rope_; // the text rotation (YaRN-scaled when the factor is above 1)
     std::vector<std::uint32_t> draft_taps_; // the drafter's target layers (empty without it)
     bool draft_taps_from_attn_mix_      = false; // true when capturing attn_hc mix output xa
+    // A DSpine2 drafter (config().dspine2): its features hold the taps, then the final hidden and the index queries
+    // (ops::kDSpine2FeatureRows); feature_rows_ is the feature column's height either way.
+    bool dspine2_                       = false;
+    std::int32_t feature_rows_          = 0;
+    std::uint32_t dspine2_index_first_  = 0; // compact index of attention layer 23
     // INFERNIX_TMP_ACTIVATION_SCAN (activation_scan.h): null when off; the layer mixer() last entered.
     std::unique_ptr<ActivationScan> scan_;
     std::uint32_t scan_layer_ = 0;
