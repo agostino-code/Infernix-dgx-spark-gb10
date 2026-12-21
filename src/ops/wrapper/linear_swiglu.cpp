@@ -247,10 +247,5 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, W
     linear_swiglu(x, gate_up_weight, out, LinearPolicy::A16Only, ws, stream);
 }
 
-std::size_t rounded_mlp_fused_nvfp4_workspace_bytes(std::int32_t) { return 0; }
-void rounded_mlp_fused_nvfp4(const Tensor&, const Weight&, const Weight&, Tensor&, WorkspaceArena&,
-                             cudaStream_t) {
-    throw std::runtime_error("rounded_mlp_fused_nvfp4 not linked on this branch");
-}
 
 } // namespace infernix::ops

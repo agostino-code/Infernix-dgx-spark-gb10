@@ -3037,7 +3037,11 @@ public:
                                 (batch == 2 ? (mtp_ || dflash2_) : (dflash2_ && batch > 2 && batch <= dflash2_rows_));
         std::int32_t pair_k = 0;
         if (pair_round) {
-            pair_k = dflash2_ ? std::min(kDFlashPairMaxDrafts, neural_k())
+            const std::int32_t dflash_cap =
+                (plan_.dspine2 && options_.auto_draft_length && kDSpineMultiRowWidth > 0)
+                    ? std::min(kDFlashPairMaxDrafts, kDSpineMultiRowWidth)
+                    : kDFlashPairMaxDrafts;
+            pair_k = dflash2_ ? std::min(dflash_cap, neural_k())
                               : (batch == 2 ? choose_pair_draft_length(lanes_[lanes[0]], lanes_[lanes[1]])
                                             : std::min(kMultiRowMaxDrafts, neural_k()));
         } else if (mtp_ && batch >= 3 && options_.pair_speculation && kMultiRowDrafts > 0.5) {
@@ -3324,8 +3328,16 @@ public:
                     // A multi-row DFlash2 round verifies one width across its drafter rows, chosen from
                     // all rows' drafts (dflash2_pair_width); its drafter rows keep at most that many.
                     const auto rows = static_cast<std::size_t>(batch);
-                    shared_k        = dflash2_pair_width(std::span<const std::uint32_t>(lanes.data(), rows),
-                                                         std::span<const std::int32_t>(extents.data(), rows));
+                    if (plan_.dspine2 && kDSpineMultiRowWidth > 0) {
+                        std::int32_t available = 0;
+                        for (std::int32_t b = 0; b < batch; ++b) {
+                            if (!from_ngram_[b]) { available = std::max(available, extents[b]); }
+                        }
+                        shared_k = std::min(kDSpineMultiRowWidth, available);
+                    } else {
+                        shared_k = dflash2_pair_width(std::span<const std::uint32_t>(lanes.data(), rows),
+                                                      std::span<const std::int32_t>(extents.data(), rows));
+                    }
                     for (std::int32_t b = 0; b < batch; ++b) {
                         if (!from_ngram_[b] && extents[b] > shared_k) { extents[b] = shared_k; }
                     }
@@ -9549,9 +9561,11 @@ private:
     static constexpr double kDFlashProposalCost          = 0.1;
     static constexpr double kResidentDSpine2ProposalCost = 0.37;
     static constexpr double kDSpine2ProposalCost         = 0.28;
-    static constexpr double kDSpine2TailStepCost         = 0.0145;
+    static inline const double kDSpine2TailStepCost =
+        policy_double("INFERNIX_DSPINE_TAIL_STEP_COST", 0.0145);
     static constexpr std::array<std::int32_t, 2> kTailGates = {3, 4};
-    static constexpr float kTailOnwardAcceptance            = 0.7F;
+    static inline const float kTailOnwardAcceptance =
+        static_cast<float>(policy_double("INFERNIX_DSPINE_TAIL_ONWARD", 0.7));
     [[nodiscard]] double dflash_proposal_cost() const noexcept {
         if (plan_.dspine2) { return options_.device_experts ? kResidentDSpine2ProposalCost : kDSpine2ProposalCost; }
         return kDFlashProposalCost;
@@ -9573,6 +9587,19 @@ private:
     static inline const std::int32_t kDFlashPairMaxDrafts =
         std::clamp(static_cast<std::int32_t>(policy_double("INFERNIX_DFLASH_PAIR_MAX_DRAFTS", 8.0)), 0,
                    kPairMaxDraftsCapacity);
+    // DSpine2 multi-row rounds: the D-Cut width policy still carries DFlash2's pair proposal/width
+    // priors. A fixed-width llama-benchy sweep on GB10 (FastQ-RHT16, 2026-12-21) chose 4 drafts a
+    // row at c4/c8, and an interleaved A/B against the D-Cut auto policy measured +5% (c4) and
+    // +11% (c8); c2 was equal. A positive value fixes the shared multi-row width (capped by the
+    // available drafts) and caps the proposal extents to it; 0 restores the D-Cut policy (A/B).
+    static inline const std::int32_t kDSpineMultiRowWidth =
+        std::clamp(static_cast<std::int32_t>(policy_double("INFERNIX_DSPINE_MULTIROW_WIDTH", 4.0)), 0,
+                   kPairMaxDraftsCapacity);
+    // With the multi-row width above fixed, drafts past it are never verified: cap the proposal
+    // itself at that width so its tail steps 4..6 and the verify candidate/q copy are not spent.
+    // 0 keeps the full dflash_k_ proposal (A/B of the cap alone).
+    static inline const bool kDSpineMultiRowProposalCap =
+        policy_double("INFERNIX_DSPINE_MULTIROW_PROPOSAL_CAP", 1.0) > 0.5;
     static inline const std::int32_t kPairMaxDrafts =
         std::clamp(static_cast<std::int32_t>(policy_double("INFERNIX_PAIR_MAX_DRAFTS", 7.0)), 0,
                    kPairMaxDraftsCapacity);
@@ -9665,6 +9692,15 @@ private:
 
     // The neural drafter's most drafts per round (MTP's or DFlash2's), and whether a lane drafts.
     [[nodiscard]] std::int32_t neural_k() const noexcept { return mtp_ ? mtp_k_ : dflash_k_; }
+    // The DSpine2 multi-row proposal's drafts: fixed width when enabled (the proposal and its
+    // candidates are laid out at this stride), else the full dflash_k_.
+    [[nodiscard]] std::int32_t dspine2_propose_k(std::int32_t batch) const noexcept {
+        if (plan_.dspine2 && options_.auto_draft_length && kDSpineMultiRowProposalCap &&
+            kDSpineMultiRowWidth > 0 && batch > 1) {
+            return std::min(dflash_k_, kDSpineMultiRowWidth);
+        }
+        return dflash_k_;
+    }
     [[nodiscard]] bool drafter_live(const Lane& lane) const noexcept {
         if (mtp_ || !plan_.dspine2) { return mtp_ ? lane.mtp_live : dflash2_; }
         return lane.dflash_frontier == lane.state_tokens && context_complete(lane);
@@ -9706,7 +9742,7 @@ private:
     // dflash_drafts_, their candidates and laws in the io); `while_drafting` runs on the host after
     // it is submitted, before its wait.
     void dflash2_propose(std::span<const std::uint32_t> lanes, const std::function<void()>& while_drafting);
-    [[nodiscard]] std::span<const std::int32_t> tail_gates(std::int32_t batch) const noexcept;
+    [[nodiscard]] std::span<const std::int32_t> tail_gates(std::int32_t batch) const;
     void run_proposal(std::int32_t batch);
     // dflash2_propose's call over `batch` rows of the staged io (the proposal graph's body and the startup capture's).
     [[nodiscard]] execution::DFlash2ProposalCall dflash2_proposal_call(std::int32_t batch);

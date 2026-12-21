@@ -84,11 +84,16 @@ struct ContractAccess {
     static void set_pending(PendingBatch& p, const void* owner, std::uint64_t transaction,
                             std::span<const SequenceHandle> rows, std::span<const TokenId> tokens,
                             std::span<const std::int32_t> counts, std::uint32_t stride,
-                            runtime::ExecutionTiming timing) {
+                            runtime::ExecutionTiming timing,
+                            std::span<const runtime::PendingRowFailure> failures = {}) {
         p.owner_ = owner;
         p.transaction_ = transaction;
         p.row_count_ = rows.size();
-        for (std::size_t i = 0; i < rows.size() && i < kMaximumConcurrency; ++i) p.rows_[i] = rows[i];
+        p.row_failures_.fill(runtime::PendingRowFailure::None);
+        for (std::size_t i = 0; i < rows.size() && i < kMaximumConcurrency; ++i) {
+            p.rows_[i] = rows[i];
+            if (i < failures.size()) { p.row_failures_[i] = failures[i]; }
+        }
         p.tokens_ = tokens;
         p.row_counts_ = counts;
         p.row_stride_ = stride;
@@ -191,6 +196,9 @@ std::uint64_t io_bytes(std::uint32_t concurrency, std::uint32_t vocab, std::uint
     off += align(std::uint64_t{concurrency} * 4);                            // ids
     off += align(std::uint64_t{concurrency} * 4);                            // positions
     off += align(std::uint64_t{concurrency} * 4);                            // sampled
+    const std::uint64_t mwords = (std::uint64_t{vocab} + 31ULL) / 32ULL;
+    const std::uint64_t mslots = std::max<std::uint64_t>(concurrency, 16ULL);
+    off += align(mslots * mwords * 4ULL);                                    // d_masks
     return off + 16;
 }
 
@@ -293,6 +301,13 @@ public:
         align(0);
         sampled = reinterpret_cast<TokenId*>(cursor);
         cursor += concurrency * sizeof(TokenId);
+        align(0);
+        mask_words = (static_cast<std::size_t>(vocab) + 31U) / 32U;
+        mask_slots = std::max<std::size_t>(concurrency, 16U);
+        d_masks = reinterpret_cast<std::uint32_t*>(cursor);
+        cursor += mask_slots * mask_words * sizeof(std::uint32_t);
+        check_cuda(cudaMallocHost(&h_masks, mask_slots * mask_words * sizeof(std::uint32_t)),
+                   "the host mask buffer allocation");
         decode_graphs.resize(concurrency);
         if (options.use_cuda_graph) {
             for (std::uint32_t i = 0; i < concurrency; ++i) {
@@ -416,6 +431,7 @@ public:
             if (p != nullptr) cudaFree(p);
         }
         if (io != nullptr) cudaFree(io);
+        if (h_masks != nullptr) cudaFreeHost(h_masks);
         if (state_base != nullptr) cudaFree(state_base);
         arena.reset();
     }
@@ -1082,6 +1098,10 @@ public:
     TokenId* ids = nullptr;
     std::int32_t* positions = nullptr;
     TokenId* sampled = nullptr;
+    std::size_t mask_words = 0;
+    std::size_t mask_slots = 0;
+    std::uint32_t* d_masks = nullptr;
+    std::uint32_t* h_masks = nullptr;
     std::vector<ops::SamplingConfig> h_configs;
     void* d_configs = nullptr;
     std::int32_t* counts = nullptr;
@@ -1098,6 +1118,7 @@ public:
     std::array<TokenId, kMaximumConcurrency * 8> batch_tokens{};
     std::array<std::int32_t, kMaximumConcurrency> batch_counts{};
     std::array<SequenceHandle, kMaximumConcurrency> batch_rows{};
+    std::array<runtime::PendingRowFailure, kMaximumConcurrency> batch_failures{};
     std::size_t batch_row_count = 0;
     std::uint32_t batch_stride = 1;
     std::uint64_t reserved_bytes = 0;
@@ -1215,7 +1236,27 @@ public:
         return lru;
     }
 
-    void sample_lane_from(std::uint32_t lane_index, const Tensor& lg) {
+    ops::SamplingMask fill_row_mask(runtime::TokenMaskProvider* masks, std::size_t provider_row,
+                                    std::uint32_t slot, bool& dead) {
+        dead = false;
+        if (masks == nullptr || !masks->constrained(provider_row)) { return {}; }
+        std::uint32_t* h_slot = h_masks + static_cast<std::size_t>(slot) * mask_words;
+        std::uint32_t* d_slot = d_masks + static_cast<std::size_t>(slot) * mask_words;
+        const std::uint64_t dead_bits =
+            masks->fill(provider_row, {}, std::span<std::uint32_t>(h_slot, mask_words));
+        dead = (dead_bits & 1U) != 0;
+        const std::size_t bytes = mask_words * sizeof(std::uint32_t);
+        check_cuda(cudaMemcpyAsync(d_slot, h_slot, bytes, cudaMemcpyHostToDevice, stream),
+                   "the grammar mask upload");
+        masks->uploaded(provider_row, bytes);
+        return ops::SamplingMask{d_slot, static_cast<std::int32_t>(mask_words)};
+    }
+
+    runtime::PendingRowFailure sample_lane_from(std::uint32_t lane_index, const Tensor& lg,
+                                                runtime::TokenMaskProvider* masks = nullptr,
+                                                std::size_t provider_row = 0,
+                                                const ops::SamplingMask* prefilled_mask = nullptr,
+                                                bool prefilled_dead = false) {
         Lane& lane = lanes[lane_index];
         const auto& ro = *lane.options;
         ops::SamplingConfig& cfg = h_configs[lane_index];
@@ -1229,6 +1270,20 @@ public:
         cfg.seed = ro.sampling.seed;
         cfg.token_counts = counts + static_cast<std::size_t>(lane_index) * vocab;
         cfg.nonfinite = nullptr;
+        bool dead = false;
+        if (masks != nullptr) {
+            const runtime::ReasoningBan ban = masks->reasoning_ban(provider_row);
+            cfg.reasoning_close             = ban.close;
+            cfg.reasoning_ends[0]           = ban.ends[0];
+            cfg.reasoning_ends[1]           = ban.ends[1];
+            cfg.reasoning_withheld          = ban.withheld;
+            if (prefilled_mask != nullptr) {
+                cfg.mask = *prefilled_mask;
+                dead     = prefilled_dead;
+            } else if (masks->constrained(provider_row)) {
+                cfg.mask = fill_row_mask(masks, provider_row, lane_index, dead);
+            }
+        }
         check_cuda(cudaMemcpyAsync(static_cast<std::uint8_t*>(d_configs) +
                                        static_cast<std::size_t>(lane_index) * sizeof(ops::SamplingConfig),
                                    &cfg, sizeof(ops::SamplingConfig), cudaMemcpyHostToDevice, stream),
@@ -1245,10 +1300,16 @@ public:
                    "the sampled token copy");
         check_cuda(cudaStreamSynchronize(stream), "the sampled token read");
         lane.pending = value;
+        return dead ? runtime::PendingRowFailure::ConstraintDeadEnd : runtime::PendingRowFailure::None;
     }
 
-    void sample_lane(std::uint32_t lane_index) {
-        sample_lane_from(lane_index, logits_tensor(lane_index));
+    runtime::PendingRowFailure sample_lane(std::uint32_t lane_index,
+                                           runtime::TokenMaskProvider* masks = nullptr,
+                                           std::size_t provider_row = 0,
+                                           const ops::SamplingMask* prefilled_mask = nullptr,
+                                           bool prefilled_dead = false) {
+        return sample_lane_from(lane_index, logits_tensor(lane_index), masks, provider_row,
+                                prefilled_mask, prefilled_dead);
     }
 
     // ---- prefill/decode ----
@@ -1815,7 +1876,8 @@ public:
         return false;
     }
 
-    PrefillProgress advance_prefill(SequenceHandle sequence) {
+    PrefillProgress advance_prefill(SequenceHandle sequence,
+                                    runtime::TokenMaskProvider* masks = nullptr) {
         PrefillProgress progress;
         Lane& lane = lane_for(sequence);
         const auto prefill_start = std::chrono::steady_clock::now();
@@ -1928,7 +1990,10 @@ public:
                                            cudaMemcpyDeviceToDevice, stream),
                            "the prefill last_hidden copy");
             }
-            if (is_lane_greedy_screened(lane)) {
+            runtime::PendingRowFailure prefill_failure = runtime::PendingRowFailure::None;
+            const bool row_masked =
+                masks != nullptr && (masks->constrained(0) || masks->reasoning_ban(0).active());
+            if (!row_masked && is_lane_greedy_screened(lane)) {
                 Tensor x(const_cast<std::uint8_t*>(last_col), DType::BF16, {H, 1});
                 Tensor out_tok(d_batch_argmax, DType::I32, {1});
                 ops::screened_head_argmax_fp8(x, params.output_head.weight, *params.output_head_screen,
@@ -1948,27 +2013,32 @@ public:
                 lane.pending = value;
             } else {
                 project_head(last_col, idx);
+                // Overlap CPU grammar mask compilation/generation with GPU prefill + head projection.
+                bool dead = false;
+                const ops::SamplingMask mask = fill_row_mask(masks, 0, idx, dead);
                 if (ngram_draft_tokens > 0 && !lane.ngram_ingested) {
                     lane.ngram = std::make_unique<models::qwen3_5::detail::NgramProposer>(
                         1U << 18, 1U << 17);
                     lane.ngram->ingest(lane.prompt);
                     lane.ngram_ingested = true;
                 }
-                sample_lane(idx);
+                prefill_failure = sample_lane(idx, masks, 0, &mask, dead);
             }
+            lane.decode_ready = true;
+            progress.complete = true;
+            progress.pending.emplace(make_pending(sequence, lane, prefill_failure));
         }
-        lane.decode_ready = true;
-        progress.complete = true;
-        progress.pending.emplace(make_pending(sequence, lane));
         lane.prefill_ns += static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - prefill_start).count());
         return progress;
     }
 
-    PendingBatch make_pending(SequenceHandle sequence, Lane& lane) {
+    PendingBatch make_pending(SequenceHandle sequence, Lane& lane,
+                              runtime::PendingRowFailure failure = runtime::PendingRowFailure::None) {
         batch_tokens[0] = lane.pending;
         batch_counts[0] = 1;
         batch_rows[0] = sequence;
+        batch_failures[0] = failure;
         lane.round_start = lane.pos - 1;
         lane.round_count = 1;
         batch_stride = 1;
@@ -1980,16 +2050,18 @@ public:
                                     std::span<const SequenceHandle>(batch_rows.data(), 1),
                                     std::span<const TokenId>(batch_tokens.data(), 1),
                                     std::span<const std::int32_t>(batch_counts.data(), 1), 1,
-                                    runtime::ExecutionTiming{});
+                                    runtime::ExecutionTiming{},
+                                    std::span<const runtime::PendingRowFailure>(batch_failures.data(), 1));
         return batch;
     }
 
     // Batched multi-lane MTP round for rows in [1, 8] (`B * (K + 1) <= 16`):
-    // Supports greedy-unpenalized (fast screened argmax) AND sampled/penalized/mixed rows via
-    // lossless speculative rejection sampling (`SampledMtpDrafts` + `BlockVerification`),
-    // live EMA draft-length adaptation (`AdaptiveMtp` with --draft-tokens auto), and high-c
-    // batched MTP (`MtpRows`, c=5..8 at K=1).
-    bool run_mtp_batch(std::span<const SequenceHandle> sequences) {
+    // Supports greedy-unpenalized (fast screened argmax), sampled/penalized/mixed rows, AND
+    // xgrammar-constrained / reasoning-banned rows via lossless speculative rejection sampling
+    // (`SampledMtpDrafts` + `BlockVerification`), live EMA draft-length adaptation (`AdaptiveMtp`),
+    // and high-c batched MTP (`MtpRows`, c=5..8 at K=1).
+    bool run_mtp_batch(std::span<const SequenceHandle> sequences,
+                       runtime::TokenMaskProvider* masks = nullptr) {
         const std::size_t rows = sequences.size();
         if (rows == 0 || rows > kMaximumConcurrency || mtp_draft_tokens == 0 ||
             !params.mtp.has_value()) {
@@ -2019,12 +2091,17 @@ public:
         }
 
         bool all_greedy_unpenalized = true;
+        bool any_constrained        = false;
         std::uint32_t K             = K_cap;
         std::uint32_t min_rounds    = UINT32_MAX;
         for (std::size_t b = 0; b < rows; ++b) {
             Lane& lane = lane_for(sequences[b]);
             if (!lane.options) { return false; }
+            const bool row_constrained = masks != nullptr && masks->constrained(b);
+            const bool row_banned      = masks != nullptr && masks->reasoning_ban(b).active();
+            any_constrained            = any_constrained || row_constrained;
             const bool greedy_plain =
+                !row_constrained && !row_banned &&
                 lane.options->sampling.temperature == 0.0F &&
                 lane.options->sampling.presence_penalty == 0.0F &&
                 lane.options->sampling.frequency_penalty == 0.0F;
@@ -2124,6 +2201,19 @@ public:
                 cfg.seed                 = ro.sampling.seed;
                 cfg.token_counts         = counts + static_cast<std::size_t>(idx) * vocab;
                 cfg.nonfinite            = nullptr;
+                if (masks != nullptr) {
+                    const std::size_t mrow          = static_cast<std::size_t>(b);
+                    const runtime::ReasoningBan ban = masks->reasoning_ban(mrow);
+                    cfg.reasoning_close             = ban.close;
+                    cfg.reasoning_ends[0]           = ban.ends[0];
+                    cfg.reasoning_ends[1]           = ban.ends[1];
+                    cfg.reasoning_withheld          = ban.withheld;
+                    if (masks->constrained(mrow)) {
+                        const std::size_t slot_base = mrow * static_cast<std::size_t>(T_per);
+                        cfg.mask = ops::SamplingMask{d_masks + slot_base * mask_words,
+                                                     static_cast<std::int32_t>(mask_words)};
+                    }
+                }
                 h_configs[idx]           = cfg;
                 batch_cfgs[b]            = cfg;
             }
@@ -2286,6 +2376,17 @@ public:
                 }
             }
         } else {
+            // Read drafted token ids before target verify when any row needs grammar masks, so
+            // XGrammar CPU mask generation overlaps completely with the 40-layer GPU verify forward.
+            std::array<TokenId, 16> h_verify_ids{};
+            std::array<std::uint64_t, kMaximumConcurrency> dead_bits{};
+            if (any_constrained) {
+                check_cuda(cudaMemcpyAsync(h_verify_ids.data(), d_batch_ids,
+                                           static_cast<std::size_t>(T_tot) * sizeof(TokenId),
+                                           cudaMemcpyDeviceToHost, stream),
+                           "the MTP constrained draft ids D2H");
+                check_cuda(cudaStreamSynchronize(stream), "the MTP constrained draft ids sync");
+            }
             Tensor lg_t(d_verify_logits, logit_dtype(), {vocab, T_tot});
             {
                 nvtx::ScopedRange target_range(nvtx::Name::DecodeMtpTarget, nvtx::Category::Mtp, T_tot);
@@ -2298,6 +2399,24 @@ public:
                                                nullptr, *arena, execution, st_ptrs.data(),
                                                rep_ptrs.data(), /*allow_draft_prune=*/true,
                                                base_mask, &moe_side, bg, options.fast_paths);
+            }
+            if (any_constrained) {
+                for (std::int32_t b = 0; b < B; ++b) {
+                    const std::size_t mrow = static_cast<std::size_t>(b);
+                    if (!masks->constrained(mrow)) { continue; }
+                    const std::size_t slot_base = mrow * static_cast<std::size_t>(T_per);
+                    const std::size_t words_n   = static_cast<std::size_t>(T_per) * mask_words;
+                    std::uint32_t* h_slot       = h_masks + slot_base * mask_words;
+                    std::uint32_t* d_slot       = d_masks + slot_base * mask_words;
+                    const std::span<const TokenId> drafts_b(
+                        h_verify_ids.data() + static_cast<std::size_t>(b) * T_per + 1U, K);
+                    dead_bits[b] =
+                        masks->fill(mrow, drafts_b, std::span<std::uint32_t>(h_slot, words_n));
+                    const std::size_t bytes = words_n * sizeof(std::uint32_t);
+                    check_cuda(cudaMemcpyAsync(d_slot, h_slot, bytes, cudaMemcpyHostToDevice, stream),
+                               "the MTP grammar masks upload");
+                    masks->uploaded(mrow, bytes);
+                }
             }
             // Prepare [K, B] drafts and [16, K, B] candidate_ids / proposal_q for sparse accept.
             Tensor drafts_kb(d_drafts_kb, DType::I32, {static_cast<std::int32_t>(K), B});
@@ -2380,6 +2499,11 @@ public:
             for (std::int32_t b = 0; b < B; ++b) {
                 accepted_per_lane[b] = static_cast<std::uint32_t>(
                     std::clamp<std::int32_t>(h_counts[b], 1, T_per));
+                const std::uint64_t reached =
+                    accepted_per_lane[b] >= 64U ? ~0ULL : ((1ULL << accepted_per_lane[b]) - 1ULL);
+                if ((dead_bits[b] & reached) != 0ULL) {
+                    batch_failures[b] = runtime::PendingRowFailure::ConstraintDeadEnd;
+                }
             }
         }
 
@@ -2438,10 +2562,11 @@ public:
     }
 
     // Single-lane SuffixAutomaton copy-drafting round (K up to 15 -> T_grid in {4, 8, 16}):
-    // Zero MTP draft steps, unpruned exact verification, supports both greedy (screened head)
-    // and lossless sampled (1-hot sparse proposal via speculative_accept_sparse_drafts), and keeps
-    // MTP KV history strictly synchronized for seamless fallback to MTP on the next round.
-    bool run_ngram_round(std::span<const SequenceHandle> sequences) {
+    // Zero MTP draft steps, unpruned exact verification, supports greedy (screened head),
+    // lossless sampled, and xgrammar-constrained / reasoning-banned verification via
+    // `speculative_accept_sparse_drafts`, keeping MTP KV history synchronized.
+    bool run_ngram_round(std::span<const SequenceHandle> sequences,
+                         runtime::TokenMaskProvider* masks = nullptr) {
         if (sequences.size() != 1U || ngram_draft_tokens == 0U) { return false; }
         Lane& lane = lane_for(sequences[0]);
         if (!lane.options || !lane.ngram) { return false; }
@@ -2479,7 +2604,10 @@ public:
             T_grid = static_cast<std::int32_t>(K_eff + 1U);
         }
 
-        const bool greedy_plain = lane.options->sampling.temperature == 0.0F &&
+        const bool row_constrained = masks != nullptr && masks->constrained(0);
+        const bool row_banned      = masks != nullptr && masks->reasoning_ban(0).active();
+        const bool greedy_plain = !row_constrained && !row_banned &&
+                                  lane.options->sampling.temperature == 0.0F &&
                                   lane.options->sampling.presence_penalty == 0.0F &&
                                   lane.options->sampling.frequency_penalty == 0.0F;
         const bool use_screened =
@@ -2557,6 +2685,16 @@ public:
             cfg.seed              = ro.sampling.seed;
             cfg.token_counts      = counts + static_cast<std::size_t>(idx) * vocab;
             cfg.nonfinite         = nullptr;
+            if (masks != nullptr) {
+                const runtime::ReasoningBan ban = masks->reasoning_ban(0);
+                cfg.reasoning_close             = ban.close;
+                cfg.reasoning_ends[0]           = ban.ends[0];
+                cfg.reasoning_ends[1]           = ban.ends[1];
+                cfg.reasoning_withheld          = ban.withheld;
+                if (row_constrained) {
+                    cfg.mask = ops::SamplingMask{d_masks, static_cast<std::int32_t>(mask_words)};
+                }
+            }
             h_configs[idx]        = cfg;
             check_cuda(cudaMemcpyAsync(d_batch_configs, &cfg, sizeof(ops::SamplingConfig),
                                        cudaMemcpyHostToDevice, stream),
@@ -2572,6 +2710,16 @@ public:
                                            *arena, execution, st_ptrs.data(), rep_ptrs.data(),
                                            /*allow_draft_prune=*/false, 0xFFFFU, &moe_side, bg,
                                            options.fast_paths);
+            std::uint64_t dead_bits = 0ULL;
+            if (row_constrained) {
+                const std::size_t words_n = static_cast<std::size_t>(K_eff + 1U) * mask_words;
+                dead_bits = masks->fill(0, std::span<const TokenId>(h_ids.data() + 1U, K_eff),
+                                        std::span<std::uint32_t>(h_masks, words_n));
+                const std::size_t bytes = words_n * sizeof(std::uint32_t);
+                check_cuda(cudaMemcpyAsync(d_masks, h_masks, bytes, cudaMemcpyHostToDevice, stream),
+                           "the ngram grammar masks upload");
+                masks->uploaded(0, bytes);
+            }
 
             constexpr std::int32_t C = ops::kSparseSpeculativeCandidates; // 16
             const std::int32_t K_grid = T_grid - 1;
@@ -2633,6 +2781,10 @@ public:
             check_cuda(cudaStreamSynchronize(stream), "the ngram sampled accept sync");
             accepted = static_cast<std::uint32_t>(
                 std::clamp<std::int32_t>(h_cnt, 1, static_cast<std::int32_t>(K_eff + 1U)));
+            const std::uint64_t reached = accepted >= 64U ? ~0ULL : ((1ULL << accepted) - 1ULL);
+            if ((dead_bits & reached) != 0ULL) {
+                batch_failures[0] = runtime::PendingRowFailure::ConstraintDeadEnd;
+            }
         }
 
         batch_stride = accepted;
@@ -2697,8 +2849,11 @@ public:
     }
 
     // Batched plain decode for rows in [1, 8]: shares all 40 layers' weights across all active
-    // lanes in ONE batched forward (with screened head when all lanes are greedy, and CUDA Graphs).
-    void run_plain_decode_batch(std::span<const SequenceHandle> sequences, std::size_t out_offset = 0) {
+    // lanes in ONE batched forward (with screened head when all lanes are greedy and unmasked,
+    // and CUDA Graphs).
+    void run_plain_decode_batch(std::span<const SequenceHandle> sequences, std::size_t out_offset = 0,
+                                runtime::TokenMaskProvider* masks = nullptr,
+                                std::size_t mask_offset = 0) {
         const std::int32_t B = static_cast<std::int32_t>(sequences.size());
         std::array<std::uint32_t, kMaximumConcurrency> lane_ids{};
         std::array<execution::SequenceState*, kMaximumConcurrency> st_ptrs{};
@@ -2715,7 +2870,10 @@ public:
             st_ptrs[b]              = &state_for(idx);
             start_pos[b]            = lane.pos;
             h_ids[b]                = lane.last;
-            all_greedy_screened     = all_greedy_screened && is_lane_greedy_screened(lane);
+            const std::size_t mrow  = mask_offset + static_cast<std::size_t>(b);
+            const bool row_masked =
+                masks != nullptr && (masks->constrained(mrow) || masks->reasoning_ban(mrow).active());
+            all_greedy_screened = all_greedy_screened && !row_masked && is_lane_greedy_screened(lane);
         }
 
         check_cuda(cudaMemcpyAsync(d_batch_ids, h_ids.data(),
@@ -2726,6 +2884,20 @@ public:
         Tensor ids_t(d_batch_ids, DType::I32, {B});
         Tensor hid_t(d_batch_hidden, DType::BF16, {H, B});
         batch_stride = 1;
+
+        const auto sync_mtp_for_plain_row = [&](std::int32_t b) {
+            const std::uint32_t idx = lane_ids[b];
+            if (mtp_draft_tokens > 0U && params.mtp.has_value() && last_hiddens != nullptr &&
+                start_pos[b] >= 1) {
+                auto scope = arena->scope();
+                Tensor tok_id(d_batch_ids + b, DType::I32, {1});
+                Tensor prev_h(last_hiddens + static_cast<std::size_t>(idx) * H * 2, DType::BF16,
+                              {H, 1});
+                execution::mtp_append_history(params, config, tok_id, prev_h, *arena, execution,
+                                              *st_ptrs[b], start_pos[b] - 1, options.fast_paths);
+                st_ptrs[b]->mtp_position = start_pos[b];
+            }
+        };
 
         if (all_greedy_screened) {
             Tensor argmax_t(d_batch_argmax, DType::I32, {B});
@@ -2746,6 +2918,7 @@ public:
             for (std::int32_t b = 0; b < B; ++b) {
                 const std::uint32_t idx = lane_ids[b];
                 Lane& lane              = lanes[idx];
+                sync_mtp_for_plain_row(b);
                 if (last_hiddens != nullptr) {
                     check_cuda(cudaMemcpyAsync(last_hiddens + static_cast<std::size_t>(idx) * H * 2,
                                                d_batch_hidden + static_cast<std::size_t>(b) * H * 2,
@@ -2760,6 +2933,7 @@ public:
                 batch_tokens[out_offset + b]    = h_out[b];
                 batch_counts[out_offset + b]    = 1;
                 batch_rows[out_offset + b]      = sequences[b];
+                batch_failures[out_offset + b]  = runtime::PendingRowFailure::None;
             }
         } else {
             Tensor batch_logits(logits, logit_dtype(), {vocab, B});
@@ -2771,9 +2945,17 @@ public:
             execution::batch_trunk_forward(params, config, B, 1, ids_t, hid_t, &batch_logits,
                                            nullptr, *arena, execution, st_ptrs.data(), nullptr,
                                            false, 0xFFU, &moe_side, bg, options.fast_paths);
+            // Overlap CPU grammar mask generation with the GPU batched decode forward.
+            std::array<ops::SamplingMask, kMaximumConcurrency> prefilled_masks{};
+            std::array<bool, kMaximumConcurrency> prefilled_dead{};
+            for (std::int32_t b = 0; b < B; ++b) {
+                const std::size_t mrow = mask_offset + static_cast<std::size_t>(b);
+                prefilled_masks[b] = fill_row_mask(masks, mrow, lane_ids[b], prefilled_dead[b]);
+            }
             for (std::int32_t b = 0; b < B; ++b) {
                 const std::uint32_t idx = lane_ids[b];
                 Lane& lane              = lanes[idx];
+                sync_mtp_for_plain_row(b);
                 if (last_hiddens != nullptr) {
                     check_cuda(cudaMemcpyAsync(last_hiddens + static_cast<std::size_t>(idx) * H * 2,
                                                d_batch_hidden + static_cast<std::size_t>(b) * H * 2,
@@ -2784,7 +2966,9 @@ public:
                 lane.pos = st_ptrs[b]->position;
                 Tensor lg_col(logits + static_cast<std::size_t>(b) * vocab * head_bytes,
                               logit_dtype(), {vocab, 1});
-                sample_lane_from(idx, lg_col);
+                const std::size_t mrow = mask_offset + static_cast<std::size_t>(b);
+                batch_failures[out_offset + b] =
+                    sample_lane_from(idx, lg_col, masks, mrow, &prefilled_masks[b], prefilled_dead[b]);
                 lane.round_start             = start_pos[b];
                 lane.round_count             = 1;
                 batch_tokens[out_offset + b] = lane.pending;
@@ -2794,19 +2978,21 @@ public:
         }
     }
 
-    PendingBatch decode(std::span<const SequenceHandle> sequences) {
+    PendingBatch decode(std::span<const SequenceHandle> sequences,
+                        runtime::TokenMaskProvider* masks = nullptr) {
         const std::size_t rows = std::min(sequences.size(), kMaximumConcurrency);
         const auto decode_start = std::chrono::steady_clock::now();
         batch_row_count = rows;
         batch_stride = 1;
+        batch_failures.fill(runtime::PendingRowFailure::None);
         const auto active_seq = sequences.first(rows);
-        if (!run_ngram_round(active_seq) && !run_mtp_batch(active_seq)) {
+        if (!run_ngram_round(active_seq, masks) && !run_mtp_batch(active_seq, masks)) {
             if (rows > 1 && !options.fast_paths.batched_decode) {
                 for (std::size_t i = 0; i < rows; ++i) {
-                    run_plain_decode_batch(active_seq.subspan(i, 1), i);
+                    run_plain_decode_batch(active_seq.subspan(i, 1), i, masks, i);
                 }
             } else {
-                run_plain_decode_batch(active_seq);
+                run_plain_decode_batch(active_seq, 0, masks, 0);
             }
         }
         const std::uint64_t decode_elapsed = static_cast<std::uint64_t>(
@@ -2822,7 +3008,8 @@ public:
                                     std::span<const SequenceHandle>(batch_rows.data(), rows),
                                     std::span<const TokenId>(batch_tokens.data(), rows * batch_stride),
                                     std::span<const std::int32_t>(batch_counts.data(), rows),
-                                    batch_stride, runtime::ExecutionTiming{});
+                                    batch_stride, runtime::ExecutionTiming{},
+                                    std::span<const runtime::PendingRowFailure>(batch_failures.data(), rows));
         return batch;
     }
 
@@ -3275,14 +3462,40 @@ runtime::ResourceReservation Program::reserve_units(std::span<const ExecutionUni
     return impl_->reserve_units(units);
 }
 PrefillProgress Program::advance_prefill(SequenceHandle sequence, runtime::ExecutionTiming*,
-                                         runtime::TokenMaskProvider*) {
-    return impl_->advance_prefill(sequence);
+                                         runtime::TokenMaskProvider* masks) {
+    return impl_->advance_prefill(sequence, masks);
 }
 PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHandle> sequences,
-                                                    runtime::ExecutionTiming*, runtime::TokenMaskProvider*) {
+                                                    runtime::ExecutionTiming*,
+                                                    runtime::TokenMaskProvider* masks) {
+    class SingleRowMask final : public runtime::TokenMaskProvider {
+    public:
+        SingleRowMask(runtime::TokenMaskProvider& base, std::size_t row) noexcept
+            : base_(base), row_(row) {}
+        [[nodiscard]] bool constrained(std::size_t) const noexcept override {
+            return base_.constrained(row_);
+        }
+        [[nodiscard]] runtime::ReasoningBan reasoning_ban(std::size_t) const noexcept override {
+            return base_.reasoning_ban(row_);
+        }
+        std::uint64_t fill(std::size_t, std::span<const TokenId> drafts,
+                           std::span<std::uint32_t> words) override {
+            return base_.fill(row_, drafts, words);
+        }
+        void uploaded(std::size_t, std::size_t bytes) noexcept override {
+            base_.uploaded(row_, bytes);
+        }
+
+    private:
+        runtime::TokenMaskProvider& base_;
+        std::size_t row_;
+    };
+
     PrefillGroupProgress out;
     for (std::size_t i = 0; i < sequences.size(); ++i) {
-        PrefillProgress step = impl_->advance_prefill(sequences[i]);
+        std::optional<SingleRowMask> row_mask;
+        if (masks != nullptr) { row_mask.emplace(*masks, i); }
+        PrefillProgress step = impl_->advance_prefill(sequences[i], row_mask ? &*row_mask : nullptr);
         if (step.complete) {
             out.completed.push_back(static_cast<std::uint32_t>(i));
             if (step.pending.has_value() && !out.pending.has_value()) {
@@ -3295,8 +3508,8 @@ PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHand
     return out;
 }
 PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::span<const runtime::RoundBudget>,
-                             runtime::ExecutionTiming*, runtime::TokenMaskProvider*) {
-    return impl_->decode(sequences);
+                             runtime::ExecutionTiming*, runtime::TokenMaskProvider* masks) {
+    return impl_->decode(sequences, masks);
 }
 runtime::ExecutionTiming Program::append_forced_tokens(std::span<const SequenceHandle> sequences,
                                                        std::span<const TokenId> row_major_tokens,

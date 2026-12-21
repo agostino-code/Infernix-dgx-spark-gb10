@@ -228,7 +228,8 @@ struct DFlash2Config {
 // GDN layers 34 and 38, 4 index heads of 128, budget 2,048 in blocks of 4).
 struct DSpine2Config {
     float rms_norm_eps = 1e-6F;
-    // The pass-1 candidates the tail rescores (ops::dspine2_topk: 64 or 128).
+    // The pass-1 candidates the tail rescores (64, 128 or 256; 256 needs a screened head. The
+    // official checkpoint uses 1,024; the screened-head op caps the listed form at 256).
     std::uint32_t candidates = 128;
     // The context ring's positions a lane. A proposal reads the last three committed positions; the ring keeps 64 so
     // that a prefill group or join of up to 64 columns runs as one call.

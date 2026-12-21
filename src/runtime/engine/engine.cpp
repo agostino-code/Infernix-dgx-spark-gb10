@@ -137,7 +137,8 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
 }
 
 runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefaults& defaults,
-                                                        SamplingMode mode, RequestOptions options) {
+                                                        SamplingMode mode, RequestOptions options,
+                                                        bool muse_sampling) {
     if (options.execution.thinking.budget && *options.execution.thinking.budget == 0) {
         throw std::invalid_argument("thinking budget must be positive");
     }
@@ -206,7 +207,8 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
     }
     runtime::ResolvedRequestOptions resolved;
     resolved.execution.sampling =
-        runtime::resolve_sampling(defaults, mode, options.execution.sampling, options.constraint.has_value());
+        runtime::resolve_sampling(defaults, mode, options.execution.sampling, options.constraint.has_value(),
+                                  muse_sampling ? runtime::kMuseGlimmerTopKLimit : runtime::kTopKLimit);
     resolved.execution.requested_output_tokens = options.execution.requested_output_tokens;
     resolved.execution.allow_prefix_reuse      = options.execution.allow_prefix_reuse;
     resolved.execution.thinking                = options.execution.thinking;
@@ -834,7 +836,8 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     }
 
     runtime::ResolvedRequestOptions resolved_options = resolve_request_options(
-        impl_->sampling_defaults, prompt.impl_->sampling_mode, std::move(options));
+        impl_->sampling_defaults, prompt.impl_->sampling_mode, std::move(options),
+        impl_->architecture == models::Architecture::MuseGlimmer);
     const ResolvedSamplingParameters resolved_sampling = resolved_options.execution.sampling;
     if (runtime::dry_active(resolved_sampling) && !impl_->qwen4) {
         throw std::invalid_argument("DRY sampling requires a Qwen4Exp model");

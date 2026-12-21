@@ -4,6 +4,9 @@
 
 #include "models/nemochonk/frontend/output_session.h"
 
+#include "runtime/contract/execution.h"
+#include "text/grammar.h"
+
 #include <algorithm>
 #include <cstdio>
 #include <stdexcept>
@@ -150,6 +153,8 @@ public:
         bool control_pending = false;
         bool applied = false;
         bool spent = false;
+        bool opened_content = false;
+        bool opened_call = false;
         std::uint32_t reasoning_tokens = 0;
         std::uint32_t model_thinking_tokens = 0;
         std::uint32_t injected_tokens = 0;
@@ -251,6 +256,16 @@ public:
         state.terminal = true;
         state.phase = Phase::Between;
     }
+
+    void accept_grammar(std::span<const TokenId> tokens) const {
+        if (!s.grammar) { return; }
+        try {
+            s.grammar->accept(tokens);
+        } catch (const std::exception& error) {
+            s.grammar->discard();
+            throw runtime::RequestOutputError(std::string("constrained output: ") + error.what());
+        }
+    }
 };
 
 OutputSession::OutputSession() noexcept = default;
@@ -298,6 +313,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
 
     const auto complete = [&](std::uint32_t count, FinishReason reason,
                               runtime::ContinuationAction continuation = runtime::ContinuationAction::Decode) {
+        m.accept_grammar(tokens.first(count));
         m.preview_finish = reason;
         m.preview_ready = true;
         return runtime::OutputDecision{.accepted_tokens = count, .finish_reason = reason, .continuation = continuation};
@@ -328,6 +344,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         }
         if (token == m.thinking_end) {
             if (state.phase == Impl::Phase::Reasoning) {
+                if (budget && state.model_thinking_tokens >= *budget) { state.spent = true; }
                 state.phase = Impl::Phase::Content;
             } else if (state.phase == Impl::Phase::Calls) {
                 state.calls_text += m.raw_bytes(token);
@@ -346,10 +363,11 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
             }
             continue;
         }
-        if (token == m.tool_calls &&
+        if (m.s.parse_tool_calls && token == m.tool_calls &&
             (state.phase == Impl::Phase::Reasoning || state.phase == Impl::Phase::Content)) {
             // A tool call ends the reasoning (and the content before it) implicitly.
             state.phase           = Impl::Phase::Calls;
+            state.opened_call     = true;
             state.calls_text      = m.raw_bytes(token);
             state.diagnostics.marker_seen = true;
         } else if (state.phase == Impl::Phase::Reasoning) {
@@ -360,6 +378,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
             }
             state.reasoning += m.raw_bytes(token);
         } else if (state.phase == Impl::Phase::Content) {
+            state.opened_content = true;
             state.content += m.raw_bytes(token);
         } else if (state.phase == Impl::Phase::Calls) {
             state.calls_text += m.raw_bytes(token);
@@ -440,6 +459,7 @@ runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId> 
     Impl::State& state = m.preview;
     m.preview_output.clear();
     m.preview_stop_string.reset();
+    m.accept_grammar(tokens);
     state.phase = Impl::Phase::Content;
     state.control_pending = false;
     state.applied = true;
@@ -501,14 +521,52 @@ PublishedOutput OutputSession::commit_preview() {
     m.preview_ready = false;
     PublishedOutput output = std::move(m.preview_output);
     m.preview_output.clear();
+    if (m.s.grammar) { m.s.grammar->confirm(); }
     return output;
 }
 
 void OutputSession::discard_preview() {
     if (impl_ == nullptr) return;
+    if (impl_->s.grammar) { impl_->s.grammar->discard(); }
     impl_->preview_ready = false;
     impl_->preview_output.clear();
     impl_->preview_stop_string.reset();
+}
+
+bool OutputSession::constrained() const noexcept {
+    return impl_ != nullptr && impl_->s.grammar != nullptr;
+}
+
+void OutputSession::observe_constraint(bool timings, double prepare_seconds) noexcept {
+    if (constrained()) { impl_->s.grammar->observe(timings, prepare_seconds); }
+}
+
+void OutputSession::constraint_uploaded(std::size_t bytes) noexcept {
+    if (constrained()) { impl_->s.grammar->uploaded(bytes); }
+}
+
+std::optional<ConstraintObservation> OutputSession::constraint_observation() const {
+    if (!constrained()) { return std::nullopt; }
+    ConstraintObservation result = impl_->s.grammar->observation();
+    const Impl::State& state     = impl_->committed;
+    result.branch = state.opened_call || !state.calls.empty() ? ConstraintOutputBranch::Tools
+                    : state.opened_content                    ? ConstraintOutputBranch::Content
+                                                              : ConstraintOutputBranch::Undecided;
+    return result;
+}
+
+std::uint64_t OutputSession::grammar_masks(std::span<const TokenId> drafts,
+                                           std::span<std::uint32_t> words) {
+    if (!constrained()) { throw std::logic_error("mask requested for unconstrained output"); }
+    return impl_->s.grammar->masks(drafts, words);
+}
+
+bool OutputSession::constraint_pending() const noexcept {
+    return constrained() && impl_->s.grammar->pending();
+}
+
+std::exception_ptr OutputSession::constraint_failure() const noexcept {
+    return constrained() ? impl_->s.grammar->failure() : std::exception_ptr{};
 }
 
 runtime::ReasoningBan OutputSession::reasoning_ban() const noexcept {
@@ -554,4 +612,4 @@ std::optional<std::string> OutputSession::matched_stop_string() const {
     return impl_ == nullptr ? std::nullopt : impl_->last_matched_stop;
 }
 
-}  // namespace infernix::models::deepseek_v41
+} // namespace infernix::models::nemochonk

@@ -18,9 +18,31 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
+namespace infernix::text {
+class GrammarSession;
+}
+
 namespace infernix::models::nemochonk {
+
+// One declared tool: its name, its declaration's parameter schema (JSON text; `{}` when omitted),
+// whether strict JSON Schema enforcement is requested, and its index among the request's tool
+// declarations (deferred declarations after listed ones).
+struct DeclaredTool {
+    std::string name;
+    std::string parameters        = "{}";
+    bool strict                   = false;
+    std::size_t declaration_index = 0;
+};
+
+// The declared tools of a prepared prompt (listed minus withdrawn, followed by deferred).
+struct ToolNames {
+    std::unordered_set<std::string> declared;
+    bool open = false;
+    std::vector<DeclaredTool> tools;
+};
 
 class PublishedOutput {
 public:
@@ -57,6 +79,13 @@ public:
         OutputOptions output;
         ThinkingControlOptions thinking;
         std::shared_ptr<const std::vector<TokenId>> thinking_control;
+        std::shared_ptr<const ToolNames> tools;
+        // Turn grammar matcher (constraints.h), or null when unconstrained. Reads every token
+        // the session previews/commits, including injected thinking-control tokens.
+        std::shared_ptr<text::GrammarSession> grammar;
+        // False when tool_choice == None (suppresses tool-call extraction).
+        bool parse_tool_calls = true;
+        bool parallel_calls   = true;
         // The prompt ends with the template's thinking opener (never for the Mistral format): the
         // reply starts in the reasoning channel. Otherwise it starts in the content channel and
         // may open reasoning with [THINK].
@@ -84,14 +113,15 @@ public:
     [[nodiscard]] PublishedOutput commit_preview();
     void discard_preview();
 
-    [[nodiscard]] bool constrained() const noexcept { return false; }
+    [[nodiscard]] bool constrained() const noexcept;
     [[nodiscard]] runtime::ReasoningBan reasoning_ban() const noexcept;
-    void observe_constraint(bool, double) noexcept {}
-    void constraint_uploaded(std::size_t) noexcept {}
-    [[nodiscard]] std::optional<ConstraintObservation> constraint_observation() const { return std::nullopt; }
-    [[nodiscard]] std::uint64_t grammar_masks(std::span<const TokenId>, std::span<std::uint32_t>) { return 0; }
-    [[nodiscard]] bool constraint_pending() const noexcept { return false; }
-    [[nodiscard]] std::exception_ptr constraint_failure() const noexcept { return nullptr; }
+    void observe_constraint(bool timings, double prepare_seconds = 0.0) noexcept;
+    void constraint_uploaded(std::size_t bytes) noexcept;
+    [[nodiscard]] std::optional<ConstraintObservation> constraint_observation() const;
+    [[nodiscard]] std::uint64_t grammar_masks(std::span<const TokenId> drafts,
+                                              std::span<std::uint32_t> words);
+    [[nodiscard]] bool constraint_pending() const noexcept;
+    [[nodiscard]] std::exception_ptr constraint_failure() const noexcept;
 
     [[nodiscard]] std::vector<GeneratedToolCall> take_tool_calls() noexcept;
     [[nodiscard]] bool has_tool_calls() const noexcept;

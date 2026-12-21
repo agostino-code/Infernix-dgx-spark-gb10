@@ -34,11 +34,15 @@ struct EncodedPrompt {
 };
 
 struct PromptEncodingOptions {
-    // Whether an assistant turn's recorded reasoning is encoded as a closed [THINK] chunk.
-    bool preserve_thinking = false;
-    // The [MODEL_SETTINGS] reasoning_effort value: the request's (low/high/max) or the model's
-    // default "high".
+    // The [MODEL_SETTINGS] reasoning_effort value: mapped to NemoChonk's accepted set
+    // (low/high/max), defaulting to "high" when unset and "low" when thinking disable is requested.
     std::string reasoning_effort = "high";
+    // Optional JSON schema emitted as "json_schema" ahead of "reasoning_effort" inside
+    // [MODEL_SETTINGS] (Mistral V15 structured-output ModelSettings).
+    std::optional<Json> json_schema;
+    // When true (PromptContinuationMode::ContinueFinalAssistant), leave the final assistant turn
+    // open without a trailing EOS (</s>) so the model continues the prefilled prefix in place.
+    bool continue_final_assistant = false;
     // When set (--vision), image media parts are decoded, resized, normalized, and expanded into
     // Mistral V15 [IMG] / [IMG_BREAK] / [IMG_END] token grids.
     std::optional<VisionConfig> vision;

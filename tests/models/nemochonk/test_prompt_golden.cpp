@@ -103,7 +103,6 @@ PromptInput build_input(const Json& item) {
     if (item.contains("reasoning_effort") && !item.at("reasoning_effort").is_null()) {
         input.options.reasoning_effort = effort_of(item.at("reasoning_effort").get<std::string>());
     }
-    input.options.preserve_thinking = item.value("preserve_thinking", false);
     return input;
 }
 

@@ -114,24 +114,34 @@ void nvfp4_launch(const Tensor& x, const Weight& w, Output output, Epilogue epil
     const auto sliced = [&]<class Schedule>() {
         launch_nvfp4_a16_sliced_k_mma<Nvfp4ScheduleInstance<Schedule, K>>(p, output, epilogue, stream, tile_rows);
     };
+    const auto sliced_dyn = [&]<class Schedule>() {
+        launch_nvfp4_a16_sliced_k_mma<Schedule>(p, output, epilogue, stream, tile_rows);
+    };
     if (p.tokens == 1) {
         launch_nvfp4_a16_gemv<Nvfp4ScheduleInstance<Gemv, K>>(p, output, epilogue, stream, simt_rows);
     } else if (p.tokens == 2) {
         launch_nvfp4_a16_simt<Nvfp4ScheduleInstance<Simt2, K, 2, true>>(p, output, epilogue, stream, simt_rows);
     } else if (p.tokens <= 8) {
-        sliced.template operator()<Nvfp4SlicedInstance<8, 8, 2>>();
-    } else if constexpr (K == 2048 && TileRows::kPaired) {
-        // The layers' MLP: 7 columns a lane.
-        if (p.tokens <= 16) {
-            sliced.template operator()<Nvfp4SlicedInstance<16, 8, 2>>();
-        } else if (p.tokens <= 24) {
-            sliced.template operator()<Nvfp4SlicedInstance<32, 8, 1>>();
-        } else if (p.tokens <= 32) {
-            sliced.template operator()<Nvfp4SlicedInstance<32, 4, 2>>();
-        } else if (p.tokens <= 48) {
-            sliced.template operator()<Nvfp4SlicedInstance<32, 2, 2>>();
+        if constexpr (K == 2048 && TileRows::kPaired) {
+            sliced.template operator()<Nvfp4SlicedInstance<8, 4, 1>>();
         } else {
-            sliced.template operator()<Nvfp4SlicedInstance<64, 2, 2>>();
+            sliced.template operator()<Nvfp4SlicedInstance<8, 8, 2>>();
+        }
+    } else if constexpr (K == 2048 && TileRows::kPaired) {
+        // The layers' MLP: 7 columns a lane. GB10 schedules from the 12288x2048 route sweep
+        // (2026-12-21). SwiGlu's paired epilogue takes RowTiles=1 sliced schedules only: the old
+        // <32,2,2>/<64,2,2> tail measured 15-27% slower at 35-56 tokens than the <48,4,1>/
+        // <64,2,1> dyn forms below.
+        if (p.tokens <= 16) {
+            sliced.template operator()<Nvfp4SlicedInstance<16, 4, 2>>();
+        } else if (p.tokens <= 24) {
+            sliced.template operator()<Nvfp4SlicedInstance<24, 8, 1>>();
+        } else if (p.tokens <= 32) {
+            sliced.template operator()<Nvfp4SlicedInstance<32, 4, 1>>();
+        } else if (p.tokens <= 48) {
+            sliced_dyn.template operator()<Nvfp4SlicedInstance<48, 4, 1>>();
+        } else {
+            sliced_dyn.template operator()<Nvfp4SlicedInstance<64, 2, 1>>();
         }
     }
 }

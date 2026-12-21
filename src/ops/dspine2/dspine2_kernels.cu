@@ -1329,7 +1329,7 @@ void dspine2_pick(const Tensor& scores, const Tensor& candidates, std::int32_t s
     constexpr const char* op = "dspine2_pick";
     const std::int32_t B = lanes_of(frontiers, op), K = scores.ne[0];
     constexpr std::int32_t C = kDSpine2Candidates;
-    need((K == 64 || K == 128) && is(scores, DType::FP32, static_cast<std::int64_t>(K) * B) &&
+    need((K == 64 || K == 128 || K == 256) && is(scores, DType::FP32, static_cast<std::int64_t>(K) * B) &&
              is(candidates, DType::I32, static_cast<std::int64_t>(K) * S * B) && configs != nullptr && step >= 0 &&
              step < S && drafts_out >= 1 && drafts_out <= S && is(drafts, DType::I32, static_cast<std::int64_t>(drafts_out) * B) &&
              is(out_candidates, DType::I32, static_cast<std::int64_t>(C) * drafts_out * B) &&
@@ -1337,7 +1337,7 @@ void dspine2_pick(const Tensor& scores, const Tensor& candidates, std::int32_t s
              (confidence == nullptr || is(*confidence, DType::FP32, static_cast<std::int64_t>(drafts_out) * B)) &&
              (lattice == nullptr || is(*lattice, DType::FP32, static_cast<std::int64_t>(C) * drafts_out * B)),
          op, "scores FP32 [K, B], candidates I32 [K, 7B], drafts [K_out, B], 16-candidate planes [16, K_out, B]");
-    const auto kernel = K == 64 ? pick_kernel<2> : pick_kernel<4>;
+    const auto kernel = K == 64 ? pick_kernel<2> : (K == 128 ? pick_kernel<4> : pick_kernel<8>);
     launch(kernel, static_cast<unsigned>(B), 32, 0, stream, cf(scores), ci(candidates), step, drafts_out, configs,
                                                         ci(frontiers), mi(drafts), mi(out_candidates), mf(q),
                                                         confidence != nullptr ? mf(*confidence) : nullptr, mi(current),

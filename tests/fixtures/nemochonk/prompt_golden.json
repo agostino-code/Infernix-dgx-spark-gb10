@@ -151,7 +151,6 @@
   },
   {
    "name": "reasoning_history_kept",
-   "preserve_thinking": true,
    "messages": [
     {
      "role": "user",
@@ -189,51 +188,6 @@
     40250,
     13145,
     35,
-    1065,
-    1049,
-    2,
-    3,
-    1081,
-    1050,
-    4
-   ]
-  },
-  {
-   "name": "reasoning_history_dropped",
-   "preserve_thinking": false,
-   "messages": [
-    {
-     "role": "user",
-     "content": "Q1"
-    },
-    {
-     "role": "assistant",
-     "content": "A1",
-     "reasoning_content": "some thought"
-    },
-    {
-     "role": "user",
-     "content": "Q2"
-    }
-   ],
-   "ids": [
-    1,
-    36,
-    3745,
-    69242,
-    1322,
-    7435,
-    1719,
-    1449,
-    1557,
-    1418,
-    34037,
-    23665,
-    37,
-    3,
-    1081,
-    1049,
-    4,
     1065,
     1049,
     2,
@@ -659,7 +613,6 @@
   },
   {
    "name": "reasoning_then_tools_kept",
-   "preserve_thinking": true,
    "messages": [
     {
      "role": "user",
@@ -839,7 +792,6 @@
   },
   {
    "name": "assistant_merge_think_kept",
-   "preserve_thinking": true,
    "messages": [
     {
      "role": "user",

@@ -1332,6 +1332,9 @@ struct PromptOptions {
     // omits them; a message that loads one carries its definition in its own content.
     std::vector<std::string> deferred_tool_jsons;
     std::vector<std::string> withdrawn_tool_names;
+    // Optional output constraint (e.g. response_format json_schema / json_object) visible to
+    // chat templates that embed response-format settings in the prompt (Mistral V15 [MODEL_SETTINGS]).
+    std::optional<OutputConstraint> output_constraint;
     bool open_tool_names          = false;
     bool declared_parameter_names = false;
     std::optional<std::uint32_t> loop_passes;

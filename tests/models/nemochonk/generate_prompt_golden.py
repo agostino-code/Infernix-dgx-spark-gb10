@@ -8,9 +8,8 @@ arguments) and the V15 instruct encoder (`[SYSTEM_PROMPT]`, `[AVAILABLE_TOOLS]`,
 `[MODEL_SETTINGS]`, `[INST]`, `[TOOL_CALLS]`/`[ARGS]`, `[TOOL_RESULTS]`, `[THINK]`).
 
 The C++ test (test_prompt_golden.cpp) rebuilds each case as a PromptInput with the same
-messages, tools, effort and preserve_thinking flag and compares the token ids exactly. Because
-mistral-common always keeps assistant reasoning, a case with preserve_thinking false drops the
-reasoning_content before encoding (the Infernix frontend's rule).
+messages, tools, and effort and compares the token ids exactly. Both mistral-common and the
+NemoChonk frontend always retain assistant reasoning across turns (never stripping [THINK]).
 
 usage: generate_prompt_golden.py --tekken PATH_TO_tekken.json --out GOLDEN.json
 """
@@ -45,14 +44,6 @@ CASES = [
     },
     {
         "name": "reasoning_history_kept",
-        "preserve_thinking": True,
-        "messages": [{"role": "user", "content": "Q1"},
-                     {"role": "assistant", "content": "A1", "reasoning_content": "some thought"},
-                     {"role": "user", "content": "Q2"}],
-    },
-    {
-        "name": "reasoning_history_dropped",
-        "preserve_thinking": False,
         "messages": [{"role": "user", "content": "Q1"},
                      {"role": "assistant", "content": "A1", "reasoning_content": "some thought"},
                      {"role": "user", "content": "Q2"}],
@@ -107,7 +98,6 @@ CASES = [
     },
     {
         "name": "reasoning_then_tools_kept",
-        "preserve_thinking": True,
         "messages": [
             {"role": "user", "content": "q"},
             {"role": "assistant", "content": None, "reasoning_content": "T",
@@ -134,7 +124,6 @@ CASES = [
     },
     {
         "name": "assistant_merge_think_kept",
-        "preserve_thinking": True,
         "messages": [
             {"role": "user", "content": "q"},
             {"role": "assistant", "content": "A", "reasoning_content": "T1"},
@@ -175,9 +164,6 @@ def main() -> None:
     golden = {"source": "mistral-common InstructTokenizerV15.encode_chat_completion", "cases": []}
     for case in CASES:
         messages = [dict(message) for message in case["messages"]]
-        if not case.get("preserve_thinking", False):
-            for message in messages:
-                message.pop("reasoning_content", None)
         request = ChatCompletionRequest.from_openai(
             messages=messages,
             tools=case.get("tools"),

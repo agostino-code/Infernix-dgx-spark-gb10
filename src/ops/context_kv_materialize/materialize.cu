@@ -585,6 +585,14 @@ bool launch_projection(const Tensor& context, const Tensor& positions, const Ten
         launch_mma<H, KVHeads, 128, 64, 128, 2, false, true>(
             context, positions, counts, state_slots, device_layers, envelope, key_scratch, stream);
         return false;
+    case Route::Fused64Mid:
+        launch_mma<H, KVHeads, 128, 64, 128, 2, false, false>(
+            context, positions, counts, state_slots, device_layers, envelope, key_scratch, stream);
+        return false;
+    case Route::Fused64Wide:
+        launch_mma<H, KVHeads, 128, 64, 128, 2, true, true>(
+            context, positions, counts, state_slots, device_layers, envelope, key_scratch, stream);
+        return false;
     }
     throw std::logic_error("context_kv_materialize: invalid route");
 }

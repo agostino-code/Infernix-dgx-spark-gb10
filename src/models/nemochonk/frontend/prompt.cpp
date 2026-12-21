@@ -39,8 +39,9 @@ std::vector<Message> build_messages(const PromptInput& input, const PromptEncodi
     for (const ChatMessage& source : input.messages) {
         Message message;
         message.role = canonical_role(source.role);
-        if (message.role == ChatRole::Assistant && options.preserve_thinking &&
-            !source.reasoning_content.empty()) {
+        // NemoChonk (Mistral V15) always retains assistant reasoning across turns (never strips
+        // [THINK] chunks from conversation history, matching mistral-common InstructTokenizerV15).
+        if (message.role == ChatRole::Assistant && !source.reasoning_content.empty()) {
             message.chunks.push_back(Chunk{.thinking = true, .text = source.reasoning_content});
         }
         for (const MessagePart& part : source.parts) {
@@ -312,6 +313,18 @@ public:
         media_parts_.clear();
         const std::vector<Message> messages =
             normalize_messages(build_messages(input, options_, media_parts_));
+        if (options_.continue_final_assistant) {
+            if (messages.empty() || messages.back().role != ChatRole::Assistant) {
+                throw std::invalid_argument(
+                    "nemochonk frontend: assistant continuation requires a final assistant message");
+            }
+            for (const Chunk& chunk : messages.back().chunks) {
+                if (chunk.image_index.has_value()) {
+                    throw std::invalid_argument(
+                        "nemochonk frontend: assistant continuation cannot include media");
+                }
+            }
+        }
         const auto first_user = std::find_if(messages.begin(), messages.end(), [](const Message& m) {
             return m.role == ChatRole::User;
         });
@@ -320,7 +333,10 @@ public:
             switch (it->role) {
             case ChatRole::System: encode_system(*it); break;
             case ChatRole::User: encode_user(*it, it == first_user, input); break;
-            case ChatRole::Assistant: encode_assistant(*it); break;
+            case ChatRole::Assistant:
+                encode_assistant(*it,
+                                 options_.continue_final_assistant && std::next(it) == messages.end());
+                break;
             case ChatRole::Tool: encode_tool(*it); break;
             case ChatRole::Developer: break; // canonicalized in build_messages
             }
@@ -407,26 +423,75 @@ private:
                 control(resources_.controls.end_tools);
             }
             Json settings = Json::object();
+            if (options_.json_schema.has_value()) {
+                settings["json_schema"] = *options_.json_schema;
+            }
             settings["reasoning_effort"] = options_.reasoning_effort;
             control(resources_.controls.begin_model_settings);
             text(python_json_dump(settings));
             control(resources_.controls.end_model_settings);
         }
         control(resources_.controls.begin_inst);
-        encode_chunks(message.chunks, false);
+        // mistral_common V15 img_first: when a user turn has text followed by a single trailing
+        // image, move that image to the front of the turn ([INST][IMG]...[IMG_END]<text>[/INST]).
+        std::size_t n_img = 0;
+        std::size_t n_text = 0;
+        for (const Chunk& chunk : message.chunks) {
+            if (chunk.image_index.has_value()) {
+                ++n_img;
+            } else if (!chunk.thinking && !chunk.text.empty()) {
+                ++n_text;
+            }
+        }
+        const bool img_first =
+            n_img == 1U && n_text > 0U && !message.chunks.empty() &&
+            message.chunks.back().image_index.has_value();
+        if (img_first) {
+            std::vector<Chunk> reordered;
+            reordered.reserve(message.chunks.size());
+            reordered.push_back(message.chunks.back());
+            reordered.insert(reordered.end(), message.chunks.begin(),
+                             std::prev(message.chunks.end()));
+            encode_chunks(reordered, false);
+        } else {
+            encode_chunks(message.chunks, false);
+        }
         control(resources_.controls.end_inst);
     }
 
-    void encode_assistant(const Message& message) {
+    void encode_assistant(const Message& message, bool is_final_continuation) {
         writing_ = true;
-        encode_chunks(message.chunks, true);
+        // mistral_common V15: pure-text assistant turns (without [THINK] chunks and not an open
+        // continuation prefill) strip trailing ASCII spaces (' ') from the final text chunk.
+        const bool has_thinking =
+            std::any_of(message.chunks.begin(), message.chunks.end(),
+                        [](const Chunk& chunk) { return chunk.thinking; });
+        std::optional<std::size_t> strip_index;
+        if (!is_final_continuation && !has_thinking) {
+            for (std::size_t i = message.chunks.size(); i-- > 0;) {
+                if (!message.chunks[i].thinking && !message.chunks[i].image_index.has_value()) {
+                    if (!message.chunks[i].text.empty() && message.chunks[i].text.back() == ' ') {
+                        strip_index = i;
+                    }
+                    break;
+                }
+            }
+        }
+        if (strip_index.has_value()) {
+            std::vector<Chunk> trimmed = message.chunks;
+            std::string& t             = trimmed[*strip_index].text;
+            while (!t.empty() && t.back() == ' ') { t.pop_back(); }
+            encode_chunks(trimmed, true);
+        } else {
+            encode_chunks(message.chunks, true);
+        }
         for (const ToolCall& call : message.tool_calls) {
             control(resources_.controls.tool_calls);
             text(call.name);
             control(resources_.controls.args);
             text(normalized_arguments(call.arguments_json));
         }
-        control(resources_.controls.eos);
+        if (!is_final_continuation) { control(resources_.controls.eos); }
         writing_ = false;
     }
 
