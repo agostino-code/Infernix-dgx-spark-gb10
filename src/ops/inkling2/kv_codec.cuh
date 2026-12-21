@@ -233,7 +233,10 @@ __device__ __forceinline__ uint2 kv_encode_vq2(const float (&x)[4], int lane, st
         negative |= (yo < 0.0F ? 1U : 0U) << (4 * (1 - half) + j);
     }
     const bool odd = (__popc(negative) & 1) != 0;
-    const auto* book = ops::g_kv_cache_vq2_codebook_f32;
+    // The patterns in the encoders' scan order (DR-501): a word's parity against position p's pattern is its own xor
+    // kv_cache_vq2_position_odd(p).
+    const auto* book  = ops::g_kv_cache_vq2_encoder.magnitude;
+    const auto* signs = ops::g_kv_cache_vq2_encoder.sign;
     float best       = CUDART_INF_F;
     constexpr int kShare = kKVCacheVq2Patterns / 2 / Warps;
     const int first_p    = half * (kKVCacheVq2Patterns / 2) + warp * kShare;
@@ -247,7 +250,7 @@ __device__ __forceinline__ uint2 kv_encode_vq2(const float (&x)[4], int lane, st
         float norm = __fmul_rn(pattern[0], pattern[0]);
 #pragma unroll
         for (int j = 1; j < 8; ++j) { norm = __fmaf_rn(pattern[j], pattern[j], norm); }
-        const float d = kv_cache_vq2_pattern_distance(A, odd, pattern, norm);
+        const float d = kv_cache_vq2_pattern_distance(A, odd != ops::kv_cache_vq2_position_odd(p), pattern, norm);
         if (d < best) {
             best   = d;
             best_p = p;
@@ -279,7 +282,8 @@ __device__ __forceinline__ uint2 kv_encode_vq2(const float (&x)[4], int lane, st
         const float4 hi = __ldg(reinterpret_cast<const float4*>(book + 8 * p) + 1);
         const float pattern[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
         int levels[8];
-        code = kv_cache_vq2_word_code(A, negative, p, pattern, levels);
+        code = kv_cache_vq2_word_code(A, negative, ops::g_kv_cache_vq2_encoder.pattern[p], pattern, __ldg(signs + p),
+                                      levels);
 #pragma unroll
         for (int j = 0; j < 4; ++j) { c[j] = static_cast<float>(levels[4 * half + j]); }
     }
