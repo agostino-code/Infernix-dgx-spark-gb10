@@ -448,7 +448,7 @@ void ProgramImpl::walk_capture(std::size_t c, std::uint32_t layer) {
     const Lane& lane = lanes_[walk_.lane];
     std::optional<DeviceKVPageHandle> tail_page;
     if (tap.frontier % kBlock != 0) { tail_page = lane.pages.at(tap.frontier / kBlock - lane.prefix.page_base).handle(); }
-    prefix_->capture_group(tap.staged, layer, walk_.lane, tail_page, device_.stream);
+    prefix_->capture_group(tap.staged, layer, walk_.lane, tap.frontier, tail_page, device_.stream);
 }
 
 void ProgramImpl::walk_plan_taps(Lane& lane) {
