@@ -30,6 +30,7 @@ target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n10240_k2048.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/nemochonk.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/muse_glimmer.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/dspine2.cu"
 )
 
 target_sources(infernix_nvfp4_non_rdc PRIVATE

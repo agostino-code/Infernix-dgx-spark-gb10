@@ -217,7 +217,8 @@ models::qwen3_5::BundledDrafters artifact_drafters(const artifact::Reader& reade
 }
 
 void resolve_auto_speculative_backend(EngineOptions& options, models::Architecture architecture,
-                                      bool offloaded_experts, const models::qwen3_5::BundledDrafters& drafters) {
+                                      bool offloaded_experts, const models::qwen3_5::BundledDrafters& drafters,
+                                      bool dspine2_draft_model) {
     SpeculativeOptions& speculative = options.speculative;
     if (!speculative.backend_auto || options.purpose != EnginePurpose::Generation) { return; }
     // The choice follows each drafter's --draft-tokens auto measurement; a fixed length or a cut tuned
@@ -232,7 +233,10 @@ void resolve_auto_speculative_backend(EngineOptions& options, models::Architectu
     if (architecture == models::Architecture::Qwen4Exp) {
         // Inco AI's DFlash2 drafter (a companion artifact) decoded 8-26 % faster than the MTP layer on every
         // conversion measured (README "Qwen3.8-Flash-Next: DFlash2 against MTP", 2026-10-20).
-        if (!speculative.draft_model.empty()) {
+        if (!speculative.draft_model.empty() && dspine2_draft_model) {
+            speculative.backend = SpeculativeBackend::DSpine;
+            why                 = "the --draft-model DSpine2 drafter";
+        } else if (!speculative.draft_model.empty()) {
             speculative.backend = SpeculativeBackend::DFlash2;
             why                 = "the --draft-model drafter, Qwen3.8-Flash-Next's fastest measured";
         } else {
@@ -249,6 +253,7 @@ void resolve_auto_speculative_backend(EngineOptions& options, models::Architectu
     case SpeculativeBackend::Mtp: break;
     case SpeculativeBackend::DFlash: chosen = "dflash"; break;
     case SpeculativeBackend::DFlash2: chosen = "dflash2"; break;
+    case SpeculativeBackend::DSpine: chosen = "dspine"; break;
     case SpeculativeBackend::None:
         // Nothing to draft with: plain decode, and every drafter setting goes with the drafter (copy
         // proposals stay where the model verifies them alone).
@@ -377,10 +382,15 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
     // block drafters propose their whole block: Qwen3.8-Flash-Next's DFlash2 7; the Qwen3.5 planner
     // resolves its DFlash and DFlash2 blocks per configuration (resolve_auto_draft_length).
     const bool block_drafter = options.speculative.backend == SpeculativeBackend::DFlash ||
-                               options.speculative.backend == SpeculativeBackend::DFlash2;
+                               options.speculative.backend == SpeculativeBackend::DFlash2 ||
+                               options.speculative.backend == SpeculativeBackend::DSpine;
+    if (options.speculative.backend == SpeculativeBackend::DSpine && qwen4_exp &&
+        options.speculative.draft_model.empty() && options.purpose == EnginePurpose::Generation) {
+        throw std::invalid_argument("--spec dspine on Qwen4Exp needs the DSpine2 drafter artifact (--draft-model FILE)");
+    }
     if (options.speculative.draft_tokens_auto) {
         if (options.speculative.backend != SpeculativeBackend::Mtp && !block_drafter) {
-            throw std::invalid_argument("--draft-tokens auto requires --spec mtp, dflash, dflash2 or auto");
+            throw std::invalid_argument("--draft-tokens auto requires --spec mtp, dflash, dflash2, dspine or auto");
         }
         if (options.speculative.draft_tokens == 0 && (qwen4_exp || !block_drafter)) {
             options.speculative.draft_tokens = qwen4_exp ? 7U : 5U;
@@ -402,8 +412,10 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
             throw std::invalid_argument("speculative draft_min_p (--spec-min-p) must be in [0,1]");
         }
         const bool mtp = options.speculative.backend == SpeculativeBackend::Mtp;
-        if (qwen4_exp ? !mtp && options.speculative.backend != SpeculativeBackend::DFlash2 : !mtp) {
-            throw std::invalid_argument("--spec-min-p applies to --spec mtp (and dflash2 on Qwen3.8-Flash-Next) only");
+        if (qwen4_exp ? !mtp && options.speculative.backend != SpeculativeBackend::DFlash2 &&
+                            options.speculative.backend != SpeculativeBackend::DSpine
+                      : !mtp) {
+            throw std::invalid_argument("--spec-min-p applies to --spec mtp (and dflash2/dspine on Qwen4Exp) only");
         }
         // Qwen3.8-Flash-Next MTP with --draft-tokens auto cuts its drafts by their cumulative acceptance instead.
         if (qwen4_exp && mtp && options.speculative.draft_tokens_auto) {

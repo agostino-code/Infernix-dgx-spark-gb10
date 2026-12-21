@@ -87,6 +87,17 @@ extern const Nvfp4LinearShape kNvfp4N3072K768;
 extern const Nvfp4LinearShape kNvfp4N12288K3072;
 extern const Nvfp4LinearShape kNvfp4N3072K12288;
 extern const Nvfp4LinearShape kNvfp4N3072K6144;
+// Qwen4-35B-A3B DSpine2 drafter shapes (A16Only; kNvfp4N3072K4096 is defined in nemochonk.cu).
+extern const Nvfp4LinearShape kNvfp4N10496K2048;
+extern const Nvfp4LinearShape kNvfp4N1536K2048;
+extern const Nvfp4LinearShape kNvfp4N2048K12288;
+extern const Nvfp4LinearShape kNvfp4N2048K2048;
+extern const Nvfp4LinearShape kNvfp4N2048K6144;
+extern const Nvfp4LinearShape kNvfp4N2560K2048;
+extern const Nvfp4LinearShape kNvfp4N4096K6144;
+extern const Nvfp4LinearShape kNvfp4N4224K2048;
+extern const Nvfp4LinearShape kNvfp4N6144K2048;
+extern const Nvfp4LinearShape kNvfp4N8192K2048;
 // Qwen4-35B-A3B [12288,2048] GDN projection: split rows [0,8192) -> qkv [8192,T], [8192,12288) -> z [4096,T].
 void launch_nvfp4_n12288_k2048_split(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
                                      cudaStream_t stream,

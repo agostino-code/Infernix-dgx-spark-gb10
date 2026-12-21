@@ -42,13 +42,19 @@ struct ScreenedHeadPolicy {
     const float* audit_exact_logits = nullptr;
 };
 
-// Columns the screened heads (screened_head_top, screened_head_logits) serve in one call (1..16).
-inline constexpr std::int32_t kScreenedHeadMaxColumns = 16;
+// Columns a screened head serves in one call (1..64).
+inline constexpr std::int32_t kScreenedHeadMaxColumns = 64;
 // The head widths screened_head_top and screened_head_logits are built for: 2,560 (Qwen3.8-Flash-Next) and 2,048
 // (Qwen4-35B-A3B). A model of another width keeps its heads unscreened.
 [[nodiscard]] constexpr bool screened_head_width(std::int32_t hidden) noexcept { return hidden == 2560 || hidden == 2048; }
-// The ranks screened_head_top returns per column (1..4).
-inline constexpr std::int32_t kScreenedHeadMaxRanks = 4;
+// The ranks screened_head_top returns per column (1..16).
+inline constexpr std::int32_t kScreenedHeadMaxRanks = 16;
+
+/**
+ * Number of CTAs the screen launches for `head_rows`, `columns` and `hidden` on the current device.
+ */
+[[nodiscard]] int screened_head_screen_grid(std::int32_t head_rows, std::int32_t columns,
+                                            std::int32_t hidden = 2560);
 
 /**
  * Caller-owned transient capacity of screened_head_top and screened_head_logits for every column
@@ -144,7 +150,7 @@ void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight
 /**
  * screened_head_logits' rescored rows alone, without the logits of the others: per column t, the rows
  * P_t as screened_head_logits chooses them but with at least `ranks` of them (the screen's largest
- * listed scores, at most policy.rescored), and their exact logits.
+ * listed scores, at most policy.rescored), and their exact logits (or empty logits to list P_t alone).
  *
  * Logical shapes:
  *   x, head and screen as for screened_head_logits; rows I32 [cap, T], logits FP32 [cap, T] and
