@@ -141,6 +141,7 @@
   "__nv_static__target_attention_mma_cu__ZN8infernix6models12muse_glimmer_GLOBAL__N__target_attention_mma_cu16attention_kernelILb0ELNS_3ops8inkling27KvCodecE1ELb1ELb1ELb0EEEvNS2_4ArgsE": {"stack": 56, "local": 0},
   "__nv_static__target_attention_mma_cu__ZN8infernix6models12muse_glimmer_GLOBAL__N__target_attention_mma_cu16attention_kernelILb0ELNS_3ops8inkling27KvCodecE2ELb0ELb0EEEvNS2_4ArgsE": {"stack": 96, "local": 0},
   "__nv_static__target_attention_mma_cu__ZN8infernix6models12muse_glimmer_GLOBAL__N__target_attention_mma_cu16attention_kernelILb0ELNS_3ops8inkling27KvCodecE2ELb0ELb0ELb0EEEvNS2_4ArgsE": {"stack": 96, "local": 0},
+  "__nv_static__target_attention_mma_cu__ZN8infernix6models12muse_glimmer_GLOBAL__N__target_attention_mma_cu16attention_kernelILb0ELNS_3ops8inkling27KvCodecE3ELb0ELb0ELb0EEEvNS2_4ArgsE": {"stack": 24, "local": 0},
   "__nv_static__target_attention_mma_cu__ZN8infernix6models12muse_glimmer_GLOBAL__N__target_attention_mma_cu16attention_kernelILb0ELNS_3ops8inkling27KvCodecE5ELb0ELb0EEEvNS2_4ArgsE": {"stack": 24, "local": 0},
   "__nv_static__target_attention_mma_cu__ZN8infernix6models12muse_glimmer_GLOBAL__N__target_attention_mma_cu16attention_kernelILb0ELNS_3ops8inkling27KvCodecE5ELb0ELb0ELb0EEEvNS2_4ArgsE": {"stack": 24, "local": 0},
   "__nv_static__target_attention_mma_cu__ZN8infernix6models12muse_glimmer_GLOBAL__N__target_attention_mma_cu16attention_kernelILb0ELNS_3ops8inkling27KvCodecE6ELb0ELb0EEEvNS2_4ArgsE": {"stack": 24, "local": 0},
