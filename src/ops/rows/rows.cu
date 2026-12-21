@@ -31,16 +31,21 @@ __global__ void join_kernel(JoinSources sources, __nv_bfloat16* __restrict__ out
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
     if (r >= rows || t >= tokens) { return; }
-    int k = sources.count - 1;
-    for (int j = 1; j < sources.count; ++j) {
-        if (r < sources.begin[j]) {
-            k = j - 1;
-            break;
+    // The constants' indices are unrolled so the parameter arrays stay in the parameter bank rather
+    // than copying to local memory (the split kernels' fix below).
+    const __nv_bfloat16* data = sources.data[0];
+    int begin                 = sources.begin[0];
+    int width                 = sources.begin[1] - sources.begin[0];
+#pragma unroll
+    for (int j = 1; j < kMaxOutputs; ++j) {
+        if (j < sources.count && r >= sources.begin[j]) {
+            data  = sources.data[j];
+            begin = sources.begin[j];
+            width = sources.begin[j + 1] - sources.begin[j];
         }
     }
-    const int width = sources.begin[k + 1] - sources.begin[k];
     out[static_cast<std::size_t>(t) * rows + r] =
-        sources.data[k][static_cast<std::size_t>(t) * width + (r - sources.begin[k])];
+        data[static_cast<std::size_t>(t) * width + (r - begin)];
 }
 
 void require(bool condition, const char* message) {

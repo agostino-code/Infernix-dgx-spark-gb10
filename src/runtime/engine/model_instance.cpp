@@ -12,6 +12,7 @@
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/engine_plan.h"
 #include "runtime/engine/expert_memory.h"
+#include "infernix/ops/speculative_tree.h"
 #include "runtime/expert_offload/route_trace.h"
 #include "runtime/expert_offload/vram_monitor.h"
 
@@ -125,6 +126,10 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
     }
     if (!(options.lossless_noise_scale > 0.0F && options.lossless_noise_scale <= 1.0F)) {
         throw std::invalid_argument("lossless_noise_scale must be in (0, 1]");
+    }
+    // The parser takes the most columns any model does (Muse Glimmer 1.5's 64).
+    if (std::ranges::any_of(options.speculative.draft_tree_nodes, [](std::uint32_t nodes) { return nodes > ops::kSpeculativeTreeMaxNodes; })) {
+        throw std::invalid_argument("--draft-tree-nodes takes at most " + std::to_string(ops::kSpeculativeTreeMaxNodes) + " tokens on this model");
     }
 }
 
