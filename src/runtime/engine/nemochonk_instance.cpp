@@ -78,6 +78,9 @@ std::uint64_t parse_discrete_prefix_cache_reserve_bytes(bool enabled) noexcept {
 bool artifact_is_nemochonk(const artifact::Reader& reader) { return models::nemochonk::is_nemochonk(reader); }
 
 EngineOptions normalize_nemochonk_options(EngineOptions options) {
+    if (options.ban_cjk) {
+        throw std::invalid_argument("--ban-cjk applies to Qwen4Exp artifacts only; NemoChonk's sampler has no such mask");
+    }
     if (options.purpose == EnginePurpose::CausalScoring) {
         options.max_concurrency       = 1;
         options.max_pending_requests  = 1;

@@ -10,6 +10,8 @@
 
 namespace infernix::artifact {
 
+[[nodiscard]] std::uint16_t peft_factor_to_bf16(float value);
+
 // One adapted module of a Hugging Face PEFT LoRA adapter: W x becomes W x + scale * B (A x), with A [rank, in] and
 // B [out, rank] stored as the tensors named here.
 struct PeftLoraModule {
