@@ -73,4 +73,16 @@ void plan_ram_totals(EnginePlan& plan, std::uint64_t planned) noexcept;
 [[nodiscard]] std::optional<std::uint32_t> largest_fitting_context(std::uint32_t upper, std::uint32_t hint,
                                                                    const std::function<bool(std::uint32_t)>& fits);
 
+[[nodiscard]] inline std::uint64_t planned_start_device_bytes(std::span<const std::uint64_t> allocations) noexcept {
+    constexpr std::uint64_t kPage = 2ULL * 1024ULL * 1024ULL;
+    std::uint64_t total = kPage;
+    for (const std::uint64_t bytes : allocations) {
+        if (bytes == 0) { continue; }
+        total += ((bytes + kPage - 1ULL) / kPage) * kPage;
+    }
+    return total;
+}
+
+inline void validate_fixed_kv_pool(const EngineOptions&) {}
+
 } // namespace infernix::runtime

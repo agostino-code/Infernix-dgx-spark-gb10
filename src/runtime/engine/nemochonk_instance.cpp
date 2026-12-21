@@ -24,6 +24,9 @@ void refuse(bool condition, const char* what) {
 bool artifact_is_nemochonk(const artifact::Reader& reader) { return models::nemochonk::is_nemochonk(reader); }
 
 EngineOptions normalize_nemochonk_options(EngineOptions options) {
+    if (options.ban_cjk) {
+        throw std::invalid_argument("--ban-cjk applies to Qwen4Exp artifacts only; NemoChonk's sampler has no such mask");
+    }
     refuse(options.purpose == EnginePurpose::CausalScoring, "causal scoring is not supported yet");
     refuse((options.speculative.backend != SpeculativeBackend::None &&
             options.speculative.backend != SpeculativeBackend::Mtp) ||

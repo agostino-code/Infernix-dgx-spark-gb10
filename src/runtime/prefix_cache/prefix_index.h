@@ -295,6 +295,7 @@ struct PrefixIndexStats {
     std::uint64_t held_device_evictions   = 0;
     std::uint64_t held_snapshot_losses    = 0;
     std::uint64_t held_host_refusals      = 0;
+    std::uint64_t host_move_refusals      = 0;
     // SSD tier (§5.7): free slabs; snapshots whose image is only on the SSD; Host copies given up
     // because the SSD holds them (images and blocks); SSD copies given up (dead blocks, backups of
     // Host-resident images, SSD-only snapshots lost).
@@ -329,6 +330,8 @@ public:
     PrefixCacheIndex& operator=(const PrefixCacheIndex&) = delete;
 
     [[nodiscard]] const PrefixIndexConfig& config() const noexcept { return config_; }
+    [[nodiscard]] std::uint64_t hold_revision() const noexcept { return 0; }
+    [[nodiscard]] std::uint64_t availability_revision() const noexcept { return 0; }
 
     // Replaces the machine model used by choose() and snapshot valuation. Existing priorities
     // are refreshed.

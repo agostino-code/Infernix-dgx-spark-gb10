@@ -297,9 +297,11 @@ enum class FastPath : std::uint8_t {
     // 8-bit FP8 E4M3 Hyper-Connection residual stream H for wide prefill (>= 2048 columns): halves
     // residual DRAM bandwidth across HC/MoE sub-layers.
     HcI8Residual,
+    PromptA4Residual,
+    PromptInt8Scores,
 };
 
-inline constexpr std::array<FastPath, 48> kFastPaths{
+inline constexpr std::array<FastPath, 50> kFastPaths{
     FastPath::PromptPv8,           FastPath::DecodeSplit64,
     FastPath::Q8SlicedK,           FastPath::GdnConvFused,
     FastPath::QsaPrepareFused,     FastPath::Fp8A8Pair,
@@ -324,7 +326,8 @@ inline constexpr std::array<FastPath, 48> kFastPaths{
     FastPath::Bf16GdnState,        FastPath::BlockVerification,
     FastPath::UniverTrees,         FastPath::GdnTreeClosedForm,
     FastPath::GumbelSampling, FastPath::MtpRows,
-    FastPath::QsaBlk8Pool, FastPath::QsaHier64_16, FastPath::HcI8Residual};
+    FastPath::QsaBlk8Pool, FastPath::QsaHier64_16, FastPath::HcI8Residual,
+    FastPath::PromptA4Residual, FastPath::PromptInt8Scores};
 
 [[nodiscard]] constexpr const char* fast_path_name(FastPath path) noexcept {
     switch (path) {
@@ -376,6 +379,8 @@ inline constexpr std::array<FastPath, 48> kFastPaths{
     case FastPath::QsaBlk8Pool: return "qsa-blk8-pool";
     case FastPath::QsaHier64_16: return "qsa-hier64-16";
     case FastPath::HcI8Residual: return "hc-i8-residual";
+    case FastPath::PromptA4Residual: return "prompt-a4-residual";
+    case FastPath::PromptInt8Scores: return "prompt-int8-scores";
     }
     return "unknown";
 }
@@ -766,6 +771,11 @@ struct EngineOptions {
     std::optional<std::size_t> vram_headroom_bytes;
     bool vram_past_budget = false;
     std::uint32_t expert_tail_skip = 0;
+    // --ban-cjk (Qwen4Exp only): no sampled, verified or accepted token starts a CJK, kana, hangul or
+    // fullwidth character (text/script_ban.h), so a Vietnamese or German answer cannot switch into Chinese
+    // mid-sentence. Rows with a content constraint keep it too; a grammar that can only be satisfied
+    // with such a character fails as a dead end.
+    bool ban_cjk                       = false;
     std::uint32_t max_concurrency      = 1;
     std::uint32_t decision_lanes       = 0;
     std::uint32_t max_pending_requests = 16;
@@ -845,6 +855,9 @@ struct EngineOptions {
     std::vector<FastPath> fast_path_candidates;
     std::vector<FastPath> fast_path_exclusions;
     KvCacheStorage kv_cache            = KvCacheStorage::BFloat16;
+    bool kv_cache_auto                 = false;
+    bool head_screens                  = true;
+    bool dynamic_ablation              = false;
     std::optional<KvCacheStorage> kv_window_cache;
     LogitsDtype logits_dtype           = LogitsDtype::FP32;
     SpeculativeOptions speculative;
@@ -1006,6 +1019,7 @@ struct TokenConstraint {
 
 // One constrained output token and the model's distribution over its step's permitted tokens.
 struct ConstrainedDraw {
+    bool log_mass = false;
     TokenId token = 0;
     // Renormalized over the step's permitted tokens, in the step's order (temperature 1, before
     // penalties).
@@ -1320,6 +1334,7 @@ struct PromptOptions {
     std::vector<std::string> withdrawn_tool_names;
     bool open_tool_names          = false;
     bool declared_parameter_names = false;
+    std::optional<std::uint32_t> loop_passes;
     bool open_answer              = false;
 };
 
@@ -1398,6 +1413,7 @@ struct PromptInput {
 struct ChatTokens {
     std::vector<TokenId> ids;
     std::vector<std::uint8_t> generated;
+    bool generated_marked = true;
 };
 
 enum class RequestErrorKind : std::uint8_t {
@@ -1908,6 +1924,15 @@ struct ExpertCacheTotals {
     std::uint64_t cpu_served = 0; // misses computed by the CPU expert team
 };
 
+struct AblationGateDecision {
+    double score                       = 0.0;
+    double threshold                   = 0.0;
+    bool cut                           = false;
+    std::uint32_t cut_prefill_tokens   = 0;
+    std::uint32_t stock_prefill_tokens = 0;
+    std::optional<std::uint32_t> turn;
+};
+
 struct GenerationResult {
     // Unique within this Engine instance; diagnostic correlation only.
     std::uint64_t engine_request_id = 0;
@@ -1972,6 +1997,8 @@ inline constexpr std::uint32_t kMaximumScoreTopTokens = 256;
 // Distribution outputs of Engine::score_tokens beyond every target token's log-probability. All
 // log-probabilities are over the model's public tokens.
 struct ScoreOptions {
+    bool hidden_states_at_last_user_end = false;
+    bool prompt_templated               = false;
     std::uint32_t top_k = 0;
     std::uint32_t candidates_per_position = 0;
     std::vector<TokenId> candidates;
@@ -2438,6 +2465,8 @@ struct ModelMetadata {
 };
 
 struct LoadSummary {
+    bool draft_head_screen = false;
+    bool dynamic_ablation  = false;
     std::string architecture;
     std::string model_name;
     std::string cuda_sync_mode;

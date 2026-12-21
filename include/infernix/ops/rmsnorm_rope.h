@@ -45,7 +45,8 @@ void rmsnorm_rope(const Tensor& positions, const Tensor& norm_weight, Tensor& x,
 // No intermediate BF16 normalization boundary is introduced. theta=1e7 with factor=1 delegates
 // to the original exact implementation; no allocation or mutable state.
 void rmsnorm_rope(const Tensor& positions, const Tensor& q_norm_weight, const Tensor& k_norm_weight,
-                  const PreparedRope& prepared, Tensor& q, Tensor& k, cudaStream_t stream);
+                  const PreparedRope& prepared, Tensor& q, Tensor& k, cudaStream_t stream,
+                  float epsilon = 1.0e-6F);
 void rmsnorm_rope(const Tensor& positions, const Tensor& norm_weight, const PreparedRope& prepared,
                   Tensor& x, cudaStream_t stream);
 

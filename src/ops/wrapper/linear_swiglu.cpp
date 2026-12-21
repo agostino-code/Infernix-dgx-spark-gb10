@@ -116,7 +116,11 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
 }
 
 void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, LinearPolicy policy,
-                   WorkspaceArena& ws, cudaStream_t stream, LinearRoutes routes) {
+                   WorkspaceArena& ws, cudaStream_t stream, LinearRoutes routes,
+                   const LoraAddend* lora) {
+    if (lora != nullptr) {
+        throw std::runtime_error("linear_swiglu(LoraAddend) not supported in this build");
+    }
     validate_policy(policy);
     if (!valid_linear_routes(routes)) {
         throw std::invalid_argument("linear_swiglu: invalid route flags");
@@ -241,6 +245,12 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
 void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, WorkspaceArena& ws,
                    cudaStream_t stream) {
     linear_swiglu(x, gate_up_weight, out, LinearPolicy::A16Only, ws, stream);
+}
+
+std::size_t rounded_mlp_fused_nvfp4_workspace_bytes(std::int32_t) { return 0; }
+void rounded_mlp_fused_nvfp4(const Tensor&, const Weight&, const Weight&, Tensor&, WorkspaceArena&,
+                             cudaStream_t) {
+    throw std::runtime_error("rounded_mlp_fused_nvfp4 not linked on this branch");
 }
 
 } // namespace infernix::ops

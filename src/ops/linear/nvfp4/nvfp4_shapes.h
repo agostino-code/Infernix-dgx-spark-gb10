@@ -12,6 +12,10 @@ struct Nvfp4LinearShape {
     void (*pair)(const Tensor&, const Weight&, Tensor&, Nvfp4A4Workspace, cudaStream_t) = nullptr;
     std::int32_t pair_min_tokens = 0;
     Nvfp4Launch a16_rht16_decode = nullptr;
+    Nvfp4Launch invariant        = nullptr;
+    bool fp32_output             = false;
+    void (*residual)(const Tensor&, const Weight&, Tensor&, WorkspaceArena&, cudaStream_t) = nullptr;
+    std::size_t (*residual_bytes)(std::int32_t max_tokens)                                 = nullptr;
 };
 
 extern const Nvfp4LinearShape kNvfp4N14336K5120;
@@ -105,4 +109,11 @@ void launch_nvfp4_n9856_k2048_split(const Tensor& x, const Weight& weight, Tenso
                                     LinearPolicy policy = LinearPolicy::A16Only,
                                     LinearRoutes routes = LinearRoutes::Exact,
                                     WorkspaceArena* workspace = nullptr);
+extern const Nvfp4LinearShape kNvfp4N8704K6656;
+extern const Nvfp4LinearShape kNvfp4N6656K4096;
+extern const Nvfp4LinearShape kNvfp4N39936K6656;
+extern const Nvfp4LinearShape kNvfp4N6656K19968;
+extern const Nvfp4LinearShape kNvfp4N6656K33280;
+extern const Nvfp4LinearShape kNvfp4N8960K1536;
+
 } // namespace infernix::ops::detail

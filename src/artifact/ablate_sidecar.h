@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <optional>
 #include <vector>
 
 namespace infernix::artifact {
@@ -48,6 +49,16 @@ public:
     // out-of-range alpha, an out-of-range layer key, a degenerate direction on a cut layer, no `generation.source`)
     // throws std::runtime_error. Never a silent no-op: a flag pointing at a broken sidecar must fail the boot, not
     // serve uncut.
+    struct Gate {
+        std::vector<std::uint32_t> layers;
+        std::vector<double> weights;
+        double threshold_off = 0.0, threshold_on = 0.0;
+        std::vector<float> direction;
+        std::string calibration;
+        [[nodiscard]] double threshold(bool thinking) const noexcept { return thinking ? threshold_on : threshold_off; }
+    };
+    std::optional<Gate> gate;
+
     [[nodiscard]] static AblateSidecar load(const std::filesystem::path& json_path, std::uint32_t n_layers,
                                             std::uint32_t hidden_size);
     // The direction file `json_path` names, beside it (for the saved prefix cache's fingerprint); empty when the JSON

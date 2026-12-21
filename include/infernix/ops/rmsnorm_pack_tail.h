@@ -33,6 +33,6 @@ namespace infernix::ops {
  * persistent state effect.
  */
 void rmsnorm_pack_tail(const Tensor& input, const Tensor& weight, Tensor& output,
-                       cudaStream_t stream);
+                       cudaStream_t stream, float epsilon = 1.0e-6F);
 
 } // namespace infernix::ops
