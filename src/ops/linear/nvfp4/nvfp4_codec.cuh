@@ -363,6 +363,15 @@ quantize_nvfp4_terms_k16_packed(const uint4 packed0, const uint4 packed1, float 
     for (int pair = 0; pair < 8; ++pair) { values[pair] = bf16x2_bits_to_float2(represented[pair]); }
     if constexpr (Rht16) { rht16_inplace(values); }
 
+    // The reciprocal quotient's scale and codes must be bit-identical to quantize_nvfp4_k16:
+    // that encoder computes max over the unscaled values, then input_scale * max as the scale,
+    // and multiplies each value by input_scale * (1 / scale). The generic term loop below
+    // multiplies by the divisor first and would round differently.
+    if constexpr (Terms == 1 && Reciprocal) {
+        terms[0] = quantize_nvfp4_k16_packed<true, Rht16>(packed0, packed1, input_scale_divisor);
+        return;
+    }
+
     float2 remainder[8];
 #pragma unroll
     for (int pair = 0; pair < 8; ++pair) {

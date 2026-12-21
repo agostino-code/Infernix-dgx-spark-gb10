@@ -3,6 +3,7 @@
 #include "artifact/views.h"
 #include "core/arena.h"
 #include "core/device.h"
+#include "core/temporary_switches.h"
 #include "core/nvtx.h"
 #include "infernix/ops/linear.h"
 #include "infernix/ops/linear_swiglu.h"
@@ -85,7 +86,8 @@ std::size_t linear_bytes(int rows) {
 // adapter's terms need the values between them, and a build without the fused op (this branch) must split rather than
 // call the unlinked kernel. When the fused op is linked the prompt-width threshold returns.
 bool split_mlp(std::uint32_t rows, bool lora) {
-    return lora || rows < static_cast<std::uint32_t>(ops::kRoundedMlpFusedMinTokens) ||
+    return lora || temporary_switches::flag("INFERNIX_TMP_MUSE_SPLIT_MLP") ||
+           rows < static_cast<std::uint32_t>(ops::kRoundedMlpFusedMinTokens) ||
            !ops::rounded_mlp_fused_nvfp4_linked();
 }
 
