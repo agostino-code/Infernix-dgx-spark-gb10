@@ -70,3 +70,8 @@ required before they can be evaluated.
   needed for that gate.
 - The Qwen4 forward real test requires a token list argument and skips without it; the default
   build/test suite and the targeted non-real Qwen4 tests passed.
+
+- Qwen4 `k4v2` real forward check on the same target artifact (`infernix_qwen4_exp_forward_real_test
+  "1 2 3 4" --kv k4v2`): **passed** (`forward checks passed`; prefill and batched-decode top-5
+  matched, zero row difference). This is the real check for the retained VQ2 value codec inside the
+  `k4v2` storage after 986a.
