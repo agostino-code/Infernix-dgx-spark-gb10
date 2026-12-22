@@ -1146,7 +1146,9 @@ public:
         std::uint8_t* vision_emb_buf = nullptr;
         std::size_t vision_emb_cap   = 0;
         std::vector<std::uint32_t> vision_emb_offsets;
-        bool vision_encoded = false;
+        std::vector<std::uint8_t> vision_img_encoded;
+        bool vision_layout_ready = false;
+        bool vision_encoded      = false;
         std::uint32_t reused_tokens = 0;
         PrefixReusePath reuse_path  = PrefixReusePath::Root;
         const std::uint8_t* saved_prefix_hidden = nullptr;
@@ -2219,12 +2221,15 @@ public:
             lane.vision_emb_cap = 0;
         }
         lane.vision_emb_offsets.clear();
-        lane.vision_encoded = false;
+        lane.vision_img_encoded.clear();
+        lane.vision_layout_ready = false;
+        lane.vision_encoded      = false;
     }
 
-    void ensure_lane_vision_encoded(Lane& lane, std::uint32_t from_pos) {
-        if (lane.images.empty() || lane.vision_encoded) { return; }
+    void ensure_lane_vision_layout(Lane& lane, std::uint32_t from_pos) {
+        if (lane.images.empty() || lane.vision_layout_ready) { return; }
         lane.vision_emb_offsets.assign(lane.images.size(), UINT32_MAX);
+        lane.vision_img_encoded.assign(lane.images.size(), 0U);
         std::uint64_t total_nm = 0;
         for (std::size_t i = 0; i < lane.images.size(); ++i) {
             const auto& img = lane.images[i];
@@ -2232,6 +2237,7 @@ public:
             lane.vision_emb_offsets[i] = static_cast<std::uint32_t>(total_nm);
             total_nm += static_cast<std::uint64_t>(img.merged_tokens());
         }
+        lane.vision_layout_ready = true;
         if (total_nm == 0) {
             lane.vision_encoded = true;
             return;
@@ -2246,10 +2252,44 @@ public:
             check_cuda(cudaMalloc(&lane.vision_emb_buf, need), "the vision embeddings alloc");
             lane.vision_emb_cap = need;
         }
+    }
+
+    std::uint32_t cap_chunk_for_vision_share(Lane& lane, std::uint32_t begin, std::uint32_t count,
+                                             std::uint32_t max_new_images = 2U) {
+        ensure_lane_vision_layout(lane, begin);
+        if (lane.vision_encoded || count <= 1U) { return count; }
+        const std::uint32_t end = begin + count;
+        std::uint32_t seen_new  = 0U;
+        for (std::size_t i = 0; i < lane.images.size(); ++i) {
+            if (lane.vision_emb_offsets[i] == UINT32_MAX || lane.vision_img_encoded[i] != 0U) {
+                continue;
+            }
+            const auto& img              = lane.images[i];
+            const std::uint32_t img_end  = img.first_token + img.token_count;
+            if (img_end <= begin) { continue; }
+            if (img.first_token >= end) { break; }
+            ++seen_new;
+            if (seen_new > max_new_images && img.first_token > begin) {
+                return std::min(count, img.first_token - begin);
+            }
+        }
+        return count;
+    }
+
+    void encode_chunk_vision_images(Lane& lane, std::uint32_t begin, std::uint32_t count) {
+        if (lane.images.empty() || lane.vision_encoded || count == 0U) { return; }
+        ensure_lane_vision_layout(lane, begin);
+        if (lane.vision_encoded) { return; }
+        const std::uint32_t end = begin + count;
+        bool all_done           = true;
         for (std::size_t i = 0; i < lane.images.size(); ++i) {
             const std::uint32_t off = lane.vision_emb_offsets[i];
-            if (off == UINT32_MAX) { continue; }
+            if (off == UINT32_MAX || lane.vision_img_encoded[i] != 0U) { continue; }
             const auto& img = lane.images[i];
+            if (img.first_token + img.token_count <= begin || img.first_token >= end) {
+                all_done = false;
+                continue;
+            }
             const std::int32_t nm = img.merged_tokens();
             Tensor img_out(lane.vision_emb_buf + static_cast<std::size_t>(off) * H * 2U,
                            DType::BF16, {H, nm});
@@ -2259,8 +2299,9 @@ public:
                 .patches      = *img.patches,
             };
             execution::encode_vision_image(params, config, input, img_out, *arena, stream);
+            lane.vision_img_encoded[i] = 1U;
         }
-        lane.vision_encoded = true;
+        if (all_done) { lane.vision_encoded = true; }
     }
 
     std::optional<execution::VisionOverlay>
@@ -2363,6 +2404,9 @@ public:
                 ? std::min<std::uint32_t>(prefill_chunk, 2048U)
                 : prefill_chunk;
         std::uint32_t count    = std::min(step_chunk, remaining);
+        if (other_lane_decoding(idx) && !lane.images.empty() && !lane.vision_encoded) {
+            count = cap_chunk_for_vision_share(lane, begin, count, 2U);
+        }
         bool is_structural_tap = false;
         if (options.context_cache_enabled) {
             for (const std::uint32_t tap : lane.tap_frontiers) {
@@ -2376,7 +2420,7 @@ public:
             }
         }
         const bool is_final = (begin + count >= n);
-        ensure_lane_vision_encoded(lane, begin);
+        encode_chunk_vision_images(lane, begin, count);
         {
             auto scope = arena->scope();
             Tensor ids_part = arena->alloc(DType::I32, {static_cast<std::int32_t>(count)});
@@ -3358,7 +3402,7 @@ public:
         for (std::int32_t b = 0; b < B; ++b) {
             const std::uint32_t r0 = static_cast<std::uint32_t>(b * T_per);
             base_mask |= (1ULL << r0);
-            if (B == 1 && T_per >= 2) { lead_mask |= (1ULL << (r0 + 1U)); }
+            if (T_per >= 2) { lead_mask |= (1ULL << (r0 + 1U)); }
         }
 
         // 3. Assemble target verify input ids [T_per, B] into d_batch_ids.
@@ -4059,8 +4103,11 @@ public:
         }
 
         std::uint64_t base_mask = 0ULL;
+        std::uint64_t lead_mask = 0ULL;
         for (std::int32_t b = 0; b < B; ++b) {
-            base_mask |= (1ULL << static_cast<std::uint32_t>(b * T_per));
+            const std::uint32_t r0 = static_cast<std::uint32_t>(b * T_per);
+            base_mask |= (1ULL << r0);
+            if (T_per >= 2) { lead_mask |= (1ULL << (r0 + 1U)); }
         }
         const bool allow_draft_prune = !options.reproducible;
 
@@ -4080,24 +4127,28 @@ public:
                         options.use_cuda_graph
                             ? select_batch_graph(B, T_per, true, allow_draft_prune, base_mask,
                                                  ids_t.data, hid_t.data, nullptr, argmax_t.data,
-                                                 st_ptrs, rep_ptrs)
+                                                 st_ptrs, rep_ptrs, nullptr, nullptr, nullptr,
+                                                 nullptr, nullptr, nullptr, lead_mask)
                             : nullptr;
                     execution::batch_trunk_forward(params, config, B, T_per, ids_t, hid_t, nullptr,
                                                    &argmax_t, *arena, execution, st_ptrs.data(),
                                                    rep_ptrs.data(), allow_draft_prune, base_mask,
-                                                   &moe_side, bg, options.fast_paths);
+                                                   &moe_side, bg, options.fast_paths, nullptr,
+                                                   nullptr, nullptr, nullptr, lead_mask);
                 } else {
                     Tensor lg_t(d_verify_logits, logit_dtype(), {vocab, T_tot});
                     execution::BatchDecodeGraph* bg =
                         options.use_cuda_graph
                             ? select_batch_graph(B, T_per, true, allow_draft_prune, base_mask,
                                                  ids_t.data, hid_t.data, lg_t.data, nullptr,
-                                                 st_ptrs, rep_ptrs)
+                                                 st_ptrs, rep_ptrs, nullptr, nullptr, nullptr,
+                                                 nullptr, nullptr, nullptr, lead_mask)
                             : nullptr;
                     execution::batch_trunk_forward(params, config, B, T_per, ids_t, hid_t, &lg_t,
                                                    nullptr, *arena, execution, st_ptrs.data(),
                                                    rep_ptrs.data(), allow_draft_prune, base_mask,
-                                                   &moe_side, bg, options.fast_paths);
+                                                   &moe_side, bg, options.fast_paths, nullptr,
+                                                   nullptr, nullptr, nullptr, lead_mask);
                     ops::argmax(lg_t, argmax_t, vocab, stream);
                 }
             }
@@ -4191,25 +4242,28 @@ public:
                             ? select_batch_graph(B, T_per, true, allow_draft_prune, base_mask,
                                                  ids_t.data, hid_t.data, nullptr, nullptr, st_ptrs,
                                                  rep_ptrs, nullptr, compact_out.ids.data,
-                                                 compact_out.logits.data, compact_out.counts.data)
+                                                 compact_out.logits.data, compact_out.counts.data,
+                                                 nullptr, nullptr, lead_mask)
                             : nullptr;
                     execution::batch_trunk_forward(params, config, B, T_per, ids_t, hid_t, nullptr,
                                                    nullptr, *arena, execution, st_ptrs.data(),
                                                    rep_ptrs.data(), allow_draft_prune, base_mask,
                                                    &moe_side, bg, options.fast_paths, nullptr,
-                                                   &compact_out);
+                                                   &compact_out, nullptr, nullptr, lead_mask);
                 } else {
                     lg_t = Tensor(d_verify_logits, logit_dtype(), {vocab, T_tot});
                     execution::BatchDecodeGraph* bg =
                         options.use_cuda_graph
                             ? select_batch_graph(B, T_per, true, allow_draft_prune, base_mask,
                                                  ids_t.data, hid_t.data, lg_t.data, nullptr,
-                                                 st_ptrs, rep_ptrs)
+                                                 st_ptrs, rep_ptrs, nullptr, nullptr, nullptr,
+                                                 nullptr, nullptr, nullptr, lead_mask)
                             : nullptr;
                     execution::batch_trunk_forward(params, config, B, T_per, ids_t, hid_t, &lg_t,
                                                    nullptr, *arena, execution, st_ptrs.data(),
                                                    rep_ptrs.data(), allow_draft_prune, base_mask,
-                                                   &moe_side, bg, options.fast_paths);
+                                                   &moe_side, bg, options.fast_paths, nullptr,
+                                                   nullptr, nullptr, nullptr, lead_mask);
                 }
             }
             if (any_constrained) {
@@ -5392,7 +5446,7 @@ public:
                 : prefill_chunk;
         const std::uint32_t count = std::min(step_chunk, remaining);
         const bool is_final       = (begin + count >= lane.replay_target);
-        ensure_lane_vision_encoded(lane, begin);
+        encode_chunk_vision_images(lane, begin, count);
         {
             auto scope = arena->scope();
             Tensor ids_part    = arena->alloc(DType::I32, {static_cast<std::int32_t>(count)});
