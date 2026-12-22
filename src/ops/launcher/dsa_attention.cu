@@ -114,11 +114,32 @@ void dsa_batch_append_kvi_launch(std::int32_t lanes, std::int32_t tokens_per_lan
     CUDA_CHECK(cudaGetLastError());
 }
 
+void dsa_mask_indexer_scores_tree_launch(Tensor& scores, const std::int32_t* tree_masks,
+                                         std::int32_t start_position, cudaStream_t stream) {
+    const std::int32_t n     = scores.ne[0];
+    const std::int32_t width = scores.ne[1];
+    if (width <= 0 || n <= 0) return;
+    dsa_mask_indexer_scores_tree_kernel<<<static_cast<unsigned>(width), 32U, 0, stream>>>(
+        static_cast<float*>(scores.data), tree_masks, n, start_position, width);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void dsa_compact_tree_kv_launch(std::int32_t layers, const DsaCompactTreeTargets& targets,
+                                std::int32_t start_position, std::int32_t kd, std::int32_t id,
+                                bool fp8_kv, bool fp8_ik, const std::int32_t* accepted_path,
+                                std::int32_t kept, cudaStream_t stream) {
+    if (layers <= 0 || kept <= 1) return;
+    const dim3 grid(static_cast<unsigned>(kept - 1), static_cast<unsigned>(layers), 3U);
+    dsa_compact_tree_kv_kernel<<<grid, 64U, 0, stream>>>(
+        targets, start_position, kd, id, fp8_kv, fp8_ik, accepted_path, kept);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void dsa_attention_launch(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor* idx,
                           std::int32_t start_position, Tensor& out, float scale,
                           cudaStream_t stream, WorkspaceArena* workspace,
                           const Tensor* k_scales, const Tensor* v_scales,
-                          bool batch_split_attention) {
+                          bool batch_split_attention, const std::int32_t* tree_masks) {
     const std::int32_t d = q.ne[0], heads = q.ne[1], tokens = q.ne[2];
     const std::int32_t n    = k.ne[1];
     const std::int32_t topk = idx != nullptr ? idx->ne[0] : n;
@@ -160,7 +181,7 @@ void dsa_attention_launch(const Tensor& q, const Tensor& k, const Tensor& v, con
                 idx != nullptr ? static_cast<const std::int32_t*>(idx->data) : nullptr,
                 start_position, static_cast<__nv_bfloat16*>(out.data),
                 static_cast<float*>(part_o.data), static_cast<float*>(part_m.data),
-                static_cast<float*>(part_l.data), tokens, n, topk, splits, scale));
+                static_cast<float*>(part_l.data), tokens, n, topk, splits, scale, tree_masks));
             const pdl::LaunchConfig merge_cfg{
                 dim3(static_cast<std::uint32_t>(tokens), static_cast<std::uint32_t>(heads)),
                 dim3(dsa_flash_detail::kD), 0, stream};
@@ -180,7 +201,7 @@ void dsa_attention_launch(const Tensor& q, const Tensor& k, const Tensor& v, con
             static_cast<const __nv_bfloat16*>(q.data), k.data, v.data, ks_ptr, vs_ptr,
             idx != nullptr ? static_cast<const std::int32_t*>(idx->data) : nullptr,
             start_position, static_cast<__nv_bfloat16*>(out.data), nullptr, nullptr, nullptr,
-            tokens, n, topk, 1, scale));
+            tokens, n, topk, 1, scale, tree_masks));
         return;
     }
 
@@ -195,7 +216,7 @@ void dsa_attention_launch(const Tensor& q, const Tensor& k, const Tensor& v, con
                                 ks_ptr, vs_ptr,
                                 idx != nullptr ? static_cast<const std::int32_t*>(idx->data) : nullptr,
                                 start_position, static_cast<__nv_bfloat16*>(out.data), d, heads,
-                                tokens, n, topk, scale));
+                                tokens, n, topk, scale, tree_masks));
 }
 
 } // namespace infernix::ops::detail

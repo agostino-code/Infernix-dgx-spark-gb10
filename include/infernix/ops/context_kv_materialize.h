@@ -26,6 +26,8 @@ struct ContextKVMaterializeLayerView {
     Weight value_weight;
     Tensor key_norm_weight;
     CyclicKVCacheLayerView cache;
+    bool apply_rope = true;
+    bool cyclic     = true;
 };
 
 /**
