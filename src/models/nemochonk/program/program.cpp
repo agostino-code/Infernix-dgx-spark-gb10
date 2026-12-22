@@ -1984,6 +1984,7 @@ public:
         root.reuse_path = PrefixReusePath::Root;
         if (!options.context_cache_enabled || (base == nullptr && resume == nullptr)) return {root};
         const ResumeStateImpl* rs = ContractAccess::resume(resume);
+        if (rs == nullptr && !base->impl_->options.allow_prefix_reuse) return {root};
         const std::vector<TokenId>& req = rs != nullptr ? rs->tokens : base->impl_->tokens;
         const std::vector<ImageTag>& req_tags = rs != nullptr ? rs->image_tags : base->impl_->image_tags;
         const bool allow_exact = (rs != nullptr);
@@ -2408,7 +2409,7 @@ public:
             count = cap_chunk_for_vision_share(lane, begin, count, 2U);
         }
         bool is_structural_tap = false;
-        if (options.context_cache_enabled) {
+        if (options.context_cache_enabled && lane.options && lane.options->allow_prefix_reuse) {
             for (const std::uint32_t tap : lane.tap_frontiers) {
                 if (tap <= begin || tap >= n || tap > max_cached_tokens) { continue; }
                 if ((tap - begin) < 128U || (tap - begin) >= count) { continue; }
@@ -2486,7 +2487,8 @@ public:
             const std::uint8_t* last_col = static_cast<const std::uint8_t*>(hidden_part.data) +
                                            static_cast<std::size_t>(count - 1) * H * 2;
             // Save prefix tap snapshot at prompt end (<= max_cached_tokens), structural tap, or tap boundary.
-            if (next_pos <= max_cached_tokens &&
+            if (lane.options && lane.options->allow_prefix_reuse &&
+                next_pos <= max_cached_tokens &&
                 (is_final || is_structural_tap || (next_pos % kTapStep) == 0)) {
                 std::vector<TokenId> prefix_toks(lane.prompt.begin(),
                                                  lane.prompt.begin() + next_pos);
@@ -5177,7 +5179,8 @@ public:
                 lane.pos = lane.round_start + static_cast<std::int32_t>(take);
             }
             const std::int32_t st_pos = states[idx].position;
-            if (d.terminal && last_hiddens != nullptr && st_pos > 0 && lane.pos == st_pos &&
+            if (d.terminal && lane.options && lane.options->allow_prefix_reuse &&
+                last_hiddens != nullptr && st_pos > 0 && lane.pos == st_pos &&
                 static_cast<std::size_t>(st_pos) <= lane.history_tokens.size() &&
                 static_cast<std::uint32_t>(st_pos) <= max_cached_tokens) {
                 std::vector<TokenId> snap_toks(lane.history_tokens.begin(),
