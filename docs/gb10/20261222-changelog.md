@@ -217,3 +217,12 @@ report; the other arms showed no resolved gain in 3 blocks. The 0.008 step-cost 
 promising 3-block decode ratio 1.0352 but in a 6-block confirmation gave 1.0024 (noise 0.9949,
 p=0.562; prefill 0.9969). No variant was adopted; defaults remain and the full D3 replay-corpus
 refit is still open.
+
+## 11. D1 experiment: adaptive DSpine2 multi-row width (2026-12-22)
+
+Implemented a first D1-aligned policy (DSpine2 rows pay a 0.31 proposal surcharge, DFlash2 priors
+disabled, row cycles measured, adaptive K from `rows_cost`) behind
+`INFERNIX_DSPINE_ROWS_ADAPTIVE`. On the real Qwen4-35B-A3B FastQ-RHT16 + DSpine2 route at c4
+(2048+64 tokens, interleaved ABBA, 3 blocks) decode pooled ratio was 1.0025 (noise 1.0061) and
+prefill 0.9993: no gain, so the policy was reverted and fixed width 4 retained. The full upstream
+D1 cost-model port remains open.
