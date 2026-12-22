@@ -172,10 +172,17 @@ Per token, all full-attention layers, K+V including scales (from paged-kv §4.3)
 | VQ2 | 132 B | 8.3 KiB | 0.52 MiB | 2.6 KiB | 0.16 MiB |
 
 MTP adds one layer's worth of pages to the bundle (+1/16 for 27B). A DFlash draft with
+<<<<<<< HEAD
 full-attention layers adds its own BF16 pool. K4V2 and VQ2 also keep an exact recent-key window
-in every StateImage (paged-kv §9.3): 1088 × KV heads × 536 B per attention layer, about 39.7 MB
-for 27B with MTP (17 layers × 4 heads), so their checkpoint images are that much larger than the
-other profiles'.
+in every StateImage (paged-kv §9.3): 1088 × KV heads × 536 B per attention layer on the Device, about
+39.7 MB for 27B with MTP (17 layers × 4 heads), of which a Host image keeps the 833 rows a resume can
+read, about 30.4 MB, so their checkpoint images are that much larger than the other profiles'.
+=======
+full-attention layers adds its own BF16 pool. K4V2 also keeps an exact recent-key window
+in every StateImage (paged-kv §9.3): 1088 × KV heads × 536 B per attention layer on the Device, about
+39.7 MB for 27B with MTP (17 layers × 4 heads), of which a Host image keeps the 833 rows a resume can
+read, about 30.4 MB, so its checkpoint images are that much larger than the other profiles'.
+>>>>>>> 8fd8f9f87 (perf(prefix-cache): keep only the exact-window rows a resume can read in Host snapshots)
 
 ### 3.2 State image
 
@@ -590,12 +597,14 @@ A restore batch never holds its admission. `submit_restore` enqueues it on the r
 the order a forward pass reads it, recording an event after each part:
 
 1. the **prelude**: the snapshot tail bundle, every restored block's backend page, and the image's
-   continuation hidden and DFlash local state;
+   continuation hidden, DFlash local state and MTP KV window (K4V2);
 2. then, for each model layer in forward order, that layer's state: a full-attention layer's KV
-   planes of every restored block, or a linear-attention layer's conv and recurrent state.
+   planes of every restored block and its KV window, or a linear-attention layer's conv and
+   recurrent state. Until 2026-12-21 every layer's window (39.7 MB for 27B) landed in the prelude,
+   so a resume's first token waited for all of it.
 
 `land_restore` makes the compute stream wait for the prelude (activation copies the tail and the
-MTP bridge reads the backend pages and hidden) and hands the lane a ticket for the per-layer
+MTP bridge reads the backend pages, the hidden and MTP's window) and hands the lane a ticket for the per-layer
 events. The lane's first prefill pass waits for each layer's event just before that layer
 (`TextContext::run_layers`), so it computes the early layers while later ones are still arriving;
 later passes are stream-ordered behind it. The chunk function itself looks the events up by
