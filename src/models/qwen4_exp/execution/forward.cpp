@@ -1426,10 +1426,10 @@ Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, const A
             }
         }
     }
-    // The vector-quantized storages' exact window is addressed by the sequences' state slots.
+    // The windowed storage's exact window is addressed by the sequences' state slots.
     ops::QsaKVLayer layer = call.layer;
     if (layer.kv.window.present()) { layer.kv.window.slots = call.slots; }
-    const bool vq = layer.kv.storage == KvCacheStorage::Vq2 || layer.kv.storage == KvCacheStorage::Q4KeyVq2Value;
+    const bool vq = layer.kv.storage == KvCacheStorage::Q4KeyVq2Value;
     const std::int32_t KVH = dim(a.kv_heads);
     const ops::QsaGeometry geometry = qsa_geometry(config_);
     const ops::QsaBatch qsa_batch{.block_tables     = kv_.block_tables,

@@ -262,7 +262,6 @@ KvCacheStorage parse_kv_dtype(const char* text) {
     if (value == "fp8") { return KvCacheStorage::Fp8E4M3Row256; }
     if (value == "nvfp4") { return KvCacheStorage::Nvfp4Group16; }
     if (value == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
-    if (value == "vq2") { return KvCacheStorage::Vq2; }
     if (value == "k4v2") { return KvCacheStorage::Q4KeyVq2Value; }
     throw std::invalid_argument("invalid kv-dtype: " + value);
 }
@@ -489,7 +488,7 @@ std::string serve_usage_text(const char* argv0) {
            "                             with --reproducible. Default off; Strata's\n"
            "                             default is 7\n"
            "  --kv-dtype T               KV storage: bf16 (default) | int8 | fp8 | nvfp4 | k8v4 |\n"
-           "                             vq2 | k4v2; bf16 stores K as BF16 and V as FP16 (exact\n"
+           "                             k4v2; bf16 stores K as BF16 and V as FP16 (exact\n"
            "                             for 2^-17 <= |v| < 2^16), with --lossless V as BF16\n"
            "  --logits-dtype T           fp32 (default) | bf16: the head's logits the sampler,\n"
            "                             greedy choice, draft acceptance and constraints read;\n"
