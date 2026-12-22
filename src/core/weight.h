@@ -54,7 +54,7 @@ enum class QType : std::uint16_t {
     MXFP6_E2M3_G32_E8M0 = 26,
     // OCP MXFP4 weights in g32_scale_rows16_v1: E2M1 codes packed 2 per byte along K with one UE8M0
     // power-of-two scale per 32 K elements of a row (tools/artifact/codecs/mxfp4_g32.py).
-    MXFP4_E2M1_G32_E8M0 = 27,
+    MXFP4_E2M1_G32_E8M0 = 29,
     // DQVL v3 routed-expert VQ blobs imported verbatim (vq_blob_v1: one 4 KiB-aligned record per
     // layer; decoded fused in-kernel by ops::vq_ds41_dequant / ops::moe_experts_vq).
     VQ_DS41             = 28,

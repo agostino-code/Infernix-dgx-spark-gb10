@@ -492,12 +492,6 @@ private:
 
 } // namespace
 
-std::uint64_t dspine2_table_bytes(std::uint32_t vocab) {
-    const auto aligned = [](std::uint64_t bytes) { return (bytes + 255) / 256 * 256; };
-    return aligned(ops::q8_g32_bytes(8192, ops::kDSpine2Hidden)) + aligned(ops::q8_g32_bytes(ops::kDSpine2Hidden, 8192)) +
-           aligned(ops::q8_g32_bytes(static_cast<std::int32_t>(vocab), ops::kDSpine2Hidden));
-}
-
 namespace {
 
 Weight bf16_matrix(void* data, std::int32_t n, std::int32_t k) {

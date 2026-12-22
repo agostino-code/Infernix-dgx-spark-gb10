@@ -88,7 +88,7 @@ void rmsnorm_rope(const Tensor& positions, const Tensor& q_norm_weight, const Te
                   Tensor& q, Tensor& k, cudaStream_t stream) {
     const std::int32_t batch = q.ne[3];
     const std::int32_t width = q.ne[2];
-    if (width < 2 || width > 16) throw std::invalid_argument("rmsnorm_rope: pair W must be 2..16");
+    if (width < 2 || width > 24) throw std::invalid_argument("rmsnorm_rope: pair W must be 2..24");
     if (batch < 1 || batch > kMaximumBatch) {
         throw std::invalid_argument("rmsnorm_rope: pair B must be 1..8");
     }
@@ -128,8 +128,8 @@ void rmsnorm_rope(const Tensor& positions, const Tensor& q_norm_weight, const Te
     }
     const int batch = q.ne[3];
     const int width = q.ne[2];
-    if (width < 2 || width > 16 || batch < 1 || batch > kMaximumBatch) {
-        throw std::invalid_argument("rmsnorm_rope: pair W must be 2..16 and B must be 1..8");
+    if (width < 2 || width > 24 || batch < 1 || batch > kMaximumBatch) {
+        throw std::invalid_argument("rmsnorm_rope: pair W must be 2..24 and B must be 1..8");
     }
     require_tensor(q, DType::BF16, {kHeadDim, pair_query_heads(q), width, batch}, "q");
     require_tensor(k, DType::BF16, {kHeadDim, pair_key_heads(q), width, batch}, "k");
