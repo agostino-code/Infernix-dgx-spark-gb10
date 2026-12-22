@@ -38,6 +38,9 @@ Post-closure evaluation (2026-12-22):
   noise 1.0061); it was reverted and fixed width 4 retained.
 - D2: pass-1 candidate count 64 vs 128 was tested on Qwen4 at c4 and showed no gain (decode 0.9991,
   noise 0.9913); 128 remains the default. Remaining proposal-cost work is still open.
+  A second screen with the production-like `--lm-head-draft --ngram-draft-tokens 63` flags at c4
+  also showed no gain for 64 candidates: decode pooled ratio 1.0059 (noise 1.0055), prefill 1.0043
+  (noise 1.0022), 3-block ABBA. The pass-1 candidate reduction is rejected.
 - D3: the `INFERNIX_DSPINE_TAIL_GATES` dangling-span bug was fixed (`647a605bb`); gate variants and
   the 0.008 step-cost arm showed no resolved gain over default `{3,4}`, 0.7, 0.0145 in GB10 ABBA
   screens; defaults remain and the replay-corpus refit is still open.

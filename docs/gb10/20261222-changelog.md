@@ -246,3 +246,10 @@ Non-default gate lists now capture and generate on the real Qwen4-35B-A3B FastQ-
 model. A 3-block ABBA screen at c1 (2048+128) found no resolved gain: gates disabled 1.0209
 (noise arm 1.0174), `1,2,3` 1.0011, `2,3` 1.0174, `3` 0.9908; defaults remain and the full D3
 replay refit is still open.
+
+## 14. D2 production-like candidate screen (2026-12-22)
+
+Repeated the pass-1 candidate A/B (128 control vs 64) with production-like `--lm-head-draft` and
+`--ngram-draft-tokens 63` flags on Qwen4-35B-A3B FastQ-RHT16 + DSpine2 (c4, 2048+64, 3-block
+interleaved ABBA): decode pooled ratio 1.0059 (noise 1.0055), prefill 1.0043 (noise 1.0022), no
+resolved gain. The 64-candidate reduction is rejected in both screens; the default stays 128.
