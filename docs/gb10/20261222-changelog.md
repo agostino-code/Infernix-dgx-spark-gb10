@@ -212,8 +212,10 @@ absent and the quality gate stays open.
 Screened one-row DSpine2 tail variants with the real Qwen4-35B-A3B FastQ-RHT16 + DSpine2
 artifacts (`infernix_bench`, c1, 2048 prompt + 128 generated, `tools/bench/abba.py`, interleaved):
 control (`{3,4}`, onward 0.7, step cost 0.0145), gates disabled, onward 0.8, step cost 0.008, and
-gates `2,3,4`. The `2,3,4` override was invalid in the current validator and its arms produced no
-report; the other arms showed no resolved gain in 3 blocks. The 0.008 step-cost arm had a
+gates `2,3,4`. All non-default gate lists tried (`2,3,4`, then valid `1,2,3`, `2,3`, `3`) failed at
+startup graph capture with `dspine2_tail_input: the step's inputs and outputs do not match the
+lanes`; only disabled (`0`) and default `{3,4}` produced reports. The other arms showed no resolved
+gain in 3 blocks. The 0.008 step-cost arm had a
 promising 3-block decode ratio 1.0352 but in a 6-block confirmation gave 1.0024 (noise 0.9949,
 p=0.562; prefill 0.9969). No variant was adopted; defaults remain and the full D3 replay-corpus
 refit is still open.
@@ -226,3 +228,10 @@ disabled, row cycles measured, adaptive K from `rows_cost`) behind
 (2048+64 tokens, interleaved ABBA, 3 blocks) decode pooled ratio was 1.0025 (noise 1.0061) and
 prefill 0.9993: no gain, so the policy was reverted and fixed width 4 retained. The full upstream
 D1 cost-model port remains open.
+
+## 12. D3 gate-override blocker (2026-12-22)
+
+A follow-up screen showed `INFERNIX_DSPINE_TAIL_GATES` is usable only as `0` (disabled) or the
+default `{3,4}`. Every other list tried (`2,3,4`, `1,2,3`, `2,3`, `3`) fails at startup CUDA-graph
+capture with `dspine2_tail_input: the step's inputs and outputs do not match the lanes`. The D3
+gate calibration is blocked on fixing that override/graph-capture path; the default gates stay.
