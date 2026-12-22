@@ -75,3 +75,15 @@ required before they can be evaluated.
   "1 2 3 4" --kv k4v2`): **passed** (`forward checks passed`; prefill and batched-decode top-5
   matched, zero row difference). This is the real check for the retained VQ2 value codec inside the
   `k4v2` storage after 986a.
+
+## 5. Real route checks (round 4, 2026-12-23)
+
+- `infernix_muse_glimmer_text_forward_real_test` on the real Muse artifact after 986a: **passed**
+  in 85.30 s (BF16 top-16 reference fixture; the official A4 reference itself remains unavailable).
+- `infernix_qwen4_exp_startup_capture_real_test plain` on the real Qwen4 artifact: **passed**. The
+  `--reproducible` route produced identical ids between first-use capture and startup capture
+  (160/160 tokens on both prompts, alone and together); the default route also matched on this
+  run. This is the real reproducible-route evidence for the Qwen4 model touched by the KV change.
+- Qwen4 `--lossless` remains unavailable with the only local target artifact (FastQ-RHT16), which
+  the lossless route refuses as an unsupported weight format. Qwen3.5/3.8 and Inkling 2 real
+  artifacts are not present locally, so their real gates were not run.
