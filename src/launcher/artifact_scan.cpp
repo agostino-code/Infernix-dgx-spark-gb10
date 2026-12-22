@@ -540,7 +540,7 @@ ParsedEntry parse_artifact_directory(const std::filesystem::path& path,
             drafter.target_vocab       = json_or<std::uint64_t>(config, "vocab_size", 0);
         } else if (drafter.kind == "dspine2") {
             // Tencent's DSpine2 drafter of Qwen4-35B-A3B (Qwen4DSpine2DraftModel) records no target config either:
-            // its width and vocabulary are the target's (models/qwen4/config.cpp).
+            // its width and vocabulary are the target's (models/qwen4_exp/config.cpp).
             drafter.target_architecture = "Qwen4MoeForCausalLM";
             drafter.target_hidden_size  = json_or<std::uint64_t>(config, "hidden_size", 0);
             drafter.target_vocab        = json_or<std::uint64_t>(config, "vocab_size", 0);
