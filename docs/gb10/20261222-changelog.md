@@ -206,3 +206,14 @@ successfully (README config errors with `--vision`, non-BF16 KV and speculation 
 designed). Two runs with the same seed/prompt produced the same generated text (`We`). This closes
 the "`--lossless` not separately re-run" bookkeeping item; the official A4 quality reference remains
 absent and the quality gate stays open.
+
+## 10. D3 experiment: DSpine2 tail gates on GB10 (2026-12-22)
+
+Screened one-row DSpine2 tail variants with the real Qwen4-35B-A3B FastQ-RHT16 + DSpine2
+artifacts (`infernix_bench`, c1, 2048 prompt + 128 generated, `tools/bench/abba.py`, interleaved):
+control (`{3,4}`, onward 0.7, step cost 0.0145), gates disabled, onward 0.8, step cost 0.008, and
+gates `2,3,4`. The `2,3,4` override was invalid in the current validator and its arms produced no
+report; the other arms showed no resolved gain in 3 blocks. The 0.008 step-cost arm had a
+promising 3-block decode ratio 1.0352 but in a 6-block confirmation gave 1.0024 (noise 0.9949,
+p=0.562; prefill 0.9969). No variant was adopted; defaults remain and the full D3 replay-corpus
+refit is still open.

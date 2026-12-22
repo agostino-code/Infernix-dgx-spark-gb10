@@ -401,7 +401,13 @@ one-row proposal/draft costs were fitted on RTX 5090. Replay recorded GB10 round
 for 3,085 5090 rounds) and refit the tail gates/step cost; keep the current 0.15/0.10 priors unless
 the replay shows a clear gain (the 2026-12-21 0.09 A/B was negative).
 Status: not recalibrated in this pass; no GB10 replay corpus was recorded, and the current gates
-remain. `INFERNIX_DSPINE_TAIL_GATES`, `INFERNIX_DSPINE_TAIL_ONWARD` and
+remain.
+D3 addendum (2026-12-22): a GB10 ABBA screen of the one-row DSpine2 tail variants
+(`INFERNIX_DSPINE_TAIL_GATES=0`, `TAIL_ONWARD=0.8`, `TAIL_STEP_COST=0.008`) was run with the real
+Qwen4-35B-A3B FastQ-RHT16 + DSpine2 artifact, c1, 2048+128 tokens. The promising 0.008 step-cost
+signal did not hold in a 6-block A/B: decode pooled-mean ratio 1.0024 (noise 0.9949), p=0.562;
+prefill 0.9969. No variant was adopted; the default `{3,4}`, 0.7 and 0.0145 remain. No replay
+corpus was recorded, so the full D3 refit is still open. `INFERNIX_DSPINE_TAIL_GATES`, `INFERNIX_DSPINE_TAIL_ONWARD` and
 `INFERNIX_DSPINE_TAIL_STEP_COST` now override the gates for A/B; default vs disabled at c1 auto
 (2 pairs) measured 119.4 vs 117.9 tg (mixed, default slightly faster), so `{3,4}` stays. The
 quality-mode full-block checks do not exercise the gates.
