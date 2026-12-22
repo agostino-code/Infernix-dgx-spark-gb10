@@ -253,3 +253,61 @@ Repeated the pass-1 candidate A/B (128 control vs 64) with production-like `--lm
 `--ngram-draft-tokens 63` flags on Qwen4-35B-A3B FastQ-RHT16 + DSpine2 (c4, 2048+64, 3-block
 interleaved ABBA): decode pooled ratio 1.0059 (noise 1.0055), prefill 1.0043 (noise 1.0022), no
 resolved gain. The 64-candidate reduction is rejected in both screens; the default stays 128.
+
+## 15. Muse test suite, A/B and closure checks (2026-12-22)
+
+### Test registration
+
+`tests/models/muse_glimmer/tests.cmake` is now included by `tests/CMakeLists.txt`. 28 target
+declarations were wired; the conditional MXFP8 device diagnostic is not part of this build and the
+encoded-video reference test is excluded because `vision/video_codec.cpp` is intentionally unwired
+here. 26 active Muse tests remain. Supporting local hooks added for the tests: test helper headers
+and the BF16 config fixture, `GenerationResult::ablation_gate` propagation, the test ablation-sidecar
+writer, `report_cuda_cleanup_failure`, and upstream partial-group `lora_shrink` support (Muse's
+6656-wide sites). The GB10 windowed-attention route oracle check is retained without the route-cut
+assertion that only the non-windowed route makes.
+
+Results: without artifact environment 17 passed, 9 skipped, 0 failed. With
+`INFERNIX_TEST_MUSE_TARGET_ARTIFACT` and `INFERNIX_TEST_MUSE_VISION_ARTIFACT` set to the real
+Muse artifact, `text_forward_real`, `vision_tower_real` and `lossless_real` passed (84.99 s, 85.35 s
+and 456.39 s). LoRA tests passed 5/5, including `muse_glimmer_lora_terms_test`. The remaining skips
+require the separate pinned DFLASH2/release metadata or platform guards (`residual_rms_fused` skips
+on non-sm120 devices, as expected on GB10 sm121).
+
+### Tree-drafting end-to-end A/B
+
+Real Muse Glimmer 1.5 NVFP4 artifact, INT8 KV, chunk 512, DFlash2 with `--draft-tokens auto`,
+2048 prompt + 64 generated, 6-block interleaved ABBA (`tree-off` control vs `--draft-tree-nodes`).
+
+| Concurrency | Decode pooled ratio (tree-auto / off) | Acceptance (off / auto) | Acceptance length (off / auto) | Rounds (off / auto) | Prefill ratio |
+|---|---:|---:|---:|---:|---:|
+| c1 | 1.0354 (6/6 better; p=0.0312, Holm 0.0625) | 11.84% / 12.09% | 3.32 / 3.45 | 19.0 / 18.33 | 0.9997 (p=1) |
+| c4 | 1.0045 (6/6 better; p=0.0312, Holm 0.0625; noise 1.0073) | 25.20% / 23.92% | 3.58 / 3.61 | 71.0 / 70.5 | 0.9966 |
+
+Prefill is unchanged by tree drafting. The c1 decode gain (+3.54% pooled) is positive in every
+pair but does not survive Holm correction (noise arm showed no resolved difference); c4 is
+essentially flat/noisy.
+
+### Official A4 reference and quality gate
+
+The official campaign (`tools/muse_glimmer/reference/muse_quality_campaign.py`) requires the pinned
+official NVFP4 checkpoint (17,401,429,896 B) and BF16 checkpoint (59,553,432,752 B) with pinned vLLM
+and Transformers checkouts. None are present locally; `torch`, `transformers` and `vllm` are not
+installed, and the local reference fetch script cannot import the unported
+`tools.convert.muse_glimmer` converter. The available `muse_reference_top16.json` is the BF16
+Transformers reference and `infernix_muse_glimmer_text_forward_real_test` passes against it, but the
+official NVFP4/vLLM A4 reference and its campaign proof are unavailable. **The official A4 quality
+gate remains unsigned.**
+
+### M4 NSYS/CUPTI serve limitation
+
+Reproduced on the real Muse artifact: `infernix-serve` under NSYS captures NVTX event data (681
+events in the preset run, 665 in a direct launch with graceful SIGINT) but no CUDA kernel activity;
+`nsys stats --report cuda_gpu_kern_sum` reports that the SQLite export contains no CUDA kernel data,
+and only `CUPTI_ACTIVITY_KIND_RUNTIME` is present. The same route via the CLI is used for kernel
+attribution. This limitation is **formally accepted** for now; no serve-side fix was found.
+
+### 0036b4cbb
+
+Not ported: it is downstream of the unported `41315ffd6`/`986a0cd2d` chain, and the previous
+cherry-pick attempt already produced 49 conflicts. No GB10 measurement exists for its 4-bit terms.
