@@ -32,6 +32,18 @@ Status at closure:
 Residual qualification gaps and the cleanup/regression record are in
 `docs/gb10/20261222-changelog.md` §6. No item above is left in an actively running state; the
 deferred items remain recorded in this file for the next optimization campaign.
+Post-closure evaluation (2026-12-22):
+- D1: an adaptive DSpine2 multi-row width prototype based on `rows_cost` (0.31 proposal surcharge,
+  no DFlash2 priors, measured cycles) was tested on Qwen4 at c4 and showed no gain (decode 1.0025,
+  noise 1.0061); it was reverted and fixed width 4 retained.
+- D2: pass-1 candidate count 64 vs 128 was tested on Qwen4 at c4 and showed no gain (decode 0.9991,
+  noise 0.9913); 128 remains the default. Remaining proposal-cost work is still open.
+- D3: the `INFERNIX_DSPINE_TAIL_GATES` dangling-span bug was fixed (`647a605bb`); gate variants and
+  the 0.008 step-cost arm showed no resolved gain over default `{3,4}`, 0.7, 0.0145 in GB10 ABBA
+  screens; defaults remain and the replay-corpus refit is still open.
+- The remaining upstream ports (`0036b4cbb`, `c265dd58a`, `41315ffd6`, `986a0cd2d`) are blocked in
+  this tree by their upstream dependency chain (Qwen3.5/Qwen4/Mistral5/QSA/KV changes absent
+  locally); repeated cherry-picks produce >100 conflicts and no safe partial port has been kept.
 
 ## Evidence summary
 
