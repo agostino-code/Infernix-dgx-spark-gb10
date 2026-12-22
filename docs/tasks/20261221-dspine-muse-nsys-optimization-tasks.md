@@ -370,6 +370,12 @@ combined 3-pair interleaved A/B measured +7.3% c4 / +9.3% c8 vs old D-Cut (c8 27
 c2 was within noise. Keep it until the full model below is measured.
 Reproducible check: two concurrent requests in a minimal `--reproducible --greedy` config
 (bf16 KV, no A4/A8/ban-cjk) produced identical content under width 4 and width 0.
+D1 addendum (2026-12-22): a first adaptive `rows_cost` width policy for DSpine2 (DSpine2 proposal
+surcharge 0.31, DFlash2 priors disabled, measured row-cycle recording, env
+`INFERNIX_DSPINE_ROWS_ADAPTIVE`) was implemented and screened on GB10 with real Qwen4-35B-A3B
+FastQ-RHT16 + DSpine2, c4, 2048 prompt + 64 generated, 3-block ABBA. Decode ratio 1.0025 (noise
+arm 1.0061), prefill 0.9993; no gain, so the code was reverted and the interim fixed width 4 kept.
+The full D1 upstream cost-model port remains open.
 Remaining: port the upstream cost-model pieces into this branch's `dflash2_pair_width`/multi-row path:
 `dspine2_rows_surcharge() = 0.31`, disable DFlash2's `kRowsCostPrior` for DSpine2
 (`rows_prior` false), use measured `(rows, width)` cycles (`rows_cycles_`, `record_rows_cycle`) and
