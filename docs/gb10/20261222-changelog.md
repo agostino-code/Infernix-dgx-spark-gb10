@@ -197,3 +197,12 @@ Qwen4-35B-A3B FastQ-RHT16 artifact and the DSpine2 drafter (`infernix_bench`, co
 `INFERNIX_DSPINE_CANDIDATES` 128 control vs 64). Decode `decode_output_tok_s` pooled-mean ratio
 0.9991 (noise arm 0.9913), no resolved difference; prefill 1.0035 (noise 1.0066). The reduction was
 rejected and the default stays 128; the real-model DSpine2 bench ran successfully.
+
+## 9. Muse lossless route re-check (M2, 2026-12-22)
+
+Ran the real Muse Glimmer 1.5 NVFP4 artifact through `infernix` with `--lossless`, text-only,
+`kv-dtype = bf16`, no speculation, chunk 512, `max-new 4`: the route loaded and generated
+successfully (README config errors with `--vision`, non-BF16 KV and speculation are refused as
+designed). Two runs with the same seed/prompt produced the same generated text (`We`). This closes
+the "`--lossless` not separately re-run" bookkeeping item; the official A4 quality reference remains
+absent and the quality gate stays open.

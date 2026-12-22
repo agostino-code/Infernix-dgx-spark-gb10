@@ -16,8 +16,9 @@ Status at closure:
 - **M1 — closed (implementation); qualification gap remains:** static A4 for the two calibrated
   MLP shapes and the A4 oracle are in; the official A4 quality reference is still absent.
 - **M2 — closed (implementation + GB10 A/B); qualification gaps remain:** fused MLP is in and
-  measured ~+11–12% prefill; fused-vs-split bit identity is not signed and `--lossless` was not
-  separately re-run.
+  measured ~+11–12% prefill; fused-vs-split bit identity is not signed. `--lossless` was re-run
+  on 2026-12-22 (text-only Muse, BF16 KV, no speculation, two runs with identical generated
+  text) but the official A4 quality reference is still absent.
 - **M3 — closed, no change adopted:** the schedule sweep found no ≥5–10% gain.
 - **M4 — closed:** NVTX ranges are in; the serve/NSYS CUPTI-capture limitation is documented.
 - **M5 — done:** the CLI accepts `--top-k 64` and the Engine applies the model's resolved limit.
@@ -326,7 +327,10 @@ Prompt widths now run the fused op (`rounded_mlp_fused_nvfp4_linked()` true). Pr
 2,370-token prompt: M1 split-A4 1.99–2.03k → M2 fused 2.23–2.25k tok/s (~+11–12%); A4 oracle tests
 still pass. Bit identity is **not signed**: after fixing the local tiled quantizer to honor the
 route's reciprocal flag, WikiText PPL was 6.27646 fused vs 6.28103 split-A4 (0.07% difference);
-the official A4 quality gate remains open. `--lossless` was not separately re-run for M2.
+the official A4 quality gate remains open. `--lossless` was re-run on 2026-12-22 with the real
+Muse artifact (text-only, BF16 KV, no speculation, 4 generated tokens; two runs produced the same
+generated text); this verifies that the M2 route keeps the lossless contract runnable, not a
+reference-quality gate.
 
 **M3 (P1) — GB10 TMA schedule/layout tuning for the Muse linear shapes.**
 Re-evaluate `nvfp4_n6656_k19968_tma_layout` (Tiled128 ≤1152 tokens else Tiled256; measured on 5090)
