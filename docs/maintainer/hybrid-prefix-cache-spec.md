@@ -15,8 +15,7 @@ were tried and reverted.
 
 Scope: prefix reuse, snapshot retention and cache pressure for
 `Qwen3_5ForCausalLM` / `Qwen3_5MoeForCausalLM` on one RTX 5090 (`sm_120a`), with
-`max_concurrency` 1..8, every KV profile (BF16, INT8-G64, FP8-E4M3FN-row256, NVFP4-G16, K8V4, K4V2,
-VQ2),
+`max_concurrency` 1..8, every KV profile (BF16, INT8-G64, FP8-E4M3FN-row256, NVFP4-G16, K8V4, K4V2),
 and every speculative backend (none, MTP, DFlash, DFlash2). `Qwen4ExpForCausalLM`
 (Qwen3.8-Flash-Next) has its own binding of the same index and frontend keys (§17).
 
@@ -169,7 +168,6 @@ Per token, all full-attention layers, K+V including scales (from paged-kv §4.3)
 | K8V4 | 402 B | 25.1 KiB | 1.57 MiB | 7.9 KiB | 0.49 MiB |
 | NVFP4-G16 | 288 B | 18.0 KiB | 1.13 MiB | 5.6 KiB | 0.35 MiB |
 | K4V2 | 196 B | 12.3 KiB | 0.77 MiB | 3.8 KiB | 0.24 MiB |
-| VQ2 | 132 B | 8.3 KiB | 0.52 MiB | 2.6 KiB | 0.16 MiB |
 
 MTP adds one layer's worth of pages to the bundle (+1/16 for 27B). A DFlash draft with
 <<<<<<< HEAD

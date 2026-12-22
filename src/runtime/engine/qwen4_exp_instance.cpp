@@ -113,8 +113,8 @@ void validate(const EngineOptions& options) {
         throw std::invalid_argument("Qwen4Exp DFlash2/DSpine2 drafts 1-7 tokens per round (--draft-tokens)");
     }
     if (options.speculative.backend == SpeculativeBackend::DSpine &&
-        (options.kv_cache == KvCacheStorage::Vq2 || options.kv_cache == KvCacheStorage::Q4KeyVq2Value)) {
-        throw std::invalid_argument("Qwen4Exp DSpine2 does not read the vector-quantized KV storages (--kv-dtype vq2, k4v2)");
+        (options.kv_cache == KvCacheStorage::Q4KeyVq2Value)) {
+        throw std::invalid_argument("Qwen4Exp DSpine2 does not read the vector-quantized KV storages (--kv-dtype k4v2)");
     }
     if (std::any_of(options.speculative.draft_tree_nodes.begin(), options.speculative.draft_tree_nodes.end(),
                     [](std::uint32_t nodes) { return nodes != 0; })) {
