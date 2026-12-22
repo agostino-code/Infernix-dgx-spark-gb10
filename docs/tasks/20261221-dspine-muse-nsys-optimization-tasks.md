@@ -47,6 +47,28 @@ Post-closure evaluation (2026-12-22):
 - The remaining upstream ports (`0036b4cbb`, `c265dd58a`, `41315ffd6`, `986a0cd2d`) are blocked in
   this tree by their upstream dependency chain (Qwen3.5/Qwen4/Mistral5/QSA/KV changes absent
   locally); repeated cherry-picks produce >100 conflicts and no safe partial port has been kept.
+Muse qualification (2026-12-22):
+- Test registration: `tests/models/muse_glimmer/tests.cmake` is now included by
+  `tests/CMakeLists.txt` (26 active tests after excluding the unwired encoded-video reference test).
+  Without real-artifact environment: 17 passed, 9 skipped, 0 failed. With the real Muse target and
+  vision artifacts, `text_forward_real`, `vision_tower_real` and `lossless_real` passed; the
+  remaining skips require the pinned separate DFLASH2/release metadata or platform guards.
+- Tree-drafting end-to-end A/B (real Muse Glimmer 1.5 NVFP4, INT8 KV, chunk 512, DFlash2 auto,
+  2048+64 tokens, 6-block ABBA): c1 tree-auto pooled decode ratio 1.0354 vs tree-off (6/6 pairs,
+  p=0.0312 raw, Holm 0.0625), acceptance 12.09% vs 11.84%, acceptance length 3.45 vs 3.32, rounds
+  18.33 vs 19.0, prefill 0.9997; c4 decode 1.0045 (noise 1.0073), prefill 0.9966, acceptance 23.92%
+  vs 25.20%. Prefill is unchanged; the c1 decode gain is positive but not Holm-significant.
+- Official A4 reference: absent. The pinned campaign needs the official NVFP4 checkpoint
+  (17,401,429,896 B) and BF16 checkpoint (59,553,432,752 B) plus pinned vLLM/Transformers
+  checkouts; none are present, and torch/transformers/vllm are not installed. The local
+  `test_text_forward_real` passes against the available BF16 top-16 fixture, but the official
+  NVFP4/vLLM A4 reference and campaign proof are unavailable, so the quality gate remains unsigned.
+- M4: reproduced the serve NSYS limitation on the real Muse artifact: NVTX events are captured
+  (665-681) but no CUPTI CUDA kernels (`cuda_gpu_kern_sum` skipped), even with direct launch and
+  graceful shutdown. Accepted formally as a serve/NSYS limitation; CLI NSYS remains the kernel
+  attribution tool.
+- `0036b4cbb` was not ported: it is downstream of the unported 41315/986a chain and the earlier
+  cherry-pick already produced 49 conflicts. Not measured on GB10.
 
 ## Evidence summary
 
