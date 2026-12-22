@@ -863,6 +863,7 @@ struct EngineOptions {
     bool kv_cache_auto                 = false;
     bool head_screens                  = true;
     bool dynamic_ablation              = false;
+    bool dynamic_lora                  = false;
     std::optional<KvCacheStorage> kv_window_cache;
     LogitsDtype logits_dtype           = LogitsDtype::FP32;
     SpeculativeOptions speculative;
