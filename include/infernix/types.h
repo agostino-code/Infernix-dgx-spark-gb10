@@ -1980,6 +1980,9 @@ struct GenerationResult {
     // One entry per generated token of a constrained request, in output order.
     std::vector<ConstrainedDraw> constrained_draws;
     std::optional<ConstraintObservation> constraint;
+    // --dynamic-ablation on: the request's gate decision; absent without the option, for a prompt the gate does not
+    // read (raw tokens) and for a request that ended before its probe.
+    std::optional<AblationGateDecision> ablation_gate;
 };
 
 struct ArenaMemorySummary {

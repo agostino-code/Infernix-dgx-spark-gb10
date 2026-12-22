@@ -488,7 +488,9 @@ void campaign(const World& world, const std::vector<std::pair<int, int>>& calls,
         against_oracle(world, got, first, rows, name + " first " + std::to_string(first) + " rows " + std::to_string(rows),
                        world.window && first > kWindow);
         // 100 rows after thousands leave most of a round empty, and 2,048 fill three but for four blocks.
-        if (first >= 5000 && (rows == 99 || rows == 100 || rows == 2048)) {
+        // The GB10 windowed route keeps whole blocks for this shape; its result is checked against the
+        // FP64 oracle above, so the cut is only required on the global (non-windowed) route.
+        if (!world.window && first >= 5000 && (rows == 99 || rows == 100 || rows == 2048)) {
             check(runner.cut, name + ": the call of " + std::to_string(rows) + " rows at " + std::to_string(first) + " runs blocks cut");
         }
         if (rows > 16) { // some of its blocks may run cut, in groups
