@@ -167,3 +167,24 @@
 - Still open for the next campaign: official Muse A4 quality gate, `--reproducible`/`--lossless`
   revalidation of the new Muse fast paths, D1/D2/D3 optimization work, and the upstream ports
   listed in §1/§2 (notably `0036b4cbb`, `c265dd58a`, `41315ffd6`, `8fd8f9f87`, `986a0cd2d`).
+
+## 7. Port: exact-window Host prefix snapshots (upstream `8fd8f9f87`)
+
+Merged on `main` at `b690fd607` (branch commit `6acf4f43c`). The port adds
+`core/kv_window_image.{h,cpp}` and keeps only the window rows a resume can read in clustered Host
+prefix images (sinks plus the resume positions), instead of all window planes. CopyBatch gained the
+upstream `Destinations::Distinct` mode and call counter; `StateImage`/prefix-cache copies now thread
+the capture's frontier, and Qwen3.5 + Qwen4Exp snapshot image code use the packed Host window rows.
+The obsolete Mistral5/Qwen4 upstream copies from the patch were not reintroduced; the local
+`qwen4_exp` model paths were updated instead.
+
+Verification on GB10:
+- `infernix_kv_window_image_test`, `infernix_copy_batch_test`, `infernix_kv_cache_test`,
+  `infernix_prefix_cache_index_test`, `infernix_qwen3_5_state_image_test`,
+  `infernix_qwen3_5_state_image_layout_test`, `infernix_qwen4_exp_prefix_state_test` and
+  `infernix_cuda_stack_check` all PASS.
+- Real Qwen4-35B-A3B model tests with the configured FastQ-RHT16 artifact, n-gram volume and
+  DFlash2-IncoAI drafter: `infernix_qwen4_exp_prefix_cache_real_test` PASS (202.3 s) and
+  `infernix_qwen4_exp_resume_cold_real_test` PASS (131.5 s).
+- Not verified here: a Qwen3.5 real-artifact run (no Qwen3.5 artifact is configured in this
+  workspace); the claimed 27B Host snapshot memory/restore gain was not measured on GB10.
