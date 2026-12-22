@@ -24,7 +24,7 @@ namespace infernix::models::qwen4_exp::detail {
 namespace {
 
 // A/B calibration override for the one-row DSpine2 tail gates; unset/invalid keeps {3,4}.
-std::optional<std::vector<std::int32_t>> dspine_tail_gates_override() {
+const std::optional<std::vector<std::int32_t>>& dspine_tail_gates_override() {
     static const std::optional<std::vector<std::int32_t>> gates = [] {
         const char* raw = std::getenv("INFERNIX_DSPINE_TAIL_GATES");
         if (raw == nullptr) { return std::optional<std::vector<std::int32_t>>{}; }
@@ -118,7 +118,7 @@ execution::DFlash2ProposalCall ProgramImpl::dflash2_proposal_call(std::int32_t b
 
 std::span<const std::int32_t> ProgramImpl::tail_gates(std::int32_t batch) const {
     if (!plan_.dspine2 || batch != 1 || !options_.auto_draft_length) { return {}; }
-    if (const auto gates = dspine_tail_gates_override(); gates.has_value()) { return *gates; }
+    if (const auto& gates = dspine_tail_gates_override(); gates.has_value()) { return *gates; }
     return kTailGates;
 }
 
