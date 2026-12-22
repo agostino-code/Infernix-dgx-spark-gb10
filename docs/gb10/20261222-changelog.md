@@ -188,3 +188,12 @@ Verification on GB10:
   `infernix_qwen4_exp_resume_cold_real_test` PASS (131.5 s).
 - Not verified here: a Qwen3.5 real-artifact run (no Qwen3.5 artifact is configured in this
   workspace); the claimed 27B Host snapshot memory/restore gain was not measured on GB10.
+
+## 8. D2 experiment: DSpine2 pass-1 candidates (2026-12-22)
+
+Tested the first D2 candidate experiment (pass-1 candidates 128 → 64) on GB10 with the real
+Qwen4-35B-A3B FastQ-RHT16 artifact and the DSpine2 drafter (`infernix_bench`, concurrency 4,
+2048-token prompt + 64 generated tokens, interleaved ABBA through `tools/bench/abba.py`, 3 blocks;
+`INFERNIX_DSPINE_CANDIDATES` 128 control vs 64). Decode `decode_output_tok_s` pooled-mean ratio
+0.9991 (noise arm 0.9913), no resolved difference; prefill 1.0035 (noise 1.0066). The reduction was
+rejected and the default stays 128; the real-model DSpine2 bench ran successfully.

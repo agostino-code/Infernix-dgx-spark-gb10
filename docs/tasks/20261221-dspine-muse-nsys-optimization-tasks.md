@@ -414,6 +414,10 @@ mixed on accepted length (full-block mean 5.70 vs DFlash2 6.10), so the Tencent 
 reproduced by that small sample and remains the reference for the DSpine2 quality claim. Quality
 mode: `QWEN4_SPEC=dspine QWEN4_DRAFT_TOKENS=7 QWEN4_NGRAM_DRAFT_TOKENS=0`; optional 256 candidates
 via `QWEN4_DSPINE_CANDIDATES=256`.
+D2 status addendum (2026-12-22): the pass-1 candidate reduction 128 → 64 was tested on GB10 with
+Qwen4-35B-A3B FastQ-RHT16 + DSpine2 (infernix_bench, concurrency 4, 2048 prompt + 64 generated,
+interleaved ABBA, 3 blocks): decode pooled-mean ratio 0.9991 (noise arm 0.9913), no resolved
+difference; 64 was not adopted and the default stays 128.
 
 ## Measurement protocol (repeat for every task)
 
