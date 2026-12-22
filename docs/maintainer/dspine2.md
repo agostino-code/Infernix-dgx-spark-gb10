@@ -19,10 +19,10 @@ trees, `--lm-head-draft`, n-gram copies beside it and every route DFlash2 takes 
 | Code | Owns |
 |---|---|
 | [`tools/convert/dspine2.py`](../../tools/convert/dspine2.py) | the artifact: its config, the reference's load-time folds and its refusals |
-| [`models/qwen4/config.cpp`](../../src/models/qwen4/config.cpp) `parse_dspine2_config` | the drafter artifact's config |
-| [`models/qwen4/load.cpp`](../../src/models/qwen4/load.cpp) `bind_dspine2` | its bindings beside the model's |
-| [`models/qwen4/execution/parameters.cpp`](../../src/models/qwen4/execution/parameters.cpp) | its operands and the tables derived from the target's head and embedding |
-| [`models/qwen4/execution/dspine2.cpp`](../../src/models/qwen4/execution/dspine2.cpp) | one proposal: entry, layers, bridge, pass 1, tail, trees |
+| [`models/qwen4_exp/config.cpp`](../../src/models/qwen4_exp/config.cpp) `parse_dspine2_config` | the drafter artifact's config |
+| [`models/qwen4_exp/load.cpp`](../../src/models/qwen4_exp/load.cpp) `bind_dspine2` | its bindings beside the model's |
+| [`models/qwen4_exp/execution/parameters.cpp`](../../src/models/qwen4_exp/execution/parameters.cpp) | its operands and the tables derived from the target's head and embedding |
+| [`models/qwen4_exp/execution/dspine2.cpp`](../../src/models/qwen4_exp/execution/dspine2.cpp) | one proposal: entry, layers, bridge, pass 1, tail, trees |
 | [`ops/dspine2.h`](../../include/infernix/ops/dspine2.h) | the drafter's own Ops (each with its reference step and rounding points) |
 | [`tools/dspine2`](../../tools/dspine2) | the PyTorch model-level oracle (`reference.py`) and its replay of dumped target states (`accept.py`) |
 

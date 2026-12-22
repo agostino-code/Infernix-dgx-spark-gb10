@@ -7,6 +7,31 @@ working tree (NemoChonk xgrammar/V15 changes; Muse split fallback and `prefill-c
 This plan is based on llama-benchy 0.4.0 measurements and NVIDIA Nsight Systems 2025.3.2 traces.
 The NSYS reports are under `profiles/nsys/20261221-*` (the profiles tree is gitignored).
 
+## Closure (2026-12-22)
+
+This task list is closed for the port window merged into `main` at `b9a6f80d9`
+(`port/muse-tree`, including upstream `0bf675de5` and `f27dca9d4` plus GB10 adaptations).
+Status at closure:
+
+- **M1 — closed (implementation); qualification gap remains:** static A4 for the two calibrated
+  MLP shapes and the A4 oracle are in; the official A4 quality reference is still absent.
+- **M2 — closed (implementation + GB10 A/B); qualification gaps remain:** fused MLP is in and
+  measured ~+11–12% prefill; fused-vs-split bit identity is not signed and `--lossless` was not
+  separately re-run.
+- **M3 — closed, no change adopted:** the schedule sweep found no ≥5–10% gain.
+- **M4 — closed:** NVTX ranges are in; the serve/NSYS CUPTI-capture limitation is documented.
+- **M5 — done:** the CLI accepts `--top-k 64` and the Engine applies the model's resolved limit.
+- **D1 — deferred:** the interim fixed-width-4 policy is kept; the full upstream multi-row cost
+  model was not ported.
+- **D2 — deferred:** the partial proposal-width/retune work is kept; the remaining proposal-cost
+  experiments are not part of this closure.
+- **D3 — deferred:** GB10 tail gates were not recalibrated; the current gates are kept.
+- **D4 — done:** DFlash2-IncoAI is the default drafter, DSpine2 remains opt-in.
+
+Residual qualification gaps and the cleanup/regression record are in
+`docs/gb10/20261222-changelog.md` §6. No item above is left in an actively running state; the
+deferred items remain recorded in this file for the next optimization campaign.
+
 ## Evidence summary
 
 ### Muse Glimmer prefill — NSYS (`infernix` CLI, chunk 512, 2,370-token prompt)

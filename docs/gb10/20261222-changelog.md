@@ -90,9 +90,9 @@
   `prefill-chunk 512`: startup, prefill and decode completed; the trace reported
   `9`/`7` tree rounds and accepted tokens (`finish reason: output-limit`).
 - **Not run / open**:
-  - `infernix_serve_options_test` does not compile in this tree for an unrelated
-    pre-existing reason (`ServeOptions::claude_code_usage_compat` is missing from the local
-    struct while the test references it); the CLI/engine option tests pass.
+  - At port time `infernix_serve_options_test` did not compile because the local ServeOptions
+    lacked `claude_code_usage_compat`; this was fixed in the post-merge cleanup (§6), and the
+    test now passes.
   - No full CUDA quality gate (WikiText PPL/KL), no `--reproducible` / `--lossless`
     re-check and no throughput A/B were run for this port. The new residual routes change
     Muse fast-path arithmetic versus the previous A16 fallback; the oracle test qualifies
@@ -117,3 +117,53 @@
   the measured `sm_121a` stack/local usage; do not copy the upstream Windows/RTX 5090 list.
 - `src/ops/inkling2/kv_codec.cuh` / `kv_nvfp4_piece.cuh`: preserve the local DR-501
   codec changes and add the packed NVFP4 decoder from upstream `f27dca9d4`.
+
+## 6. Post-merge port cleanup, regression repairs and task closure (2026-12-22)
+
+### Fixes
+
+- **MXFP4 enum collision**: `QType::MXFP4_E2M1_G32_E8M0` was 27, the same as `QType::INT64`;
+  `format_name` therefore returned `int64` and `parse_format` round-trips failed. MXFP4 is now
+  value 29 (INT64 stays 27), restoring the artifact-reader round trip and preventing MXFP4
+  weights from being confused with INT64 in `QType` switches.
+- **RMSNorm width contract**: `rmsnorm_pack_tail` and `rmsnorm_rope` rejected `W > 16` although
+  the tests cover `W` through 24 (the same merge residue previously fixed for
+  `dynamic_grouped_conv`). Validation and headers now accept `W` in `[2,24]`.
+- **CLI top-k test**: updated the stale expectation from `top_k > 20` to `top_k > 64`, matching
+  the CLI contract (the Engine still applies the model's resolved limit: 20, or 64 for Muse).
+- **OpenAI stream test**: the role chunk is deliberately deferred into the first delta; the test
+  now checks the role chunk, the tool-call delta and the terminal chunk at their actual
+  positions (including the `length` finish reason for an interrupted tool call).
+- **Jinja test**: re-synced `tests/text/test_jinja.cpp` from upstream main to the current
+  `llama-jinja` API; `infernix_jinja_test` and the dependent `infernix_chat_templates_test` now
+  pass.
+- **DSpine2 link**: `dspine2_table_bytes` is now inline in
+  `src/models/qwen4_exp/execution/dspine2_operands.h` (adapted upstream `c9114de5b`) and removed
+  from `parameters.cpp`, fixing the archive-order link failure of
+  `infernix_qwen4_exp_fast_paths_test`.
+- **Inert port residue removed**: `src/models/mistral5` (10 files),
+  `src/models/qwen4` (4 files), `src/runtime/engine/mistral5_instance.cpp`,
+  `tests/models/mistral5` (1 file) and `tests/models/qwen4` (2 files) were not referenced by
+  CMake and were removed. Documentation links to `models/qwen4` were repointed to
+  `models/qwen4_exp`.
+
+### Verification
+
+- Builds: `infernix`, `infernix-serve`, `infernix_artifact_reader_test`,
+  `infernix_cli_options_test`, `infernix_openai_schema_test`, `infernix_ops_elementwise_test`,
+  `infernix_jinja_test`, `infernix_qwen4_exp_fast_paths_test`, `infernix_serve_options_test`.
+- Previously failing tests all pass (9/9): `infernix_jinja_test`,
+  `infernix_chat_templates_test`, `infernix_artifact_reader_test`, `infernix_cli_options_test`,
+  `infernix_openai_schema_test`, `infernix_serve_options_test`,
+  `infernix_qwen4_exp_fast_paths_test`, `infernix_rmsnorm_pack_tail_test`,
+  `infernix_rmsnorm_rope_test`.
+- Broader GB10-regression selection excluding real-artifact tests and the `torch`-dependent
+  interop test: 60/60 passed. `infernix_artifact_flash_next_interop_test` still fails because
+  `torch` is not installed in the environment; real-artifact tests remain skipped without the
+  artifact environment.
+- `infernix_cuda_stack_check`: PASS (11,702 kernels, 0 over allowance).
+- Task list closure is recorded in
+  `docs/tasks/20261221-dspine-muse-nsys-optimization-tasks.md` (M1–M5, D1–D4).
+- Still open for the next campaign: official Muse A4 quality gate, `--reproducible`/`--lossless`
+  revalidation of the new Muse fast paths, D1/D2/D3 optimization work, and the upstream ports
+  listed in §1/§2 (notably `0036b4cbb`, `c265dd58a`, `41315ffd6`, `8fd8f9f87`, `986a0cd2d`).
