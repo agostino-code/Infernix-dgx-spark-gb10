@@ -13,6 +13,7 @@
 #   tool-eval-bench --short: 100/100 Quality (15/15), 62–106 ms prefix-cached Turn-1 TTFT.
 reasoning-effort = "high"
 reasoning-loop = "off"
+restore-tool-reasoning = true
 no-thinking-answer-room = true
 tolerant-tool-calls = true
 temperature = 1.0
@@ -21,11 +22,13 @@ top-k = 0
 min-p = 0.005
 max-context = 262144
 max-concurrency = 8
+max-pending-requests = 7
+pending-timeout-ms = 60000
 kv-capacity = 524288
 kv-dtype = "fp8"
 prefill-chunk = 20480
 default-max-tokens = 65536
-decode-share = 0.5
+decode-share = 0.0
 spec = "dflash2"
 draft-model = "models/NemoChonk-Nano-95B-A7B-DFlash2-Infernix/NemoChonk-Nano-95B-A7B-DFlash2-Infernix.infernix"
 draft-tokens = "auto"

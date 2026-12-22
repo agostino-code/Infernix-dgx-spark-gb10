@@ -207,6 +207,75 @@ std::uint64_t io_bytes(std::uint32_t concurrency, std::uint32_t vocab, std::uint
     return off + 16;
 }
 
+std::uint32_t dflash2_feature_cols(std::uint32_t workspace_columns) noexcept {
+    return std::max<std::uint32_t>(workspace_columns, 128U);
+}
+
+struct DFlash2IoLayout {
+    std::uint32_t ctx_pos_cap    = 0;
+    std::uint32_t ctx_counts_cap = 0;
+    std::size_t off_anchors      = 0;
+    std::size_t off_frontiers    = 0;
+    std::size_t off_valid        = 0;
+    std::size_t off_slots        = 0;
+    std::size_t off_configs      = 0;
+    std::size_t off_tree_extents = 0;
+    std::size_t off_ctx_counts   = 0;
+    std::size_t off_ctx_slots    = 0;
+    std::size_t off_ctx_pos      = 0;
+    std::size_t off_ids          = 0;
+    std::size_t off_positions    = 0;
+    std::size_t off_drafts       = 0;
+    std::size_t off_confidence   = 0;
+    std::size_t off_candidates   = 0;
+    std::size_t off_proposal_q   = 0;
+    std::size_t off_tree_rows    = 0;
+    std::size_t off_tree_masks   = 0;
+    std::size_t off_tree_valid   = 0;
+    std::size_t off_acc_path     = 0;
+    std::size_t off_acc_branch   = 0;
+    std::size_t total_bytes      = 0;
+};
+
+DFlash2IoLayout compute_dflash2_io_layout(std::uint32_t workspace_columns) noexcept {
+    DFlash2IoLayout l{};
+    l.ctx_pos_cap = std::max<std::uint32_t>(workspace_columns, 2048U);
+    constexpr std::uint32_t kChunk = static_cast<std::uint32_t>(execution::DFlash2::kMaxContextChunk);
+    l.ctx_counts_cap = std::max<std::uint32_t>(
+        static_cast<std::uint32_t>(kMaximumConcurrency), (l.ctx_pos_cap + kChunk - 1U) / kChunk);
+    const auto up256    = [](std::size_t n) { return (n + 255U) & ~std::size_t{255U}; };
+    const std::size_t L = kMaximumConcurrency;
+    const std::size_t C = ops::kSparseSpeculativeCandidates;
+    std::size_t off     = 0;
+    const auto take     = [&](std::size_t bytes) {
+        const std::size_t cur = off;
+        off += up256(bytes);
+        return cur;
+    };
+    l.off_anchors      = take(L * 4U);
+    l.off_frontiers    = take(L * 4U);
+    l.off_valid        = take(L * 4U);
+    l.off_slots        = take(L * 4U);
+    l.off_configs      = take(L * sizeof(ops::SamplingConfig));
+    l.off_tree_extents = take(L * 4U);
+    l.off_ctx_counts   = take(static_cast<std::size_t>(l.ctx_counts_cap) * 4U);
+    l.off_ctx_slots    = take(L * 4U);
+    l.off_ctx_pos      = take(static_cast<std::size_t>(l.ctx_pos_cap) * 4U);
+    l.off_ids          = take(16U * L * 4U);
+    l.off_positions    = take(16U * L * 4U);
+    l.off_drafts       = take(15U * L * 4U);
+    l.off_confidence   = take(15U * L * 4U);
+    l.off_candidates   = take(C * 15U * L * 4U);
+    l.off_proposal_q   = take(C * 15U * L * 4U);
+    l.off_tree_rows    = take(static_cast<std::size_t>(ops::kSpeculativeTreeRowWords) * L * 4U);
+    l.off_tree_masks   = take(16U * L * 4U);
+    l.off_tree_valid   = take(L * 4U);
+    l.off_acc_path     = take(16U * L * 4U);
+    l.off_acc_branch   = take(L * 4U);
+    l.total_bytes      = off;
+    return l;
+}
+
 float parse_env_float_nonneg(const char* name) {
     const char* s = std::getenv(name);
     if (s == nullptr || s[0] == '\0') { return 0.0F; }
@@ -425,49 +494,43 @@ public:
             dflash_work = std::make_unique<DeviceArena>(ws_b);
 
             dflash_feat_rows = static_cast<std::int32_t>(dc.feature_width(text.hidden_size));
-            dflash_feat_cols = std::max<std::uint32_t>(workspace_columns, 128U);
+            dflash_feat_cols = dflash2_feature_cols(workspace_columns);
             const std::size_t feat_b =
                 static_cast<std::size_t>(dflash_feat_rows) * dflash_feat_cols * sizeof(std::uint16_t);
             check_cuda(cudaMalloc(&dflash_features, feat_b), "the DFlash2 features allocation");
             dflash_sink.layers      = dc.target_layer_ids;
             dflash_sink.destination = dflash_features;
 
-            dflash_ctx_pos_cap = std::max<std::uint32_t>(workspace_columns, 2048U);
-            const auto up256   = [](std::size_t n) { return (n + 255U) & ~std::size_t{255U}; };
-            const std::size_t L = kMaximumConcurrency;
-            const std::size_t C = ops::kSparseSpeculativeCandidates;
-            std::size_t off     = 0;
-            const auto take     = [&](std::size_t bytes) {
-                const std::size_t cur = off;
-                off += up256(bytes);
-                return cur;
-            };
-            dflash_off_anchors      = take(L * 4U);
-            dflash_off_frontiers    = take(L * 4U);
-            dflash_off_valid        = take(L * 4U);
-            dflash_off_slots        = take(L * 4U);
-            dflash_off_configs      = take(L * sizeof(ops::SamplingConfig));
-            dflash_off_tree_extents = take(L * 4U);
-            dflash_off_ctx_counts   = take(L * 4U);
-            dflash_off_ctx_slots    = take(L * 4U);
-            dflash_off_ctx_pos      = take(static_cast<std::size_t>(dflash_ctx_pos_cap) * 4U);
-            dflash_off_ids          = take(16U * L * 4U);
-            dflash_off_positions    = take(16U * L * 4U);
-            dflash_off_drafts       = take(15U * L * 4U);
-            dflash_off_confidence   = take(15U * L * 4U);
-            dflash_off_candidates   = take(C * 15U * L * 4U);
-            dflash_off_proposal_q   = take(C * 15U * L * 4U);
-            dflash_off_tree_rows =
-                take(static_cast<std::size_t>(ops::kSpeculativeTreeRowWords) * L * 4U);
-            dflash_off_tree_masks  = take(16U * L * 4U);
-            dflash_off_tree_valid  = take(L * 4U);
-            dflash_off_acc_path    = take(16U * L * 4U);
-            dflash_off_acc_branch  = take(L * 4U);
-            dflash_io_bytes        = off;
+            const DFlash2IoLayout dl = compute_dflash2_io_layout(workspace_columns);
+            dflash_ctx_pos_cap      = dl.ctx_pos_cap;
+            dflash_ctx_counts_cap   = dl.ctx_counts_cap;
+            dflash_off_anchors      = dl.off_anchors;
+            dflash_off_frontiers    = dl.off_frontiers;
+            dflash_off_valid        = dl.off_valid;
+            dflash_off_slots        = dl.off_slots;
+            dflash_off_configs      = dl.off_configs;
+            dflash_off_tree_extents = dl.off_tree_extents;
+            dflash_off_ctx_counts   = dl.off_ctx_counts;
+            dflash_off_ctx_slots    = dl.off_ctx_slots;
+            dflash_off_ctx_pos      = dl.off_ctx_pos;
+            dflash_off_ids          = dl.off_ids;
+            dflash_off_positions    = dl.off_positions;
+            dflash_off_drafts       = dl.off_drafts;
+            dflash_off_confidence   = dl.off_confidence;
+            dflash_off_candidates   = dl.off_candidates;
+            dflash_off_proposal_q   = dl.off_proposal_q;
+            dflash_off_tree_rows    = dl.off_tree_rows;
+            dflash_off_tree_masks   = dl.off_tree_masks;
+            dflash_off_tree_valid   = dl.off_tree_valid;
+            dflash_off_acc_path     = dl.off_acc_path;
+            dflash_off_acc_branch   = dl.off_acc_branch;
+            dflash_io_bytes         = dl.total_bytes;
             check_cuda(cudaMalloc(&dflash_io_dev, dflash_io_bytes), "the DFlash2 io allocation");
             check_cuda(cudaMemsetAsync(dflash_io_dev, 0, dflash_io_bytes, stream), "the DFlash2 io zero");
             check_cuda(cudaMallocHost(&dflash_io_host, dflash_io_bytes), "the DFlash2 pinned io allocation");
             std::memset(dflash_io_host, 0, dflash_io_bytes);
+            check_cuda(cudaEventCreateWithFlags(&dflash_ctx_upload_done, cudaEventDisableTiming),
+                       "the DFlash2 context upload event create");
 
             dflash2_drafter = std::make_unique<execution::DFlash2>(
                 params, dc, device, *dflash_work, dflash_kv_views, max_context);
@@ -494,6 +557,7 @@ public:
         }
         dflash2_drafter.reset();
         dflash_work.reset();
+        if (dflash_ctx_upload_done != nullptr) cudaEventDestroy(dflash_ctx_upload_done);
         if (dflash_io_host != nullptr) cudaFreeHost(dflash_io_host);
         if (dflash_io_dev != nullptr) cudaFree(dflash_io_dev);
         if (dflash_features != nullptr) cudaFree(dflash_features);
@@ -985,6 +1049,7 @@ public:
     void save_prefix_snapshot(std::uint32_t lane_index, const std::vector<TokenId>& toks,
                               const std::uint8_t* last_h_ptr, bool is_endpoint) {
         if (!options.context_cache_enabled) return;
+        if (lanes[lane_index].options && !lanes[lane_index].options->allow_prefix_reuse) return;
         const std::uint32_t len = static_cast<std::uint32_t>(toks.size());
         if (len == 0 || len > max_cached_tokens || last_h_ptr == nullptr) return;
         const auto& lane_tags = lanes[lane_index].image_tags;
@@ -1259,8 +1324,11 @@ public:
     std::int32_t dflash_feat_rows  = 0;
     std::uint32_t dflash_feat_cols = 0;
     execution::DFlashFeatureSink dflash_sink{};
-    std::uint32_t dflash_ctx_pos_cap = 0;
-    std::uint8_t* dflash_io_dev  = nullptr;
+    std::uint32_t dflash_ctx_pos_cap    = 0;
+    std::uint32_t dflash_ctx_counts_cap = 0;
+    cudaEvent_t dflash_ctx_upload_done  = nullptr;
+    bool dflash_ctx_upload_pending      = false;
+    std::uint8_t* dflash_io_dev         = nullptr;
     std::uint8_t* dflash_io_host = nullptr;
     std::size_t dflash_io_bytes  = 0;
     std::size_t dflash_off_anchors = 0, dflash_off_frontiers = 0, dflash_off_valid = 0,
@@ -1467,32 +1535,45 @@ public:
     void materialize_dflash2_single(std::uint32_t lane_idx, std::int32_t first_pos,
                                     std::int32_t count) {
         if (dflash2_draft_tokens == 0U || dflash2_drafter == nullptr || count <= 0) { return; }
+        if (dflash_ctx_upload_pending && dflash_ctx_upload_done != nullptr) {
+            check_cuda(cudaEventSynchronize(dflash_ctx_upload_done),
+                       "the DFlash2 context upload sync");
+            dflash_ctx_upload_pending = false;
+        }
         auto* h_pos = reinterpret_cast<std::int32_t*>(dflash_io_host + dflash_off_ctx_pos);
         auto* d_pos = reinterpret_cast<std::int32_t*>(dflash_io_dev + dflash_off_ctx_pos);
         auto* h_cnt = reinterpret_cast<std::int32_t*>(dflash_io_host + dflash_off_ctx_counts);
         auto* d_cnt = reinterpret_cast<std::int32_t*>(dflash_io_dev + dflash_off_ctx_counts);
         auto* h_slt = reinterpret_cast<std::int32_t*>(dflash_io_host + dflash_off_ctx_slots);
         auto* d_slt = reinterpret_cast<std::int32_t*>(dflash_io_dev + dflash_off_ctx_slots);
+        constexpr std::int32_t kChunk = execution::DFlash2::kMaxContextChunk;
+        const std::int32_t n_chunks   = (count + kChunk - 1) / kChunk;
         for (std::int32_t i = 0; i < count; ++i) { h_pos[i] = first_pos + i; }
+        for (std::int32_t c = 0; c < n_chunks; ++c) {
+            h_cnt[c] = std::min(kChunk, count - c * kChunk);
+        }
         h_slt[0] = static_cast<std::int32_t>(lane_idx);
         check_cuda(cudaMemcpyAsync(d_pos, h_pos, static_cast<std::size_t>(count) * 4U,
                                    cudaMemcpyHostToDevice, stream),
                    "the DFlash2 context positions upload");
+        check_cuda(cudaMemcpyAsync(d_cnt, h_cnt, static_cast<std::size_t>(n_chunks) * 4U,
+                                   cudaMemcpyHostToDevice, stream),
+                   "the DFlash2 context counts upload");
         check_cuda(cudaMemcpyAsync(d_slt, h_slt, 4U, cudaMemcpyHostToDevice, stream),
                    "the DFlash2 context slot upload");
-        constexpr std::int32_t kChunk = execution::DFlash2::kMaxContextChunk;
-        std::int32_t chunk_idx        = 0;
-        for (std::int32_t off = 0; off < count; off += kChunk, ++chunk_idx) {
-            const std::int32_t len = std::min(kChunk, count - off);
-            const std::int32_t ci  = chunk_idx % static_cast<std::int32_t>(kMaximumConcurrency);
-            h_cnt[ci]              = len;
-            check_cuda(cudaMemcpyAsync(d_cnt + ci, h_cnt + ci, 4U, cudaMemcpyHostToDevice, stream),
-                       "the DFlash2 context count upload");
+        if (dflash_ctx_upload_done != nullptr) {
+            check_cuda(cudaEventRecord(dflash_ctx_upload_done, stream),
+                       "the DFlash2 context upload event record");
+            dflash_ctx_upload_pending = true;
+        }
+        for (std::int32_t c = 0; c < n_chunks; ++c) {
+            const std::int32_t off = c * kChunk;
+            const std::int32_t len = h_cnt[c];
             const execution::DFlash2ContextCall call{
                 .features  = Tensor(dflash_features + static_cast<std::size_t>(off) * dflash_feat_rows,
                                     DType::BF16, {dflash_feat_rows, len, 1}),
                 .positions = Tensor(d_pos + off, DType::I32, {len, 1}),
-                .counts    = Tensor(d_cnt + ci, DType::I32, {1}),
+                .counts    = Tensor(d_cnt + c, DType::I32, {1}),
                 .slots     = Tensor(d_slt, DType::I32, {1}),
                 .min_count = static_cast<std::uint32_t>(len),
                 .max_count = static_cast<std::uint32_t>(len),
@@ -1543,6 +1624,11 @@ public:
             feat_src = compact_dst;
             W_call   = static_cast<std::int32_t>(max_c);
         }
+        if (dflash_ctx_upload_pending && dflash_ctx_upload_done != nullptr) {
+            check_cuda(cudaEventSynchronize(dflash_ctx_upload_done),
+                       "the DFlash2 batch context upload sync");
+            dflash_ctx_upload_pending = false;
+        }
         for (std::int32_t b = 0; b < B; ++b) {
             for (std::int32_t j = 0; j < W_call; ++j) { h_pos[b * W_call + j] = start_pos[b] + j; }
             h_cnt[b] = accepted_counts[b];
@@ -1557,6 +1643,11 @@ public:
         check_cuda(cudaMemcpyAsync(d_slt, h_slt, static_cast<std::size_t>(B) * 4U,
                                    cudaMemcpyHostToDevice, stream),
                    "the DFlash2 batch context slots upload");
+        if (dflash_ctx_upload_done != nullptr) {
+            check_cuda(cudaEventRecord(dflash_ctx_upload_done, stream),
+                       "the DFlash2 batch context upload event record");
+            dflash_ctx_upload_pending = true;
+        }
         const std::uint32_t env_min = (B == 1) ? static_cast<std::uint32_t>(W_call) : 1U;
         const std::uint32_t env_max = static_cast<std::uint32_t>(W_call);
         const execution::DFlash2ContextCall call{
@@ -1984,7 +2075,7 @@ public:
         root.reuse_path = PrefixReusePath::Root;
         if (!options.context_cache_enabled || (base == nullptr && resume == nullptr)) return {root};
         const ResumeStateImpl* rs = ContractAccess::resume(resume);
-        if (rs == nullptr && !base->impl_->options.allow_prefix_reuse) return {root};
+        if (base != nullptr && !base->impl_->options.allow_prefix_reuse) return {root};
         const std::vector<TokenId>& req = rs != nullptr ? rs->tokens : base->impl_->tokens;
         const std::vector<ImageTag>& req_tags = rs != nullptr ? rs->image_tags : base->impl_->image_tags;
         const bool allow_exact = (rs != nullptr);
@@ -2168,7 +2259,8 @@ public:
                     : (lane.prefill_have_carry && d_prefill_carry != nullptr
                            ? d_prefill_carry + static_cast<std::size_t>(pausing_lane) * H * 2
                            : nullptr);
-            if (!rs->tokens.empty() && h_ptr != nullptr && rs->tokens.size() <= max_cached_tokens) {
+            if (lane.options && lane.options->allow_prefix_reuse && !rs->tokens.empty() &&
+                h_ptr != nullptr && rs->tokens.size() <= max_cached_tokens) {
                 save_prefix_snapshot(pausing_lane, rs->tokens, h_ptr, false);
             }
             free_lane_vision(lane);
@@ -2979,7 +3071,7 @@ public:
                     for (std::int32_t b = 0; b < B; ++b) {
                         const std::uint32_t r0 = static_cast<std::uint32_t>(b * W_tree);
                         base_mask |= (1ULL << r0);
-                        if (B == 1 && W_tree >= 2) {
+                        if (W_tree >= 2) {
                             lead_mask |= (1ULL << (r0 + 1U));
                             if (W_tree > D_main + 1) {
                                 lead_mask |=
@@ -5591,13 +5683,17 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
             options.dflash2_draft_tokens, std::min<std::uint32_t>(15U, dc.block_size - 1U));
         plan.state += execution::dflash2_kv_cache_bytes(
             dc, static_cast<std::int32_t>(concurrency), options.max_context);
-        const std::uint64_t ws_b = execution::DFlash2::workspace_bytes(
-            text, dc, static_cast<std::int32_t>(concurrency), static_cast<std::int32_t>(k + 1U),
-            static_cast<std::int32_t>(workspace_columns), options.max_context, false);
+        const std::uint64_t ws_b = std::max(
+            execution::DFlash2::workspace_bytes(
+                text, dc, static_cast<std::int32_t>(concurrency), static_cast<std::int32_t>(k + 1U),
+                static_cast<std::int32_t>(workspace_columns), options.max_context, false),
+            execution::DFlash2::workspace_bytes(
+                text, dc, static_cast<std::int32_t>(concurrency), static_cast<std::int32_t>(k + 1U),
+                static_cast<std::int32_t>(workspace_columns), options.max_context, true));
         const std::uint64_t feat_b = dc.feature_width(text.hidden_size) *
-                                     std::max<std::uint32_t>(workspace_columns, 64U) * 2U;
+                                     dflash2_feature_cols(workspace_columns) * 2U;
         plan.workspace += ws_b + feat_b;
-        plan.io += 2ULL << 20;
+        plan.io += compute_dflash2_io_layout(workspace_columns).total_bytes;
     }
     return plan;
 }
