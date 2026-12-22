@@ -1,0 +1,59 @@
+# GB10 (`sm_121a`) Branch Changelog — 2026-12-23 — Muse quality gates and upstream KV ports
+
+## 1. Port `986a0cd2d` — remove the `vq2` KV format
+
+Commit range: `7deb1ad0a..6c2787e44` (port commit `9a686f409`, merge `6c2787e44`);
+92 files changed, 271 insertions, 488 deletions. `cuda-kernel-toolkit/` is excluded from
+file-by-file accounting as the integrated toolkit.
+
+What changed:
+- Removed the public `vq2` KV format (`--kv-dtype vq2`, `KvCacheStorage::Vq2`) and its
+  qualifications/dispatch from CLI, serve, benchmarks, tests and tooling. `k4v2` keeps the VQ2
+  value codec and its codebook, as upstream intends.
+- Kept the GB10 adaptation in the VQ2 append launcher: the split schedule is derived from the
+  device's SM count (`2 * multiprocessors` CTAs) rather than the RTX 5090 row thresholds.
+- Removed the upstream-only Mistral 5/Qwen4 files that do not exist in this tree (the local
+  Qwen4Exp implementation is the supported Qwen4 route) and adapted the active Qwen3.5, Qwen4Exp,
+  Muse, Inkling 2, QSA, CLI/serve and test call sites.
+- Kept no exposed VQ2 path; `LosslessKvCodec::Vq2` remains because k4v2 uses that value codec.
+
+Verification:
+- `ninja -C build-native -j "$(nproc)"` (all products and tests) succeeded.
+- Targeted suite: 34 tests passed, including `kv_cache_vq`, QSA parts, CLI/serve options, request
+  log, Qwen3.5/Qwen4Exp fast paths, lossless ops/encode, LoRA and the Muse suite.
+- `infernix_cuda_stack_check` passed.
+- Initial `kv_cache_vq` failure: the upstream loop exercised unsupported `kv_heads=1`; it was
+  corrected to the local GB10 geometry and passed.
+
+## 2. `41315ffd6` — exact recent-key window for NVFP4: blocked, no partial port
+
+Attempted on a dedicated branch from `6c2787e44` with `git cherry-pick -n -X ours 41315ffd6`.
+The cherry-pick left 26 modify/delete conflicts, all upstream-only files (Mistral 5/Qwen4 and
+external stack records) that this tree does not carry; removing them still left a non-building
+tree in the **core** QSA and causal-attention backport.
+
+Evidence of the missing upstream base:
+- Needed base changes: 107 files, 7,836 insertions / 6,877 deletions across
+  `src/ops/qsa`, `src/ops/softmax_attention/dense/causal_cache` and
+  `src/ops/softmax_attention/common` plus supporting headers.
+- Build failures after resolving the cherry-pick: missing `KVCacheNvfp4Window` and
+  `dispatch_kv_append_geometry` in the NVFP4 append API; missing `kCausalStageKeys`,
+  `row_window`, `warp_min_qabs` in causal-attention; missing `WindowRows`, `exact_rows_of`,
+  `sequence`, `wide`/`held`/`prepared` in the QSA prompt/attention paths; the local QSA files are
+  thousands of lines behind the upstream 41315 parent.
+- Porting 41315 alone would therefore require backporting the missing QSA/causal-cache refactor
+  (not part of the current supported tree) or dropping core 41315 functionality. No partial or
+  unverified port was committed; the branch was removed and `main` stays at `6c2787e44`.
+
+Consequences: `41315ffd6` and its dependent ports (`c265dd58a`, `0036b4cbb`) are not ported or
+measured on GB10 yet. A dedicated multi-round backport of the upstream QSA/causal-cache base is
+required before they can be evaluated.
+
+## 3. Quality gates still open
+
+- Official A4 Muse reference: still unavailable locally (pinned BF16/NVFP4 checkpoints and pinned
+  vLLM/Transformers checkouts absent; see `docs/gb10/20261222-changelog.md` §15). The quality gate
+  remains unsigned.
+- Real `--lossless`/`--reproducible` tests for the models affected by the port are the next
+  verification step; use the available Muse and Qwen4 artifacts and record results before claiming
+  the gate.
