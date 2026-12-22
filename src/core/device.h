@@ -10,6 +10,8 @@
 namespace infernix {
 
 void cuda_check(cudaError_t err, const char* expr, const char* file, int line);
+// Reports a non-fatal CUDA cleanup failure (destructors cannot throw).
+void report_cuda_cleanup_failure(const char* op, cudaError_t err) noexcept;
 
 #define CUDA_CHECK(expr) ::infernix::cuda_check((expr), #expr, __FILE__, __LINE__)
 

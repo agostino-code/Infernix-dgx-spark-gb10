@@ -74,6 +74,12 @@ void cuda_check(cudaError_t err, const char* expr, const char* file, int line) {
     std::abort();
 }
 
+void report_cuda_cleanup_failure(const char* op, cudaError_t err) noexcept {
+    if (err == cudaSuccess) { return; }
+    std::fprintf(stderr, "CUDA cleanup failed during %s: %s: %s\n", op, cudaGetErrorName(err),
+                 cudaGetErrorString(err));
+}
+
 void prepare_upload_staging();
 
 DeviceContext::DeviceContext(int device_id) : device(device_id) {

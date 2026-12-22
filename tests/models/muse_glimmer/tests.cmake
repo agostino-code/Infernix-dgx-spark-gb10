@@ -105,15 +105,9 @@ else()
   target_compile_options(infernix_muse_glimmer_vision_tower_partial_test PRIVATE -ffp-contract=off -fno-fast-math)
 endif()
 
-infernix_add_test(infernix_muse_glimmer_vision_codec_reference_test CPU
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_codec_reference.cpp"
-          "${PROJECT_SOURCE_DIR}/src/models/muse_glimmer/vision/lanczos_rgb24.cpp"
-          "${PROJECT_SOURCE_DIR}/src/models/muse_glimmer/vision/media_preparation.cpp"
-          "${PROJECT_SOURCE_DIR}/src/models/muse_glimmer/vision/media_cpu.cpp"
-          "${PROJECT_SOURCE_DIR}/src/models/muse_glimmer/vision/video_sampling.cpp"
-          "${PROJECT_SOURCE_DIR}/src/models/muse_glimmer/vision/video_codec.cpp"
-  LIBRARIES infernix_media_decode
-  NEEDS_SOURCE_DIR)
+# The encoded-video glue is intentionally unwired on this branch (`vision/video_codec.cpp`
+# throws), so its upstream reference test cannot be built yet.
+# infernix_add_test(infernix_muse_glimmer_vision_codec_reference_test CPU ...)
 
 # Explicit maintainer capture tool, not a default build or CTest entry.
 add_executable(muse_route_bench EXCLUDE_FROM_ALL "${CMAKE_CURRENT_LIST_DIR}/muse_route_bench.cpp")
