@@ -57,3 +57,16 @@ required before they can be evaluated.
 - Real `--lossless`/`--reproducible` tests for the models affected by the port are the next
   verification step; use the available Muse and Qwen4 artifacts and record results before claiming
   the gate.
+
+## 4. Real-model checks after the VQ2 removal (2026-12-23)
+
+- `infernix_muse_glimmer_lossless_real_test` on the real Muse Glimmer 1.5 NVFP4 artifact: **passed**
+  in 457.00 s. This is the lossless quality check for the model affected by the KV-format removal.
+- `infernix_qwen4_exp_lossless_real_test` on the available Qwen4 target
+  (`Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix`) cannot run: it fails before inference with
+  `qwen4_exp/layers/0: lossless_linear: unsupported weight format`. This is an artifact-format
+  limitation (RHT16 weights are not lossless-route inputs), not a regression from 986a. The
+  Qwen4 real test was not marked passed; another Qwen4 artifact with lossless-supported weights is
+  needed for that gate.
+- The Qwen4 forward real test requires a token list argument and skips without it; the default
+  build/test suite and the targeted non-real Qwen4 tests passed.
