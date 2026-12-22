@@ -235,3 +235,14 @@ A follow-up screen showed `INFERNIX_DSPINE_TAIL_GATES` is usable only as `0` (di
 default `{3,4}`. Every other list tried (`2,3,4`, `1,2,3`, `2,3`, `3`) fails at startup CUDA-graph
 capture with `dspine2_tail_input: the step's inputs and outputs do not match the lanes`. The D3
 gate calibration is blocked on fixing that override/graph-capture path; the default gates stay.
+
+## 13. D3 gate-override fix and re-screen (2026-12-22)
+
+Root cause of the non-default gate failure: `tail_gates` returned a `span` into a by-value copy of
+the environment override vector, so the span dangled and the captured proposal step became garbage
+(`dspine2_tail_input: the step's inputs and outputs do not match the lanes`). Fixed in `647a605bb`
+by returning a const reference to the static optional override vector and binding it by reference.
+Non-default gate lists now capture and generate on the real Qwen4-35B-A3B FastQ-RHT16 + DSpine2
+model. A 3-block ABBA screen at c1 (2048+128) found no resolved gain: gates disabled 1.0209
+(noise arm 1.0174), `1,2,3` 1.0011, `2,3` 1.0174, `3` 0.9908; defaults remain and the full D3
+replay refit is still open.
