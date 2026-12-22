@@ -416,9 +416,9 @@ int run_tests() {
                       "CLI accepted an unknown log level");
     failures +=
         check(rejects([] {
-                  (void)parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--top-k", "21"});
+                  (void)parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--top-k", "65"});
               }),
-              "CLI accepted top_k beyond the executable candidate domain");
+              "CLI accepted top_k beyond the 64-column CLI domain");
     // --expert-state: absent keeps the default (the artifact path + .expert-state), "off" disables.
     failures += check(!parse({"infernix-cli", "model.ninfer", "--prompt", "x"}).expert_state.has_value(),
                       "CLI expert state must default to the artifact's file");
