@@ -1,19 +1,11 @@
 #include "infernix_bench_support.h"
-#include "bench_io.h"
 #include "product/constraint_observation.h"
 #include "product/speculative_options.h"
-#include "product/kv_window_options.h"
 #include "product/logits_options.h"
-#include "product/loop_options.h"
-#include "product/dynamic_lora_options.h"
 #include "product/rope_yarn_options.h"
-#include "product/weights_options.h"
-
-#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -113,13 +105,11 @@ KvCacheStorage parse_kv_cache(std::string_view text) {
     if (text == "bf16") { return KvCacheStorage::BFloat16; }
     if (text == "int8") { return KvCacheStorage::Int8Group64; }
     if (text == "fp8") { return KvCacheStorage::Fp8E4M3Row256; }
-    if (text == "fp8-blocked") { return KvCacheStorage::Fp8Blocked; }
     if (text == "nvfp4") { return KvCacheStorage::Nvfp4Group16; }
     if (text == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
     if (text == "vq2") { return KvCacheStorage::Vq2; }
     if (text == "k4v2") { return KvCacheStorage::Q4KeyVq2Value; }
-    if (text == "bf16p") { return KvCacheStorage::Bf16Packed; }
-    throw std::invalid_argument("--kv-dtype must be bf16, bf16p, int8, fp8, fp8-blocked, nvfp4, k8v4, vq2, or k4v2");
+    throw std::invalid_argument("--kv-dtype must be bf16, int8, fp8, nvfp4, k8v4, vq2, or k4v2");
 }
 
 std::vector<int> parse_int_list(std::string_view value, const char* label) {
@@ -219,11 +209,13 @@ void append_stat(std::ostringstream& out, std::string_view name, const std::vect
                  std::string_view indent) {
     out << indent << '"' << name << "_mean\": ";
     if (values.empty()) {
-        out << "null,\n" << indent << '"' << name << "_stddev\": null";
+        out << "null,\n" << indent << '"' << name << "_stddev\": null,\n"
+            << indent << '"' << name << "_median\": null";
     } else {
         const Stats stats = compute_stats(values);
         out << number(stats.mean) << ",\n"
-            << indent << '"' << name << "_stddev\": " << number(stats.stddev);
+            << indent << '"' << name << "_stddev\": " << number(stats.stddev) << ",\n"
+            << indent << '"' << name << "_median\": " << number(stats.median);
     }
 }
 
@@ -244,9 +236,6 @@ SpeculativeStats aggregate_speculative(const TestResult& result) {
         out.tree_rounds += in.tree_rounds;
         out.tree_side_rounds += in.tree_side_rounds;
         out.tree_side_accepted_tokens += in.tree_side_accepted_tokens;
-        out.ngram_tree_rounds += in.ngram_tree_rounds;
-        out.ngram_tree_side_rounds += in.ngram_tree_side_rounds;
-        out.ngram_tree_side_accepted_tokens += in.ngram_tree_side_accepted_tokens;
         if (out.accepted_per_position.size() < in.accepted_per_position.size()) {
             out.accepted_per_position.resize(in.accepted_per_position.size());
         }
@@ -319,9 +308,6 @@ void append_speculative_json(std::ostringstream& out, const SpeculativeStats& st
         << indent << "  \"tree_rounds\": " << stats.tree_rounds << ",\n"
         << indent << "  \"tree_side_rounds\": " << stats.tree_side_rounds << ",\n"
         << indent << "  \"tree_side_accepted_tokens\": " << stats.tree_side_accepted_tokens << ",\n"
-        << indent << "  \"ngram_tree_rounds\": " << stats.ngram_tree_rounds << ",\n"
-        << indent << "  \"ngram_tree_side_rounds\": " << stats.ngram_tree_side_rounds << ",\n"
-        << indent << "  \"ngram_tree_side_accepted_tokens\": " << stats.ngram_tree_side_accepted_tokens << ",\n"
         << indent << "  \"acceptance_rate\": ";
     if (stats.drafted_tokens == 0) {
         out << "null";
@@ -355,9 +341,6 @@ void append_timings_json(std::ostringstream& out, const GenerationTimings& timin
         << ", " << "\"vision_seconds\": " << number(timings.vision_seconds) << ", "
         << "\"prefill_seconds\": " << number(timings.prefill_seconds) << ", "
         << "\"decode_seconds\": " << number(timings.decode_seconds) << ", "
-        << "\"first_token_seconds\": " << number(timings.first_token_seconds) << ", "
-        << "\"prompt_wall_seconds\": " << number(timings.prompt_wall_seconds) << ", "
-        << "\"generation_wall_seconds\": " << number(timings.generation_wall_seconds) << ", "
         << "\"total_seconds\": " << number(timings.total_seconds) << '}';
 }
 
@@ -467,10 +450,8 @@ std::string usage_text(std::string_view program) {
     out << "Usage: " << program << " --weights <artifact.ninfer> [options]\n\n"
         << "Product-route throughput benchmark over infernix::Engine. pp measures Engine prefill;\n"
         << "tg measures G generated tokens after an untimed one-token seed prefill.\n\n"
-        << "Qualification telemetry: committed token IDs and measured TTFT (v1).\n\n"
         << "Options:\n"
-        << "  --weights <path>            required .infernix or .ninfer artifact\n"
-        << "  --weight-set <set>          Mistral 5 weights: dense8 (if omitted), mixed8 or exact\n"
+        << "  --weights <path>            required .ninfer artifact\n"
         << "  --corpus <path>             token-id corpus (default: " << kDefaultCorpusPath << ")\n"
         << "  --corpus-offset <n>         prompts start n tokens into the corpus, wrapping (default: 0)\n"
         << "  --prompt-ids <path>         one exact prompt (comma- or space-separated token ids, e.g. a\n"
@@ -484,18 +465,15 @@ std::string usage_text(std::string_view program) {
         << "  --stop-at-eos               the model's stop tokens end a request (it may end early)\n"
         << "  --route-trace <path>        write the expert route trace (offloaded experts)\n"
         << "  --ngram-volume <path>       Qwen3.8-Flash-Next n-gram volume: the artifact's, or any FP8,\n"
-        << "                              IQ4_NL, Q8_0, NVFP4, BF16 or BF16 P12 volume of the table\n"
-        << "                              (default: <weights>.ngram)\n"
-        << "  --ngram-residency <mode>    Qwen4 n-gram table (Qwen3.8-Flash-Next, Qwen4-35B-A3B): auto, ram (all of it in RAM,\n"
+        << "                              IQ4_NL, BF16 or NVFP4 volume of the table (default: <weights>.ngram)\n"
+        << "  --ngram-residency <mode>    Qwen3.8-Flash-Next n-gram table: auto, ram (all of it in RAM,\n"
         << "                              locked for the CPU) or volume (rows read on demand) (default: auto)\n"
         << "  --expert-state <path|off>   offloaded experts' cache state: warm-start from and save to this\n"
         << "                              file, as infernix-serve does from <weights>.expert-state; off: an empty\n"
-        << "                              cache (cold); default: seeded from the model's built-in calibrated\n"
-        << "                              order, no file (Qwen3.8-Flash-Next, the Qwen4-35B-A3B FP8\n"
-        << "                              artifact, Mistral 5 Nano and Qwen3.5-122B-A10B)\n"
-        << "  --expert-stripe <path>      offloaded experts' stripe (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B):\n"
-        << "                              the SSD tier reads each record's tail from it (a second drive)\n"
-        << "                              beside its head in the artifact\n"
+        << "                              cache (cold); default: seeded from the model's calibrated order, no file\n"
+        << "                              (Qwen3.8-Flash-Next; the Qwen3.5-122B-A10B's once one is generated)\n"
+        << "  --expert-stripe <path>      Qwen3.8-Flash-Next expert stripe: the SSD tier reads each record's\n"
+        << "                              tail from it (a second drive) beside its head in the artifact\n"
         << "  --ram-free-mib <N>          physical Host RAM the weights, experts, n-gram table and caches\n"
         << "                              leave free for other programs (default "
         << (infernix::kDefaultRamFreeBytes >> 20) << ")\n"
@@ -505,47 +483,25 @@ std::string usage_text(std::string_view program) {
         << "                              (RAM holds only the experts VRAM does not)\n"
         << "                              or full (a RAM copy of every expert); default "
         << infernix::kExpertRamLayoutDefaults << "\n"
-        << "  --expert-csf                offloaded NVFP4 experts: their RAM copies' block scales compressed (CSF;\n"
-        << "                              same output; prompts faster, decode slower; default off)\n"
         << "  --expert-pin-mib <N|auto>   Qwen3.8-Flash-Next: at most this much of the experts' RAM page-locked;\n"
         << "                              the rest stays in RAM for the CPU (default auto: what Windows allows)\n"
         << "  --vram-headroom-mib <N|auto> Qwen3.8-Flash-Next: VRAM the expert cache leaves free for the\n"
         << "                              display and other programs (default auto: 1024 with a display, else 256)\n"
-        << "  --vram-past-budget          Windows: also use the VRAM the OS budget withholds (expert cache, or the\n"
-        << "                              KV of --kv-capacity auto)\n"
-        << "  --expert-tail-skip <1..9>   Skip a cold expert used only at ranks R and below\n"
-        << "                              in decode and verification. R is zero-based, 1..9\n"
-        << "                              on Flash-Next and Mistral 5 Nano, 1..7 on the 122B.\n"
-        << "                              Nano skips jobs of up to eight entries on the CPU-\n"
-        << "                              assisted route. Output depends on cache contents.\n"
-        << "                              Off by default. Excludes --reproducible.\n"
-        << "  --a16-activations           16-bit activations where the checkpoint specifies fewer bits:\n"
-        << "                              Flash-Next's W4A4 NVFP4 experts (Dense8, recipe A, NVFP4-QAD) and the\n"
-        << "                              NVFP4 and FP8 layers of NVIDIA's NVFP4 Qwen3.8-27B (changes the\n"
-        << "                              output; default off)\n"
-        << "  --expert-a4-activations     On Mistral 5 Nano, quantize prompt expert inputs\n"
-        << "                              to MXFP4 in groups of 32 when the artifact allows\n"
-        << "                              it. Decode and verification keep 16-bit inputs.\n"
-        << "                              NVIDIA FP4-Local uses static NVFP4 scales on every\n"
-        << "                              call. Resident Qwen4-35B-A3B uses static NVFP4 on\n"
-        << "                              prompts and Dense8 also uses 8-bit dense prompt\n"
-        << "                              projections. Can reduce quality. Off by default.\n"
+        << "  --vram-past-budget          Qwen3.8-Flash-Next on Windows: also use the VRAM the OS budget withholds\n"
+        << "  --expert-tail-skip <1..9>   Qwen3.8-Flash-Next: skip a VRAM-missing expert every token of a decode\n"
+        << "                              round routes at top-10 rank R or lower (faster, lower quality; changes\n"
+        << "                              the output; default off, Strata's default 7)\n"
+        << "  --expert-a4-activations     nvidia/Qwen3.8-Flash-Next-FP4-Local only: routed experts with 4-bit\n"
+        << "                              (NVFP4) activations, using the activation scales NVIDIA calibrated\n"
+        << "                              for them (changes the output; default: 16-bit, as NVIDIA serves it)\n"
         << "  --a8-activations            8-bit activations in the matmuls that have the route: GGUF dense\n"
         << "                              projections' and GGUF or NVFP4 W4A16 routed experts' decode and\n"
         << "                              verification calls (int8, one scale per 32 values), and the prefill\n"
         << "                              calls of those projections and experts, a groupwise Q4 MLP gate/up and\n"
-        << "                              MXFP8 dense projections; on the NVFP4 Qwen3.8-27B artifacts every NVFP4\n"
-        << "                              and FP8 text projection at every width (approximate; --reproducible\n"
-        << "                              refuses it)\n"
-        << "                              Nano experiment uses MXFP8 activations for checkpoint-scaled\n"
-        << "                              projections and routed experts, including decode. GPU misses.\n"
-        << "  --q8-weights                8-bit weights where they measured faster: Inkling 2's attention input\n"
-        << "                              projections and head as int8 with an FP16 scale per 32 values\n"
-        << "                              (approximate; --reproducible and other artifacts refuse it)\n"
-        << "  --embedding-host           Qwen3.5-family artifacts: the token embedding in pinned host memory,\n"
+        << "                              MXFP8 dense projections (approximate; --reproducible refuses it)\n"
+        << "  --embedding-host            Qwen3.5-family artifacts: the token embedding in pinned host memory,\n"
         << "                              read zero-copy (its VRAM goes to the KV cache; same output)\n"
         << "  --concurrency <1..8>     simultaneous requests per repetition (default: 1)\n"
-        << "  --prefill-groups <on|off> concurrent prompts' last units in one call where the model admits it (on)\n"
         << "  --rows <distinct|same>   concurrent rows' prompts: distinct shares of the corpus (default), so a MoE\n"
         << "                           model's rows route as separate requests do, or the first row's prompt\n"
         << "                           repeated (--prompt-ids: same)\n"
@@ -569,9 +525,7 @@ std::string usage_text(std::string_view program) {
         << "  --max-ctx <tokens>          override auto-sized context capacity\n"
         << "  --prefill-chunk <tokens>    multiple of " << kPrefillChunkAlignment
         << " (default: 16384 for Qwen3.8-Flash-Next, 1024 otherwise)\n"
-        << "  --kv-dtype <bf16|bf16p|int8|fp8|fp8-blocked|nvfp4|k8v4|vq2|k4v2>  KV cache storage (default: bf16)\n"
-        << "  --kv-window-dtype <auto|bf16|bf16p|int8>  Inkling 2's sliding windows (default auto:\n"
-        << "                              bf16 under --kv-dtype bf16, bf16p under bf16p, else int8)\n"
+        << "  --kv-dtype <bf16|int8|fp8|nvfp4|k8v4|vq2|k4v2>  KV cache storage (default: bf16)\n"
         << "  --logits-dtype <fp32|bf16>  the head's logits (default: fp32; bf16 rounds each once,\n"
         << "                              as Transformers returns them, for comparisons)\n"
         << "  --use-original-int8-prefill-kernel  original INT8-KV prompt kernel at the\n"
@@ -583,51 +537,34 @@ std::string usage_text(std::string_view program) {
         << "                              for the configuration, the artifact's kernels and KV)\n"
         << "  --fast-path <name>          qualification: also run this fast path, qualified\n"
         << "                              or not (a registry name; repeatable)\n"
-        << "  --no-fast-path <name>       leave-one-out: leave this selected fast path out of the\n"
-        << "                              default route (repeatable)\n"
         << "  --prefill-split-workspace-mib <n>  prompt-attention split workspace (default: "
         << kDefaultPrefillSplitWorkspaceMiB << ";\n"
         << "                              128-384 recommended, 0 = no splitting)\n"
-        << "  --spec <auto|off|mtp|dflash|dflash2|dspark|dspine>  speculative backend (default: off); auto (with\n"
+        << "  --spec <mtp|dflash|dflash2|auto>  speculative backend (default: none); auto (with\n"
         << "                             --draft-tokens auto) lets the Engine pick the artifact's\n"
         << "                             fastest measured drafter, which the report records\n"
         << "  --draft-tokens <n>|auto    MTP 1..7 (Qwen3.5/3.6 1..5); DFlash/DFlash2 1..15\n"
-        << "                             (Qwen3.8-Flash-Next and Inkling 2 DFlash2, DSpark 1..7); n drafts n\n"
-        << "                             every round, auto lets MTP (and Flash-Next DFlash2, Inkling 2) pick each\n"
+        << "                             (Qwen3.8-Flash-Next DFlash2 1..7); n drafts n every round,\n"
+        << "                             auto lets MTP (and Qwen3.8-Flash-Next DFlash2) pick each\n"
         << "                             round's length (0..7; Qwen3.5/3.6 1..5 by adaptive-mtp where\n"
         << "                             qualified, else the model's fastest fixed length)\n"
-        << "  --draft-model <path>       Qwen3.8-Flash-Next and Inkling 2 DFlash2: the drafter's companion artifact\n"
-        << "  --dynamic-lora PATH        conditional PEFT adapter (docs/lora.md)\n"
-        << "  --ablation-gate FILE       fitted gate or gated sidecar for --dynamic-lora (docs/lora.md)\n"
-        << "  --lora <path>              Qwen3.5 dense, Qwen4-35B-A3B and Inkling 2: a LoRA adapter applied at runtime (PEFT\n"
-        << "                             directory)\n"
-        << "  --loop-adapter <path>      Qwen3.8-27B and Qwen4-35B-A3B: a Looped Qwen adapter (its directory or\n"
-        << "                             ckpt_*.safetensors) applied at runtime\n"
-        << "  --loop-passes <n>          passes over the loop adapter's core (1-8; default the adapter's own)\n"
-        << "  --ablate <path>            an ablation sidecar applied at runtime, every model (.safetensors)\n"
-        << "  --dynamic-ablation on|off  Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, Flash-Next; a gated sidecar: each prompt stock unless its gate cuts it\n"
+        << "  --draft-model <path>       Qwen3.8-Flash-Next DFlash2: the drafter's companion artifact\n"
         << "  --spec-min-p <p>           MTP (Flash-Next: fixed --draft-tokens only), Flash-Next DFlash2\n"
         << "                             draft-confidence gate 0..1 (default 0: every draft)\n"
         << "  --ngram-draft-tokens <n>   copy proposals 1..63; 0 disables (default: 0)\n"
         << "  --ngram-min-match <n>      copy admission 4..64 (default: 12)\n"
-        << "  --ngram-tree-nodes <n>     tree columns 4..32 where copy sources diverge (default: 0 = off)\n"
         << "  --draft-tree-nodes <auto|list>  DFlash2 tree verification (default: off): auto\n"
            "                             picks a tree or the single draft each round from\n"
            "                             measured speed (recommended); a list fixes tree sizes\n"
            "                             in tokens by batch size, e.g. 16,12,12,0 (last entry\n"
            "                             repeats, 0 = single draft)\n"
         << "  --draft-tree-paths <n>     most branches per tree 2..8 (default: 8)\n"
-        << "  --lm-head-draft             draft from the artifact's proposal head; requires a "
-           "speculative backend\n"
-        << "  --no-lm-head-draft          draft from the full head (screened where it is); neither "
-           "flag: the head measured fastest for the artifact's drafter\n"
-        << "  --no-head-screens           compute every head whole (no 2-bit head screen; screened-lm-head is not "
-           "run)\n"
+        << "  --lm-head-draft             use the optimized proposal head; requires a speculative "
+           "backend\n"
         << "  --device <id>               CUDA device ordinal (default: 0)\n"
         << "  --no-cuda-graph             use eager decode\n"
         << "  --profile-measured          bracket one measured repetition with CUDA profiler API\n"
         << "  -o, --output <table|json|csv>  output format (default: table)\n"
-        << "  --qualification-token-ids  retain generated IDs in JSON for exact --prompt-ids only\n"
         << "  --output-file <path>        write report to a file\n"
         << "  -h, --help                  show this help\n\n"
         << "With no -p/-n/-pg, the matrix is pp" << kDefaultNPrompt << " and tg" << kDefaultNGen
@@ -635,9 +572,8 @@ std::string usage_text(std::string_view program) {
     return out.str();
 }
 
-BenchOptions parse_args(int argc, char** argv, product::ArtifactArchitectureReader reader) {
+BenchOptions parse_args(int argc, char** argv) {
     BenchOptions options;
-    infernix::product::DynamicLoraOptions conditional;
     bool saw_artifact = false;
     bool rows_given   = false;
     for (int i = 1; i < argc; ++i) {
@@ -680,6 +616,8 @@ BenchOptions parse_args(int argc, char** argv, product::ArtifactArchitectureRead
             options.ngram_volume_path = value("--ngram-volume");
         } else if (arg == "--ngram-residency") {
             options.ngram_residency = infernix::parse_ngram_residency(value("--ngram-residency"));
+        } else if (arg == "--ngram-cache-mib") {
+            options.ngram_cache_bytes = parse_u64(value("--ngram-cache-mib"), "ngram-cache-mib") << 20;
         } else if (arg == "--expert-stripe") {
             options.expert_stripe_path = value("--expert-stripe");
         } else if (arg == "--expert-state") {
@@ -704,14 +642,8 @@ BenchOptions parse_args(int argc, char** argv, product::ArtifactArchitectureRead
             options.expert_tail_skip = parse_u32(value("--expert-tail-skip"), "expert-tail-skip");
         } else if (arg == "--expert-a4-activations") {
             options.expert_a4_activations = true;
-        } else if (arg == "--a16-activations") {
-            options.expert_a16_activations = true;
         } else if (arg == "--a8-activations") {
             options.a8_activations = true;
-        } else if (arg == "--q8-weights") {
-            options.q8_weights = true;
-        } else if (arg == "--weight-set") {
-            options.weight_set = product::parse_mistral5_weights(value("--weight-set"), "--weight-set");
         } else if (arg == "--embedding-host") {
             options.embedding_host = true;
         } else if (arg == "--expert-ram-mib") {
@@ -732,8 +664,6 @@ BenchOptions parse_args(int argc, char** argv, product::ArtifactArchitectureRead
             }
         } else if (arg == "--expert-ram-layout") {
             options.expert_ram_layout = infernix::parse_expert_ram_layout(value("--expert-ram-layout"));
-        } else if (arg == "--expert-csf") {
-            options.expert_csf = true;
         } else if (arg == "--expert-pin-mib") {
             const std::string text = value("--expert-pin-mib");
             if (text == "auto") {
@@ -768,10 +698,6 @@ BenchOptions parse_args(int argc, char** argv, product::ArtifactArchitectureRead
             }
         } else if (arg == "--concurrency") {
             options.concurrency = parse_u32(value("--concurrency"), "concurrency");
-        } else if (arg == "--prefill-groups") {
-            const std::string mode{value("--prefill-groups")};
-            if (mode != "on" && mode != "off") { throw std::invalid_argument("--prefill-groups must be on or off"); }
-            options.prefill_groups = mode == "on";
         } else if (arg == "--rows") {
             const std::string rows{value("--rows")};
             if (rows != "distinct" && rows != "same") { throw std::invalid_argument("--rows must be distinct or same"); }
@@ -820,8 +746,6 @@ BenchOptions parse_args(int argc, char** argv, product::ArtifactArchitectureRead
             }
         } else if (arg == "--kv-dtype") {
             options.kv_cache = parse_kv_cache(value("--kv-dtype"));
-        } else if (arg == "--kv-window-dtype") {
-            options.kv_window_cache = product::parse_kv_window_dtype(value("--kv-window-dtype"));
         } else if (arg == "--logits-dtype") {
             options.logits_dtype = product::parse_logits_dtype(value("--logits-dtype"));
         } else if (arg == "--use-original-int8-prefill-kernel") {
@@ -838,50 +762,21 @@ BenchOptions parse_args(int argc, char** argv, product::ArtifactArchitectureRead
             const std::optional<FastPath> path = parse_fast_path(name);
             if (!path) { throw std::invalid_argument("unknown fast path: " + name); }
             options.fast_path_candidates.push_back(*path);
-        } else if (arg == "--no-fast-path") {
-            const std::string name(value("--no-fast-path"));
-            const std::optional<FastPath> path = parse_fast_path(name);
-            if (!path) { throw std::invalid_argument("unknown fast path: " + name); }
-            options.fast_path_exclusions.push_back(*path);
         } else if (arg == "--spec") {
             product::apply_speculative_backend(options.speculative, value("--spec"));
         } else if (arg == "--draft-tokens") {
             product::apply_draft_tokens(options.speculative, value("--draft-tokens"));
         } else if (arg == "--draft-model") {
             options.speculative.draft_model = std::filesystem::path(std::string(value("--draft-model")));
-        } else if (arg == "--dynamic-lora" || arg == "--ablation-gate") {
-            auto& path = arg == "--dynamic-lora" ? conditional.adapter : conditional.gate;
-            path = value(arg);
-            if (path.empty()) { throw std::invalid_argument(std::string(arg) + " must not be empty"); }
-        } else if (arg == "--lora") {
-            options.lora_path = value("--lora");
-        } else if (arg == "--loop-adapter") {
-            options.loop_adapter_path = std::string(value("--loop-adapter"));
-        } else if (arg == "--loop-passes") {
-            options.loop_passes = product::parse_loop_depth("--loop-passes", value("--loop-passes"));
-        } else if (arg == "--ablate") {
-            options.ablate_sidecar_path = value("--ablate");
-        } else if (arg == "--dynamic-ablation") {
-            const std::string mode = value("--dynamic-ablation");
-            if (mode != "on" && mode != "off") { throw std::invalid_argument("--dynamic-ablation must be on or off"); }
-            conditional.explicit_cut_mode = true;
-            options.dynamic_ablation = mode == "on";
         } else if (arg == "--spec-min-p") {
             options.speculative.draft_min_p = product::parse_draft_min_p(value("--spec-min-p"));
         } else if (arg == "--ngram-draft-tokens") {
-            options.speculative.ngram_draft_tokens =
-                parse_u32(value("--ngram-draft-tokens"), "ngram-draft-tokens", true);
+            product::apply_ngram_draft_tokens(options.speculative, value("--ngram-draft-tokens"));
         } else if (arg == "--ngram-min-match") {
             options.speculative.ngram_min_match =
                 parse_u32(value("--ngram-min-match"), "ngram-min-match");
-        } else if (arg == "--ngram-tree-nodes") {
-            options.speculative.ngram_tree_nodes =
-                parse_u32(value("--ngram-tree-nodes"), "ngram-tree-nodes", true);
-        } else if (arg == "--no-head-screens") {
-            options.head_screens = false;
-        } else if (arg == "--lm-head-draft" || arg == "--no-lm-head-draft") {
-            options.speculative.proposal_head =
-                arg == "--lm-head-draft" ? ProposalHead::Optimized : ProposalHead::Full;
+        } else if (arg == "--lm-head-draft") {
+            options.speculative.proposal_head = ProposalHead::Optimized;
         } else if (arg == "--draft-tree-nodes") {
             product::apply_draft_tree_nodes(options.speculative, value("--draft-tree-nodes"));
         } else if (arg == "--draft-tree-paths") {
@@ -904,8 +799,6 @@ BenchOptions parse_args(int argc, char** argv, product::ArtifactArchitectureRead
             } else {
                 throw std::invalid_argument("--output must be table, json, or csv");
             }
-        } else if (arg == "--qualification-token-ids") {
-            options.record_qualification_ids = true;
         } else if (arg == "--output-file") {
             options.output_file = value("--output-file");
         } else {
@@ -920,16 +813,12 @@ BenchOptions parse_args(int argc, char** argv, product::ArtifactArchitectureRead
         throw std::invalid_argument(
             "--mixed-constraints requires an output constraint and concurrency >= 2");
     }
-    const auto limits = product::launch_model_limits(reader ? reader(options.artifact_path) : std::string{});
-    product::validate_launch_prefill(limits, options.prefill_chunk);
-    if (options.top_k) { product::validate_launch_top_k(limits, *options.top_k); }
+    if (options.prefill_chunk % kPrefillChunkAlignment != 0) {
+        throw std::invalid_argument("--prefill-chunk must be a multiple of 128");
+    }
     if (!options.prompt_ids_path.empty() &&
         (!options.n_prompt.empty() || !options.prompt_gen.empty() || options.n_gen.empty() || options.corpus_offset != 0)) {
         throw std::invalid_argument("--prompt-ids takes -n N tests only, without --corpus-offset");
-    }
-    if (options.record_qualification_ids && (options.output != OutputFormat::Json ||
-                                             options.prompt_ids_path.empty())) {
-        throw std::invalid_argument("--qualification-token-ids requires JSON output with an explicit --prompt-ids");
     }
     // One exact prompt: every row takes it.
     if (!options.prompt_ids_path.empty()) {
@@ -941,9 +830,7 @@ BenchOptions parse_args(int argc, char** argv, product::ArtifactArchitectureRead
     if (!options.temperature && (options.top_p || options.top_k || options.min_p)) {
         throw std::invalid_argument("--top-p, --top-k and --min-p need --temperature");
     }
-    product::settle_spec_auto(options.speculative);
     product::validate_speculative_cli_options(options.speculative);
-    conditional.resolve(options);
     return options;
 }
 
@@ -1012,21 +899,9 @@ void validate_prompt_lengths(const std::vector<BenchTest>& tests, std::size_t co
     }
 }
 
-std::vector<TokenId> load_corpus_ids(const std::string& path, std::string* sha256) {
-    std::ifstream file(existing_read_path(path), std::ios::binary);
-    if (!file) { throw std::runtime_error("failed to open corpus ids file: " + path); }
-    std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-    if (file.bad()) { throw std::runtime_error("failed to read corpus ids file: " + path); }
-    if (sha256 != nullptr) {
-        std::string text;
-        text.reserve(bytes.size());
-        for (std::size_t i = 0; i < bytes.size(); ++i) {
-            if (bytes[i] == '\r' && i + 1 < bytes.size() && bytes[i + 1] == '\n') { continue; }
-            text += bytes[i];
-        }
-        *sha256 = bench_io::sha256_hex(text);
-    }
-    std::istringstream input(bytes);
+std::vector<TokenId> load_corpus_ids(const std::string& path) {
+    std::ifstream input(existing_read_path(path));
+    if (!input) { throw std::runtime_error("failed to open corpus ids file: " + path); }
     std::vector<TokenId> ids;
     std::string word;
     while (input >> word) {
@@ -1061,69 +936,16 @@ std::vector<TokenId> prompt_slice(const std::vector<TokenId>& corpus, int n_prom
 }
 
 std::size_t row_prompt_start(std::size_t corpus_tokens, std::uint32_t row, std::uint32_t rows, bool distinct) {
-    if (!distinct || rows <= 1) { return 0; }
-    const std::size_t share = corpus_tokens / rows;
-    // A corpus shorter than the rows has no whole share each: the rows then start at consecutive tokens (as many
-    // distinct starts as the corpus has tokens) instead of all at the first.
-    return share == 0 ? static_cast<std::size_t>(row) % std::max<std::size_t>(corpus_tokens, 1)
-                      : static_cast<std::size_t>(row) * share;
+    return distinct && rows > 1 ? static_cast<std::size_t>(row) * (corpus_tokens / rows) : 0;
 }
 
-std::string corpus_manifest_path(const std::string& corpus_path) {
-    std::filesystem::path path(corpus_path);
-    if (path.extension() == ".ids") { path.replace_extension(); }
-    path += ".manifest.json";
-    return path.string();
-}
-
-std::optional<CorpusProbe> load_corpus_probe(const std::string& corpus_path) {
-    const std::string manifest_path = corpus_manifest_path(corpus_path);
-    std::ifstream input(existing_read_path(manifest_path));
-    if (!input) { return std::nullopt; }
-    const nlohmann::json manifest = nlohmann::json::parse(input, nullptr, false);
-    if (manifest.is_discarded() || !manifest.is_object()) {
-        throw std::invalid_argument("corpus manifest is not a JSON object: " + manifest_path);
+std::string decode_path_name(bool use_cuda_graph, const SpeculativeOptions& speculative,
+                             std::string_view architecture) {
+    // NemoChonk's MTP route drafts and verifies eagerly; its target decode graph only serves the
+    // non-speculative one-token route (and graph priming), not MTP rounds.
+    if (architecture == "NemoChonkForCausalLM" && speculative.backend == SpeculativeBackend::Mtp) {
+        return "mtp_eager";
     }
-    const auto probe = manifest.find("probe");
-    if (probe == manifest.end()) { return std::nullopt; }
-    try {
-        CorpusProbe out;
-        out.tokenizer_model_id = manifest.value("tokenizer_model_id", std::string());
-        out.text               = probe->at("text").get<std::string>();
-        out.ids                = probe->at("ids").get<std::vector<TokenId>>();
-        out.ids_sha256         = manifest.value("ids_sha256", std::string());
-        if (out.text.empty() || out.ids.empty()) { throw std::invalid_argument("an empty probe"); }
-        return out;
-    } catch (const std::exception& e) {
-        throw std::invalid_argument("corpus manifest " + manifest_path + ": malformed probe (" + e.what() + ")");
-    }
-}
-
-std::string corpus_tokenizer_label(const std::optional<CorpusProbe>& probe,
-                                   const std::optional<std::vector<TokenId>>& artifact_ids, bool prompt_ids,
-                                   std::string_view corpus_sha256) {
-    if (prompt_ids) { return "prompt_ids"; }
-    if (!probe || !artifact_ids) { return "unverified"; }
-    // The probe vouches for the ids file the manifest hashed; another file beside it proves nothing.
-    if (!probe->ids_sha256.empty() && !corpus_sha256.empty() && probe->ids_sha256 != corpus_sha256) { return "corpus_changed"; }
-    return *artifact_ids == probe->ids ? "matched" : "mismatched";
-}
-
-RowDiversity row_diversity(const std::vector<std::vector<TokenId>>& rows) {
-    RowDiversity out;
-    for (std::size_t a = 0; a < rows.size(); ++a) {
-        bool repeated = false;
-        for (std::size_t b = 0; b < a; ++b) {
-            const auto [x, y] = std::mismatch(rows[a].begin(), rows[a].end(), rows[b].begin(), rows[b].end());
-            out.shared_prefix = std::max(out.shared_prefix, static_cast<std::size_t>(x - rows[a].begin()));
-            repeated          = repeated || (x == rows[a].end() && y == rows[b].end());
-        }
-        out.distinct += repeated ? 0 : 1;
-    }
-    return out;
-}
-
-std::string decode_path_name(bool use_cuda_graph, const SpeculativeOptions& speculative) {
     const std::string execution = use_cuda_graph ? "cuda_graph" : "eager";
     return speculative.backend == SpeculativeBackend::None
                ? execution
@@ -1156,6 +978,11 @@ Stats compute_stats(const std::vector<double>& values) {
         for (const double value : values) { out.stddev += (value - out.mean) * (value - out.mean); }
         out.stddev = std::sqrt(out.stddev / static_cast<double>(values.size() - 1));
     }
+    // Median needs an ordering copy; cheap for the small rep counts used here.
+    std::vector<double> ordered(values.begin(), values.end());
+    std::sort(ordered.begin(), ordered.end());
+    const auto n = ordered.size();
+    out.median = (n % 2 == 1) ? ordered[n / 2] : 0.5 * (ordered[n / 2 - 1] + ordered[n / 2]);
     return out;
 }
 
@@ -1248,10 +1075,6 @@ std::string format_table(const BenchEnvironment& env, const std::vector<TestResu
         << format_bytes(env.load.host_to_device_bytes) << ", staging peak "
         << format_bytes(env.load.peak_staging_bytes) << '\n'
         << "  memory:     weights " << format_bytes(env.memory.weights.capacity_bytes)
-        << (env.memory.draft_screen_bytes != 0 ? ", draft screen " + format_bytes(env.memory.draft_screen_bytes)
-                                               : std::string())
-        << (env.memory.adapter_bytes != 0 ? ", LoRA adapter " + format_bytes(env.memory.adapter_bytes)
-                                          : std::string())
         << ", sequence " << format_bytes(env.memory.sequence.capacity_bytes) << ", workspace "
         << format_bytes(env.memory.workspace.capacity_bytes) << ", Vision handoff "
         << (env.memory.vision_workspace
@@ -1260,11 +1083,7 @@ std::string format_table(const BenchEnvironment& env, const std::vector<TestResu
         << " (within workspace), graph allowance "
         << format_bytes(env.memory.cuda_graph_allowance_bytes) << ", KV payload "
         << format_bytes(env.memory.kv_payload_bytes) << '\n'
-        << "  corpus:     " << env.corpus_path << " (" << env.corpus_tokens << " tokens, tokenizer "
-        << env.corpus_tokenizer
-        << (env.corpus_tokenizer_model_id.empty() ? std::string() : " vs " + env.corpus_tokenizer_model_id) << ")\n"
-        << "  screens:    head_screens=" << (env.head_screens ? "on" : "off")
-        << " draft_head_screen=" << (env.draft_head_screen ? "bound" : "none") << '\n'
+        << "  corpus:     " << env.corpus_path << " (" << env.corpus_tokens << " tokens)\n"
         << "  config:     max_context=" << env.max_context << " prefill_chunk=" << env.prefill_chunk
         << " concurrency=" << env.concurrency << " rows=" << (env.distinct_rows ? "distinct" : "same")
         << " constraint=" << constraint_name(env.constraint)
@@ -1275,16 +1094,8 @@ std::string format_table(const BenchEnvironment& env, const std::vector<TestResu
         << " fast_paths=" << fast_path_list(env) << " temporary_switches=\""
         << env.load.temporary_switches << '"' << " expert_tail_skip=" << env.expert_tail_skip
         << " expert_a4_activations=" << (env.expert_a4_activations ? "on" : "off")
-        << " expert_a16_activations=" << (env.expert_a16_activations ? "on" : "off")
         << " a8_activations=" << (env.a8_activations ? "on" : "off")
-        << " q8_weights=" << (env.q8_weights ? "on" : "off")
-        << (env.load.weights_converted_at_load ? " weight_set=" + env.load.weights_converted_at_load->weight_set : "")
         << " expert_state=" << env.expert_state
-        << " lora=" << (env.lora_path.empty() ? "none" : env.lora_path)
-        << " ablate=" << (env.ablate_sidecar_path.empty() ? "none" : env.ablate_sidecar_path)
-        << " dynamic_lora=" << (env.dynamic_lora ? "on" : "off")
-        << " dynamic_ablation=" << (env.dynamic_ablation ? "on" : "off")
-        << " prefill_groups=" << (env.prefill_groups ? "on" : "off")
         << " ngram_volume=" << (env.ngram_volume_path.empty() ? "default" : env.ngram_volume_path)
         << " ngram_residency=" << ngram_residency_name(env.ngram_residency)
         << " expert_stripe=" << (env.expert_stripe_path.empty() ? "none" : env.expert_stripe_path)
@@ -1292,11 +1103,9 @@ std::string format_table(const BenchEnvironment& env, const std::vector<TestResu
         << " expert_ram_mib=" << mib_or_auto(env.expert_ram_bytes)
         << " expert_ram_layout="
         << (env.expert_ram_layout ? infernix::expert_ram_layout_name(*env.expert_ram_layout) : "default")
-        << " expert_csf=" << (env.expert_csf ? "on" : "off")
         << " expert_pin_mib=" << mib_or_auto(env.expert_pin_bytes)
         << " rope_yarn_factor=" << env.rope_yarn_factor
         << " kv_cache=" << kv_cache_name(env.kv_cache)
-        << " kv_window_cache=" << product::kv_window_dtype_name(env.kv_window_cache)
         << " logits_dtype=" << product::logits_dtype_name(env.logits_dtype)
         << " spec=" << product::speculative_backend_name(env.speculative.backend)
         << " draft_tokens=" << env.speculative.draft_tokens
@@ -1305,10 +1114,9 @@ std::string format_table(const BenchEnvironment& env, const std::vector<TestResu
         << env.speculative.draft_tree_paths
         << " ngram_draft_tokens=" << env.speculative.ngram_draft_tokens
         << " ngram_min_match=" << env.speculative.ngram_min_match
-        << " ngram_tree_nodes=" << env.speculative.ngram_tree_nodes
         << " spec_min_p=" << product::draft_min_p_text(env.speculative)
         << " proposal_head=" << proposal_head_name(env.speculative.proposal_head)
-        << " decode_path=" << decode_path_name(env.use_cuda_graph, env.speculative)
+        << " decode_path=" << decode_path_name(env.use_cuda_graph, env.speculative, env.load.architecture)
         << " graph_prime="
         << (env.decode_graph_primed
                 ? std::to_string(env.decode_graph_prime_output_tokens) + " outputs"
@@ -1359,44 +1167,8 @@ std::string format_table(const BenchEnvironment& env, const std::vector<TestResu
     return out.str();
 }
 
-std::string quote_argument(std::string_view argument) {
-    if (!argument.empty() && argument.find_first_of(" \t\"") == std::string_view::npos) {
-        return std::string(argument);
-    }
-    // Windows' rule: backslashes are literal unless they precede a quote, where they are doubled.
-    std::string out = "\"";
-    std::size_t backslashes = 0;
-    for (const char c : argument) {
-        if (c == '\\') {
-            ++backslashes;
-            continue;
-        }
-        if (c == '"') {
-            out.append(backslashes * 2 + 1, '\\');
-        } else {
-            out.append(backslashes, '\\');
-        }
-        backslashes = 0;
-        out += c;
-    }
-    out.append(backslashes * 2, '\\');
-    return out + '"';
-}
-
-std::string format_json(const BenchEnvironment& env, const std::vector<std::string>& argv,
+std::string format_json(const BenchEnvironment& env, const std::string& command,
                         const std::vector<TestResult>& results) {
-    std::ostringstream argv_json;
-    std::string command;
-    argv_json << '[';
-    for (std::size_t i = 0; i < argv.size(); ++i) {
-        if (i != 0) {
-            argv_json << ", ";
-            command += ' ';
-        }
-        argv_json << '"' << json_escape(argv[i]) << '"';
-        command += quote_argument(argv[i]);
-    }
-    argv_json << ']';
     std::ostringstream formats;
     formats << '[';
     for (std::size_t i = 0; i < env.load.weight_formats.size(); ++i) {
@@ -1410,7 +1182,6 @@ std::string format_json(const BenchEnvironment& env, const std::vector<std::stri
         << "  \"schema_version\": " << kSchemaVersion << ",\n"
         << "  \"artifact_type\": \"" << kArtifactType << "\",\n"
         << "  \"tool\": \"infernix_bench\",\n"
-        << "  \"argv\": " << argv_json.str() << ",\n"
         << "  \"command\": \"" << json_escape(command) << "\",\n"
         << "  \"environment\": {\"gpu_name\": \"" << json_escape(env.gpu_name)
         << "\", \"cuda_runtime_version\": \"" << json_escape(env.cuda_runtime_version)
@@ -1430,10 +1201,7 @@ std::string format_json(const BenchEnvironment& env, const std::vector<std::stri
         << "    \"host_to_device_bytes\": " << env.load.host_to_device_bytes << ",\n"
         << "    \"peak_staging_bytes\": " << env.load.peak_staging_bytes << ",\n"
         << "    \"device_object_count\": " << env.load.device_object_count << ",\n"
-        << "    \"host_object_count\": " << env.load.host_object_count << ",\n"
-        << "    \"lora_adapter\": \"" << json_escape(env.load.lora_adapter) << "\",\n"
-        << "    \"loop_adapter\": \"" << json_escape(env.load.loop_adapter) << "\",\n"
-        << "    \"ablate_sidecar\": \"" << json_escape(env.load.ablate_sidecar) << "\"\n"
+        << "    \"host_object_count\": " << env.load.host_object_count << "\n"
         << "  },\n"
         << "  \"memory\": {\n"
         << "    \"device\": " << env.memory.device << ",\n"
@@ -1447,8 +1215,6 @@ std::string format_json(const BenchEnvironment& env, const std::vector<std::stri
         << ",\n"
         << "    \"kv_cache\": \"" << kv_cache_name(env.memory.kv_cache) << "\",\n";
     append_arena_json(out, "weights", env.memory.weights, "    ", true);
-    out << "    \"draft_screen_bytes\": " << env.memory.draft_screen_bytes << ",\n"
-        << "    \"adapter_bytes\": " << env.memory.adapter_bytes << ",\n";
     append_arena_json(out, "sequence", env.memory.sequence, "    ", true);
     append_arena_json(out, "workspace", env.memory.workspace, "    ", true);
     append_vision_workspace_json(out, env.memory.vision_workspace, "    ", true);
@@ -1464,9 +1230,6 @@ std::string format_json(const BenchEnvironment& env, const std::vector<std::stri
         << "    \"vram_headroom_bytes\": " << env.memory.vram_headroom_bytes << ",\n"
         << "    \"planned_slack_bytes\": " << env.memory.planned_slack_bytes << ",\n"
         << "    \"cuda_graph_allowance_bytes\": " << env.memory.cuda_graph_allowance_bytes << ",\n"
-        << "    \"cuda_graph_measured_bytes\": " << env.memory.cuda_graph_measured_bytes << ",\n"
-        << "    \"expert_frames\": "
-        << (env.memory.expert_cache ? std::to_string(env.memory.expert_cache->frames) : "null") << ",\n"
         << "    \"kv_payload_bytes\": " << env.memory.kv_payload_bytes << "\n"
         << "  },\n"
         << "  \"config\": {\n"
@@ -1490,17 +1253,8 @@ std::string format_json(const BenchEnvironment& env, const std::vector<std::stri
         << "    \"temporary_switches\": \"" << json_escape(env.load.temporary_switches) << "\",\n"
         << "    \"expert_tail_skip\": " << env.expert_tail_skip << ",\n"
         << "    \"expert_a4_activations\": " << (env.expert_a4_activations ? "true" : "false") << ",\n"
-        << "    \"expert_a16_activations\": " << (env.expert_a16_activations ? "true" : "false") << ",\n"
         << "    \"a8_activations\": " << (env.a8_activations ? "true" : "false") << ",\n"
-        << "    \"q8_weights\": " << (env.q8_weights ? "true" : "false") << ",\n"
-        << "    \"weight_set\": " << (env.load.weights_converted_at_load
-              ? "\"" + json_escape(env.load.weights_converted_at_load->weight_set) + "\"" : "null") << ",\n"
         << "    \"expert_state\": \"" << json_escape(env.expert_state) << "\",\n"
-        << "    \"lora\": \"" << json_escape(env.lora_path) << "\",\n"
-        << "    \"ablate\": \"" << json_escape(env.ablate_sidecar_path) << "\",\n"
-        << "    \"dynamic_lora\": " << (env.dynamic_lora ? "true" : "false") << ",\n"
-        << "    \"dynamic_ablation\": " << (env.dynamic_ablation ? "true" : "false") << ",\n"
-        << "    \"prefill_groups\": " << (env.prefill_groups ? "true" : "false") << ",\n"
         << "    \"ngram_volume\": \"" << json_escape(env.ngram_volume_path) << "\",\n"
         << "    \"ngram_residency\": \"" << ngram_residency_name(env.ngram_residency) << "\",\n"
         << "    \"expert_stripe\": \"" << json_escape(env.expert_stripe_path) << "\",\n"
@@ -1509,11 +1263,9 @@ std::string format_json(const BenchEnvironment& env, const std::vector<std::stri
         << (env.expert_ram_bytes ? std::to_string(*env.expert_ram_bytes >> 20) : "null") << ",\n"
         << "    \"expert_ram_layout\": \""
         << (env.expert_ram_layout ? infernix::expert_ram_layout_name(*env.expert_ram_layout) : "default") << "\",\n"
-        << "    \"expert_csf\": " << (env.expert_csf ? "true" : "false") << ",\n"
         << "    \"expert_pin_mib\": "
         << (env.expert_pin_bytes ? std::to_string(*env.expert_pin_bytes >> 20) : "null") << ",\n"
         << "    \"kv_cache\": \"" << kv_cache_name(env.kv_cache) << "\",\n"
-        << "    \"kv_window_cache\": \"" << product::kv_window_dtype_name(env.kv_window_cache) << "\",\n"
         << "    \"logits_dtype\": \"" << product::logits_dtype_name(env.logits_dtype) << "\",\n"
         << "    \"speculative_backend\": \""
         << product::speculative_backend_name(env.speculative.backend) << "\",\n"
@@ -1521,28 +1273,22 @@ std::string format_json(const BenchEnvironment& env, const std::vector<std::stri
         << "    \"draft_tokens_auto\": " << (env.speculative.draft_tokens_auto ? "true" : "false") << ",\n"
         << "    \"ngram_draft_tokens\": " << env.speculative.ngram_draft_tokens << ",\n"
         << "    \"ngram_min_match\": " << env.speculative.ngram_min_match << ",\n"
-        << "    \"ngram_tree_nodes\": " << env.speculative.ngram_tree_nodes << ",\n"
         << "    \"spec_min_p\": "
         << (env.speculative.draft_min_p ? product::draft_min_p_text(env.speculative) : "null")
         << ",\n"
         << "    \"proposal_head\": \"" << proposal_head_name(env.speculative.proposal_head)
         << "\",\n"
         << "    \"use_cuda_graph\": " << (env.use_cuda_graph ? "true" : "false") << ",\n"
-        << "    \"decode_path\": \"" << decode_path_name(env.use_cuda_graph, env.speculative)
+        << "    \"decode_path\": \"" << decode_path_name(env.use_cuda_graph, env.speculative, env.load.architecture)
         << "\",\n"
         << "    \"decode_graph_prime\": {\"primed\": "
         << (env.decode_graph_primed ? "true" : "false")
-        << ", \"output_tokens\": " << env.decode_graph_prime_output_tokens
-        << ", \"observed_output_tokens\": " << env.decode_graph_prime_observed_tokens << "},\n"
+        << ", \"output_tokens\": " << env.decode_graph_prime_output_tokens << "},\n"
         << "    \"repetitions\": " << env.repetitions << ",\n"
         << "    \"warmup\": " << env.warmup << ",\n"
         << "    \"corpus_path\": \"" << json_escape(env.corpus_path) << "\",\n"
         << "    \"corpus_tokens\": " << env.corpus_tokens << ",\n"
         << "    \"corpus_offset\": " << env.corpus_offset << ",\n"
-        << "    \"corpus_tokenizer\": \"" << json_escape(env.corpus_tokenizer) << "\",\n"
-        << "    \"corpus_tokenizer_model_id\": \"" << json_escape(env.corpus_tokenizer_model_id) << "\",\n"
-        << "    \"head_screens\": " << (env.head_screens ? "true" : "false") << ",\n"
-        << "    \"draft_head_screen\": " << (env.draft_head_screen ? "true" : "false") << ",\n"
         << "    \"prompt_ids_path\": "
         << (env.prompt_ids_path.empty() ? std::string("null") : "\"" + json_escape(env.prompt_ids_path) + "\"") << ",\n"
         << "    \"sampling\": {\"temperature\": " << (env.temperature ? number(*env.temperature) : "0")
@@ -1563,9 +1309,8 @@ std::string format_json(const BenchEnvironment& env, const std::vector<std::stri
             << "      \"kind\": \"" << kind_string(result.test.kind) << "\",\n"
             << "      \"n_prompt\": " << result.test.n_prompt << ",\n"
             << "      \"n_gen\": " << result.test.n_gen << ",\n"
-            << "      \"requested_output_tokens\": " << result.test.requested_output_tokens() << ",\n"
-            << "      \"rows_distinct\": " << result.rows.distinct << ",\n"
-            << "      \"rows_shared_prefix\": " << result.rows.shared_prefix << ",\n";
+            << "      \"requested_output_tokens\": " << result.test.requested_output_tokens()
+            << ",\n";
         append_stat(out, "prefill_tok_s", prefill_tok_s_series(result), "      ");
         out << ",\n";
         append_stat(out, "decode_output_tok_s", decode_output_tok_s_series(result), "      ");
@@ -1584,8 +1329,7 @@ std::string format_json(const BenchEnvironment& env, const std::vector<std::stri
         out << ",\n      \"workspace_peak_bytes\": " << result.workspace_peak_bytes
             << ",\n      \"workspace_allocator_peak_bytes\": "
             << result.workspace_allocator_peak_bytes << ",\n"
-            << "      \"execution\": " << execution_json(result.execution) << ",\n"
-            << "      \"prefill_shared_units\": " << result.prefill_shared_units << ",\n";
+            << "      \"execution\": " << execution_json(result.execution) << ",\n";
         append_speculative_json(out, aggregate_speculative(result), "      ");
         out << ",\n      \"repetition_wall_seconds\": [";
         for (std::size_t r = 0; r < result.repetition_wall_seconds.size(); ++r) {
@@ -1613,20 +1357,7 @@ std::string format_json(const BenchEnvironment& env, const std::vector<std::stri
                 << product::constraint_observation_json(rep.constraint).dump() << ",\n"
                 << "          \"constraint_draft_wait_exposed_seconds\": "
                 << number(rep.constraint_draft_wait_exposed_seconds) << ",\n";
-            if (env.record_qualification_ids) {
-                out << "          \"committed_token_ids\": [";
-                for (std::size_t t = 0; t < rep.committed_token_ids.size(); ++t) {
-                    if (t) { out << ", "; }
-                    out << rep.committed_token_ids[t];
-                }
-                out << "],\n";
-            }
             append_timings_json(out, rep.timings, "          ");
-            if (const auto& cache = rep.expert_cache) {
-                out << ",\n          \"expert_cache_interval\": {\"routed\": " << cache->routed
-                    << ", \"hits\": " << cache->hits << ", \"decode_routed\": " << cache->decode_routed
-                    << ", \"decode_hits\": " << cache->decode_hits << '}';
-            }
             out << ",\n";
             append_speculative_json(out, rep.speculative, "          ");
             out << "\n        }" << (r + 1 == result.reps.size() ? "" : ",") << '\n';
@@ -1651,7 +1382,7 @@ std::string csv_field(std::string_view value) {
 
 std::string format_csv(const BenchEnvironment& env, const std::vector<TestResult>& results) {
     std::ostringstream out;
-    out << "label,kind,n_prompt,n_gen,architecture,prefill_signature,weight_set,model_name,artifact_path,max_"
+    out << "label,kind,n_prompt,n_gen,architecture,prefill_signature,model_name,artifact_path,max_"
            "context,prefill_chunk,concurrency,constraint_type,constraint_file,constraint_source,"
            "constraint_choices,mixed_constraints,rope_yarn_factor,"
            "speculative_"
@@ -1681,9 +1412,7 @@ std::string format_csv(const BenchEnvironment& env, const std::vector<TestResult
                                                     static_cast<double>(spec.drafted_tokens));
         out << result.test.label << ',' << kind_string(result.test.kind) << ','
             << result.test.n_prompt << ',' << result.test.n_gen << ',' << env.load.architecture
-            << ',' << env.load.prefill_signature << ','
-            << (env.load.weights_converted_at_load ? env.load.weights_converted_at_load->weight_set : "") << ','
-            << csv_field(env.load.model_name) << ','
+            << ',' << env.load.prefill_signature << ',' << csv_field(env.load.model_name) << ','
             << csv_field(env.artifact_path) << ',' << env.max_context << ',' << env.prefill_chunk
             << ',' << env.concurrency << ',' << constraint_name(env.constraint) << ','
             << csv_field(env.constraint_file) << ','
@@ -1695,7 +1424,7 @@ std::string format_csv(const BenchEnvironment& env, const std::vector<TestResult
             << env.speculative.ngram_min_match << ','
             << (env.speculative.draft_min_p ? product::draft_min_p_text(env.speculative) : "") << ','
             << proposal_head_name(env.speculative.proposal_head) << ','
-            << decode_path_name(env.use_cuda_graph, env.speculative) << ','
+            << decode_path_name(env.use_cuda_graph, env.speculative, env.load.architecture) << ','
             << kv_cache_name(env.kv_cache) << ',' << product::logits_dtype_name(env.logits_dtype) << ','
             << env.memory.kv_payload_bytes << ','
             << env.load.host_to_device_bytes << ',' << env.memory.weights.capacity_bytes << ','
@@ -1767,8 +1496,6 @@ std::string kv_cache_name(KvCacheStorage storage) {
         return "int8-group64";
     case KvCacheStorage::Fp8E4M3Row256:
         return "fp8-e4m3-row256";
-    case KvCacheStorage::Fp8Blocked:
-        return "fp8-blocked";
     case KvCacheStorage::Nvfp4Group16:
         return "nvfp4";
     case KvCacheStorage::Fp8KeyNvfp4Value:
@@ -1777,8 +1504,6 @@ std::string kv_cache_name(KvCacheStorage storage) {
         return "vq2";
     case KvCacheStorage::Q4KeyVq2Value:
         return "k4v2";
-    case KvCacheStorage::Bf16Packed:
-        return "bf16p";
     }
     return "unknown";
 }
@@ -1789,8 +1514,6 @@ std::string proposal_head_name(ProposalHead head) {
         return "full";
     case ProposalHead::Optimized:
         return "optimized";
-    case ProposalHead::Auto:
-        return "auto";
     }
     return "unknown";
 }
@@ -1836,38 +1559,16 @@ double measure_ram_read_bytes_per_second(std::size_t bytes, std::uint32_t thread
     run([&](std::uint64_t&, std::size_t begin, std::size_t end) {
         for (std::size_t i = begin; i < end; ++i) { data[i] = i; }
     });
-    // The timed interval is the reading only: every worker is started and waiting before the clock starts, and it
-    // ends at the last worker's own finish (thread creation and joining are outside it).
-    const auto timed = [&](auto&& work) {
-        std::atomic<std::uint32_t> ready{0};
-        std::atomic<bool> go{false};
-        std::vector<std::chrono::steady_clock::time_point> finished(threads);
-        std::vector<std::thread> workers;
-        workers.reserve(threads);
-        for (std::uint32_t t = 0; t < threads; ++t) {
-            const std::size_t begin = words * t / threads;
-            const std::size_t end   = words * (t + 1) / threads;
-            workers.emplace_back([&, t, begin, end] {
-                ready.fetch_add(1);
-                while (!go.load()) { std::this_thread::yield(); }
-                work(sums[t * 8], begin, end);
-                finished[t] = std::chrono::steady_clock::now();
-            });
-        }
-        while (ready.load() < threads) { std::this_thread::yield(); }
-        const auto started = std::chrono::steady_clock::now();
-        go.store(true);
-        for (std::thread& worker : workers) { worker.join(); }
-        const auto last = *std::max_element(finished.begin(), finished.end());
-        return std::chrono::duration<double>(last - started).count();
-    };
     double best = 0.0;
     for (int pass = 0; pass < 3; ++pass) {
-        const double seconds = timed([&](std::uint64_t& sum, std::size_t begin, std::size_t end) {
+        const auto started = std::chrono::steady_clock::now();
+        run([&](std::uint64_t& sum, std::size_t begin, std::size_t end) {
             std::uint64_t local = 0;
             for (std::size_t i = begin; i < end; ++i) { local += data[i]; }
             sum = local;
         });
+        const double seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         if (seconds > 0.0) {
             best = std::max(best, static_cast<double>(words * sizeof(std::uint64_t)) / seconds);
         }
