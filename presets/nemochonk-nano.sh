@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# NemoChonk-Nano-95B-A7B-Preview NVFP4/MXFP4 launcher — 8 lanes, 262K max context, shared 524K
-# FP8 KV pool, Pixtral vision, 16,384-token prefill chunks, adaptive MTP + SuffixAutomaton n-gram.
+# NemoChonk-Nano-95B-A7B-Preview NVFP4/MXFP4 launcher — one session at 1,048,576 max context,
+# FP8 KV with the fixed 512K shared block-paged prefix pool, Pixtral vision, 16,384-token prefill
+# chunks, adaptive MTP + SuffixAutomaton n-gram.
 # Sampling follows PR #32's latest commit ("fix: align sampling parameters").
 # Usage: ./presets/nemochonk-nano.sh [infernix-serve options...]
 set -euo pipefail

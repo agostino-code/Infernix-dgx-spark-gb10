@@ -99,7 +99,7 @@ QWEN4_SPEC=dspine ./presets/qwen4-35b-a3b.sh
 # Muse Glimmer 1.5 30B: 4 lanes, 1M context, INT8 KV, DFlash2, vision
 ./presets/muse-glimmer.sh
 
-# NemoChonk-Nano-95B-A7B-Preview: 8 lanes, 262K context, 524K shared FP8 KV pool, vision, MTP + n-gram
+# NemoChonk-Nano-95B-A7B-Preview: one session at 1M context, FP8 KV, vision, MTP + n-gram
 ./presets/nemochonk-nano.sh
 
 # Inkling 2 Mini: Eugene's single window (1 lane, 1,048,576 tokens, INT8 KV, DFlash2)

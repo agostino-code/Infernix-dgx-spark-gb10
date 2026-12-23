@@ -37,11 +37,11 @@ overrides.
   n-gram copy drafts 7/4, reasoning loop off and thinking preserved. No current `llama-benchy`
   result exists for this artifact in this checkout; this is the validated configuration and is not
   claimed as a measured throughput winner.
-- **NemoChonk-Nano-95B-A7B-Preview (`nemochonk-nano.toml`)**: eight lanes at 262,144 max context
-  with a 524,288-token shared block-paged FP8 prefix KV pool, 16,384-token prefill chunks, Pixtral +
+- **NemoChonk-Nano-95B-A7B-Preview (`nemochonk-nano.toml`)**: one session at 1,048,576 max context
+  with the fixed 512K shared block-paged FP8 prefix KV pool, 16,384-token prefill chunks, Pixtral +
   Mistral3 `patch_merge` vision, FP16 GDP state, FP8 KV and indexer, adaptive MTP + SuffixAutomaton
-  n-gram and the GB10 fast-path environment defaults. See the recipe and launcher for the measured
-  prefill/decode numbers and sampling alignment.
+  n-gram and the GB10 fast-path environment defaults. The model supports up to 1M tokens; this is
+  the single-session configuration. See the recipe and launcher for sampling alignment.
 - **Muse Glimmer 1.5 30B (`muse-glimmer-1.5-30b.toml`)**: four lanes at the native 1,048,576-token
   context, INT8 KV, vision (images and video) and the bundled DFlash2 drafter with automatic draft
   length. CLI prefill on the 2,370-token prompt at `prefill-chunk = 512` measured about 2.02k tok/s
