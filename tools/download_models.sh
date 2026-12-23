@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # Download the artifacts this fork serves into models/ (or --dest).
 #
-#   ./tools/download_models.sh                 # every model (Qwen3.8 FastQ, Qwen4-35B-A3B, uncensored Flash-Next, Inkling 2 Mini + drafter, NemoChonk-Nano, Muse Glimmer)
+#   ./tools/download_models.sh                 # every model (Qwen3.8 FastQ, Qwen4-35B-A3B, Inkling 2 Mini + drafter, NemoChonk-Nano, Muse Glimmer)
 #   ./tools/download_models.sh --qwen          # Qwen3.8-Flash-Next FastQ-RHT16 and its n-gram volume
 #   ./tools/download_models.sh --qwen4         # Qwen4-35B-A3B NVFP4 FastQ-RHT16 and its n-gram volume
-#   ./tools/download_models.sh --uncensored    # Qwen3.8-Flash-Next uncensored (Huihui) and the shared n-gram volume
 #   ./tools/download_models.sh --inkling2      # Inkling 2 Mini and its DFlash2 drafter
 #   ./tools/download_models.sh --nemochonk-nano # NemoChonk-Nano-95B-A7B-Preview NVFP4 (alias: nemochonk-nano)
 #   ./tools/download_models.sh --muse-glimmer  # Muse Glimmer 1.5 30B NVFP4 (text, vision and DFlash2 in one file)
@@ -24,7 +23,6 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST="${DEST:-${REPO_ROOT}/models}"
 WANT_QWEN=1
 WANT_QWEN4=1
-WANT_UNCENSORED=1
 WANT_INKLING2=1
 WANT_NEMOCHONK_NANO=1
 WANT_MUSE_GLIMMER=1
@@ -34,15 +32,14 @@ usage() { awk 'NR>1 { if ($0 ~ /^#/) { sub(/^# ?/, ""); print } else exit }' "$0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --qwen)           WANT_QWEN=1; WANT_QWEN4=0; WANT_UNCENSORED=0; WANT_INKLING2=0; WANT_NEMOCHONK_NANO=0; WANT_MUSE_GLIMMER=0; shift ;;
-        --qwen4)          WANT_QWEN=0; WANT_QWEN4=1; WANT_UNCENSORED=0; WANT_INKLING2=0; WANT_NEMOCHONK_NANO=0; WANT_MUSE_GLIMMER=0; shift ;;
-        --uncensored)     WANT_QWEN=0; WANT_QWEN4=0; WANT_UNCENSORED=1; WANT_INKLING2=0; WANT_NEMOCHONK_NANO=0; WANT_MUSE_GLIMMER=0; shift ;;
-        --inkling2)       WANT_QWEN=0; WANT_QWEN4=0; WANT_UNCENSORED=0; WANT_INKLING2=1; WANT_NEMOCHONK_NANO=0; WANT_MUSE_GLIMMER=0; shift ;;
+        --qwen)           WANT_QWEN=1; WANT_QWEN4=0; WANT_INKLING2=0; WANT_NEMOCHONK_NANO=0; WANT_MUSE_GLIMMER=0; shift ;;
+        --qwen4)          WANT_QWEN=0; WANT_QWEN4=1; WANT_INKLING2=0; WANT_NEMOCHONK_NANO=0; WANT_MUSE_GLIMMER=0; shift ;;
+        --inkling2)       WANT_QWEN=0; WANT_QWEN4=0; WANT_INKLING2=1; WANT_NEMOCHONK_NANO=0; WANT_MUSE_GLIMMER=0; shift ;;
         --nemochonk-nano|nemochonk-nano)
-                          WANT_QWEN=0; WANT_QWEN4=0; WANT_UNCENSORED=0; WANT_INKLING2=0; WANT_NEMOCHONK_NANO=1; WANT_MUSE_GLIMMER=0; shift ;;
+                          WANT_QWEN=0; WANT_QWEN4=0; WANT_INKLING2=0; WANT_NEMOCHONK_NANO=1; WANT_MUSE_GLIMMER=0; shift ;;
         --muse-glimmer|muse-glimmer)
-                          WANT_QWEN=0; WANT_QWEN4=0; WANT_UNCENSORED=0; WANT_INKLING2=0; WANT_NEMOCHONK_NANO=0; WANT_MUSE_GLIMMER=1; shift ;;
-        --all)            WANT_QWEN=1; WANT_QWEN4=1; WANT_UNCENSORED=1; WANT_INKLING2=1; WANT_NEMOCHONK_NANO=1; WANT_MUSE_GLIMMER=1; shift ;;
+                          WANT_QWEN=0; WANT_QWEN4=0; WANT_INKLING2=0; WANT_NEMOCHONK_NANO=0; WANT_MUSE_GLIMMER=1; shift ;;
+        --all)            WANT_QWEN=1; WANT_QWEN4=1; WANT_INKLING2=1; WANT_NEMOCHONK_NANO=1; WANT_MUSE_GLIMMER=1; shift ;;
         --check)     CHECK=1; shift ;;
         --dest)      DEST="${2:?--dest needs a directory}"; shift 2 ;;
         -h|--help)   usage; exit 0 ;;
@@ -52,13 +49,11 @@ done
 
 QWEN_REPO="eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ"
 QWEN4_REPO="eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix"
-UNCENSORED_REPO="wallawalla47/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix"
 INKLING_REPO="wallawalla47/Inkling-2-Mini-Infernix"
 NEMOCHONK_NANO_REPO="agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix"
 MUSE_GLIMMER_REPO="wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix"
 QWEN_DIR="$DEST/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix"
 QWEN4_DIR="$DEST/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix"
-UNCENSORED_DIR="$DEST/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix"
 INKLING_DIR="$DEST/Inkling-2-Mini-Infernix"
 NEMOCHONK_NANO_DIR="$DEST/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix"
 MUSE_GLIMMER_DIR="$DEST/Muse-Glimmer-1.5-30B-NVFP4-Infernix"
@@ -96,16 +91,6 @@ check_qwen4() {
     return $ok
 }
 
-check_uncensored() {
-    local ok=0
-    check_file "$UNCENSORED_DIR/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix-00001-of-00003.infernix" 32000000000 "Uncensored Flash-Next shard 0" || ok=1
-    check_file "$UNCENSORED_DIR/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix-00002-of-00003.infernix" 32000000000 "Uncensored Flash-Next shard 1" || ok=1
-    check_file "$UNCENSORED_DIR/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix-00003-of-00003.infernix" 13375558912 "Uncensored Flash-Next shard 2" || ok=1
-    check_file "$UNCENSORED_DIR/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix-00001-of-00003.infernix.conversion.json" 945710 "Uncensored Flash-Next conversion report" || ok=1
-    check_file "$QWEN_DIR/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram" 29127258112 "Qwen n-gram volume (shared)" || ok=1
-    return $ok
-}
-
 check_inkling2() {
     local ok=0
     check_file "$INKLING_DIR/Inkling-2-Mini-Infernix.infernix" 20287047912 "Inkling 2 Mini" || ok=1
@@ -131,7 +116,6 @@ if [[ $CHECK -eq 1 ]]; then
     status=0
     if [[ $WANT_QWEN -eq 1 ]]; then check_qwen || status=1; fi
     if [[ $WANT_QWEN4 -eq 1 ]]; then check_qwen4 || status=1; fi
-    if [[ $WANT_UNCENSORED -eq 1 ]]; then check_uncensored || status=1; fi
     if [[ $WANT_INKLING2 -eq 1 ]]; then check_inkling2 || status=1; fi
     if [[ $WANT_NEMOCHONK_NANO -eq 1 ]]; then check_nemochonk_nano || status=1; fi
     if [[ $WANT_MUSE_GLIMMER -eq 1 ]]; then check_muse_glimmer || status=1; fi
@@ -160,11 +144,6 @@ if [[ $WANT_QWEN4 -eq 1 ]]; then
     echo "== $QWEN4_REPO -> $QWEN4_DIR"
     hf download "$QWEN4_REPO" --local-dir "$QWEN4_DIR"
 fi
-if [[ $WANT_UNCENSORED -eq 1 ]]; then
-    echo "== $UNCENSORED_REPO -> $UNCENSORED_DIR"
-    hf download "$UNCENSORED_REPO" --local-dir "$UNCENSORED_DIR"
-    ensure_ngram
-fi
 if [[ $WANT_INKLING2 -eq 1 ]]; then
     echo "== $INKLING_REPO -> $INKLING_DIR"
     hf download "$INKLING_REPO" --local-dir "$INKLING_DIR"
@@ -182,7 +161,6 @@ echo
 status=0
 if [[ $WANT_QWEN -eq 1 ]]; then check_qwen || status=1; fi
 if [[ $WANT_QWEN4 -eq 1 ]]; then check_qwen4 || status=1; fi
-if [[ $WANT_UNCENSORED -eq 1 ]]; then check_uncensored || status=1; fi
 if [[ $WANT_INKLING2 -eq 1 ]]; then check_inkling2 || status=1; fi
 if [[ $WANT_NEMOCHONK_NANO -eq 1 ]]; then check_nemochonk_nano || status=1; fi
 if [[ $WANT_MUSE_GLIMMER -eq 1 ]]; then check_muse_glimmer || status=1; fi
