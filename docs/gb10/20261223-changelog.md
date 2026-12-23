@@ -102,3 +102,26 @@ required before they can be evaluated.
   DSpine2 to be slower than DFlash2 on short prompts).
 - The bundled DFlash2 component in Dense8 is not selected by the local Qwen4Exp route: local `--spec dflash2`
   requires an external `--draft-model` companion. Only the DSpine2 path was requested and verified.
+
+## 7. Qwen4 Dense8 + DSpine2 A/B against the current FastQ-RHT16 + DFlash2 configuration
+
+Baseline: `Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix` + `Qwen4-35B-A3B-Dflash2-IncoAI-Infernix`
+with the recipe flags (FP8 KV, A4/A8, `--lm-head-draft`, `--ngram-draft-tokens 63`, chunk 4096,
+`--draft-tokens auto`). Candidate: `Qwen4-35B-A3B-NVIDIA-NVFP4-Dense8-Infernix` + DSpine2 with the
+same flags. Fresh-process interleaved ABBA on GB10:
+
+| Workload | Metric | Current | Dense8 + DSpine2 | Ratio |
+|---|---|---:|---:|---:|
+| 8K prompt + 128 gen, 3 blocks | decode tok/s | 688.2 | 621.7 | 0.903 |
+| 8K prompt + 128 gen, 3 blocks | prefill tok/s | 7809 | 6843 | 0.876 |
+| 32K prompt + 128 gen, 3 blocks | decode tok/s | 712.3 | 632.8 | 0.888 |
+| 32K prompt + 128 gen, 3 blocks | prefill tok/s | 7604 | 6674 | 0.878 |
+| 32K prompt + 128 gen, 6 blocks | decode tok/s | 637.3 | 583.8 | 0.916 pooled |
+| 32K prompt + 128 gen, 6 blocks | prefill tok/s | 7598 | 6656 | 0.876 pooled |
+
+The 6-block 32K ABBA had Dense8+DSpine2 worse in all 6 pairs on both metrics (p=0.0312 raw,
+Holm 0.0625; noise arm no resolved difference). Dense8+DFlash2 was also slower than the current
+baseline (32K decode ratio 0.922, prefill 0.872); DSpine2 without `--lm-head-draft` remained
+slower (decode 0.890, prefill 0.874). Acceptance was essentially equal (~93.5% vs ~93.3%).
+Conclusion: at 8K/32K the current FastQ-RHT16+DFlash2 configuration remains faster; DSpine2's
+long-agent claim was not observed on this local GB10 setup at these context lengths.
