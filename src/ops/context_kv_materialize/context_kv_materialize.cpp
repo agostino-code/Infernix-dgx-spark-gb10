@@ -134,10 +134,14 @@ std::size_t key_scratch_capacity(std::int32_t kv_heads, std::int32_t columns, st
     return layout.peak_bytes(1);
 }
 
-void validate_cache(const CyclicKVCacheLayerView& cache, std::int32_t padded, std::int32_t kv_heads,
-                    bool cyclic, std::int32_t lane_capacity) {
+void validate_cache(const CyclicKVCacheLayerView& cache, std::int32_t kv_heads, bool cyclic,
+                    std::int32_t lane_capacity) {
+    if (cache.padded_capacity >
+        static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
+        throw std::overflow_error("context_kv_materialize: padded capacity exceeds int32");
+    }
+    const std::int32_t padded = static_cast<std::int32_t>(cache.padded_capacity);
     if ((cyclic ? !registered_capacity(cache.capacity) : cache.capacity == 0U) ||
-        cache.padded_capacity != static_cast<std::uint32_t>(padded) ||
         cache.num_kv_heads != static_cast<std::uint32_t>(kv_heads) || cache.head_dim != kHeadDim ||
         cache.lane_capacity != lane_capacity || padded < static_cast<std::int32_t>(cache.capacity) ||
         lane_capacity <= 0) {
@@ -215,11 +219,6 @@ void context_kv_materialize(
         throw std::invalid_argument("context_kv_materialize: invalid execution envelope");
     }
 
-    if (layers.front().cache.padded_capacity >
-        static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
-        throw std::overflow_error("context_kv_materialize: padded capacity exceeds int32");
-    }
-    const std::int32_t padded         = static_cast<std::int32_t>(layers.front().cache.padded_capacity);
     const std::int32_t lane_capacity  = layers.front().cache.lane_capacity;
     const std::int32_t kv_heads      = layers.front().cache.num_kv_heads;
     if (!registered_kv_heads(kv_heads)) {
@@ -234,7 +233,7 @@ void context_kv_materialize(
             require_weight(layer.value_weight, hidden, kv_heads, "value weight");
         }
         require_tensor(layer.key_norm_weight, DType::BF16, kHeadDim, 1, 1, 1, 4, "key norm weight");
-        validate_cache(layer.cache, padded, kv_heads, layer.cyclic, lane_capacity);
+        validate_cache(layer.cache, kv_heads, layer.cyclic, lane_capacity);
         if (layer.cyclic && layers.front().cyclic &&
             layer.cache.capacity != layers.front().cache.capacity) {
             throw std::invalid_argument("context_kv_materialize: every cyclic layer's ring has one capacity");
