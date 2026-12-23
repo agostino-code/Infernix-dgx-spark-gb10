@@ -16,7 +16,7 @@
 #   qwen4              Qwen4-35B-A3B NVFP4 FastQ-RHT16 + n-gram volume, DFlash2-IncoAI,
 #                      DSpine2 drafter and optional Multilingual-Fix LoRA (peft/)
 #   inkling2           Inkling 2 Mini + DFlash2 drafter
-#   nemochonk-nano     NemoChonk-Nano-95B-A7B-Preview NVFP4
+#   nemochonk-nano     NemoChonk-Nano-95B-A7B-Preview NVFP4 + DFlash2 drafter
 #   muse-glimmer       Muse Glimmer 1.5 30B NVFP4 (text, vision, DFlash2 in one file)
 #
 # The download is public; `hf` from huggingface_hub is required. HF_HUB_DISABLE_XET defaults to 1

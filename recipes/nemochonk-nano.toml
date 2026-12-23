@@ -3,7 +3,7 @@
 # prefix KV cache pool), 20,480-token prefill chunks (MoE A4 OMMA + 1-term NVFP4 TMA A4),
 # Pixtral + Mistral3 patch_merge multimodal vision (--vision), FP16 GDP state, FP8 KV + indexer
 # (PromptPv8 + QsaBlk8Pool), INT8 wide residual (HcI8Residual), 5-layer NVFP4+Q8 DFlash2 drafter + SuffixAutomaton n-gram.
-# Measured 2026-12-22 on GB10 (presets/nemochonk-nano-fast.sh, INFERNIX_DRAFT_EXPERT_BUDGET="",
+# Measured 2026-12-22 on GB10 (presets/nemochonk-nano.sh, INFERNIX_DRAFT_EXPERT_BUDGET="",
 # INFERNIX_DRAFT_LEAD_EXPERTS=4, INFERNIX_DRAFT_EXPERT_PRUNE=0.15, mc=0.20, A4_TERMS=1, draft-tree-nodes="auto"):
 #   llama-benchy pp2048 tg128 @ d0 / d8192 / d16354:
 #     c=1: 93.8 / 94.8 / 91.2 tg t/s (4,550 / 5,663 / 6,237 pp t/s)
