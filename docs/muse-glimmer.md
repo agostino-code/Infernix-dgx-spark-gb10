@@ -27,11 +27,8 @@ python3 -m venv .muse-venv
 .muse-venv/bin/python -m pip install numpy
 ```
 
-On PowerShell, create the venv with `py -3.11 -m venv .muse-venv` and use
-`.\.muse-venv\Scripts\python.exe` instead of `.muse-venv/bin/python`.
 The source cache and output must be on filesystems that support hard links
-within each directory. On Windows, use a local NTFS volume, not a FAT/exFAT or
-network share that cannot create hard links.
+within each directory.
 
 Allow at least **45 GiB free** to prepare the artifact on one volume.
 The four text shards are about 15.67 GB, the assistant shard is 1.87 GB, and the
@@ -106,13 +103,20 @@ it does not replace an inference parity test. See
 
 ## Run
 
-Muse Glimmer 1.5 needs an SM120 GPU and is tuned on the RTX 5090. The ordinary build runs it; no build option is needed.
-On Windows, with the downloaded file (or the one you prepared):
+Muse Glimmer 1.5 30B runs on the NVIDIA DGX Spark (`GB10`, `sm_121a`). The ordinary build runs it;
+no build option is needed. Download the artifact and launch the GB10 preset:
 
-```powershell
-$model = '.\Muse-Glimmer-1.5-30B-NVFP4-Infernix.infernix'
-infernix $model --spec dflash2 --draft-tokens auto --prompt 'Explain how a bicycle stays upright.'
-infernix-serve $model --spec dflash2 --draft-tokens auto --vision --max-concurrency 4 --host 127.0.0.1 --port 8080
+```bash
+./tools/download_models.sh --muse-glimmer
+./presets/muse-glimmer.sh
+```
+
+Or run the CLI/server directly with the downloaded file (or the one you prepared):
+
+```bash
+model='./models/Muse-Glimmer-1.5-30B-NVFP4-Infernix/Muse-Glimmer-1.5-30B-NVFP4-Infernix.infernix'
+./build-native/apps/infernix "$model" --spec dflash2 --draft-tokens auto --prompt 'Explain how a bicycle stays upright.'
+./build-native/apps/infernix-serve "$model" --spec dflash2 --draft-tokens auto --vision --max-concurrency 4 --host 127.0.0.1 --port 8080
 ```
 
 - **Drafter.** `--spec dflash2` (or `auto`) uses the artifact's DFlash2 drafter; `--draft-model FILE` a companion's. A request's output is the same with and without
