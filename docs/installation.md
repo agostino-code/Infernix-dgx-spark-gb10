@@ -71,6 +71,7 @@ The repositories and default destinations under `models/`:
 | Qwen4 Multilingual-Fix LoRA | `LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA` | `Qwen4-35B-A3B-Multilingual-Fix-LoRA/peft/` | 18.5 MB |
 | Inkling 2 Mini | `wallawalla47/Inkling-2-Mini-Infernix` | `Inkling-2-Mini-Infernix/` | 20.29 GB + 515.1 MB drafter |
 | NemoChonk-Nano-95B-A7B-Preview | `agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix` | `NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix/` | 2 shards, 57.44 GB |
+| NemoChonk-Nano DFlash2 | `eugene-kamenev/NemoChonk-Nano-95B-A7B-DFlash2-Infernix` | `NemoChonk-Nano-95B-A7B-DFlash2-Infernix/` | 752.3 MB |
 | Muse Glimmer 1.5 30B | `wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix` | `Muse-Glimmer-1.5-30B-NVFP4-Infernix/` | 19.30 GB |
 
 The Muse Glimmer download also contains its `config.json`, `README.md`, `LICENSE`, `NOTICE`, and
@@ -99,7 +100,7 @@ QWEN4_SPEC=dspine ./presets/qwen4-35b-a3b.sh
 # Muse Glimmer 1.5 30B: 4 lanes, 1M context, INT8 KV, DFlash2, vision
 ./presets/muse-glimmer.sh
 
-# NemoChonk-Nano-95B-A7B-Preview: 8 lanes, 262K context, 524K shared FP8 KV pool, vision, MTP + n-gram
+# NemoChonk-Nano-95B-A7B-Preview: 8 lanes, 262K context, DFlash2 drafter, vision, MTP + n-gram
 ./presets/nemochonk-nano.sh
 
 # Inkling 2 Mini: Eugene's single window (1 lane, 1,048,576 tokens, INT8 KV, DFlash2)

@@ -38,10 +38,12 @@ overrides.
   result exists for this artifact in this checkout; this is the validated configuration and is not
   claimed as a measured throughput winner.
 - **NemoChonk-Nano-95B-A7B-Preview (`nemochonk-nano.toml`)**: eight lanes at 262,144 max context
-  with a 524,288-token shared block-paged FP8 prefix KV pool, 16,384-token prefill chunks, Pixtral +
-  Mistral3 `patch_merge` vision, FP16 GDP state, FP8 KV and indexer, adaptive MTP + SuffixAutomaton
-  n-gram and the GB10 fast-path environment defaults. See the recipe and launcher for the measured
-  prefill/decode numbers and sampling alignment.
+  with a 524,288-token shared block-paged FP8 prefix KV pool, 20,480-token prefill chunks, Pixtral +
+  Mistral3 `patch_merge` vision, FP16 GDP state, FP8 KV and indexer, DFlash2 companion drafter +
+  SuffixAutomaton n-gram and the GB10 fast-path environment defaults. `--nemochonk-nano` downloads
+  the target and the `NemoChonk-Nano-95B-A7B-DFlash2-Infernix` companion; the launcher passes
+  `--draft-model` and the recipe uses `spec = "dflash2"`. See the recipe and launcher for the
+  measured prefill/decode numbers and sampling alignment.
 - **Muse Glimmer 1.5 30B (`muse-glimmer-1.5-30b.toml`)**: four lanes at the native 1,048,576-token
   context, INT8 KV, vision (images and video) and the bundled DFlash2 drafter with automatic draft
   length. CLI prefill on the 2,370-token prompt at `prefill-chunk = 512` measured about 2.02k tok/s

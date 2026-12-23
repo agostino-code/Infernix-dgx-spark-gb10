@@ -629,6 +629,10 @@ add_test(NAME infernix_mxfp4_moe_a4_test COMMAND ${infernix_mxfp4_moe_test_COMMA
 set_tests_properties(infernix_mxfp4_moe_a4_test PROPERTIES
   SKIP_RETURN_CODE 77
   ENVIRONMENT "INFERNIX_PREFILL_MOE_A4=1;INFERNIX_DRAFT_EXPERT_PRUNE=0.15")
+add_test(NAME infernix_mxfp4_moe_budget_test COMMAND ${infernix_mxfp4_moe_test_COMMAND})
+set_tests_properties(infernix_mxfp4_moe_budget_test PROPERTIES
+  SKIP_RETURN_CODE 77
+  ENVIRONMENT "INFERNIX_DRAFT_EXPERT_BUDGET=2")
 infernix_add_family_op_test(infernix_sigmoid_router_test FAMILY projection
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sigmoid_router.cpp"
   LIBRARIES infernix_ops)

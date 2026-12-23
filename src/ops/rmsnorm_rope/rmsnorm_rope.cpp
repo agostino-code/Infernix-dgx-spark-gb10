@@ -23,9 +23,10 @@ constexpr std::int32_t kTextHeadDim   = 256;
 constexpr std::int64_t kMaximumTextGrid       = 2147483647;
 constexpr std::int32_t kMaximumTextHeadGroups = 12; // (32 + 2) heads, three per block
 
-// The pair form's head profiles: the DFlash drafters' 32/8, or Qwen4-35B-A3B's DFlash2 drafter's 16/2 (by q's heads).
+// The pair form's head profiles: the DFlash drafters' 32/8, Qwen4-35B-A3B's DFlash2 drafter's 16/2,
+// or NemoChonk's DFlash2 drafter's 24/8 (selected by q's head count).
 std::int32_t pair_key_heads(const Tensor& q) { return q.ne[1] == 16 ? 2 : kKeyHeads; }
-std::int32_t pair_query_heads(const Tensor& q) { return q.ne[1] == 16 ? 16 : kQueryHeads; }
+std::int32_t pair_query_heads(const Tensor& q) { return q.ne[1] == 24 ? 24 : (q.ne[1] == 16 ? 16 : kQueryHeads); }
 
 bool aligned_to(const void* pointer, std::uintptr_t alignment) {
     return pointer != nullptr && (reinterpret_cast<std::uintptr_t>(pointer) & (alignment - 1)) == 0;

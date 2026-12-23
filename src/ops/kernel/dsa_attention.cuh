@@ -337,6 +337,70 @@ __global__ void __launch_bounds__(256)
     }
 }
 
+__global__ void __launch_bounds__(32)
+    dsa_mask_indexer_scores_tree_kernel(float* __restrict__ scores,
+                                        const std::int32_t* __restrict__ tree_masks,
+                                        std::int32_t n, std::int32_t start_position,
+                                        std::int32_t width) {
+    const std::int32_t t = static_cast<std::int32_t>(blockIdx.x);
+    const std::int32_t c = static_cast<std::int32_t>(threadIdx.x);
+    if (t >= width || c >= width) return;
+    const std::int32_t col = start_position + c;
+    if (col < 0 || col >= n) return;
+    const std::uint32_t mask = static_cast<std::uint32_t>(tree_masks[t]);
+    if (((mask >> c) & 1U) == 0U) {
+        scores[static_cast<std::int64_t>(t) * n + col] = __int_as_float(0x7fc00000);
+    }
+}
+
+__global__ void __launch_bounds__(64)
+    dsa_compact_tree_kv_kernel(DsaCompactTreeTargets targets, std::int32_t start_position,
+                               std::int32_t kd, std::int32_t id, bool fp8_kv, bool fp8_ik,
+                               const std::int32_t* __restrict__ accepted_path, std::int32_t kept) {
+    const std::int32_t step  = static_cast<std::int32_t>(blockIdx.x) + 1;
+    const std::int32_t layer = static_cast<std::int32_t>(blockIdx.y);
+    const std::int32_t which = static_cast<std::int32_t>(blockIdx.z);
+    const std::int32_t tid   = static_cast<std::int32_t>(threadIdx.x);
+    if (step >= kept) return;
+    const std::int32_t src_col = accepted_path[step];
+    if (src_col == step || src_col < 0) return;
+
+    const std::int64_t src_pos = static_cast<std::int64_t>(start_position) + src_col;
+    const std::int64_t dst_pos = static_cast<std::int64_t>(start_position) + step;
+
+    void* base           = nullptr;
+    float* scales        = nullptr;
+    std::size_t row_bytes = 0;
+    if (which == 0) {
+        base      = targets.k_base[layer];
+        scales    = fp8_kv ? targets.ks_base[layer] : nullptr;
+        row_bytes = static_cast<std::size_t>(kd) * (fp8_kv ? 1U : 2U);
+    } else if (which == 1) {
+        base      = targets.v_base[layer];
+        scales    = fp8_kv ? targets.vs_base[layer] : nullptr;
+        row_bytes = static_cast<std::size_t>(kd) * (fp8_kv ? 1U : 2U);
+    } else {
+        base      = targets.ik_base[layer];
+        scales    = fp8_ik ? targets.iks_base[layer] : nullptr;
+        row_bytes = static_cast<std::size_t>(id) * (fp8_ik ? 1U : 2U);
+    }
+    if (base == nullptr) return;
+
+    const std::uint8_t* src_row = static_cast<const std::uint8_t*>(base) + src_pos * row_bytes;
+    std::uint8_t* dst_row       = static_cast<std::uint8_t*>(base) + dst_pos * row_bytes;
+    if ((row_bytes & 15U) == 0U) {
+        const std::size_t n16 = row_bytes >> 4;
+        const auto* s16       = reinterpret_cast<const uint4*>(src_row);
+        auto* d16             = reinterpret_cast<uint4*>(dst_row);
+        for (std::size_t i = static_cast<std::size_t>(tid); i < n16; i += 64U) { d16[i] = s16[i]; }
+    } else {
+        for (std::size_t i = static_cast<std::size_t>(tid); i < row_bytes; i += 64U) {
+            dst_row[i] = src_row[i];
+        }
+    }
+    if (tid == 0 && scales != nullptr) { scales[dst_pos] = scales[src_pos]; }
+}
+
 template <int kThreads, bool kFp8Kv = false>
 __global__ void dsa_attention_kernel(const __nv_bfloat16* __restrict__ q,
                                      const void* __restrict__ k_raw,
@@ -347,7 +411,8 @@ __global__ void dsa_attention_kernel(const __nv_bfloat16* __restrict__ q,
                                      std::int32_t start_position,
                                      __nv_bfloat16* __restrict__ out, std::int32_t d,
                                      std::int32_t heads, std::int32_t tokens, std::int32_t n,
-                                     std::int32_t topk, float scale) {
+                                     std::int32_t topk, float scale,
+                                     const std::int32_t* __restrict__ tree_masks = nullptr) {
     extern __shared__ float scores[];
     __shared__ float scratch[32];
     const std::int32_t t = blockIdx.x;
@@ -357,8 +422,14 @@ __global__ void dsa_attention_kernel(const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* qp = q + static_cast<std::int64_t>(h) * d + static_cast<std::int64_t>(t) * heads * d;
 
     // Pass 1: scores.
+    const std::uint32_t t_mask =
+        tree_masks != nullptr ? static_cast<std::uint32_t>(tree_masks[t]) : 0xFFFFFFFFU;
     for (std::int32_t j = threadIdx.x; j < topk; j += kThreads) {
-        const std::int32_t id = ids != nullptr ? ids[j] : (j < causal_len ? j : -1);
+        std::int32_t id = ids != nullptr ? ids[j] : (j < causal_len ? j : -1);
+        if (tree_masks != nullptr && id >= start_position) {
+            const std::int32_t rel = id - start_position;
+            if (rel >= 32 || (((t_mask >> rel) & 1U) == 0U)) { id = -1; }
+        }
         if (id < 0 || id >= n) {
             scores[j] = -3.402823e38F;
             continue;
@@ -419,7 +490,11 @@ __global__ void dsa_attention_kernel(const __nv_bfloat16* __restrict__ q,
     for (std::int32_t i = threadIdx.x; i < d; i += kThreads) {
         float acc = 0.0F;
         for (std::int32_t j = 0; j < topk; ++j) {
-            const std::int32_t id = ids != nullptr ? ids[j] : (j < causal_len ? j : -1);
+            std::int32_t id = ids != nullptr ? ids[j] : (j < causal_len ? j : -1);
+            if (tree_masks != nullptr && id >= start_position) {
+                const std::int32_t rel = id - start_position;
+                if (rel >= 32 || (((t_mask >> rel) & 1U) == 0U)) { id = -1; }
+            }
             if (id < 0 || id >= n) continue;
             const float p = scores[j];
             if (p == 0.0F) continue;
@@ -485,7 +560,8 @@ __global__ void __launch_bounds__(dsa_flash_detail::kThreads)
                                 float* __restrict__ part_l,
                                 std::int32_t tokens, std::int32_t n,
                                 std::int32_t topk, std::int32_t splits,
-                                float scale) {
+                                float scale,
+                                const std::int32_t* __restrict__ tree_masks = nullptr) {
     using namespace dsa_flash_detail;
     const std::int32_t t    = static_cast<std::int32_t>(blockIdx.x);
     const std::int32_t s_id = kSplitK ? static_cast<std::int32_t>(blockIdx.y) : 0;
@@ -533,11 +609,17 @@ __global__ void __launch_bounds__(dsa_flash_detail::kThreads)
     float o_acc[4][4] = {};
     __syncthreads();
 
+    const std::uint32_t t_mask =
+        tree_masks != nullptr ? static_cast<std::uint32_t>(tree_masks[t]) : 0xFFFFFFFFU;
     for (std::int32_t j0 = j_begin; j0 < j_end; j0 += kTileN) {
         if (tid < kTileN) {
             const std::int32_t j = j0 + tid;
             const std::int32_t id = j < j_end ? (ids != nullptr ? ids[j] : (j < causal_len ? j : -1)) : -1;
-            const std::int32_t valid_id = (id >= 0 && id < n) ? id : -1;
+            std::int32_t valid_id = (id >= 0 && id < n) ? id : -1;
+            if (tree_masks != nullptr && valid_id >= start_position) {
+                const std::int32_t rel = valid_id - start_position;
+                if (rel >= 32 || (((t_mask >> rel) & 1U) == 0U)) { valid_id = -1; }
+            }
             s_idx[tid] = valid_id;
             if constexpr (kFp8Kv) {
                 s_ks[tid] = valid_id >= 0 ? k_scales[valid_id] : 0.0F;

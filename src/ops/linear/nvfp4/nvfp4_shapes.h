@@ -85,7 +85,10 @@ extern const Nvfp4LinearShape kNvfp4N512K3072;
 extern const Nvfp4LinearShape kNvfp4N768K3072;
 extern const Nvfp4LinearShape kNvfp4N3072K768;
 extern const Nvfp4LinearShape kNvfp4N12288K3072;
+extern const Nvfp4LinearShape kNvfp4N24576K3072;
+extern const Nvfp4LinearShape kNvfp4N5120K3072;
 extern const Nvfp4LinearShape kNvfp4N3072K12288;
+extern const Nvfp4LinearShape kNvfp4N3072K15360;
 extern const Nvfp4LinearShape kNvfp4N3072K6144;
 // Qwen4-35B-A3B DSpine2 drafter shapes (A16Only; kNvfp4N3072K4096 is defined in nemochonk.cu).
 extern const Nvfp4LinearShape kNvfp4N10496K2048;

@@ -32,6 +32,9 @@ void launch_pair(const Tensor& positions, const Tensor* q_norm_weight, const Ten
     if (q.ne[1] == 16) {
         launch_fixed<true, Coefficients, 16, 2>(positions, q_norm_weight, k_norm_weight, &q, k, tokens, stream,
                                                 coefficients, epsilon);
+    } else if (q.ne[1] == 24) {
+        launch_fixed<true, Coefficients, 24, 8>(positions, q_norm_weight, k_norm_weight, &q, k, tokens, stream,
+                                                coefficients, epsilon);
     } else {
         launch_fixed<true, Coefficients>(positions, q_norm_weight, k_norm_weight, &q, k, tokens, stream, coefficients,
                                          epsilon);

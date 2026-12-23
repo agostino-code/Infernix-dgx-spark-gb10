@@ -597,12 +597,15 @@ INFERNIX_OP_TEST(rmsnorm_rope) {
     }
     failures += run_single_case(8, 131071, 0x5001U, false, {4.0F, 32768}, true);
 
-    // Qwen3.8-Flash-Next's DFlash2 rotates by theta 1e4 (prepared coefficients, unscaled).
+    // Qwen3.8-Flash-Next's and NemoChonk Nano's DFlash2 rotate by theta 1e4 (prepared coefficients).
     g_theta = 1.0e4;
     for (int position : {0, 2047, 262143}) {
         failures += run_pair_case(2, 1, position, 0x6001U, false, {}, true);
         failures += run_pair_case(8, 1, position, 0x6002U, true, {}, true);
         failures += run_pair_case(16, 8, position, 0x6003U, true, {}, true);
+        failures += run_pair_case(2, 1, position, 0x6101U, false, {}, true, 24, 8);
+        failures += run_pair_case(8, 4, position, 0x6102U, true, {}, true, 24, 8);
+        failures += run_pair_case(16, 8, position, 0x6103U, true, {}, true, 24, 8);
         failures += run_single_case(1, position, 0x6004U, false, {}, true);
         failures += run_single_case(2048, position, 0x6005U, true, {}, true);
     }

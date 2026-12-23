@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# NemoChonk-Nano-95B-A7B-Preview NVFP4/MXFP4 launcher — 8 lanes, 262K max context, shared 524K
-# FP8 KV pool, Pixtral vision, 16,384-token prefill chunks, adaptive MTP + SuffixAutomaton n-gram.
-# Sampling follows PR #32's latest commit ("fix: align sampling parameters").
+# NemoChonk-Nano-95B-A7B-Preview NVFP4/MXFP4 launcher — fastest DFlash2 profile:
+# 8 lanes at 262,144 max context (512K shared block-paged prefix KV pool), 20,480-token prefill
+# chunks, Pixtral + Mistral3 patch_merge vision, FP8 KV + indexer, FP16 GDP, INT8 wide residual,
+# and the 5-layer NVFP4+Q8 DFlash2 companion drafter.
 # Usage: ./presets/nemochonk-nano.sh [infernix-serve options...]
 set -euo pipefail
 
@@ -9,14 +10,16 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODELS_DIR="${MODELS_DIR:-${ROOT}/models}"
 MODEL_DIR="${MODEL_DIR:-${MODELS_DIR}/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix}"
 MODEL="${MODEL:-${MODEL_DIR}/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix.infernix}"
+DRAFT_MODEL="${DRAFT_MODEL:-${MODELS_DIR}/NemoChonk-Nano-95B-A7B-DFlash2-Infernix/NemoChonk-Nano-95B-A7B-DFlash2-Infernix.infernix}"
 BINARY="${BINARY:-${ROOT}/build-native/apps/infernix-serve}"
 RECIPE="${RECIPE:-${ROOT}/recipes/nemochonk-nano.toml}"
 
-# Tuned GB10 fast-path env defaults (all env-overridable), as in the original launcher.
+# Tuned GB10 fast-path env defaults (all env-overridable):
 export INFERNIX_PREFILL_NVFP4_A4_TERMS="${INFERNIX_PREFILL_NVFP4_A4_TERMS:-1}"
 export INFERNIX_PREFILL_MOE_MASS_CAP="${INFERNIX_PREFILL_MOE_MASS_CAP:-0.20}"
 export INFERNIX_DECODE_MOE_MASS_CAP="${INFERNIX_DECODE_MOE_MASS_CAP:-0.20}"
 export INFERNIX_DRAFT_EXPERT_PRUNE="${INFERNIX_DRAFT_EXPERT_PRUNE:-0.15}"
+export INFERNIX_DRAFT_EXPERT_BUDGET="${INFERNIX_DRAFT_EXPERT_BUDGET:-}"
 
 if [[ ! -x "${BINARY}" ]]; then
     echo "presets: missing executable ${BINARY}" >&2
@@ -31,17 +34,19 @@ if [[ ! -f "${MODEL}" ]]; then
     echo "presets: ${ROOT}/tools/download_models.sh --nemochonk-nano (or set MODEL=/path/to/model.infernix)" >&2
     exit 1
 fi
+if [[ ! -f "${DRAFT_MODEL}" ]]; then
+    echo "presets: missing DFlash2 drafter ${DRAFT_MODEL}" >&2
+    echo "presets: ${ROOT}/tools/download_models.sh --nemochonk-nano (or set DRAFT_MODEL=/path/to/drafter.infernix)" >&2
+    exit 1
+fi
 if [[ ! -f "${RECIPE}" ]]; then
     echo "presets: missing recipe ${RECIPE}" >&2
     exit 1
 fi
 
 cd "${ROOT}"
-args=()
+args=("${MODEL}" --config "${RECIPE}" --draft-model "${DRAFT_MODEL}")
 if [[ -n "${HOST:-}" ]]; then args+=(--host "${HOST}"); fi
 if [[ -n "${PORT:-}" ]]; then args+=(--port "${PORT}"); fi
 
-exec "${BINARY}" "${MODEL}" \
-    --config "${RECIPE}" \
-    "${args[@]}" \
-    "$@"
+exec "${BINARY}" "${args[@]}" "$@"

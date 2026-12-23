@@ -188,11 +188,21 @@ __global__ void indexer_topk_full_kernel(const float* __restrict__ scores,
 
 namespace indexer_topk_detail {
 
-// Direct shared-memory atomic increment: on sm_121a hardware SMEM atomics are 27-30% faster
-// than emulated __match_any_sync warp aggregation across the 2048-bin radix passes.
+// Warp-leader peer aggregation before shared-memory atomicAdd: collapses colliding bins within
+// a warp (especially ReLU-zero 0.0f -> bin 1024 and dominant FP32 exponent bins) into a single
+// atomicAdd per distinct bin per warp using native __ballot_sync / __shfl_sync / __popc.
 __device__ __forceinline__ void hist_add_warp(std::uint32_t* hist, bool valid,
-                                               std::uint32_t bin, int) {
-    if (valid) { atomicAdd(&hist[bin], 1U); }
+                                               std::uint32_t bin, int lane) {
+    unsigned active = __ballot_sync(0xFFFFFFFFU, valid);
+    while (active != 0U) {
+        const int leader = __ffs(static_cast<int>(active)) - 1;
+        const std::uint32_t lbin = __shfl_sync(0xFFFFFFFFU, bin, leader);
+        const unsigned same = active & __ballot_sync(0xFFFFFFFFU, valid && bin == lbin);
+        if (lane == leader) {
+            atomicAdd(&hist[lbin], static_cast<std::uint32_t>(__popc(same)));
+        }
+        active &= ~same;
+    }
 }
 
 // Reverse suffix scan over the 2048-bin histogram: find the bin containing `want` (1-based from
