@@ -95,3 +95,6 @@ task_orchestrator.py
 TASK_ORCHESTRATOR.md
 .tandem/
 runs/
+
+# Personal local recipes/presets (not for commit)
+/personal/
