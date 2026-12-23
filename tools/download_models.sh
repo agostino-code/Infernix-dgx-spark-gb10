@@ -2,8 +2,8 @@
 # Download the artifacts this fork serves into models/ (or --dest).
 #
 #   ./tools/download_models.sh                 # every model (Qwen3.8 FastQ, Qwen4-35B-A3B, Inkling 2 Mini + drafter, NemoChonk-Nano, Muse Glimmer)
-#   ./tools/download_models.sh --qwen          # Qwen3.8-Flash-Next FastQ-RHT16 and its n-gram volume
-#   ./tools/download_models.sh --qwen4         # Qwen4-35B-A3B NVFP4 FastQ-RHT16 and its n-gram volume
+#   ./tools/download_models.sh --qwen          # Qwen3.8-Flash-Next FastQ-RHT16, n-gram volume and DFlash2 drafter
+#   ./tools/download_models.sh --qwen4         # Qwen4-35B-A3B NVFP4 FastQ-RHT16, n-gram volume, DFlash2-IncoAI/DSpine2 drafters and optional LoRA
 #   ./tools/download_models.sh --inkling2      # Inkling 2 Mini and its DFlash2 drafter
 #   ./tools/download_models.sh --nemochonk-nano # NemoChonk-Nano-95B-A7B-Preview NVFP4 (alias: nemochonk-nano)
 #   ./tools/download_models.sh --muse-glimmer  # Muse Glimmer 1.5 30B NVFP4 (text, vision and DFlash2 in one file)
@@ -49,11 +49,19 @@ done
 
 QWEN_REPO="eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ"
 QWEN4_REPO="eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix"
+QWEN_DFLASH2_REPO="wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix"
+QWEN4_DFLASH2_REPO="agostino-code/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix"
+QWEN4_DSPINE2_REPO="wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix"
+QWEN4_LORA_REPO="LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA"
 INKLING_REPO="wallawalla47/Inkling-2-Mini-Infernix"
 NEMOCHONK_NANO_REPO="agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix"
 MUSE_GLIMMER_REPO="wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix"
 QWEN_DIR="$DEST/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix"
 QWEN4_DIR="$DEST/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix"
+QWEN_DFLASH2_DIR="$DEST/Qwen3.8-Flash-Next-DFlash2-Infernix"
+QWEN4_DFLASH2_DIR="$DEST/Qwen4-35B-A3B-Dflash2-IncoAI-Infernix"
+QWEN4_DSPINE2_DIR="$DEST/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix"
+QWEN4_LORA_DIR="$DEST/Qwen4-35B-A3B-Multilingual-Fix-LoRA"
 INKLING_DIR="$DEST/Inkling-2-Mini-Infernix"
 NEMOCHONK_NANO_DIR="$DEST/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix"
 MUSE_GLIMMER_DIR="$DEST/Muse-Glimmer-1.5-30B-NVFP4-Infernix"
@@ -80,6 +88,7 @@ check_qwen() {
     check_file "$QWEN_DIR/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16.infernix.part-0002" 11161672960 "Qwen FastQ-RHT16 shard 2" || ok=1
     check_file "$QWEN_DIR/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16.infernix.conversion.json" 856337 "Qwen FastQ-RHT16 conversion report" || ok=1
     check_file "$QWEN_DIR/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram" 29127258112 "Qwen n-gram volume (shared)" || ok=1
+    check_file "$QWEN_DFLASH2_DIR/Qwen3.8-Flash-Next-DFlash2-Infernix.infernix" 776075776 "Qwen3.8 DFlash2 drafter" || ok=1
     return $ok
 }
 
@@ -88,6 +97,10 @@ check_qwen4() {
     check_file "$QWEN4_DIR/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix.infernix" 22827107584 "Qwen4-35B-A3B artifact" || ok=1
     check_file "$QWEN4_DIR/Qwen4-35B-A3B-NVFP4-Infernix.infernix.ngram" 20480462848 "Qwen4-35B-A3B n-gram volume" || ok=1
     check_file "$QWEN4_DIR/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix.infernix.conversion.json" 645576 "Qwen4-35B-A3B conversion report" || ok=1
+    check_file "$QWEN4_DFLASH2_DIR/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix.infernix" 549501440 "Qwen4 DFlash2-IncoAI drafter" || ok=1
+    check_file "$QWEN4_DSPINE2_DIR/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix.infernix" 388878852 "Qwen4 DSpine2 drafter" || ok=1
+    check_file "$QWEN4_LORA_DIR/peft/adapter_config.json" "" "Qwen4 Multilingual-Fix LoRA config" || ok=1
+    check_file "$QWEN4_LORA_DIR/peft/adapter_model.safetensors" 18527454 "Qwen4 Multilingual-Fix LoRA weights" || ok=1
     return $ok
 }
 
@@ -139,10 +152,19 @@ if [[ $WANT_QWEN -eq 1 ]]; then
     echo "== $QWEN_REPO -> $QWEN_DIR"
     hf download "$QWEN_REPO" --local-dir "$QWEN_DIR"
     ensure_ngram
+    echo "== $QWEN_DFLASH2_REPO -> $QWEN_DFLASH2_DIR"
+    hf download "$QWEN_DFLASH2_REPO" --local-dir "$QWEN_DFLASH2_DIR"
 fi
 if [[ $WANT_QWEN4 -eq 1 ]]; then
     echo "== $QWEN4_REPO -> $QWEN4_DIR"
     hf download "$QWEN4_REPO" --local-dir "$QWEN4_DIR"
+    echo "== $QWEN4_DFLASH2_REPO -> $QWEN4_DFLASH2_DIR"
+    hf download "$QWEN4_DFLASH2_REPO" --local-dir "$QWEN4_DFLASH2_DIR"
+    echo "== $QWEN4_DSPINE2_REPO -> $QWEN4_DSPINE2_DIR"
+    hf download "$QWEN4_DSPINE2_REPO" --local-dir "$QWEN4_DSPINE2_DIR"
+    mkdir -p "$QWEN4_LORA_DIR"
+    echo "== $QWEN4_LORA_REPO (peft/) -> $QWEN4_LORA_DIR"
+    hf download "$QWEN4_LORA_REPO" peft/adapter_config.json peft/adapter_model.safetensors --local-dir "$QWEN4_LORA_DIR"
 fi
 if [[ $WANT_INKLING2 -eq 1 ]]; then
     echo "== $INKLING_REPO -> $INKLING_DIR"

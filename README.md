@@ -71,24 +71,30 @@ See [Qwen3.8-Flash-Next Guide](docs/qwen3_8-flash-next.md) and [HTTP Serving](do
 
 ### Serving Recipes & Launch Presets
 
-Ready-to-use server configurations live in [`recipes/`](recipes/README.md): TOML files read by
-`infernix-serve --config`, one per window and concurrency plan for `Qwen3.8-Flash-Next`,
-`Qwen4-35B-A3B`, and Inkling 2 Mini. Each recipe fixes the KV dtype, expert activation policy,
-context window, lane count, prefill chunk, n-gram cache, and speculation profile. The scripts in
-[`presets/`](presets/README.md) start the server with one recipe and its matching artifact:
+Ready-to-use server configurations live in [`recipes/`](recipes/README.md): one TOML file read by
+`infernix-serve --config` for each supported model, paired with one launcher in
+[`presets/`](presets/README.md). Each recipe fixes the KV dtype, expert activation policy, context
+window, lane count, prefill chunk, n-gram cache, and speculation profile; the launchers select the
+matching artifact and companion files:
 
 ```bash
 ninja -C build-native infernix-serve
 
-# Qwen4-35B-A3B (FastQ-RHT16): one session at the full native 1M-token window
-./presets/qwen4-35b-a3b-1m-1lane.sh
+# Qwen4-35B-A3B (FastQ-RHT16): 8 lanes at 262K, shared 524K FP8 KV pool, DFlash2-IncoAI, --ban-cjk
+./tools/download_models.sh --qwen4
+./presets/qwen4-35b-a3b.sh
 
-# Qwen3.8-Flash-Next (FastQ-RHT16): four sessions sharing a 524K-token KV pool, on port 8000
-PORT=8000 ./presets/qwen3.8-fastq-262k-4lane-524k-pool.sh
+# Qwen3.8-Flash-Next (FastQ-RHT16): 4 lanes at native 262K, shared 524K FP8 KV pool, DFlash2
+./tools/download_models.sh --qwen
+./presets/qwen3.8-fastq.sh
+
+# Inkling 2 Mini: one lane at the native 1M-token window, INT8 KV, DFlash2, vision
+./tools/download_models.sh --inkling2
+./presets/inkling2-mini.sh
 
 # NemoChonk-Nano-95B-A7B-Preview (NVFP4/MXFP4): 8 lanes at 262K context (512K shared prefix KV pool)
 ./tools/download_models.sh --nemochonk-nano
-HOST=0.0.0.0 PORT=8080 ./presets/nemochonk-nano-fast.sh
+HOST=0.0.0.0 PORT=8080 ./presets/nemochonk-nano.sh
 
 # Muse Glimmer 1.5 30B (NVFP4): 4 lanes at the native 1M-token window, INT8 KV, DFlash2 and vision
 ./tools/download_models.sh --muse-glimmer
@@ -100,7 +106,7 @@ directory, set `MODELS_DIR`, or point `MODEL` and `NGRAM` at the artifact and n-
 directly:
 
 ```bash
-MODELS_DIR=/opt/etc/models ./presets/qwen4-35b-a3b-262k-1lane.sh
+MODELS_DIR=/opt/etc/models ./presets/qwen4-35b-a3b.sh
 ```
 
 Recipes can also be invoked without a preset. The artifact and n-gram volume always go on the
@@ -110,7 +116,7 @@ command line; the TOML keys are the long option names without the leading `--`:
 INFERNIX_EXPERTS_ON_GPU=1 \
 ./build-native/apps/infernix-serve /path/to/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix.infernix \
   --ngram-volume /path/to/Qwen4-35B-A3B-NVFP4-Infernix.infernix.ngram \
-  --config recipes/qwen4-35b-a3b-1m-1lane.toml
+  --config recipes/qwen4-35b-a3b.toml
 ```
 
 Command-line options override the recipe file, but a flag set in the file cannot be turned off

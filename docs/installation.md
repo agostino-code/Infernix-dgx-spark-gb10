@@ -30,13 +30,13 @@ Model selections for `--model` / `--models` (comma-separated or repeated):
 | Selection | Downloads | Launch preset |
 |---|---|---|
 | `all` | every model below (default; the full set is about 246 GB) | all presets below |
-| `qwen38fn` | Qwen3.8-Flash-Next FastQ-RHT16 (3 shards) + shared n-gram volume | `presets/qwen38fn.sh` |
+| `qwen` | Qwen3.8-Flash-Next FastQ-RHT16 (3 shards) + shared n-gram volume + DFlash2 drafter | `presets/qwen3.8-fastq.sh` |
 | `qwen4` | Qwen4-35B-A3B FastQ-RHT16 + n-gram volume + DFlash2-IncoAI, DSpine2, Multilingual-Fix LoRA (`peft/`) | `presets/qwen4-35b-a3b.sh` |
 | `inkling2` | Inkling 2 Mini + DFlash2 drafter | `presets/inkling2-mini.sh` |
 | `nemochonk-nano` | NemoChonk-Nano-95B-A7B-Preview NVFP4 (2 shards) | `presets/nemochonk-nano.sh` |
 | `muse-glimmer` | Muse Glimmer 1.5 30B NVFP4 (text + vision + DFlash2 in one file) | `presets/muse-glimmer.sh` |
 
-`qwen38fn` is the download name for Qwen3.8-Flash-Next. The build configures `build-native` with
+`qwen` is the download selection for Qwen3.8-Flash-Next. The build configures `build-native` with
 `-DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=121a` and builds the `infernix-serve` target.
 The model download is public; set `HF_TOKEN` only for a private mirror. `HF_HUB_DISABLE_XET` defaults to
 `1` so transfers use plain HTTPS; export `HF_HUB_DISABLE_XET=0` to use xet when it is reliable on your
@@ -52,7 +52,7 @@ Use [`tools/download_models.sh`](../tools/download_models.sh) directly when the 
 built:
 
 ```bash
-./tools/download_models.sh --qwen38fn          # one model selection
+./tools/download_models.sh --qwen             # one model selection
 ./tools/download_models.sh --qwen4
 ./tools/download_models.sh --muse-glimmer --nemochonk-nano
 ./tools/download_models.sh --qwen4 --check    # verify names and sizes only
@@ -64,6 +64,7 @@ The repositories and default destinations under `models/`:
 | Model | Hugging Face repository | Local path | Size |
 |---|---|---|---|
 | Qwen3.8-Flash-Next FastQ-RHT16 | `eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ` | `Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix/` | 3 shards, 75.16 GB + 29.13 GB n-gram |
+| Qwen3.8 DFlash2 drafter | `wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix` | `Qwen3.8-Flash-Next-DFlash2-Infernix/` | 776.1 MB |
 | Qwen4-35B-A3B FastQ-RHT16 | `eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix` | `Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix/` | 22.83 GB + 20.48 GB n-gram |
 | Qwen4 DFlash2-IncoAI (default drafter) | `agostino-code/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix` | `Qwen4-35B-A3B-Dflash2-IncoAI-Infernix/` | 549.5 MB |
 | Qwen4 DSpine2 (alternative drafter) | `wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix` | `Qwen4-35B-A3B-DSpine2-NVFP4-Infernix/` | 388.9 MB |
@@ -82,8 +83,8 @@ Each locally served model has one launcher in [`presets/`](../presets/README.md)
 reads the matching TOML recipe in [`recipes/`](../recipes/README.md). Download everything once, then:
 
 ```bash
-# Qwen3.8-Flash-Next: 4 lanes at native 262K, 524K INT8 KV pool, MTP + n-gram, decode-share 0
-./presets/qwen38fn.sh
+# Qwen3.8-Flash-Next: 4 lanes at native 262K, 524K FP8 KV pool, DFlash2 + n-gram, A8 activations
+./presets/qwen3.8-fastq.sh
 
 # Qwen4-35B-A3B: 8 lanes, 262K context, 524K shared FP8 KV pool, DFlash2-IncoAI, --ban-cjk
 ./presets/qwen4-35b-a3b.sh

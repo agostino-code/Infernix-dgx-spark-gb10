@@ -12,7 +12,7 @@
 #
 # Model selections (repeatable --model, or comma-separated --models):
 #   all                every model below (default)
-#   qwen38fn           Qwen3.8-Flash-Next FastQ-RHT16 + n-gram volume
+#   qwen               Qwen3.8-Flash-Next FastQ-RHT16 + n-gram volume + DFlash2 drafter
 #   qwen4              Qwen4-35B-A3B NVFP4 FastQ-RHT16 + n-gram volume, DFlash2-IncoAI,
 #                      DSpine2 drafter and optional Multilingual-Fix LoRA (peft/)
 #   inkling2           Inkling 2 Mini + DFlash2 drafter
@@ -45,7 +45,7 @@ add_selection() {
     for name in "${names[@]}"; do
         case "${name}" in
             all)           flag=""; preset="all"; name="all" ;;
-            qwen38fn)      flag="--qwen38fn"; preset="qwen38fn"; name="qwen38fn" ;;
+            qwen) flag="--qwen"; preset="qwen3.8-fastq"; name="qwen" ;;
             qwen4|qwen4-35b-a3b)
                            flag="--qwen4"; preset="qwen4-35b-a3b"; name="qwen4" ;;
             inkling2)      flag="--inkling2"; preset="inkling2-mini"; name="inkling2" ;;
@@ -136,7 +136,7 @@ start_hints() {
     local entry name preset prefix
     for entry in "${SELECTION_NAMES[@]}"; do
         if [[ "${entry}" == "all" ]]; then
-            for preset in qwen38fn qwen4-35b-a3b muse-glimmer nemochonk-nano inkling2-mini; do
+            for preset in qwen3.8-fastq qwen4-35b-a3b inkling2-mini nemochonk-nano muse-glimmer; do
                 print_start "${preset}"
             done
             continue
