@@ -170,17 +170,10 @@ Per token, all full-attention layers, K+V including scales (from paged-kv §4.3)
 | K4V2 | 196 B | 12.3 KiB | 0.77 MiB | 3.8 KiB | 0.24 MiB |
 
 MTP adds one layer's worth of pages to the bundle (+1/16 for 27B). A DFlash draft with
-<<<<<<< HEAD
-full-attention layers adds its own BF16 pool. K4V2 and VQ2 also keep an exact recent-key window
-in every StateImage (paged-kv §9.3): 1088 × KV heads × 536 B per attention layer on the Device, about
-39.7 MB for 27B with MTP (17 layers × 4 heads), of which a Host image keeps the 833 rows a resume can
-read, about 30.4 MB, so their checkpoint images are that much larger than the other profiles'.
-=======
 full-attention layers adds its own BF16 pool. K4V2 also keeps an exact recent-key window
 in every StateImage (paged-kv §9.3): 1088 × KV heads × 536 B per attention layer on the Device, about
 39.7 MB for 27B with MTP (17 layers × 4 heads), of which a Host image keeps the 833 rows a resume can
 read, about 30.4 MB, so its checkpoint images are that much larger than the other profiles'.
->>>>>>> 8fd8f9f87 (perf(prefix-cache): keep only the exact-window rows a resume can read in Host snapshots)
 
 ### 3.2 State image
 
