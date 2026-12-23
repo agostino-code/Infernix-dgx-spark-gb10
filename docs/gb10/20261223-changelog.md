@@ -87,3 +87,18 @@ required before they can be evaluated.
 - Qwen4 `--lossless` remains unavailable with the only local target artifact (FastQ-RHT16), which
   the lossless route refuses as an unsupported weight format. Qwen3.5/3.8 and Inkling 2 real
   artifacts are not present locally, so their real gates were not run.
+
+## 6. Qwen4-35B-A3B NVIDIA NVFP4 Dense8 + DSpine2 smoke (2026-12-23)
+
+- Downloaded `wallawalla47/Qwen4-35B-A3B-NVIDIA-NVFP4-Dense8-Infernix` target artifact:
+  24,018,005,248 bytes, SHA-256 `c1f5641750475bbb32c06252b5e31cbbdb871cc2f8e18c13e7aa0844f15c051c`.
+- The local tree accepted `DSpine2` on `Qwen4ExpForCausalLM` but not the newer artifact architecture
+  `Qwen4MoeForCausalLM`/`qwen4_moe_text` (same geometry). Added the compatibility architecture alias and
+  accepted `qwen4_moe_vision` for the vision config; this is a name compatibility change, not a new model route.
+- Smoke test with the real Dense8 artifact, the existing Qwen4 n-gram volume and the local DSpine2 drafter
+  (`--spec dspine --draft-model ... --draft-tokens auto --kv-dtype int8 --max-context 4096`): generated
+  `Hello! How can I help you today?`; DSpine2 round summary: 2 rounds, 10 drafted tokens, 8 accepted
+  tokens, 80.0% acceptance, 5.00 tokens/round, decode 146.2 tok/s on the short prompt (the card expects
+  DSpine2 to be slower than DFlash2 on short prompts).
+- The bundled DFlash2 component in Dense8 is not selected by the local Qwen4Exp route: local `--spec dflash2`
+  requires an external `--draft-model` companion. Only the DSpine2 path was requested and verified.
