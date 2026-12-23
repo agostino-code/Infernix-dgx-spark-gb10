@@ -45,7 +45,14 @@ void mxfp4_moe_batch(const Tensor& x, const Tensor& idx, const Tensor& wt, const
         part.ne[0] != latent || part.ne[1] != topk * tokens) {
         throw std::invalid_argument("mxfp4_moe_batch: part must be contiguous BF16 [latent, topk * tokens]");
     }
+    if ((normed_out != nullptr) != (rmsnorm_weight != nullptr)) {
+        throw std::invalid_argument(
+            "mxfp4_moe_batch: rmsnorm_weight and normed_out must both be null or both non-null");
+    }
     const bool fused_norm = (normed_out != nullptr && rmsnorm_weight != nullptr);
+    if (fused_norm && latent > 1024) {
+        throw std::invalid_argument("mxfp4_moe_batch: fused rmsnorm requires latent <= 1024");
+    }
     if (!fused_norm && (acc.data == nullptr || acc.dtype != DType::FP32 || !acc.is_contiguous() ||
                         acc.ne[0] != latent || acc.ne[1] != tokens)) {
         throw std::invalid_argument("mxfp4_moe_batch: acc must be contiguous FP32 [latent, tokens]");

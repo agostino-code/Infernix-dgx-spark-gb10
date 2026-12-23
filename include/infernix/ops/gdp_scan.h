@@ -65,8 +65,8 @@ void gdp_prefill_fused_conv_native(const GdpScanConfig& cfg, const Tensor& q_raw
 
 // Fused batched multi-lane 4-tap depthwise conv1d + SiLU + GDP prepare (L2-norm q/k, decay, beta,
 // and v conv output) in a single launch per GDP layer. Eliminates intermediate qc/kc DRAM traffic
-// and replaces 4 launches with 1. When `tree_rows != nullptr`, chases each node's parent chain
-// through `SpeculativeTreeRow::parent` (exact tree-structured causal conv1d).
+// and replaces 4 launches with 1. When `tree_rows != nullptr` (`tokens_per_lane <= 16`), chases
+// each node's parent chain through `SpeculativeTreeRow::parent` (exact tree-structured causal conv1d).
 void gdp_conv_prepare_batched_lanes(const GdpScanConfig& cfg, std::int32_t lanes,
                                     std::int32_t tokens_per_lane, const Tensor& q_raw,
                                     const Tensor& k_raw, const Tensor& v_raw,
@@ -135,5 +135,35 @@ void gdp_conv_commit_multilayer_path(std::int32_t layers, std::int32_t width, st
                                      const std::int32_t* path, const void* in_rec,
                                      const std::uint64_t* state_ptrs,
                                      cudaStream_t stream = nullptr);
+
+struct GdpConvCommitBatchDesc {
+    static constexpr std::int32_t kMaxLanes = 8;
+    const void* in_rec[kMaxLanes]{};
+    const std::uint64_t* state_ptrs[kMaxLanes]{};
+    std::int32_t kept[kMaxLanes]{};
+};
+
+struct GdpSsmCommitBatchDesc {
+    static constexpr std::int32_t kMaxLanes = 8;
+    const void* k_norm_rec[kMaxLanes]{};
+    const void* v_rec[kMaxLanes]{};
+    const void* decay_rec[kMaxLanes]{};
+    const void* beta_rec[kMaxLanes]{};
+    const std::uint64_t* ssm_ptrs[kMaxLanes]{};
+    std::int32_t kept[kMaxLanes]{};
+};
+
+// Batched multi-lane form of gdp_commit_multilayer: replays all `lanes` (1..8) across `layers`
+// GDP layers in ONE kernel launch (`gridDim.z = lanes`).
+void gdp_commit_multilayer_batch(const GdpScanConfig& cfg, std::int32_t layers, std::int32_t lanes,
+                                 std::int32_t window_stride, const GdpSsmCommitBatchDesc& desc,
+                                 cudaStream_t stream = nullptr, DType ssm_dtype = DType::FP32);
+
+// Batched multi-lane form of gdp_conv_commit_multilayer: shifts 3-tap conv states across all
+// `lanes` (1..8) and `layers` GDP layers in ONE kernel launch (`gridDim.z = lanes`).
+void gdp_conv_commit_multilayer_batch(std::int32_t layers, std::int32_t lanes, std::int32_t width,
+                                      std::int32_t taps, std::int32_t window_stride,
+                                      const GdpConvCommitBatchDesc& desc,
+                                      cudaStream_t stream = nullptr);
 
 } // namespace infernix::ops

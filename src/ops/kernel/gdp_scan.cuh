@@ -282,6 +282,52 @@ __global__ void __launch_bounds__(256)
     }
 }
 
+// Batched multi-lane (`blockIdx.z = b`) form of gdp_commit_multilayer_kernel.
+template <int kH, typename StateT = float>
+__global__ void __launch_bounds__(gdp_scan_detail::kScanWarps * 32)
+    gdp_commit_multilayer_batch_kernel(GdpSsmCommitBatchDesc desc, std::int32_t heads,
+                                       std::int32_t v_dim, std::int32_t window_stride) {
+    const std::int32_t b    = static_cast<std::int32_t>(blockIdx.z);
+    const std::int32_t kept = desc.kept[b];
+    if (kept <= 0) return;
+    const std::int32_t layer     = static_cast<std::int32_t>(blockIdx.y);
+    StateT* ssm                  = reinterpret_cast<StateT*>(desc.ssm_ptrs[b][layer]);
+    const std::int64_t layer_t   = static_cast<std::int64_t>(layer) * window_stride;
+    const std::int64_t kh_stride = static_cast<std::int64_t>(heads) * kH;
+    const auto* k_norm_rec       = static_cast<const float*>(desc.k_norm_rec[b]);
+    const auto* v_rec            = static_cast<const __nv_bfloat16*>(desc.v_rec[b]);
+    const auto* decay_rec        = static_cast<const float*>(desc.decay_rec[b]);
+    const auto* beta_rec         = static_cast<const float*>(desc.beta_rec[b]);
+    gdp_scan_warp<kH, StateT>(nullptr,
+                              k_norm_rec + layer_t * kh_stride * gdp_scan_detail::kKeyDim,
+                              v_rec + layer_t * kh_stride * v_dim,
+                              decay_rec + layer_t * heads,
+                              beta_rec + layer_t * kh_stride,
+                              ssm, ssm, nullptr, heads, v_dim, kept, 0.0F);
+}
+
+// Batched multi-lane (`blockIdx.z = b`) form of gdp_conv_commit_multilayer_kernel.
+__global__ void __launch_bounds__(256)
+    gdp_conv_commit_multilayer_batch_kernel(GdpConvCommitBatchDesc desc, std::int32_t width,
+                                            std::int32_t taps, std::int32_t window_stride) {
+    const std::int32_t b    = static_cast<std::int32_t>(blockIdx.z);
+    const std::int32_t kept = desc.kept[b];
+    if (kept <= 0) return;
+    const std::int32_t c = static_cast<std::int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (c >= width) return;
+    const std::int32_t layer = static_cast<std::int32_t>(blockIdx.y);
+    __nv_bfloat16* st        = reinterpret_cast<__nv_bfloat16*>(desc.state_ptrs[b][layer]);
+    const __nv_bfloat16* src = static_cast<const __nv_bfloat16*>(desc.in_rec[b]) +
+                               static_cast<std::int64_t>(layer) * window_stride * width;
+    const std::int32_t n = taps - 1;
+    for (std::int32_t i = 0; i < n; ++i) {
+        const std::int32_t t = kept - n + i;
+        st[static_cast<std::int64_t>(i) * width + c] =
+            t >= 0 ? src[static_cast<std::int64_t>(t) * width + c]
+                   : st[static_cast<std::int64_t>(n + t) * width + c];
+    }
+}
+
 // Commit 3-tap conv state along an accepted tree path `path[0 .. kept-1]` across `layers` layers.
 __global__ void __launch_bounds__(256)
     gdp_conv_commit_multilayer_path_kernel(const __nv_bfloat16* __restrict__ in_rec,
@@ -566,6 +612,7 @@ __global__ void __launch_bounds__(kTreeWarps * 32, (kMaxCkpts <= 5) ? 4 : 3)
     __shared__ float4 s_ckpt[kMaxCkpts][kTreeWarps][32];
     __shared__ std::int8_t s_parent[16];
     __shared__ std::int8_t s_slot[16];
+    __shared__ std::int8_t s_last_use[16];
 
     const std::int32_t tid      = static_cast<std::int32_t>(threadIdx.x);
     const std::int32_t warp     = tid >> 5;
@@ -577,15 +624,30 @@ __global__ void __launch_bounds__(kTreeWarps * 32, (kMaxCkpts <= 5) ? 4 : 3)
 
     if (tid == 0) {
         for (int t = 0; t < 16; ++t) {
-            s_parent[t] = (t == 0) ? static_cast<std::int8_t>(-1)
-                                   : (t < nodes ? tr.parent[t] : static_cast<std::int8_t>(-1));
-            s_slot[t]   = static_cast<std::int8_t>(-1);
+            s_parent[t]   = (t == 0) ? static_cast<std::int8_t>(-1)
+                                     : (t < nodes ? tr.parent[t] : static_cast<std::int8_t>(-1));
+            s_slot[t]     = static_cast<std::int8_t>(-1);
+            s_last_use[t] = static_cast<std::int8_t>(-1);
         }
-        int next_slot = 0;
         for (int t = 1; t < nodes; ++t) {
             const int p = static_cast<int>(s_parent[t]);
-            if (p >= 0 && p != t - 1 && s_slot[p] < 0 && next_slot < kMaxCkpts) {
-                s_slot[p] = static_cast<std::int8_t>(next_slot++);
+            if (p >= 0 && p != t - 1) { s_last_use[p] = static_cast<std::int8_t>(t); }
+        }
+        // Liveness-based slot reuse: any rooted tree of N nodes in any topological order (DFS,
+        // BFS, or arbitrary) has at most floor(N / 2) simultaneously live parents, since each
+        // live parent < t has at least one distinct child >= t.
+        unsigned free_mask = (1U << kMaxCkpts) - 1U;
+        for (int t = 0; t < nodes; ++t) {
+            const int p = static_cast<int>(s_parent[t]);
+            if (p >= 0 && static_cast<int>(s_last_use[p]) == t && s_slot[p] >= 0) {
+                free_mask |= (1U << s_slot[p]);
+            }
+            if (s_last_use[t] >= 0) {
+                const int sl = __ffs(static_cast<int>(free_mask)) - 1;
+                if (sl >= 0 && sl < kMaxCkpts) {
+                    s_slot[t] = static_cast<std::int8_t>(sl);
+                    free_mask &= ~(1U << sl);
+                }
             }
         }
     }

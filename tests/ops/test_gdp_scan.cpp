@@ -1309,6 +1309,158 @@ void run_tree_case() {
     cudaFree(d_qr_p); cudaFree(d_kr_p); cudaFree(d_vr_p); cudaFree(d_s_p);
 }
 
+void run_batch_commit_case() {
+    using namespace infernix::ops;
+    // Verify bit-exact parity and speedup of gdp_commit_multilayer_batch +
+    // gdp_conv_commit_multilayer_batch vs serial per-lane commits across B=8 lanes, L=32 layers.
+    constexpr int kB      = 8;
+    constexpr int kLayers = 32;
+    constexpr int kHeads  = 24;
+    constexpr int kK      = 128;
+    constexpr int kV      = 64;
+    constexpr int kH      = 3;
+    constexpr int kWin    = 8;
+    constexpr int kQW     = kHeads * kK;
+    const std::size_t ssm_elems = static_cast<std::size_t>(kK) * kV * kHeads;
+
+    GdpScanConfig cfg;
+    cfg.heads       = kHeads;
+    cfg.key_dim     = kK;
+    cfg.value_dim   = kV;
+    cfg.householder = kH;
+    cfg.q_scale     = 1.0F / std::sqrt(static_cast<float>(kK));
+
+    std::mt19937 rng(777);
+    std::normal_distribution<float> nd(0.0F, 0.25F);
+
+    std::vector<float> h_kn(static_cast<std::size_t>(kLayers) * kWin * kHeads * kH * kK);
+    std::vector<__nv_bfloat16> h_v(static_cast<std::size_t>(kLayers) * kWin * kHeads * kH * kV);
+    std::vector<float> h_dec(static_cast<std::size_t>(kLayers) * kWin * kHeads);
+    std::vector<float> h_bet(static_cast<std::size_t>(kLayers) * kWin * kHeads * kH);
+    std::vector<__nv_bfloat16> h_qrec(static_cast<std::size_t>(kLayers) * kWin * kQW);
+    for (auto& x : h_kn) x = nd(rng) * 0.1F;
+    for (auto& x : h_v) x = to_bf16(nd(rng));
+    for (auto& x : h_dec) x = 0.85F;
+    for (auto& x : h_bet) x = 0.15F;
+    for (auto& x : h_qrec) x = to_bf16(nd(rng));
+
+    auto* d_kn   = dev_alloc<float>(h_kn.size());
+    auto* d_v    = dev_alloc<__nv_bfloat16>(h_v.size());
+    auto* d_dec  = dev_alloc<float>(h_dec.size());
+    auto* d_bet  = dev_alloc<float>(h_bet.size());
+    auto* d_qrec = dev_alloc<__nv_bfloat16>(h_qrec.size());
+    dev_upload(d_kn, h_kn);
+    dev_upload(d_v, h_v);
+    dev_upload(d_dec, h_dec);
+    dev_upload(d_bet, h_bet);
+    dev_upload(d_qrec, h_qrec);
+
+    // Separate state pools for serial vs batched commit.
+    auto* d_ssm_ser = dev_alloc<__half>(static_cast<std::size_t>(kB) * kLayers * ssm_elems);
+    auto* d_ssm_bat = dev_alloc<__half>(static_cast<std::size_t>(kB) * kLayers * ssm_elems);
+    auto* d_qc_ser  = dev_alloc<__nv_bfloat16>(static_cast<std::size_t>(kB) * kLayers * 3 * kQW);
+    auto* d_qc_bat  = dev_alloc<__nv_bfloat16>(static_cast<std::size_t>(kB) * kLayers * 3 * kQW);
+    cudaMemset(d_ssm_ser, 0, static_cast<std::size_t>(kB) * kLayers * ssm_elems * 2);
+    cudaMemset(d_ssm_bat, 0, static_cast<std::size_t>(kB) * kLayers * ssm_elems * 2);
+    cudaMemset(d_qc_ser, 0, static_cast<std::size_t>(kB) * kLayers * 3 * kQW * 2);
+    cudaMemset(d_qc_bat, 0, static_cast<std::size_t>(kB) * kLayers * 3 * kQW * 2);
+
+    std::uint64_t* d_ssm_ptrs_ser[kB];
+    std::uint64_t* d_ssm_ptrs_bat[kB];
+    std::uint64_t* d_qc_ptrs_ser[kB];
+    std::uint64_t* d_qc_ptrs_bat[kB];
+    GdpSsmCommitBatchDesc ssm_desc{};
+    GdpConvCommitBatchDesc conv_desc{};
+    const int kepts[kB] = {1, 2, 3, 4, 5, 2, 6, 3};
+    for (int b = 0; b < kB; ++b) {
+        std::vector<std::uint64_t> hs_s(kLayers), hs_b(kLayers), hq_s(kLayers), hq_b(kLayers);
+        for (int l = 0; l < kLayers; ++l) {
+            const std::size_t idx = static_cast<std::size_t>(b) * kLayers + l;
+            hs_s[l] = reinterpret_cast<std::uint64_t>(d_ssm_ser + idx * ssm_elems);
+            hs_b[l] = reinterpret_cast<std::uint64_t>(d_ssm_bat + idx * ssm_elems);
+            hq_s[l] = reinterpret_cast<std::uint64_t>(d_qc_ser + idx * 3 * kQW);
+            hq_b[l] = reinterpret_cast<std::uint64_t>(d_qc_bat + idx * 3 * kQW);
+        }
+        d_ssm_ptrs_ser[b] = dev_alloc<std::uint64_t>(kLayers);
+        d_ssm_ptrs_bat[b] = dev_alloc<std::uint64_t>(kLayers);
+        d_qc_ptrs_ser[b]  = dev_alloc<std::uint64_t>(kLayers);
+        d_qc_ptrs_bat[b]  = dev_alloc<std::uint64_t>(kLayers);
+        dev_upload(d_ssm_ptrs_ser[b], hs_s);
+        dev_upload(d_ssm_ptrs_bat[b], hs_b);
+        dev_upload(d_qc_ptrs_ser[b], hq_s);
+        dev_upload(d_qc_ptrs_bat[b], hq_b);
+
+        ssm_desc.k_norm_rec[b] = d_kn;
+        ssm_desc.v_rec[b]      = d_v;
+        ssm_desc.decay_rec[b]  = d_dec;
+        ssm_desc.beta_rec[b]   = d_bet;
+        ssm_desc.ssm_ptrs[b]   = d_ssm_ptrs_bat[b];
+        ssm_desc.kept[b]       = kepts[b];
+
+        conv_desc.in_rec[b]     = d_qrec;
+        conv_desc.state_ptrs[b] = d_qc_ptrs_bat[b];
+        conv_desc.kept[b]       = kepts[b];
+    }
+
+    for (int b = 0; b < kB; ++b) {
+        gdp_conv_commit_multilayer(kLayers, kQW, 4, kepts[b], kWin, d_qrec, d_qc_ptrs_ser[b]);
+        gdp_commit_multilayer(cfg, kLayers, kepts[b], kWin, d_kn, d_v, d_dec, d_bet,
+                              d_ssm_ptrs_ser[b], nullptr, DType::FP16);
+    }
+    gdp_conv_commit_multilayer_batch(kLayers, kB, kQW, 4, kWin, conv_desc);
+    gdp_commit_multilayer_batch(cfg, kLayers, kB, kWin, ssm_desc, nullptr, DType::FP16);
+    cudaDeviceSynchronize();
+
+    auto gs = dev_download(d_ssm_ser, static_cast<std::size_t>(kB) * kLayers * ssm_elems);
+    auto gb = dev_download(d_ssm_bat, static_cast<std::size_t>(kB) * kLayers * ssm_elems);
+    auto qs = dev_download(d_qc_ser, static_cast<std::size_t>(kB) * kLayers * 3 * kQW);
+    auto qb = dev_download(d_qc_bat, static_cast<std::size_t>(kB) * kLayers * 3 * kQW);
+    if (std::memcmp(gs.data(), gb.data(), gs.size() * 2) != 0 ||
+        std::memcmp(qs.data(), qb.data(), qs.size() * 2) != 0) {
+        std::fprintf(stderr, "FAIL: gdp_commit_multilayer_batch mismatch vs serial\n");
+        std::exit(1);
+    }
+
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0);
+    cudaEventCreate(&e1);
+    constexpr int kIters = 10;
+    cudaEventRecord(e0);
+    for (int it = 0; it < kIters; ++it) {
+        for (int b = 0; b < kB; ++b) {
+            gdp_conv_commit_multilayer(kLayers, kQW, 4, kepts[b], kWin, d_qrec, d_qc_ptrs_ser[b]);
+            gdp_commit_multilayer(cfg, kLayers, kepts[b], kWin, d_kn, d_v, d_dec, d_bet,
+                                  d_ssm_ptrs_ser[b], nullptr, DType::FP16);
+        }
+    }
+    cudaEventRecord(e1);
+    cudaEventSynchronize(e1);
+    float ms_ser = 0.0F;
+    cudaEventElapsedTime(&ms_ser, e0, e1);
+
+    cudaEventRecord(e0);
+    for (int it = 0; it < kIters; ++it) {
+        gdp_conv_commit_multilayer_batch(kLayers, kB, kQW, 4, kWin, conv_desc);
+        gdp_commit_multilayer_batch(cfg, kLayers, kB, kWin, ssm_desc, nullptr, DType::FP16);
+    }
+    cudaEventRecord(e1);
+    cudaEventSynchronize(e1);
+    float ms_bat = 0.0F;
+    cudaEventElapsedTime(&ms_bat, e0, e1);
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+
+    std::printf("gdp_commit B=%d L=%d: serial=%.3fms batched=%.3fms (%.2fx)\n",
+                kB, kLayers, ms_ser / kIters, ms_bat / kIters, ms_ser / std::max(ms_bat, 1e-6F));
+
+    for (int b = 0; b < kB; ++b) {
+        cudaFree(d_ssm_ptrs_ser[b]); cudaFree(d_ssm_ptrs_bat[b]);
+        cudaFree(d_qc_ptrs_ser[b]);  cudaFree(d_qc_ptrs_bat[b]);
+    }
+    cudaFree(d_kn); cudaFree(d_v); cudaFree(d_dec); cudaFree(d_bet); cudaFree(d_qrec);
+    cudaFree(d_ssm_ser); cudaFree(d_ssm_bat); cudaFree(d_qc_ser); cudaFree(d_qc_bat);
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(gdp_scan) {
@@ -1328,6 +1480,7 @@ INFERNIX_OP_TEST(gdp_scan) {
     run_fp16_state_case(300, true);
     run_conv_fused_case();
     run_tree_case();
+    run_batch_commit_case();
     std::printf("PASS: test_gdp_scan\n");
     return 0;
 }

@@ -165,15 +165,15 @@ void launch_batched_lanes_tree_typed(const GdpScanConfig& cfg, std::int32_t lane
         default: throw std::invalid_argument("gdp_scan_batched_lanes_tree: householder must be in [1, 4]");
         }
     };
-    // Any rooted tree with N <= 11 nodes has at most floor((N-1)/2) = 5 branch vertices (d >= 2),
-    // so <8, 5> uses 20,512 B SMEM (<= 24,576 B -> 4 CTAs/SM = 66.7% occ, 192 CTAs = 1.00 wave).
-    // For N <= 16, floor((16-1)/2) = 7 branch vertices fits in <8, 7> (28 KiB SMEM, 3 CTAs/SM).
+    // With liveness-based slot reuse, any rooted tree with N nodes in any topological order has
+    // at most floor(N / 2) simultaneously live parents: <= 5 for N <= 11 (<8, 5> = 20,512 B SMEM,
+    // 4 CTAs/SM = 66.7% occ) and <= 8 for N <= 16 (<8, 8> = 32,800 B SMEM, 3 CTAs/SM).
     if (tokens_per_lane <= 11) {
         launch_cfg(std::integral_constant<std::int32_t, 8>{},
                    std::integral_constant<std::int32_t, 5>{});
     } else {
         launch_cfg(std::integral_constant<std::int32_t, 8>{},
-                   std::integral_constant<std::int32_t, 7>{});
+                   std::integral_constant<std::int32_t, 8>{});
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -767,6 +767,61 @@ void gdp_conv_commit_multilayer_path_launch(std::int32_t layers, std::int32_t wi
     gdp_conv_commit_multilayer_path_kernel<<<grid, 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(in_rec), state_ptrs, path, width, taps, kept,
         window_stride);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+namespace {
+
+template <typename StateT>
+void launch_commit_multilayer_batch_typed(const GdpScanConfig& cfg, std::int32_t layers,
+                                          std::int32_t lanes, std::int32_t window_stride,
+                                          const GdpSsmCommitBatchDesc& desc, cudaStream_t stream) {
+    const std::int32_t total_rows = cfg.heads * cfg.value_dim;
+    const unsigned blocks_x =
+        static_cast<unsigned>((total_rows + gdp_scan_detail::kScanWarps - 1) /
+                              gdp_scan_detail::kScanWarps);
+    const dim3 grid(blocks_x, static_cast<unsigned>(layers), static_cast<unsigned>(lanes));
+    constexpr unsigned threads = static_cast<unsigned>(gdp_scan_detail::kScanWarps * 32);
+    const auto launch          = [&](auto kernel) {
+        kernel<<<grid, threads, 0, stream>>>(desc, cfg.heads, cfg.value_dim, window_stride);
+    };
+    switch (cfg.householder) {
+    case 1: launch(gdp_commit_multilayer_batch_kernel<1, StateT>); break;
+    case 2: launch(gdp_commit_multilayer_batch_kernel<2, StateT>); break;
+    case 3: launch(gdp_commit_multilayer_batch_kernel<3, StateT>); break;
+    case 4: launch(gdp_commit_multilayer_batch_kernel<4, StateT>); break;
+    default: throw std::invalid_argument("gdp_commit_multilayer_batch: householder must be in [1, 4]");
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+} // namespace
+
+void gdp_commit_multilayer_batch_launch(const GdpScanConfig& cfg, std::int32_t layers,
+                                        std::int32_t lanes, std::int32_t window_stride,
+                                        const GdpSsmCommitBatchDesc& desc, cudaStream_t stream,
+                                        DType ssm_dtype) {
+    if (layers <= 0 || lanes <= 0) return;
+    if (ssm_dtype == DType::FP16) {
+        launch_commit_multilayer_batch_typed<__half>(cfg, layers, lanes, window_stride, desc, stream);
+    } else if (ssm_dtype == DType::BF16) {
+        launch_commit_multilayer_batch_typed<__nv_bfloat16>(cfg, layers, lanes, window_stride, desc,
+                                                            stream);
+    } else {
+        launch_commit_multilayer_batch_typed<float>(cfg, layers, lanes, window_stride, desc, stream);
+    }
+}
+
+void gdp_conv_commit_multilayer_batch_launch(std::int32_t layers, std::int32_t lanes,
+                                             std::int32_t width, std::int32_t taps,
+                                             std::int32_t window_stride,
+                                             const GdpConvCommitBatchDesc& desc,
+                                             cudaStream_t stream) {
+    if (layers <= 0 || lanes <= 0 || width <= 0 || taps <= 1) return;
+    const dim3 grid(static_cast<unsigned>((width + 255) / 256), static_cast<unsigned>(layers),
+                    static_cast<unsigned>(lanes));
+    gdp_conv_commit_multilayer_batch_kernel<<<grid, 256, 0, stream>>>(desc, width, taps,
+                                                                      window_stride);
     CUDA_CHECK(cudaGetLastError());
 }
 

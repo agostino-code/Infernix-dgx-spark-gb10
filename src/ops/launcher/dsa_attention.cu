@@ -129,7 +129,7 @@ void dsa_compact_tree_kv_launch(std::int32_t layers, const DsaCompactTreeTargets
                                 bool fp8_kv, bool fp8_ik, const std::int32_t* accepted_path,
                                 std::int32_t kept, cudaStream_t stream) {
     if (layers <= 0 || kept <= 1) return;
-    const dim3 grid(static_cast<unsigned>(kept - 1), static_cast<unsigned>(layers), 3U);
+    const dim3 grid(1U, static_cast<unsigned>(layers), 3U);
     dsa_compact_tree_kv_kernel<<<grid, 64U, 0, stream>>>(
         targets, start_position, kd, id, fp8_kv, fp8_ik, accepted_path, kept);
     CUDA_CHECK(cudaGetLastError());
@@ -153,19 +153,15 @@ void dsa_attention_launch(const Tensor& q, const Tensor& k, const Tensor& v, con
 
     if (aligned_kv && d == dsa_flash_detail::kD && heads == dsa_flash_detail::kH) {
         const std::int32_t active_keys = idx != nullptr ? topk : n;
-        const std::int32_t max_toks    = batch_split_attention ? 16 : 8;
         const bool use_splitk =
-            (workspace != nullptr) && (tokens <= max_toks) && (active_keys > 64);
+            (workspace != nullptr) && (tokens <= 16) && (active_keys > 64);
         if (use_splitk) {
             const std::int32_t max_k_splits = (active_keys + 63) / 64;
-            std::int32_t splits;
-            if (batch_split_attention) {
-                // GB10 48-SM wave-exact split-K: tokens*splits -> 48 CTAs (1 full wave) when keys allow.
-                const std::int32_t wave_splits = std::max<std::int32_t>(2, (48 + tokens - 1) / tokens);
-                splits = std::min<std::int32_t>({32, max_k_splits, wave_splits});
-            } else {
-                splits = std::min<std::int32_t>(16, max_k_splits);
-            }
+            // GB10 48-SM wave-exact split-K: tokens*splits -> 48 CTAs (1 full wave) when keys allow.
+            const std::int32_t wave_splits = std::max<std::int32_t>(2, (48 + tokens - 1) / tokens);
+            const std::int32_t cap_splits  = batch_split_attention ? 32 : 24;
+            const std::int32_t splits =
+                std::min<std::int32_t>({cap_splits, max_k_splits, wave_splits});
             auto scope = workspace->scope();
             Tensor part_o = workspace->alloc(DType::FP32, {d, heads, tokens, splits});
             Tensor part_m = workspace->alloc(DType::FP32, {heads, tokens, splits});

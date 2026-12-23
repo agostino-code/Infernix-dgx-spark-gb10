@@ -2253,7 +2253,8 @@ __global__ void __launch_bounds__(256)
                                const std::int32_t* __restrict__ counts,
                                float* __restrict__ compact_logits,
                                std::int32_t cap, std::int32_t valid_rows) {
-    __shared__ __align__(16) bf16 s_x[Hidden];
+    // Stage x in FP32 once per CTA so candidate rows avoid repeating BF16->FP32 conversions.
+    __shared__ __align__(16) float s_x[Hidden];
 
     const std::int32_t col  = static_cast<std::int32_t>(blockIdx.x);
     const std::int32_t tid  = static_cast<std::int32_t>(threadIdx.x);
@@ -2261,9 +2262,14 @@ __global__ void __launch_bounds__(256)
     const std::int32_t lane = tid & 31;
 
     const uint4* x_src = reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(col) * Hidden);
-    uint4* x_dst       = reinterpret_cast<uint4*>(s_x);
+    float4* x_dst      = reinterpret_cast<float4*>(s_x);
     for (std::int32_t i = tid; i < (Hidden >> 3); i += 256) {
-        x_dst[i] = x_src[i];
+        const uint4 xv    = __ldg(x_src + i);
+        const bf16* xb    = reinterpret_cast<const bf16*>(&xv);
+        x_dst[i * 2 + 0]  = make_float4(__bfloat162float(xb[0]), __bfloat162float(xb[1]),
+                                        __bfloat162float(xb[2]), __bfloat162float(xb[3]));
+        x_dst[i * 2 + 1]  = make_float4(__bfloat162float(xb[4]), __bfloat162float(xb[5]),
+                                        __bfloat162float(xb[6]), __bfloat162float(xb[7]));
     }
     const std::int32_t count = min(cap, counts[col]);
     __syncthreads();
@@ -2277,25 +2283,33 @@ __global__ void __launch_bounds__(256)
                 reinterpret_cast<const uint4*>(w_fp8 + static_cast<std::int64_t>(r) * Hidden);
             acc = 0.0F;
             for (std::int32_t c = lane; c < (Hidden >> 4); c += 32) {
-                const uint4 wv         = w_row[c];
-                const uint4 xl         = *reinterpret_cast<const uint4*>(s_x + c * 16 + 0);
-                const uint4 xh         = *reinterpret_cast<const uint4*>(s_x + c * 16 + 8);
+                const uint4 wv         = __ldcs(w_row + c);
+                const float4 x0        = x_dst[c * 4 + 0];
+                const float4 x1        = x_dst[c * 4 + 1];
+                const float4 x2        = x_dst[c * 4 + 2];
+                const float4 x3        = x_dst[c * 4 + 3];
                 const std::uint8_t* wb = reinterpret_cast<const std::uint8_t*>(&wv);
-                const bf16* x_lo       = reinterpret_cast<const bf16*>(&xl);
-                const bf16* x_hi       = reinterpret_cast<const bf16*>(&xh);
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    const float w0 = static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[j]));
-                    const float w1 =
-                        static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[j + 8]));
-                    acc = fmaf(w0, __bfloat162float(x_lo[j]), acc);
-                    acc = fmaf(w1, __bfloat162float(x_hi[j]), acc);
-                }
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[0])), x0.x, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[1])), x0.y, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[2])), x0.z, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[3])), x0.w, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[4])), x1.x, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[5])), x1.y, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[6])), x1.z, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[7])), x1.w, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[8])), x2.x, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[9])), x2.y, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[10])), x2.z, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[11])), x2.w, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[12])), x3.x, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[13])), x3.y, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[14])), x3.z, acc);
+                acc = fmaf(static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3&>(wb[15])), x3.w, acc);
             }
             for (int off = 16; off > 0; off >>= 1) {
                 acc += __shfl_down_sync(0xFFFFFFFFU, acc, off);
             }
-            acc *= __bfloat162float(row_scales[r]);
+            acc *= __bfloat162float(__ldcs(row_scales + r));
         }
         if (lane == 0) {
             compact_logits[col_base + i] = acc;

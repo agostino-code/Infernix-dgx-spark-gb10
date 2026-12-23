@@ -101,6 +101,11 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
 // Commit `kept` verified tokens from `*replay` onto all GDP layers' live states in one batch.
 void commit_gdp_replay(const GdpReplayRecord& replay, std::int32_t kept, cudaStream_t stream);
 
+// Batched multi-lane form of commit_gdp_replay across `lanes` (1..8): collapses 4*B per-lane
+// launches into 4 parallel batched launches (`gridDim.z = lanes`).
+void commit_gdp_replay_batch(std::int32_t lanes, const GdpReplayRecord* const* replays,
+                             const std::int32_t* kepts, cudaStream_t stream);
+
 // Commit `kept` verified tree-path tokens (`d_accepted_path[0 .. kept-1]`) from `*replay` onto
 // all GDP layers' live conv and SSM states in one batch.
 void commit_gdp_replay_path(const GdpReplayRecord& replay, const std::int32_t* d_accepted_path,

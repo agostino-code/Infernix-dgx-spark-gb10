@@ -74,6 +74,12 @@ __device__ __forceinline__ ExpertPointers expert_pointers(const std::uint64_t* t
     return out;
 }
 
+// Conflict-free SMEM uint4 swizzle: maps 8-lane sub-warp strides (64 B = 16 banks) onto all 8
+// disjoint 4-bank groups (0..31) with zero extra SMEM and a single XOR instruction.
+__device__ __forceinline__ std::int32_t mxfp4_swizzle_u4(std::int32_t idx) {
+    return idx ^ ((idx >> 3) & 3);
+}
+
 // Accumulate a [k0, k0 + tile_k) K-slice of `kCnt` (1..8) tokens against one MXFP4 weight row
 // (caller zeroes `acc` before the tile loop and runs 8-lane sub-warp reduction after).
 template <int kCnt>
@@ -108,7 +114,7 @@ __device__ __forceinline__ void mxfp4_row_dot_f16_tile(
             const __half2 q1         = mxfp4_pair_to_half2(word >> 8);
             const __half2 q2         = mxfp4_pair_to_half2(word >> 16);
             const __half2 q3         = mxfp4_pair_to_half2(word >> 24);
-            const std::int32_t x_off = lg * 4 + c;
+            const std::int32_t x_off = mxfp4_swizzle_u4(lg * 4 + c);
 #pragma unroll
             for (int s = 0; s < kCnt; ++s) {
                 const uint4 xv    = sx_u4[static_cast<std::int64_t>(s) * tile_u4 + x_off];
@@ -156,7 +162,7 @@ __global__ void __launch_bounds__(kWarps * 32)
     mxfp4_moe_up_kernel(const __nv_bfloat16* __restrict__ x,
                         const std::int32_t* __restrict__ idx,
                         const std::uint64_t* __restrict__ table,
-                        __nv_bfloat16* __restrict__ act, std::int32_t experts,
+                        __half* __restrict__ act, std::int32_t experts,
                         std::int32_t latent, std::int32_t inter, std::int32_t topk,
                         float clamp_scale) {
     extern __shared__ __half s_x[];
@@ -176,7 +182,7 @@ __global__ void __launch_bounds__(kWarps * 32)
     const uint4* x_u4 = reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(tok) * latent);
     uint4* s_u4       = reinterpret_cast<uint4*>(s_x);
     for (std::int32_t i = tid; i < latent_u4; i += kWarps * 32) {
-        s_u4[i] = bf16_u4_to_half_u4(x_u4[i]);
+        s_u4[mxfp4_swizzle_u4(i)] = bf16_u4_to_half_u4(x_u4[i]);
     }
     __syncthreads();
 
@@ -188,14 +194,14 @@ __global__ void __launch_bounds__(kWarps * 32)
         const float h       = __bfloat162float(__float2bfloat16_rn(acc[0]));
         const float clamped = clamp_scale * fast_tanhf_moe(h * (1.0F / clamp_scale));
         const float r       = clamped > 0.0F ? clamped : 0.0F;
-        act[flat_slot * inter + row] = __float2bfloat16_rn(r * r);
+        act[flat_slot * inter + row] = __float2half_rn(r * r);
     }
 }
 
 // Single-token (T=1) down projection: 8 warps x 4 rows/warp = 32 rows/CTA.
 template <int kWarps>
 __global__ void __launch_bounds__(kWarps * 32)
-    mxfp4_moe_down_kernel(const __nv_bfloat16* __restrict__ act,
+    mxfp4_moe_down_kernel(const __half* __restrict__ act,
                           const std::int32_t* __restrict__ idx,
                           const std::uint64_t* __restrict__ table,
                           __nv_bfloat16* __restrict__ part, std::int32_t experts,
@@ -217,7 +223,7 @@ __global__ void __launch_bounds__(kWarps * 32)
     const uint4* a_u4           = reinterpret_cast<const uint4*>(act + flat_slot * inter);
     uint4* s_u4                 = reinterpret_cast<uint4*>(s_x);
     for (std::int32_t i = tid; i < inter_u4; i += kWarps * 32) {
-        s_u4[i] = bf16_u4_to_half_u4(a_u4[i]);
+        s_u4[mxfp4_swizzle_u4(i)] = a_u4[i];
     }
     __syncthreads();
 
@@ -776,7 +782,7 @@ __global__ void __launch_bounds__(kWarps * 32, (kMaxChunk <= 4) ? 3 : ((kMaxChun
                               const std::int32_t* __restrict__ u_slots,
                               const std::int32_t* __restrict__ u_toks,
                               const std::int32_t* __restrict__ num_unique,
-                              __nv_bfloat16* __restrict__ act,
+                              __half* __restrict__ act,
                               std::int32_t latent, std::int32_t inter,
                               float clamp_scale, std::int32_t slot_stride = 16) {
     extern __shared__ __half s_x[];
@@ -797,11 +803,11 @@ __global__ void __launch_bounds__(kWarps * 32, (kMaxChunk <= 4) ? 3 : ((kMaxChun
     const std::int32_t latent_u4 = latent >> 3;
     const float inv_clamp        = 1.0F / clamp_scale;
 
-    const auto emit_up = [&](float d) -> __nv_bfloat16 {
+    const auto emit_up = [&](float d) -> __half {
         const float h = __bfloat162float(__float2bfloat16_rn(d));
         const float c = clamp_scale * fast_tanhf_moe(h * inv_clamp);
         const float r = c > 0.0F ? c : 0.0F;
-        return __float2bfloat16_rn(r * r);
+        return __float2half_rn(r * r);
     };
 
     const auto run_up_chunk = [&]<int kCnt>(std::int32_t c0, std::integral_constant<int, kCnt>) {
@@ -828,7 +834,7 @@ __global__ void __launch_bounds__(kWarps * 32, (kMaxChunk <= 4) ? 3 : ((kMaxChun
             const uint4* src = reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(tok) * latent);
             uint4* dst       = reinterpret_cast<uint4*>(s_x + static_cast<std::int64_t>(s) * latent);
             for (std::int32_t i = tid; i < latent_u4; i += kWarps * 32) {
-                dst[i] = bf16_u4_to_half_u4(src[i]);
+                dst[mxfp4_swizzle_u4(i)] = bf16_u4_to_half_u4(src[i]);
             }
         }
         __syncthreads();
@@ -875,7 +881,7 @@ __global__ void __launch_bounds__(kWarps * 32, (kMaxChunk <= 4) ? 3 : ((kMaxChun
 // shared base experts at T=5..16 vs 4-token chunking) with 24 CTAs/unique expert.
 template <int kWarps, int kRowsPerSubWarp = 1, int kInterTile = 1024, int kMaxChunk = 8>
 __global__ void __launch_bounds__(kWarps * 32, (kMaxChunk <= 8) ? 2 : 1)
-    mxfp4_moe_down_dedup_kernel(const __nv_bfloat16* __restrict__ act,
+    mxfp4_moe_down_dedup_kernel(const __half* __restrict__ act,
                                 const std::uint64_t* __restrict__ table,
                                 const std::int32_t* __restrict__ u_expert,
                                 const std::int32_t* __restrict__ u_count,
@@ -920,7 +926,7 @@ __global__ void __launch_bounds__(kWarps * 32, (kMaxChunk <= 8) ? 2 : 1)
                 uint4* dst =
                     reinterpret_cast<uint4*>(s_x + static_cast<std::int64_t>(s) * tile_k);
                 for (std::int32_t i = tid; i < tile_u4; i += kWarps * 32) {
-                    dst[i] = bf16_u4_to_half_u4(src[i]);
+                    dst[mxfp4_swizzle_u4(i)] = src[i];
                 }
             }
             __syncthreads();

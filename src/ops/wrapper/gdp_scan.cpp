@@ -90,8 +90,8 @@ void gdp_conv_prepare_batched_lanes(const GdpScanConfig& cfg, std::int32_t lanes
     }
     if (tree_rows != nullptr && tree_rows->data != nullptr) {
         validate_speculative_tree_rows(*tree_rows, lanes, "gdp_conv_prepare_batched_lanes");
-        if (tokens_per_lane > kSpeculativeTreeMaxNodes) {
-            throw std::invalid_argument("gdp_conv_prepare_batched_lanes: tree tokens > 32");
+        if (tokens_per_lane > 16) {
+            throw std::invalid_argument("gdp_conv_prepare_batched_lanes: tree tokens > 16");
         }
     }
     detail::gdp_conv_prepare_batched_lanes_launch(cfg, lanes, tokens_per_lane, q_raw, k_raw, v_raw,
@@ -181,6 +181,29 @@ void gdp_conv_commit_multilayer_path(std::int32_t layers, std::int32_t width, st
     }
     detail::gdp_conv_commit_multilayer_path_launch(layers, width, taps, kept, window_stride, path,
                                                    in_rec, state_ptrs, stream);
+}
+
+void gdp_commit_multilayer_batch(const GdpScanConfig& cfg, std::int32_t layers, std::int32_t lanes,
+                                 std::int32_t window_stride, const GdpSsmCommitBatchDesc& desc,
+                                 cudaStream_t stream, DType ssm_dtype) {
+    if (cfg.key_dim != 128 || cfg.heads <= 0 || cfg.value_dim <= 0 || cfg.householder < 1 ||
+        cfg.householder > 4 || lanes < 0 || lanes > GdpSsmCommitBatchDesc::kMaxLanes ||
+        (ssm_dtype != DType::FP32 && ssm_dtype != DType::FP16 && ssm_dtype != DType::BF16)) {
+        throw std::invalid_argument("gdp_commit_multilayer_batch: invalid config");
+    }
+    detail::gdp_commit_multilayer_batch_launch(cfg, layers, lanes, window_stride, desc, stream,
+                                               ssm_dtype);
+}
+
+void gdp_conv_commit_multilayer_batch(std::int32_t layers, std::int32_t lanes, std::int32_t width,
+                                      std::int32_t taps, std::int32_t window_stride,
+                                      const GdpConvCommitBatchDesc& desc, cudaStream_t stream) {
+    if (layers < 0 || lanes < 0 || lanes > GdpConvCommitBatchDesc::kMaxLanes || width <= 0 ||
+        taps <= 1) {
+        throw std::invalid_argument("gdp_conv_commit_multilayer_batch: invalid arguments");
+    }
+    detail::gdp_conv_commit_multilayer_batch_launch(layers, lanes, width, taps, window_stride, desc,
+                                                    stream);
 }
 
 } // namespace infernix::ops

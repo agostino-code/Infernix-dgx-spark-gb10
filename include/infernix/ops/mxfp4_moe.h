@@ -33,6 +33,7 @@ void mxfp4_moe_token(const Tensor& x, const Tensor& idx, const Tensor& wt, const
  * Batched device-dispatched latent shortcut MoE over packed MXFP4 weights (no router D2H copy or
  * host sync): `x` BF16 [latent, tokens], `idx` I32 [topk, tokens], `wt` FP32 [topk, tokens],
  * `act` BF16 [inter, topk * tokens], `part` BF16 [latent, topk * tokens], `acc` FP32 [latent, tokens].
+ * When fusing RMSNorm, `rmsnorm_weight` and `normed_out` must both be non-null and `latent <= 1024`.
  */
 void mxfp4_moe_batch(const Tensor& x, const Tensor& idx, const Tensor& wt, const Tensor& table,
                      std::int32_t experts, std::int32_t topk, std::int32_t latent,

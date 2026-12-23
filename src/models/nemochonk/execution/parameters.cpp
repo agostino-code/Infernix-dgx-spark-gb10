@@ -341,12 +341,16 @@ Parameters::Parameters(const Model& model) : config_(&model.config()) {
         dp.successor_codebook   = tensor(model, dw.successor_codebook, {rank, v});
         this->dflash2           = std::move(dp);
     }
-    if (this->dflash2.has_value() &&
+    const bool env_tiered_target = []() {
+        const char* env = std::getenv("INFERNIX_TIERED_LM_HEAD");
+        return env != nullptr && env[0] == '1' && env[1] == '\0';
+    }();
+    if ((this->dflash2.has_value() || env_tiered_target) &&
         output_head.weight.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
         output_head.weight.k == 3072 && output_head.weight.n >= ops::kTieredLmHeadTopK) {
-        // Build the 1-bit Had-32 tiered head index strictly for DFlash2 draft proposals
-        // (target verification uses certified exact Q2_G64_FP16 output_head_screen / full FP8).
-        std::int32_t hot_rows = 0;
+        // Build the Had-32 tiered head index: default 1-bit for DFlash2 draft proposals, or
+        // 32K 3-bit hot + 1-bit cold when INFERNIX_TIERED_LM_HEAD=1 (matching Qwen4Exp).
+        std::int32_t hot_rows = env_tiered_target ? ops::kTieredLmHeadHotRows : 0;
         if (const char* env = std::getenv("INFERNIX_TIERED_HOT_ROWS");
             env != nullptr && env[0] != '\0') {
             char* end         = nullptr;

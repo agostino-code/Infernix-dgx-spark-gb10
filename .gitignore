@@ -98,3 +98,5 @@ runs/
 
 # Personal local recipes/presets (not for commit)
 /personal/
+data/
+nohup.out

@@ -342,17 +342,9 @@ void DFlash2::propose(const DFlash2ProposalCall& call) {
                                               {D, Hq, Hk}, attn_window, mask, scale, kv_[l],
                                               envelope, work_, attention, s);
             } else {
-                // NoPE layer (layer 4): per-head Q/K RMSNorm only, without rotary rotation.
-                auto nscope = work_.scope();
-                Tensor qn   = work_.alloc(DType::BF16, {D, Hq, W, B});
-                Tensor kn   = work_.alloc(DType::BF16, {D, Hk, W, B});
-                Tensor qnf  = qn.view({D, Hq * columns});
-                Tensor knf  = kn.view({D, Hk * columns});
-                ops::rmsnorm(q.view({D, Hq * columns}), layer.query_norm, config_.rms_norm_eps,
-                             false, qnf, s);
-                ops::rmsnorm(k.view({D, Hk * columns}), layer.key_norm, config_.rms_norm_eps, false,
-                             knf, s);
-                ops::sliding_window_attention(qn, kn, v, positions, call.valid_columns, call.slots,
+                // NoPE layer (layer 4): fused in-place per-head Q/K RMSNorm (zero extra allocs).
+                ops::rmsnorm_qk_nope(layer.query_norm, layer.key_norm, q, k, s);
+                ops::sliding_window_attention(q, k, v, positions, call.valid_columns, call.slots,
                                               {D, Hq, Hk}, attn_window, mask, scale, kv_[l],
                                               envelope, work_, attention, s);
             }

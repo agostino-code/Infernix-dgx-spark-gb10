@@ -1103,15 +1103,16 @@ void validate_tiered_policy(const ScreenedHeadPolicy& policy) {
             "audit_exact_logits requires non-null counters and 4-byte alignment");
 }
 
-// Exact Q8_G32_FP16 rescore of the top-out_k candidates per column (matches screened_head.cu::q8_row<kHidden>).
+// Exact Q8_G32_FP16 rescore of the top-out_k candidates per column (4 warps/CTA for 48-SM GB10
+// concurrency; L1-cached x_col via __ldg, streaming weights via __ldcs).
 template <int kHidden>
-__global__ void __launch_bounds__(512)
+__global__ void __launch_bounds__(128)
 q8_compact_rescore_kernel(const bf16* __restrict__ X, const int8_t* __restrict__ codes,
                           const __half* __restrict__ scales, int padded_k, int columns, int cap, int out_k,
                           const int32_t* __restrict__ ids, const int32_t* __restrict__ counts,
                           float* __restrict__ out_logits) {
     const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int e    = static_cast<int>(blockIdx.x) * 16 + (static_cast<int>(threadIdx.x) >> 5);
+    const int e    = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
     const int col  = e / out_k;
     const int idx  = e % out_k;
     if (col >= columns || idx >= __ldcg(counts + col)) return;
@@ -1126,9 +1127,9 @@ q8_compact_rescore_kernel(const bf16* __restrict__ X, const int8_t* __restrict__
 #pragma unroll
     for (int i = 0; i < kHidden / 8 / 32; ++i) {
         const int chunk    = lane + 32 * i;
-        const uint2 packed = __ldg(w + chunk);
-        const float scale  = __half2float(srow[chunk / 4]);
-        const uint4 xp     = __ldcg(reinterpret_cast<const uint4*>(x_col + chunk * 8));
+        const uint2 packed = __ldcs(w + chunk);
+        const float scale  = __half2float(__ldcs(srow + chunk / 4));
+        const uint4 xp     = __ldg(reinterpret_cast<const uint4*>(x_col + chunk * 8));
         const bf16* xv     = reinterpret_cast<const bf16*>(&xp);
         const auto* wv     = reinterpret_cast<const int8_t*>(&packed);
         float wf[8];
@@ -1141,15 +1142,16 @@ q8_compact_rescore_kernel(const bf16* __restrict__ X, const int8_t* __restrict__
     if (lane == 0) { out_logits[slot] = sum; }
 }
 
-// Exact FP8_E4M3FN_ROW_BF16 rescore of the top-out_k candidates per column (16 warps/CTA, 0 SMEM).
+// Exact FP8_E4M3FN_ROW_BF16 rescore of the top-out_k candidates per column (4 warps/CTA for 48-SM
+// GB10 concurrency; L1-cached x_col via __ldg, streaming weights via __ldcs).
 template <int kHidden>
-__global__ void __launch_bounds__(512)
+__global__ void __launch_bounds__(128)
 fp8_compact_rescore_kernel(const bf16* __restrict__ X, const uint8_t* __restrict__ codes,
                            const bf16* __restrict__ row_scales, int columns, int cap, int out_k,
                            const int32_t* __restrict__ ids, const int32_t* __restrict__ counts,
                            float* __restrict__ out_logits) {
     const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int e    = static_cast<int>(blockIdx.x) * 16 + (static_cast<int>(threadIdx.x) >> 5);
+    const int e    = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
     const int col  = e / out_k;
     const int idx  = e % out_k;
     if (col >= columns || idx >= __ldcg(counts + col)) return;
@@ -1163,9 +1165,9 @@ fp8_compact_rescore_kernel(const bf16* __restrict__ X, const uint8_t* __restrict
 #pragma unroll
     for (int i = 0; i < kHidden / 16 / 32; ++i) {
         const int chunk    = lane + 32 * i;
-        const uint4 wv     = __ldg(w_row + chunk);
-        const uint4 xl     = __ldcg(reinterpret_cast<const uint4*>(x_col + chunk * 16 + 0));
-        const uint4 xh     = __ldcg(reinterpret_cast<const uint4*>(x_col + chunk * 16 + 8));
+        const uint4 wv     = __ldcs(w_row + chunk);
+        const uint4 xl     = __ldg(reinterpret_cast<const uint4*>(x_col + chunk * 16 + 0));
+        const uint4 xh     = __ldg(reinterpret_cast<const uint4*>(x_col + chunk * 16 + 8));
         const uint8_t* wb  = reinterpret_cast<const uint8_t*>(&wv);
         const bf16* x_lo   = reinterpret_cast<const bf16*>(&xl);
         const bf16* x_hi   = reinterpret_cast<const bf16*>(&xh);
@@ -1175,7 +1177,7 @@ fp8_compact_rescore_kernel(const bf16* __restrict__ X, const uint8_t* __restrict
             sum = fmaf(decode_fp8_e4m3(wb[j + 8]), __bfloat162float(x_hi[j]), sum);
         }
     }
-    sum = warp_sum(sum) * __bfloat162float(row_scales[row]);
+    sum = warp_sum(sum) * __bfloat162float(__ldcs(row_scales + row));
     if (lane == 0) { out_logits[slot] = sum; }
 }
 
@@ -1387,6 +1389,8 @@ void tiered_lm_head_compact(const Tensor& x, const Tensor& bf16_head, const Weig
     auto* ids_base      = static_cast<int32_t*>(ids.data);
     auto* counts_base   = static_cast<int32_t*>(counts.data);
 
+    require(max_scan_rows == 0 || max_scan_rows >= kTieredLmHeadTopK,
+            "max_scan_rows must be 0 or >= kTieredLmHeadTopK");
     const int scan_rows =
         (max_scan_rows >= kTieredLmHeadTopK)
             ? static_cast<int>(std::min<std::int64_t>(
@@ -1421,19 +1425,19 @@ void tiered_lm_head_compact(const Tensor& x, const Tensor& bf16_head, const Weig
             CUDA_CHECK(cudaGetLastError());
         }
 
-        // Pass-2: exact rescore of the top-out_k candidates per column.
+        // Pass-2: exact rescore of the top-out_k candidates per column (4 warps/CTA).
         if (is_fp8) {
             const int total_warps = T * out_k;
-            const int grid        = (total_warps + 15) / 16;
-            fp8_compact_rescore_kernel<H><<<grid, 512, 0, stream>>>(
+            const int grid        = (total_warps + 3) / 4;
+            fp8_compact_rescore_kernel<H><<<grid, 128, 0, stream>>>(
                 x_base, static_cast<const uint8_t*>(q8_head.qdata),
                 static_cast<const bf16*>(q8_head.scales), T, cap, out_k, ids_base, counts_base,
                 static_cast<float*>(logits.data));
             CUDA_CHECK(cudaGetLastError());
         } else if (is_q8) {
             const int total_warps = T * out_k;
-            const int grid        = (total_warps + 15) / 16;
-            q8_compact_rescore_kernel<H><<<grid, 512, 0, stream>>>(
+            const int grid        = (total_warps + 3) / 4;
+            q8_compact_rescore_kernel<H><<<grid, 128, 0, stream>>>(
                 x_base, static_cast<const int8_t*>(q8_head.qdata),
                 static_cast<const __half*>(q8_head.scales), static_cast<int>(q8_head.padded_shape[1]),
                 T, cap, out_k, ids_base, counts_base, static_cast<float*>(logits.data));

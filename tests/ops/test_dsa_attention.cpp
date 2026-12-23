@@ -380,6 +380,88 @@ int run_tree_case() {
     return 0;
 }
 
+int run_split_topk_case() {
+    // Verify bit-exact parity and speedup of multi-CTA split-N indexer_topk (workspace != nullptr)
+    // vs 1-CTA indexer_topk (workspace == nullptr) at deep contexts (64K and 256K), including
+    // exact tie-breaking, NaNs, and len < clen.
+    constexpr std::int32_t kTopK = 2048;
+    for (const std::int32_t clen : {65536, 262144}) {
+        for (const std::int32_t cols : {1, 4}) {
+            std::mt19937 rng(clen + cols * 17);
+            std::normal_distribution<float> nd(0.0F, 1.0F);
+            std::vector<float> h_scores(static_cast<std::size_t>(clen) * cols);
+            std::vector<std::int32_t> h_lens(cols);
+            for (std::int32_t c = 0; c < cols; ++c) {
+                h_lens[c] = clen - c * 137;
+                for (std::int32_t i = 0; i < clen; ++i) {
+                    float v = nd(rng);
+                    if ((i & 63) == 0) v = 0.0F; // ReLU-zero ties
+                    if (i == 12345 + c) v = std::numeric_limits<float>::quiet_NaN();
+                    h_scores[static_cast<std::size_t>(c) * clen + i] = v;
+                }
+            }
+            auto* d_scores = dev_alloc<float>(h_scores.size());
+            auto* d_lens   = dev_alloc<std::int32_t>(cols);
+            auto* d_out1   = dev_alloc<std::int32_t>(static_cast<std::size_t>(kTopK) * cols);
+            auto* d_out2   = dev_alloc<std::int32_t>(static_cast<std::size_t>(kTopK) * cols);
+            dev_upload(d_scores, h_scores);
+            dev_upload(d_lens, h_lens);
+
+            WorkspaceArena arena(8ULL << 20);
+            Tensor ts(d_scores, DType::FP32, {clen, cols});
+            Tensor tl(d_lens, DType::I32, {cols});
+            Tensor to1(d_out1, DType::I32, {kTopK, cols});
+            Tensor to2(d_out2, DType::I32, {kTopK, cols});
+
+            infernix::ops::indexer_topk(ts, tl, nullptr, to1, kTopK, 0, nullptr, nullptr);
+            infernix::ops::indexer_topk(ts, tl, nullptr, to2, kTopK, 0, nullptr, &arena);
+            cudaDeviceSynchronize();
+
+            auto g1 = dev_download(d_out1, static_cast<std::size_t>(kTopK) * cols);
+            auto g2 = dev_download(d_out2, static_cast<std::size_t>(kTopK) * cols);
+            for (std::size_t i = 0; i < g1.size(); ++i) {
+                if (g1[i] != g2[i]) {
+                    std::fprintf(stderr,
+                                 "FAIL: split-N indexer_topk mismatch clen=%d cols=%d idx=%zu "
+                                 "(1-CTA=%d vs split-N=%d)\n",
+                                 clen, cols, i, g1[i], g2[i]);
+                    cudaFree(d_scores); cudaFree(d_lens); cudaFree(d_out1); cudaFree(d_out2);
+                    return 1;
+                }
+            }
+            cudaEvent_t e0, e1;
+            cudaEventCreate(&e0);
+            cudaEventCreate(&e1);
+            constexpr int kIters = 20;
+            cudaEventRecord(e0);
+            for (int it = 0; it < kIters; ++it) {
+                infernix::ops::indexer_topk(ts, tl, nullptr, to1, kTopK, 0, nullptr, nullptr);
+            }
+            cudaEventRecord(e1);
+            cudaEventSynchronize(e1);
+            float ms_1cta = 0.0F;
+            cudaEventElapsedTime(&ms_1cta, e0, e1);
+
+            cudaEventRecord(e0);
+            for (int it = 0; it < kIters; ++it) {
+                infernix::ops::indexer_topk(ts, tl, nullptr, to2, kTopK, 0, nullptr, &arena);
+            }
+            cudaEventRecord(e1);
+            cudaEventSynchronize(e1);
+            float ms_split = 0.0F;
+            cudaEventElapsedTime(&ms_split, e0, e1);
+            cudaEventDestroy(e0);
+            cudaEventDestroy(e1);
+
+            std::printf("indexer_topk clen=%6d cols=%d: 1-CTA=%.3fms split-N=%.3fms (%.2fx)\n",
+                        clen, cols, ms_1cta / kIters, ms_split / kIters,
+                        ms_1cta / std::max(ms_split, 1e-6F));
+            cudaFree(d_scores); cudaFree(d_lens); cudaFree(d_out1); cudaFree(d_out2);
+        }
+    }
+    return 0;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(dsa_attention) {
@@ -390,5 +472,6 @@ INFERNIX_OP_TEST(dsa_attention) {
     if (run_case(32, 100, 64, true, false, 5) != 0) return 1;
     if (run_case(128, 2048, 2048, false, false, 6) != 0) return 1;
     if (run_tree_case() != 0) return 1;
+    if (run_split_topk_case() != 0) return 1;
     return 0;
 }

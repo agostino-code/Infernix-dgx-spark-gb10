@@ -4,7 +4,9 @@
 #include "core/decode_graph.h"
 
 #include "ops/direct_bf16_weight.h"
+#include "ops/input_projection_test_common.h"
 #include "ops/op_tester.h"
+#include "ops/quantized_weight.h"
 
 #include <algorithm>
 #include <array>
@@ -322,6 +324,158 @@ int run_geometry(std::int32_t hidden, std::int32_t taps = 2) {
     return failures;
 }
 
+int run_geometry_nvfp4(std::int32_t hidden, std::int32_t taps) {
+    g_hidden = hidden;
+    g_groups = hidden / 16;
+    g_taps   = taps;
+    g_rows   = 2 * g_taps * g_groups;
+    const auto residual_host = make_residual(), norm_host = make_norm_weight(),
+               base_host = make_base_kernel();
+    quantized_weight::PatternedWeightOptions weight_options;
+    weight_options.weight_scale_divisor = 128.0F;
+    weight_options.input_scale_divisor  = 1.0F;
+    input_projection::DevicePackedWeight projection_weight(
+        quantized_weight::make_patterned_weight(QType::NVFP4, g_rows, g_hidden, 307U,
+                                                weight_options));
+
+    // Independent FP64 oracle from decoded NVFP4 weights and represented BF16 inputs.
+    std::vector<double> normalized(static_cast<std::size_t>(g_hidden) * kMaximumTokens);
+    std::vector<float> normalized_f32(static_cast<std::size_t>(g_hidden) * kMaximumTokens);
+    for (std::int32_t token = 0; token < kMaximumTokens; ++token) {
+        const std::size_t token_begin = static_cast<std::size_t>(token) * g_hidden;
+        double sum_squares            = 0.0;
+        for (std::int32_t h = 0; h < g_hidden; ++h) {
+            const double value = bf16_to_f32(residual_host[token_begin + h]);
+            sum_squares += value * value;
+        }
+        const double inverse = 1.0 / std::sqrt(sum_squares / static_cast<double>(g_hidden) + kEps);
+        for (std::int32_t h = 0; h < g_hidden; ++h) {
+            const double n = static_cast<double>(bf16_to_f32(residual_host[token_begin + h])) *
+                             inverse * static_cast<double>(bf16_to_f32(norm_host[h]));
+            normalized[token_begin + h]     = n;
+            normalized_f32[token_begin + h] = static_cast<float>(n);
+        }
+    }
+    std::vector<double> coefficients(static_cast<std::size_t>(g_rows) * kMaximumTokens, 0.0);
+    const unsigned available_threads = std::max(1U, std::thread::hardware_concurrency());
+    const std::int32_t thread_count =
+        std::min<std::int32_t>(g_rows, static_cast<std::int32_t>(available_threads));
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<std::size_t>(thread_count));
+    for (std::int32_t thread = 0; thread < thread_count; ++thread) {
+        const std::int32_t row_begin = static_cast<std::int32_t>(
+            static_cast<std::int64_t>(g_rows) * thread / thread_count);
+        const std::int32_t row_end = static_cast<std::int32_t>(
+            static_cast<std::int64_t>(g_rows) * (thread + 1) / thread_count);
+        workers.emplace_back([&, row_begin, row_end] {
+            for (std::int32_t row = row_begin; row < row_end; ++row) {
+                for (std::int32_t token = 0; token < kMaximumTokens; ++token) {
+                    coefficients[static_cast<std::size_t>(token) * g_rows + row] =
+                        quantized_weight::dot_fp64(
+                            projection_weight.host, row,
+                            normalized_f32.data() + static_cast<std::size_t>(token) * g_hidden,
+                            g_hidden);
+                }
+            }
+        });
+    }
+    for (std::thread& worker : workers) { worker.join(); }
+    Reference reference;
+    reference.normalized = std::move(normalized);
+    reference.coefficients = std::move(coefficients);
+    reference.prepared.resize(static_cast<std::size_t>(g_hidden) * kMaximumTokens);
+    reference.finish_delta.resize(static_cast<std::size_t>(g_groups) * g_taps * kMaximumTokens);
+    for (std::int32_t token = 0; token < kMaximumTokens; ++token) {
+        for (std::int32_t group = 0; group < g_groups; ++group) {
+            for (std::int32_t tap = 0; tap < g_taps; ++tap) {
+                const std::int32_t row = (g_taps + tap) * g_groups + group;
+                reference.finish_delta[(static_cast<std::size_t>(token) * g_taps + tap) * g_groups +
+                                       group] =
+                    reference.coefficients[static_cast<std::size_t>(token) * g_rows + row];
+            }
+        }
+    }
+
+    DeviceBuffer residual_device = to_device(residual_host), norm_device = to_device(norm_host),
+                 base_device = to_device(base_host);
+    const auto bf16_capacity = ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
+        g_hidden, 2, 16, 1, 8, QType::BF16);
+    const auto capacity = ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
+        g_hidden, 2, 16, 1, 8, QType::NVFP4);
+    int failures = 0;
+    if (capacity < bf16_capacity) {
+        std::cerr << "dynamic conv prepare NVFP4 capacity=" << capacity
+                  << " smaller than BF16 capacity=" << bf16_capacity << '\n';
+        ++failures;
+    }
+    WorkspaceArena workspace(capacity);
+    cudaStream_t stream = nullptr;
+    cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create stream");
+    Tensor norm(norm_device.p, DType::BF16, {g_hidden});
+    Tensor base(base_device.p, DType::BF16, {g_hidden, g_taps, kSides});
+    const Weight weight = projection_weight.view();
+    for (int width : {2, 4, 8, 16}) {
+        set_reference_width(reference, base_host, width);
+        for (int batch : {1, 4, 8}) {
+            const std::size_t pe = static_cast<std::size_t>(g_hidden) * width * batch;
+            const std::size_t fe = static_cast<std::size_t>(g_groups) * g_taps * width * batch;
+            GuardedDeviceBuffer pd(pe * sizeof(std::uint16_t)), fd(fe * sizeof(std::uint16_t));
+            Tensor residual(residual_device.p, DType::BF16, {g_hidden, width, batch});
+            Tensor prepared(pd.data(), DType::BF16, {g_hidden, width, batch});
+            Tensor finish(fd.data(), DType::BF16, {g_groups, g_taps, width, batch});
+            const bool graph_case = (width == 16 && batch == 8);
+            for (int replay = 0; replay < (graph_case ? 2 : 1); ++replay) {
+                pd.fill(0xff);
+                fd.fill(0xff);
+                cuda_check(cudaStreamSynchronize(nullptr), "fixture fill synchronize");
+                workspace.reset_peak();
+                const auto launch = [&] {
+                    ops::rmsnorm_dynamic_grouped_conv_prepare(residual, norm, kEps, base, weight,
+                                                              prepared, finish, workspace, stream);
+                };
+                if (replay) {
+                    DecodeGraphDefinition definition;
+                    DecodeGraphExecutable executable;
+                    definition.capture(stream, launch);
+                    executable.instantiate(definition);
+                    executable.launch(stream);
+                    executable.launch(stream);
+                    cuda_check(cudaStreamSynchronize(stream), "graph synchronize");
+                } else
+                    launch();
+                cuda_synchronize();
+                const std::string label = "dynamic conv prepare NVFP4 H=" + std::to_string(g_hidden) +
+                                          " Taps=" + std::to_string(g_taps) +
+                                          " W=" + std::to_string(width) +
+                                          " B=" + std::to_string(batch) +
+                                          " graph=" + std::to_string(replay);
+                failures += verify_reduction(label + " prepared", from_device_bf16(pd.data(), pe),
+                                             std::span<const double>(reference.prepared.data(), pe),
+                                             kPreparedCriterion);
+                failures +=
+                    verify_reduction(label + " finish", from_device_bf16(fd.data(), fe),
+                                     std::span<const double>(reference.finish_delta.data(), fe),
+                                     kFinishDeltaCriterion);
+                failures += pd.verify_guards(label);
+                failures += fd.verify_guards(label);
+                const auto exact =
+                    ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
+                        g_hidden, width, width, batch, batch, QType::NVFP4);
+                if (workspace.used() != 0 || workspace.peak_used() > exact) {
+                    std::cerr << label << ": workspace mismatch (peak=" << workspace.peak_used()
+                              << " exact=" << exact << ")\n";
+                    ++failures;
+                }
+            }
+        }
+    }
+    cuda_check(cudaStreamDestroy(stream), "destroy stream");
+    failures += verify_preserved("residual", residual_device, residual_host);
+    failures += verify_preserved("norm", norm_device, norm_host);
+    failures += verify_preserved("base", base_device, base_host);
+    return failures;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(dynamic_grouped_conv_prepare) {
@@ -331,9 +485,10 @@ INFERNIX_OP_TEST(dynamic_grouped_conv_prepare) {
             return 77;
         }
         // Qwen3.8-27B's, Qwen3.8-Flash-Next's, Qwen3.5-122B-A10B's, Qwen4-35B-A3B's, and
-        // NemoChonk Nano's (H=3072, taps=4) drafters.
+        // NemoChonk Nano's (H=3072, taps=4, BF16 + NVFP4) drafters.
         const int failures = run_geometry(5120) + run_geometry(2560) + run_geometry(3072) +
-                             run_geometry(2048) + run_geometry(3072, 4);
+                             run_geometry(2048) + run_geometry(3072, 4) +
+                             run_geometry_nvfp4(3072, 4);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " rmsnorm_dynamic_grouped_conv_prepare\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

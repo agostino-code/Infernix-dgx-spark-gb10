@@ -67,7 +67,8 @@ void launch_text(const Tensor& positions, const Tensor& q_norm_weight, const Ten
 void rmsnorm_rope_pair_launch(const Tensor& positions, const Tensor& q_norm_weight,
                               const Tensor& k_norm_weight, Tensor& q, Tensor& k,
                               std::int32_t tokens, cudaStream_t stream) {
-    // Five (32/8) or three (16/2) independent head groups per token expose parallelism even at short block widths.
+    // QHeads / 8 Q CTAs plus one K CTA per token (32/8: five, 24/8: four, 16/2: three) expose parallelism even
+    // at short block widths.
     launch_pair(positions, &q_norm_weight, k_norm_weight, q, k, tokens, stream);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -104,6 +105,21 @@ void rmsnorm_rope_text_launch(const Tensor& positions, const Tensor& q_norm_weig
     } else {
         launch_text<24, 4>(positions, q_norm_weight, k_norm_weight, q_in, k_in, q_out, k_out,
                            tokens, stream);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void rmsnorm_qk_nope_launch(const Tensor& q_norm_weight, const Tensor& k_norm_weight, Tensor& q,
+                            Tensor& k, std::int32_t tokens, cudaStream_t stream) {
+    Tensor dummy_pos;
+    if (q.ne[1] == 24) {
+        launch_fixed<true, IdentityRopeCoefficients, 24, 8>(
+            dummy_pos, &q_norm_weight, k_norm_weight, &q, k, tokens, stream,
+            IdentityRopeCoefficients{});
+    } else {
+        launch_fixed<true, IdentityRopeCoefficients, 32, 8>(
+            dummy_pos, &q_norm_weight, k_norm_weight, &q, k, tokens, stream,
+            IdentityRopeCoefficients{});
     }
     CUDA_CHECK(cudaGetLastError());
 }

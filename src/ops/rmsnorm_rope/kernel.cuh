@@ -8,6 +8,15 @@
 #include <cstdint>
 
 namespace infernix::ops {
+struct IdentityRopeCoefficients {
+    template <RopeKernelMode>
+    __device__ __forceinline__ void sincos(const std::int32_t*, std::int32_t, std::int32_t, int,
+                                           float* sin_out, float* cos_out) const {
+        *sin_out = 0.0F;
+        *cos_out = 1.0F;
+    }
+};
+
 // A CTA owns eight heads of one token. Pair form uses QHeads / 8 Q CTAs and one K CTA (32/8: four and one; the 16/2
 // drafter: two and one, two of the K CTA's warps active); the single-K form uses one CTA. Each warp evaluates one
 // complete head.

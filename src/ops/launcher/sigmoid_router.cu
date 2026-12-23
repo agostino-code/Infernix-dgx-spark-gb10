@@ -63,8 +63,10 @@ void sigmoid_router_launch(const Tensor& x, const Tensor& gate, const Tensor& bi
             launch_vec_toks<3>(x, gate, scores, k, experts, tokens, stream);
         } else if (tokens == 4) {
             launch_vec_toks<4>(x, gate, scores, k, experts, tokens, stream);
-        } else {
+        } else if (tokens <= 8) {
             launch_vec_toks<8>(x, gate, scores, k, experts, tokens, stream);
+        } else {
+            launch_vec_toks<16>(x, gate, scores, k, experts, tokens, stream);
         }
     } else {
         constexpr std::int32_t kWarps = 8;

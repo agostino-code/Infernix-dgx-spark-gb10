@@ -156,8 +156,21 @@ sliding_window_attention_resolve_plan(std::uint32_t window, SlidingWindowMask ma
     const std::uint32_t context_rows =
         window > 0 ? std::min(envelope.max_context, window - 1u) : envelope.max_context;
     const std::int32_t context_tiles = (context_rows + key_block - 1u) / key_block;
-    int split_limit                  = 32;
-    if (tokens <= 4) {
+    int split_limit = 24;
+    if (geometry.kv_heads == 8) {
+        // GB10 (48 SMs, 4 CTAs/SM = 192 CTAs/wave): with KH=8, wave-exact CTA counts require
+        // split_limit * batch to be a multiple of 6 (24*1=24 -> 192 CTAs, 12*2=24 -> 192 CTAs,
+        // 6*3=18 -> 144 CTAs, 6*4=24 -> 192 CTAs, 3*8=24 -> 192 CTAs).
+        if (batch == 1) {
+            split_limit = 24;
+        } else if (batch == 2) {
+            split_limit = 12;
+        } else if (batch <= 4) {
+            split_limit = 6;
+        } else {
+            split_limit = 3;
+        }
+    } else if (tokens <= 4) {
         split_limit = batch <= 2 ? 32 : batch <= 6 ? 16 : 8;
     } else if (tokens <= 8) {
         split_limit = batch == 1 ? 32 : batch == 2 ? 16 : 8;

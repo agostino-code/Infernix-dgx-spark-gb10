@@ -527,10 +527,12 @@ public:
             dflash_io_bytes         = dl.total_bytes;
             check_cuda(cudaMalloc(&dflash_io_dev, dflash_io_bytes), "the DFlash2 io allocation");
             check_cuda(cudaMemsetAsync(dflash_io_dev, 0, dflash_io_bytes, stream), "the DFlash2 io zero");
-            check_cuda(cudaMallocHost(&dflash_io_host, dflash_io_bytes), "the DFlash2 pinned io allocation");
-            std::memset(dflash_io_host, 0, dflash_io_bytes);
-            check_cuda(cudaEventCreateWithFlags(&dflash_ctx_upload_done, cudaEventDisableTiming),
-                       "the DFlash2 context upload event create");
+            check_cuda(cudaMallocHost(&dflash_io_host, 2U * dflash_io_bytes), "the DFlash2 pinned io allocation");
+            std::memset(dflash_io_host, 0, 2U * dflash_io_bytes);
+            for (int i = 0; i < 2; ++i) {
+                check_cuda(cudaEventCreateWithFlags(&dflash_ctx_upload_done[i], cudaEventDisableTiming),
+                           "the DFlash2 context upload event create");
+            }
 
             dflash2_drafter = std::make_unique<execution::DFlash2>(
                 params, dc, device, *dflash_work, dflash_kv_views, max_context);
@@ -557,7 +559,9 @@ public:
         }
         dflash2_drafter.reset();
         dflash_work.reset();
-        if (dflash_ctx_upload_done != nullptr) cudaEventDestroy(dflash_ctx_upload_done);
+        for (int i = 0; i < 2; ++i) {
+            if (dflash_ctx_upload_done[i] != nullptr) cudaEventDestroy(dflash_ctx_upload_done[i]);
+        }
         if (dflash_io_host != nullptr) cudaFreeHost(dflash_io_host);
         if (dflash_io_dev != nullptr) cudaFree(dflash_io_dev);
         if (dflash_features != nullptr) cudaFree(dflash_features);
@@ -1326,8 +1330,9 @@ public:
     execution::DFlashFeatureSink dflash_sink{};
     std::uint32_t dflash_ctx_pos_cap    = 0;
     std::uint32_t dflash_ctx_counts_cap = 0;
-    cudaEvent_t dflash_ctx_upload_done  = nullptr;
-    bool dflash_ctx_upload_pending      = false;
+    cudaEvent_t dflash_ctx_upload_done[2]{nullptr, nullptr};
+    bool dflash_ctx_upload_pending[2]{false, false};
+    int dflash_ctx_buf                  = 0;
     std::uint8_t* dflash_io_dev         = nullptr;
     std::uint8_t* dflash_io_host = nullptr;
     std::size_t dflash_io_bytes  = 0;
@@ -1535,16 +1540,19 @@ public:
     void materialize_dflash2_single(std::uint32_t lane_idx, std::int32_t first_pos,
                                     std::int32_t count) {
         if (dflash2_draft_tokens == 0U || dflash2_drafter == nullptr || count <= 0) { return; }
-        if (dflash_ctx_upload_pending && dflash_ctx_upload_done != nullptr) {
-            check_cuda(cudaEventSynchronize(dflash_ctx_upload_done),
+        const int slot_buf = dflash_ctx_buf;
+        dflash_ctx_buf ^= 1;
+        if (dflash_ctx_upload_pending[slot_buf] && dflash_ctx_upload_done[slot_buf] != nullptr) {
+            check_cuda(cudaEventSynchronize(dflash_ctx_upload_done[slot_buf]),
                        "the DFlash2 context upload sync");
-            dflash_ctx_upload_pending = false;
+            dflash_ctx_upload_pending[slot_buf] = false;
         }
-        auto* h_pos = reinterpret_cast<std::int32_t*>(dflash_io_host + dflash_off_ctx_pos);
+        std::uint8_t* h_bank = dflash_io_host + static_cast<std::size_t>(slot_buf) * dflash_io_bytes;
+        auto* h_pos = reinterpret_cast<std::int32_t*>(h_bank + dflash_off_ctx_pos);
         auto* d_pos = reinterpret_cast<std::int32_t*>(dflash_io_dev + dflash_off_ctx_pos);
-        auto* h_cnt = reinterpret_cast<std::int32_t*>(dflash_io_host + dflash_off_ctx_counts);
+        auto* h_cnt = reinterpret_cast<std::int32_t*>(h_bank + dflash_off_ctx_counts);
         auto* d_cnt = reinterpret_cast<std::int32_t*>(dflash_io_dev + dflash_off_ctx_counts);
-        auto* h_slt = reinterpret_cast<std::int32_t*>(dflash_io_host + dflash_off_ctx_slots);
+        auto* h_slt = reinterpret_cast<std::int32_t*>(h_bank + dflash_off_ctx_slots);
         auto* d_slt = reinterpret_cast<std::int32_t*>(dflash_io_dev + dflash_off_ctx_slots);
         constexpr std::int32_t kChunk = execution::DFlash2::kMaxContextChunk;
         const std::int32_t n_chunks   = (count + kChunk - 1) / kChunk;
@@ -1561,10 +1569,10 @@ public:
                    "the DFlash2 context counts upload");
         check_cuda(cudaMemcpyAsync(d_slt, h_slt, 4U, cudaMemcpyHostToDevice, stream),
                    "the DFlash2 context slot upload");
-        if (dflash_ctx_upload_done != nullptr) {
-            check_cuda(cudaEventRecord(dflash_ctx_upload_done, stream),
+        if (dflash_ctx_upload_done[slot_buf] != nullptr) {
+            check_cuda(cudaEventRecord(dflash_ctx_upload_done[slot_buf], stream),
                        "the DFlash2 context upload event record");
-            dflash_ctx_upload_pending = true;
+            dflash_ctx_upload_pending[slot_buf] = true;
         }
         for (std::int32_t c = 0; c < n_chunks; ++c) {
             const std::int32_t off = c * kChunk;
@@ -1586,6 +1594,8 @@ public:
         if (max_pos_plus_w <= 96) { return 96U; }
         if (max_pos_plus_w <= 512) { return 512U; }
         if (max_pos_plus_w <= 2048) { return 2048U; }
+        if (max_pos_plus_w <= 8192) { return std::min<std::uint32_t>(8192U, max_context); }
+        if (max_pos_plus_w <= 32768) { return std::min<std::uint32_t>(32768U, max_context); }
         return max_context;
     }
 
@@ -1593,11 +1603,14 @@ public:
                                    const std::int32_t* accepted_counts,
                                    const std::uint32_t* lane_ids) {
         if (dflash2_draft_tokens == 0U || dflash2_drafter == nullptr || B <= 0 || W <= 0) { return; }
-        auto* h_pos = reinterpret_cast<std::int32_t*>(dflash_io_host + dflash_off_ctx_pos);
+        const int slot_buf = dflash_ctx_buf;
+        dflash_ctx_buf ^= 1;
+        std::uint8_t* h_bank = dflash_io_host + static_cast<std::size_t>(slot_buf) * dflash_io_bytes;
+        auto* h_pos = reinterpret_cast<std::int32_t*>(h_bank + dflash_off_ctx_pos);
         auto* d_pos = reinterpret_cast<std::int32_t*>(dflash_io_dev + dflash_off_ctx_pos);
-        auto* h_cnt = reinterpret_cast<std::int32_t*>(dflash_io_host + dflash_off_ctx_counts);
+        auto* h_cnt = reinterpret_cast<std::int32_t*>(h_bank + dflash_off_ctx_counts);
         auto* d_cnt = reinterpret_cast<std::int32_t*>(dflash_io_dev + dflash_off_ctx_counts);
-        auto* h_slt = reinterpret_cast<std::int32_t*>(dflash_io_host + dflash_off_ctx_slots);
+        auto* h_slt = reinterpret_cast<std::int32_t*>(h_bank + dflash_off_ctx_slots);
         auto* d_slt = reinterpret_cast<std::int32_t*>(dflash_io_dev + dflash_off_ctx_slots);
         std::uint32_t max_c = 0U;
         for (std::int32_t b = 0; b < B; ++b) {
@@ -1624,10 +1637,10 @@ public:
             feat_src = compact_dst;
             W_call   = static_cast<std::int32_t>(max_c);
         }
-        if (dflash_ctx_upload_pending && dflash_ctx_upload_done != nullptr) {
-            check_cuda(cudaEventSynchronize(dflash_ctx_upload_done),
+        if (dflash_ctx_upload_pending[slot_buf] && dflash_ctx_upload_done[slot_buf] != nullptr) {
+            check_cuda(cudaEventSynchronize(dflash_ctx_upload_done[slot_buf]),
                        "the DFlash2 batch context upload sync");
-            dflash_ctx_upload_pending = false;
+            dflash_ctx_upload_pending[slot_buf] = false;
         }
         for (std::int32_t b = 0; b < B; ++b) {
             for (std::int32_t j = 0; j < W_call; ++j) { h_pos[b * W_call + j] = start_pos[b] + j; }
@@ -1643,10 +1656,10 @@ public:
         check_cuda(cudaMemcpyAsync(d_slt, h_slt, static_cast<std::size_t>(B) * 4U,
                                    cudaMemcpyHostToDevice, stream),
                    "the DFlash2 batch context slots upload");
-        if (dflash_ctx_upload_done != nullptr) {
-            check_cuda(cudaEventRecord(dflash_ctx_upload_done, stream),
+        if (dflash_ctx_upload_done[slot_buf] != nullptr) {
+            check_cuda(cudaEventRecord(dflash_ctx_upload_done[slot_buf], stream),
                        "the DFlash2 batch context upload event record");
-            dflash_ctx_upload_pending = true;
+            dflash_ctx_upload_pending[slot_buf] = true;
         }
         const std::uint32_t env_min = (B == 1) ? static_cast<std::uint32_t>(W_call) : 1U;
         const std::uint32_t env_max = static_cast<std::uint32_t>(W_call);
@@ -3905,7 +3918,6 @@ public:
                                            stream),
                            "the DFlash2 accepted hidden copy");
             }
-            execution::commit_gdp_replay(*rep_ptrs[b], static_cast<std::int32_t>(accepted), stream);
             st.position = start_pos[b] + static_cast<std::int32_t>(accepted);
 
             const std::uint32_t accepted_drafts = accepted - 1U;
@@ -3934,6 +3946,7 @@ public:
             lane.pos         = st.position;
             lane.pending     = batch_tokens[static_cast<std::size_t>(b) * batch_stride + accepted - 1U];
         }
+        execution::commit_gdp_replay_batch(B, rep_ptrs.data(), accepted_per_lane.data(), stream);
         materialize_dflash2_batch(B, T_per, start_pos.data(), accepted_per_lane.data(),
                                   lane_ids.data());
         return true;
@@ -4529,7 +4542,6 @@ public:
                                        static_cast<std::size_t>(H) * 2, cudaMemcpyDeviceToDevice,
                                        stream),
                        "the MTP accepted hidden copy");
-            execution::commit_gdp_replay(*rep_ptrs[b], static_cast<std::int32_t>(accepted), stream);
             st.position = start_pos[b] + static_cast<std::int32_t>(accepted);
 
             const std::uint32_t accepted_drafts = accepted - 1U;
@@ -4550,6 +4562,7 @@ public:
             lane.pos         = st.position;
             lane.pending     = batch_tokens[static_cast<std::size_t>(b) * batch_stride + accepted - 1U];
         }
+        execution::commit_gdp_replay_batch(B, rep_ptrs.data(), batch_counts.data(), stream);
         return true;
     }
 

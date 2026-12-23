@@ -65,7 +65,7 @@ void mxfp4_moe_batch_launch(const Tensor& x, const Tensor& idx, const Tensor& wt
     const std::int32_t total           = topk * tokens;
 
     constexpr std::int32_t kInterTile = 1024;
-    const std::int32_t max_chunk      = (tokens <= 4) ? 4 : 8;
+    const std::int32_t max_chunk      = (tokens <= 4) ? 4 : ((tokens <= 8) ? 8 : 12);
     const std::size_t up_dedup_smem   = static_cast<std::size_t>(max_chunk) * latent * sizeof(__half);
     const std::size_t down_dedup_smem =
         static_cast<std::size_t>(max_chunk) * std::min<std::int32_t>(kInterTile, inter) * sizeof(__half);
@@ -136,7 +136,8 @@ void mxfp4_moe_batch_launch(const Tensor& x, const Tensor& idx, const Tensor& wt
         CUDA_CHECK(pdl::launch_with(
             pdl::Dependency::Serialized, up_cfg,
             (tokens <= 4) ? mxfp4_moe_up_dedup_kernel<kWarps, kUpRowsPerSubWarp, 4>
-                          : mxfp4_moe_up_dedup_kernel<kWarps, kUpRowsPerSubWarp, 8>,
+                          : ((tokens <= 8) ? mxfp4_moe_up_dedup_kernel<kWarps, kUpRowsPerSubWarp, 8>
+                                           : mxfp4_moe_up_dedup_kernel<kWarps, kUpRowsPerSubWarp, 12>),
             static_cast<const __nv_bfloat16*>(x.data),
             static_cast<const std::uint64_t*>(table.data),
             static_cast<const std::int32_t*>(u_expert.data),
@@ -144,7 +145,7 @@ void mxfp4_moe_batch_launch(const Tensor& x, const Tensor& idx, const Tensor& wt
             static_cast<const std::int32_t*>(u_slots.data),
             static_cast<const std::int32_t*>(u_toks.data),
             static_cast<const std::int32_t*>(num_unique.data),
-            static_cast<__nv_bfloat16*>(act.data), latent, inter, clamp_scale, slot_stride));
+            static_cast<__half*>(act.data), latent, inter, clamp_scale, slot_stride));
 
         constexpr std::int32_t kDownRowsPerSubWarp = 1;
         constexpr std::int32_t kDownRowsPerCta     = kRowsPerCta * kDownRowsPerSubWarp; // 32 rows/CTA
@@ -154,9 +155,12 @@ void mxfp4_moe_batch_launch(const Tensor& x, const Tensor& idx, const Tensor& wt
             dim3(kThreads), down_dedup_smem, stream};
         CUDA_CHECK(pdl::launch_with(
             pdl::Dependency::Serialized, down_cfg,
-            (tokens <= 4) ? mxfp4_moe_down_dedup_kernel<kWarps, kDownRowsPerSubWarp, kInterTile, 4>
-                          : mxfp4_moe_down_dedup_kernel<kWarps, kDownRowsPerSubWarp, kInterTile, 8>,
-            static_cast<const __nv_bfloat16*>(act.data),
+            (tokens <= 4)
+                ? mxfp4_moe_down_dedup_kernel<kWarps, kDownRowsPerSubWarp, kInterTile, 4>
+                : ((tokens <= 8)
+                       ? mxfp4_moe_down_dedup_kernel<kWarps, kDownRowsPerSubWarp, kInterTile, 8>
+                       : mxfp4_moe_down_dedup_kernel<kWarps, kDownRowsPerSubWarp, kInterTile, 12>),
+            static_cast<const __half*>(act.data),
             static_cast<const std::uint64_t*>(table.data),
             static_cast<const std::int32_t*>(u_expert.data),
             static_cast<const std::int32_t*>(u_count.data),
@@ -197,14 +201,14 @@ void mxfp4_moe_batch_launch(const Tensor& x, const Tensor& idx, const Tensor& wt
                                 static_cast<const __nv_bfloat16*>(x.data),
                                 static_cast<const std::int32_t*>(idx.data),
                                 static_cast<const std::uint64_t*>(table.data),
-                                static_cast<__nv_bfloat16*>(act.data), experts, latent, inter,
+                                static_cast<__half*>(act.data), experts, latent, inter,
                                 topk, clamp_scale));
     const pdl::LaunchConfig down_cfg{
         dim3(static_cast<std::uint32_t>((latent + kRowsPerCta - 1) / kRowsPerCta),
              static_cast<std::uint32_t>(topk), static_cast<std::uint32_t>(tokens)),
         dim3(kThreads), down_smem, stream};
     CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, down_cfg, mxfp4_moe_down_kernel<kWarps>,
-                                static_cast<const __nv_bfloat16*>(act.data),
+                                static_cast<const __half*>(act.data),
                                 static_cast<const std::int32_t*>(idx.data),
                                 static_cast<const std::uint64_t*>(table.data),
                                 static_cast<__nv_bfloat16*>(part.data), experts, latent, inter,

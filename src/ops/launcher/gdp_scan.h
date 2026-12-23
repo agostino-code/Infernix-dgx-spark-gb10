@@ -84,4 +84,15 @@ void gdp_conv_commit_multilayer_path_launch(std::int32_t layers, std::int32_t wi
                                             const void* in_rec, const std::uint64_t* state_ptrs,
                                             cudaStream_t stream);
 
+void gdp_commit_multilayer_batch_launch(const GdpScanConfig& cfg, std::int32_t layers,
+                                        std::int32_t lanes, std::int32_t window_stride,
+                                        const GdpSsmCommitBatchDesc& desc, cudaStream_t stream,
+                                        DType ssm_dtype = DType::FP32);
+
+void gdp_conv_commit_multilayer_batch_launch(std::int32_t layers, std::int32_t lanes,
+                                             std::int32_t width, std::int32_t taps,
+                                             std::int32_t window_stride,
+                                             const GdpConvCommitBatchDesc& desc,
+                                             cudaStream_t stream);
+
 } // namespace infernix::ops::detail

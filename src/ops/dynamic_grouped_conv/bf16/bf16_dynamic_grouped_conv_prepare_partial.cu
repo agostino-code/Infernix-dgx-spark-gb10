@@ -156,28 +156,47 @@ __global__ void __launch_bounds__(256)
     constexpr int kCoeffRows = 2 * Taps * kGroups;
     const int col            = static_cast<int>(blockIdx.y);
     const int pos_in_block   = col % width;
-    const int pair_idx       = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-    const int h              = pair_idx * 2;
+    const int vec_idx        = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int h              = vec_idx * 8;
     if (h < Hidden) {
-        const int g         = h / kGroupWidth;
-        const auto col_off  = static_cast<std::int64_t>(col) * Hidden + h;
-        const auto c_base   = static_cast<std::int64_t>(col) * kCoeffRows;
-        const float d0      = __bfloat162float(coeffs[c_base + g]);
-        const float2 base0  = __bfloat1622float2(load_vec<__nv_bfloat162>(base + h));
-        const float2 norm0  = __bfloat1622float2(load_vec<__nv_bfloat162>(normalized + col_off));
-        float2 value{(base0.x + d0) * norm0.x, (base0.y + d0) * norm0.y};
+        const int g        = h / kGroupWidth;
+        const auto col_off = static_cast<std::int64_t>(col) * Hidden + h;
+        const auto c_base  = static_cast<std::int64_t>(col) * kCoeffRows;
+        const float d0     = __bfloat162float(coeffs[c_base + g]);
+        const uint4 b0_u4  = *reinterpret_cast<const uint4*>(base + h);
+        const uint4 n0_u4  = *reinterpret_cast<const uint4*>(normalized + col_off);
+        const auto* b0     = reinterpret_cast<const __nv_bfloat162*>(&b0_u4);
+        const auto* n0     = reinterpret_cast<const __nv_bfloat162*>(&n0_u4);
+        float2 value[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 bf = __bfloat1622float2(b0[i]);
+            const float2 nf = __bfloat1622float2(n0[i]);
+            value[i]        = {(bf.x + d0) * nf.x, (bf.y + d0) * nf.y};
+        }
 #pragma unroll
         for (int tap = 1; tap < Taps; ++tap) {
             if (pos_in_block >= tap) {
-                const float dt     = __bfloat162float(coeffs[c_base + tap * kGroups + g]);
-                const float2 baset = __bfloat1622float2(load_vec<__nv_bfloat162>(base + tap * Hidden + h));
-                const float2 normt = __bfloat1622float2(
-                    load_vec<__nv_bfloat162>(normalized + col_off - tap * Hidden));
-                value.x = fmaf(baset.x + dt, normt.x, value.x);
-                value.y = fmaf(baset.y + dt, normt.y, value.y);
+                const float dt    = __bfloat162float(coeffs[c_base + tap * kGroups + g]);
+                const uint4 bt_u4 = *reinterpret_cast<const uint4*>(base + tap * Hidden + h);
+                const uint4 nt_u4 =
+                    *reinterpret_cast<const uint4*>(normalized + col_off - tap * Hidden);
+                const auto* bt = reinterpret_cast<const __nv_bfloat162*>(&bt_u4);
+                const auto* nt = reinterpret_cast<const __nv_bfloat162*>(&nt_u4);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 bf = __bfloat1622float2(bt[i]);
+                    const float2 nf = __bfloat1622float2(nt[i]);
+                    value[i].x      = fmaf(bf.x + dt, nf.x, value[i].x);
+                    value[i].y      = fmaf(bf.y + dt, nf.y, value[i].y);
+                }
             }
         }
-        store_vec(prepared + col_off, __floats2bfloat162_rn(value.x, value.y));
+        uint4 out_u4;
+        auto* out_b2 = reinterpret_cast<__nv_bfloat162*>(&out_u4);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { out_b2[i] = __floats2bfloat162_rn(value[i].x, value[i].y); }
+        *reinterpret_cast<uint4*>(prepared + col_off) = out_u4;
         if ((h & (kGroupWidth - 1)) == 0) {
 #pragma unroll
             for (int tap = 0; tap < Taps; ++tap) {
@@ -197,7 +216,7 @@ void bf16_dynamic_grouped_conv_prepare_apply_launch(const Tensor& normalized, co
     const int hidden = normalized.ne[0];
     const int width  = normalized.ne[1];
     const int cols   = width * normalized.ne[2];
-    const dim3 grid((hidden / 2 + 255) / 256, cols);
+    const dim3 grid((hidden / 8 + 255) / 256, cols);
     if (hidden == 3072 && taps == 4) {
         apply_conv_prepare_kernel<3072, 4><<<grid, 256, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(normalized.data),
