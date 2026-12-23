@@ -637,7 +637,7 @@ struct AttentionShared {
     static constexpr std::size_t kTokens = kStats + sizeof(float) * 4 * ((3 * Group + 3) / 4);
     static constexpr std::size_t kCodebook = kTokens + sizeof(std::int32_t) * 2 * Stages * kTokenTile;
     static constexpr std::size_t kBytes    = kCodebook + (Tile::kVq ? sizeof(kKVCacheVq2Codebook) : 0);
-    static_assert(kStage % 16 == 0 && kBytes <= 99 * 1024, "one CTA's shared memory on sm_120");
+    static_assert(kStage % 16 == 0 && kBytes <= 99 * 1024, "one CTA's shared memory on sm_121");
 };
 
 // Threads of attention_kernel: one warp per token in the score phase, and two threads per output

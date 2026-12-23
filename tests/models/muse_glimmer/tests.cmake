@@ -105,10 +105,6 @@ else()
   target_compile_options(infernix_muse_glimmer_vision_tower_partial_test PRIVATE -ffp-contract=off -fno-fast-math)
 endif()
 
-# The encoded-video glue is intentionally unwired on this branch (`vision/video_codec.cpp`
-# throws), so its upstream reference test cannot be built yet.
-# infernix_add_test(infernix_muse_glimmer_vision_codec_reference_test CPU ...)
-
 # Explicit maintainer capture tool, not a default build or CTest entry.
 add_executable(muse_route_bench EXCLUDE_FROM_ALL "${CMAKE_CURRENT_LIST_DIR}/muse_route_bench.cpp")
 infernix_test_includes(muse_route_bench)
@@ -136,20 +132,13 @@ infernix_add_test(infernix_muse_glimmer_media_tokens_test CPU
 
 infernix_add_test(infernix_muse_glimmer_vision_mxfp8_tc_geometry_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_mxfp8_tc_geometry.cpp")
-option(INFERNIX_MUSE_SM120A_VISION_MXFP8 "Build private Muse mixed vision Tensor Core test" OFF)
-if(INFERNIX_MUSE_SM120A_VISION_MXFP8)
-  if(NOT CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)120a(-real)?($|;)")
-    message(FATAL_ERROR "Muse vision MXFP8 qualification requires SM120a")
-  endif()
-  infernix_add_test(infernix_muse_glimmer_vision_mxfp8_tc_device_test GPU
-    SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_mxfp8_tc_device.cpp"
-            "${PROJECT_SOURCE_DIR}/src/models/muse_glimmer/vision/packed_linear.cu"
-            "${PROJECT_SOURCE_DIR}/src/ops/linear/mxfp8/mxfp8_format.cpp"
-    LIBRARIES infernix_core)
-  target_compile_definitions(infernix_muse_glimmer_vision_mxfp8_tc_device_test PRIVATE INFERNIX_MUSE_VISION_MX_SM120A)
-  target_compile_options(infernix_muse_glimmer_vision_mxfp8_tc_device_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>)
-  set_tests_properties(infernix_muse_glimmer_vision_mxfp8_tc_device_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;experimental")
-endif()
+infernix_add_test(infernix_muse_glimmer_vision_mxfp8_tc_device_test GPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_mxfp8_tc_device.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/muse_glimmer/vision/packed_linear.cu"
+          "${PROJECT_SOURCE_DIR}/src/ops/linear/mxfp8/mxfp8_format.cpp"
+  LIBRARIES infernix_core)
+target_compile_options(infernix_muse_glimmer_vision_mxfp8_tc_device_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>)
+set_tests_properties(infernix_muse_glimmer_vision_mxfp8_tc_device_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # The projected media rows' scatter into the embeddings, and the plan of a prompt call's share of them.
 set(muse_dir "${PROJECT_SOURCE_DIR}/src/models/muse_glimmer")

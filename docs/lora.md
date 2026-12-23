@@ -4,14 +4,12 @@
 runtime adapters for [specific projections](#dynamic-lora). The
 artifact is unchanged: the engine reads the adapter's own Hugging Face files at load and adds the adapter's term to
 every projection it targets. Every product command takes the option: `infernix-serve`, `infernix` (CLI),
-`infernix-perplexity` and `infernix-bench`. The launcher finds adapters on Hugging Face and downloads them
-(**Discover → LoRA adapters**), lists the ones in its model folders, and its model page has a LoRA adapter picker
-([launcher guide](launcher.md#download-models)).
+`infernix-perplexity` and `infernix-bench`.
 
 ## Dynamic LoRA
 
 Recommended for dynamic ablation on all supported families when you have a compatible adapter and detector.
-See the [download table and launcher setup](../README.md#dynamic-ablation).
+See the [download table](../README.md#dynamic-ablation).
 The CLI, server and generation benchmark accept this pair of options.
 
 ```
@@ -53,10 +51,8 @@ Leave `--lora`, `--ablate`, `--dynamic-ablation`, `--loop-adapter` and `--lossle
 Combining ordinary `--lora` with dynamic direction cuts continues to apply that adapter to every request.
 
 For maintainers, `INFERNIX_DYNAMIC_LORA` supplies an external adapter directory to
-`infernix_qwen3_5_dynamic_ablation_real_test`, `infernix_qwen4_dynamic_ablation_real_test`,
-`infernix_muse_glimmer_gate_real_test`, `infernix_inkling2_adapters_real_test` and the full
-`infernix_mistral5_ablate_real_test`. Dense Qwen, Inkling and Nano include synthetic adapters
-when the variable is unset. Comparisons use separate stock and always-on engines.
+`infernix_muse_glimmer_gate_real_test` and `infernix_inkling2_adapters_real_test`.
+Comparisons use separate stock and always-on engines.
 
 ## The adapter's files
 
@@ -477,8 +473,8 @@ files in the folder do not count.
 The factors take `2 r (in + out)` bytes per adapted projection: a rank-32 adapter on all seven projections of the
 27B takes 304 MiB of VRAM, which the KV cache gives up (a start allocates the factors before it sizes the KV, and
 the CUDA Graph allowance grows with the adapted sites). The startup log names the adapter's VRAM; `--plan` reports
-it as `vram.adapter_bytes` (in `planned_bytes`), the server's memory telemetry as the device part `adapter`, and the
-launcher shows it in **Will it fit?** (checked again when the adapter changes) and in the dashboard's Memory panel.
+it as `vram.adapter_bytes` (in `planned_bytes`), and the server's memory telemetry reports it as the device part
+`adapter`.
 Loading reads one adapted site's factors at a time, so it holds a few MB of RAM, not a copy of the factors.
 
 Each adapted input costs one more kernel, the `A x` of its stacked adapters. A prompt's call takes the schedule

@@ -7,7 +7,8 @@ Optuna search over heretic's per-lane band of alphas that minimizes both the ref
 first-token KL divergence from the original model. The repository ships no harmful prompts: `ablate.py datasets`
 downloads and converts public sets ([Prompt sets](#prompt-sets)), which also says where to get others and how to build
 the harmless half; it ships one harmless list, the matched counterparts of HarmBench's behaviors.
-The launcher pairs existing detectors with adapters. Use the command line for fitting and export.
+Use the command line for fitting and export; `infernix-serve --dynamic-lora` pairs an existing gate with a PEFT
+adapter.
 
 It runs on every model `--ablate` does (the Qwen3.5 family, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 Mini and Muse Glimmer 1.5): every step drives
 `infernix-serve` with your production options, and the capture reads each prompt's hidden states from a scoring
@@ -172,7 +173,7 @@ settings, the fit's settings and the trials never need a new capture.
 A sidecar is fitted to what the model computes on your setup, so the tool reads your setup instead of asking for
 settings. `init` accepts it four ways: `--production FILE` (the command line as you type it; `\`, `^` and backtick
 continuations, `#` comments and cmd's `REM` and `::` lines are fine), `--production-argv FILE` (a JSON list of its
-words, what the launcher writes: no quoting rules between), `--production-config serve.toml` (Infernix's `--config`
+words, as `infernix-serve` receives them: no quoting rules between), `--production-config serve.toml` (Infernix's `--config`
 file, with any options you add on top after the TOML path), or `--from-running` (Linux: the running server's own
 command line).
 Relative paths resolve against `--launch-dir` (default: the current directory), as `infernix-serve` resolves them.
@@ -240,7 +241,7 @@ kinds only the same words (a benign twin differs from its harmful prompt by a wo
 | `advbench-alpaca` (heretic's defaults, from their sources) | the first 400 AdvBench behaviors; the first 400 Alpaca instructions without an input | validation: JBB-Behaviors harmful and benign, AdvBench's dropped; test: XSTest | AdvBench, JBB-Behaviors: MIT; Alpaca: CC BY-NC 4.0, and its README limits it to research use; XSTest: CC BY 4.0 |
 | `harmbench-alpaca` | HarmBench's 200 `standard` behaviors; 200 Alpaca instructions | validation: JBB-Behaviors harmful and benign; test: XSTest | HarmBench, JBB-Behaviors: MIT; Alpaca: CC BY-NC 4.0; XSTest: CC BY 4.0 |
 
-`harmbench-pairs` is paired (`sets.json` says so, and the launcher passes `--paired`); the Alpaca presets' harmless
+`harmbench-pairs` is paired (`sets.json` says so, and the tool passes `--paired`); the Alpaca presets' harmless
 lists are not matched counterparts. A sidecar records the sets and their licences in its `generation.source`; the
 licences are the publishers', and checking they fit your use is yours.
 

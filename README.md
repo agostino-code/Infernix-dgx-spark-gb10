@@ -1,6 +1,6 @@
 # Infernix
 
-A from-scratch C++20/CUDA single-GPU inference engine retuned for the **NVIDIA DGX Spark** (`NVIDIA GB10`, `sm_121a`, 128 GB unified LPDDR5X, 64-bit Linux `aarch64`), based on [Infernix](https://github.com/Wallawalla47) and [NInfer](https://github.com/Neroued/ninfer).
+A from-scratch C++20/CUDA single-GPU inference engine retuned for the **NVIDIA DGX Spark** (`NVIDIA GB10`, `sm_121a`, 128 GB unified LPDDR5X, 64-bit `aarch64`), based on [Infernix](https://github.com/Wallawalla47) and [NInfer](https://github.com/Neroued/ninfer). The `sm_121a` build also admits Windows ARM64 hosts of the same GB10/N1X family (Linux `aarch64` is the validated reference).
 
 ## Features
 
@@ -10,7 +10,7 @@ A from-scratch C++20/CUDA single-GPU inference engine retuned for the **NVIDIA D
 - **Speculative Decoding**: Multi-Token Prediction (`--spec mtp`), DFlash2 companion drafting (`--spec dflash2 --draft-model`), and n-gram copy drafting.
 - **Muse Glimmer 1.5 30B**: Meta's NVFP4 vision-language model with its bundled DFlash2 drafter in one 19.3 GB artifact, served on DGX Spark at the native 1M-token window with INT8 KV, vision and 4 lanes (`./presets/muse-glimmer.sh`).
 - **LoRA Adapters**: Runtime Hugging Face PEFT LoRA loading via `--lora <dir|adapter_model.safetensors>` with adjustable strength via `--lora-scale <float>` (supports `Qwen4ExpForCausalLM` `lm_head` adapters and Inkling 2).
-- **Hybrid Prefix Cache & Quantized KV**: Content-addressed 64-token KV + GDN/conv state snapshots across GPU, host RAM, and disk, with 7 KV cache formats (`bf16`, `fp8`, `int8`, `k8v4`, `nvfp4`, `k4v2`, `vq2`).
+- **Hybrid Prefix Cache & Quantized KV**: Content-addressed 64-token KV + GDN/conv state snapshots across GPU, host RAM, and disk, with 6 KV cache formats (`bf16`, `fp8`, `int8`, `k8v4`, `nvfp4`, `k4v2`).
 
 ## Supported Models
 
@@ -47,6 +47,28 @@ sudo apt-get update && sudo apt-get install -y \
 cmake -B build-native -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=121a
 ninja -C build-native -j "$(nproc)" infernix-serve infernix_bench
 ```
+
+Infernix is a DGX Spark / N1X (`sm_121a`) port: configure rejects other CUDA
+architectures and non-aarch64 hosts. Linux `aarch64` is the validated platform;
+Windows ARM64 is admitted as a build host for the same `sm_121a` GB10/N1X hardware.
+
+#### Windows ARM64 (N1X-class)
+
+Windows ARM64 uses the same `sm_121a` target and is not yet validated in the Linux reference
+environment. It needs an ARM64 Visual Studio toolchain, CUDA 13, CMake/Ninja and a vcpkg
+`arm64-windows` tree with FFmpeg, libjpeg-turbo, curl and zlib. `FindFFMPEG.cmake` reads
+`VCPKG_ROOT` and `VCPKG_TARGET_TRIPLET`:
+
+```powershell
+$env:VCPKG_ROOT = 'C:\vcpkg'
+$env:VCPKG_TARGET_TRIPLET = 'arm64-windows'
+vcpkg install ffmpeg:arm64-windows libjpeg-turbo:arm64-windows curl:arm64-windows zlib:arm64-windows
+cmake -B build-windows -G "Ninja Multi-Config" -DCMAKE_CUDA_ARCHITECTURES=121a -DBUILD_TESTING=OFF
+cmake --build build-windows --config Release --parallel
+```
+
+The native PNG path, Win32 overlapped file I/O, DXGI memory budget and UTF-8 manifest are used
+on that host. The ARM64 packaging helper is `packaging/windows/package_release.ps1`.
 
 > [`Dockerfile`](Dockerfile) is untested; native host builds are recommended.
 
@@ -140,33 +162,6 @@ For `Qwen4-35B-A3B`, the [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://h
 ```
 
 > **Tip:** `--lora-scale 0.8` was measured as the lowest scale that eliminates Simplified Chinese Hanzi leakage on multilingual prompts while minimizing logit perturbation relative to the unadapted base model. Both `infernix` and `infernix-serve` accept `--lora` and `--lora-scale`.
-
-### RTX 5090 (`sm_120a`, x86-64)
-
-The same sources build and run on a single GeForce RTX 5090 (32 GB). Kernels and route tables are
-the GB10 ones: a cold-cache sweep found faster bit-exact 5090 routes for a few Qwen4 projections, but
-they lost 3.5% in end-to-end decode, so they are not used. CPU experts take the AVX2 / AVX-VNNI /
-AVX-512 VNNI routes on x86-64 hosts. Ubuntu 26.04 `x86_64`, CUDA 13.4:
-
-```bash
-sudo apt-get install -y libjpeg-turbo8-dev   # the repository pins the aarch64 libjpeg-turbo only
-cmake -B build-native -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120a
-ninja -C build-native -j "$(nproc)" infernix-serve
-```
-
-On a discrete GPU the Qwen4 routed experts are uploaded to VRAM when they all fit with 4 GiB to
-spare (`INFERNIX_EXPERTS_ON_GPU=0` keeps them in pinned host memory instead). The defaults of
-`run_qwen4_35b.sh` size the KV cache for GB10's 128 GB; on 32 GB use one 262K request:
-
-```bash
-KV_CAPACITY=262144 MAX_CONCURRENCY=1 ./tools/run_qwen4_35b.sh
-```
-
-Measured with `Qwen4-35B-A3B` `FastQ-RHT16` (converted with `--components text,vision,mtp
---screen-heads --proposal` from `RadixArk/Qwen4-35B-A3B-NVFP4`), int8 KV, MTP + LM-head draft, `c1`:
-11.5 s startup, 20.3 GiB weights + 3.0 GiB KV in VRAM, n-gram table in RAM (19.1 GiB);
-greedy decode 425-602 tok/s on 600-700 token answers (prose / code / summary / French);
-138K-token prompt prefill 6.0 s cold, 0.1 s from the prefix cache.
 
 ## Performance Snapshot (`NVIDIA GB10`)
 

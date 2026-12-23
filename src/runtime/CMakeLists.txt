@@ -17,6 +17,7 @@ add_library(infernix_runtime_support STATIC
   prefix_cache/fp32_row_codec.cpp
   prefix_cache/source_policy.cpp
   prefix_cache/tap_planner.cpp
+  expert_offload/prefix_pressure.cpp
   speculative/ngram.cpp
 )
 infernix_internal_includes(infernix_runtime_support)
@@ -31,7 +32,7 @@ add_library(infernix_engine STATIC
   engine/nemochonk_instance.cpp
   engine/inkling2_instance.cpp
   engine/muse_glimmer_instance.cpp
-  engine/muse_glimmer_link_shim.cpp
+  engine/instance_common.cpp
   contract/sampling.cpp
   engine/engine.cpp
 )

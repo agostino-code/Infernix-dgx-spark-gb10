@@ -50,5 +50,3 @@ set_source_files_properties(
   "${CMAKE_CURRENT_LIST_DIR}/vision/cuda_geometry.cu"
   "${CMAKE_CURRENT_LIST_DIR}/vision/packed_linear.cu"
   TARGET_DIRECTORY infernix_ops PROPERTIES COMPILE_OPTIONS "--fmad=false")
-set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/vision/packed_linear.cu" TARGET_DIRECTORY infernix_ops
-  APPEND PROPERTY COMPILE_DEFINITIONS INFERNIX_MUSE_VISION_MX_SM120A)

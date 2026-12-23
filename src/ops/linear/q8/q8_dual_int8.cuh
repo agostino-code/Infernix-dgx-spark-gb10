@@ -16,7 +16,7 @@
 // input: it starts from the bits of B = 1.5 * 2^(23 + E_g - 7 - kQ8DualInt8Shift) (q8_dual_int8_encode.cuh), so its
 // int32 result is the float B + P u exactly (u = 2^(E_g - 7 - shift); a float's bits plus an integer within half its
 // binade add that many units, and |P| < 2^22), and (B + P u) - B is P u exactly: one FP32 add and the FMA with s_g
-// where the dual form spends four instructions an output. On sm_120 the tensor pipe and the other instructions of a
+// where the dual form spends four instructions an output. On sm_121 the tensor pipe and the other instructions of a
 // sub-partition issue almost serially (2026-12-05 probe: an MMA warp beside an FMA warp 745 cycles, alone 590 and 177),
 // so those instructions are the kernel's lever; the same accumulator inputs on the dual form's two MMAs (two biased
 // limbs, (B_hi + 256 H u) - C + (B_lo + L u), three instructions) measured slower (822-836 against 786 us at

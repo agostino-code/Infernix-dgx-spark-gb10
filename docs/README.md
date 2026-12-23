@@ -3,6 +3,12 @@
 Start with the [project README](../README.md) to build Infernix, download a published artifact, and
 run the CLI or HTTP server.
 
+Current product contract: DGX Spark/N1X (`sm_121a`, Linux `aarch64` or Windows ARM64). Historical
+changelogs, roadmaps and maintainer design proposals may still name removed formats or Ops (for
+example `vq2`, Kimi Delta Attention, the GUI launcher, or RTX 5090/`sm_120a` measurements); those
+are provenance, not current capabilities. The README, CLI/serving guides, build documentation and
+source are authoritative for the active tree.
+
 ## User guides
 
 | Document | Purpose |
@@ -14,7 +20,7 @@ run the CLI or HTTP server.
 | [Inkling 2 Mini](inkling2-mini.md) | serving Inkling 2 Mini on GB10, pre-flight sizing with `--plan`, and KV-pool sizing (`--max-context` and `--kv-capacity`) |
 | [Muse Glimmer 1.5 30B](muse-glimmer.md) | preparing, serving and sampling the Muse Glimmer 1.5 30B NVFP4 artifact on DGX Spark: native 1M context, INT8 KV, vision and the bundled DFlash2 drafter |
 | [Ngram copy proposals](ngram.md) | optional copy acceleration alongside MTP, DFlash or DFlash2 at any concurrency |
-| [Performance](performance.md) | RTX 5090 measurement coverage, per-model serving results, methodology, and publication rules |
+| [Performance](performance.md) | Published serving measurements (historical RTX 5090 campaign), methodology, and publication rules |
 | [Weight conversion](weight-conversion.md) | official recipes, custom formats and sources, conversion methods, optional components and artifact output |
 | [Perplexity](perplexity.md) | fixed-corpus and custom-text causal perplexity, comparison rules, progress, and reports |
 | [CLI examples](../examples/cli/) | committed text, multimodal, thinking, long-decode, and long-context inputs |

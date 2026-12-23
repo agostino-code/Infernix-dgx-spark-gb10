@@ -54,7 +54,7 @@ out/
 tools/freq_corpus/fixtures/*
 !tools/freq_corpus/fixtures/ranking/
 
-# Release packages (packaging/windows/package_release.ps1)
+# Release packages
 /dist/
 
 # Local deploy working files (never committed)

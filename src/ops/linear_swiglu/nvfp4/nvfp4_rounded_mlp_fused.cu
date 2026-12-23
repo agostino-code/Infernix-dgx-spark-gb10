@@ -74,8 +74,6 @@ std::size_t rounded_mlp_fused_nvfp4_workspace_bytes(std::int32_t max_tokens) {
     return layout.peak_bytes(1);
 }
 
-bool rounded_mlp_fused_nvfp4_linked() noexcept { return true; }
-
 void rounded_mlp_fused_nvfp4(const Tensor& x, const Weight& gate_up, const Weight& down, Tensor& out,
                              WorkspaceArena& ws, cudaStream_t stream) {
     const std::int32_t tokens = x.ne[1];

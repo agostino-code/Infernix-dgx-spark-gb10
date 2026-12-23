@@ -196,8 +196,8 @@ RULES: dict[str, Rule] = {
 
 
 def arities_from_help(text: str) -> dict[str, str]:
-    """Flag -> 'switch' | 'value' | 'repeatable' from infernix-serve's --help, read as the launcher reads it
-    (src/launcher/serve_help.cpp): "  --flag[, -x] [ARG]   description" at an indent of 2 to 4, continued by lines
+    """Flag -> 'switch' | 'value' | 'repeatable' from infernix-serve's --help:
+    "  --flag[, -x] [ARG]   description" at an indent of 2 to 4, continued by lines
     indented further; the first listing of a flag counts (the NOTES section names options again); a flag takes a value
     when ARG is given and repeats when its description says "(...; repeatable)". tests/test_serve_options.cpp checks
     that the help lists every option the server accepts this way."""

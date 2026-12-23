@@ -67,8 +67,8 @@ bool layer_buffers(const CudaTowerLayer& l, const std::uint16_t* residual, const
 
 void launch_mx(const CudaVisionAffine& affine, const std::uint16_t* input, std::uint16_t* output,
     std::uint32_t rows, MxActivation mx, std::span<std::byte> scratch, cudaStream_t stream) {
-    if (!try_packed_vision_mxfp8_sm120a(affine.matrix, input, affine.bias, output, rows, mx, scratch, stream)) {
-        throw std::runtime_error("Muse Glimmer: the vision tower's MXFP8 projections need an SM120 device");
+    if (!try_packed_vision_mxfp8_tc(affine.matrix, input, affine.bias, output, rows, mx, scratch, stream)) {
+        throw std::runtime_error("Muse Glimmer: the vision tower's MXFP8 projections need a DGX Spark SM121 device");
     }
 }
 

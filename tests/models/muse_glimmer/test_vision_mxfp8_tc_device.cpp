@@ -8,7 +8,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
@@ -102,8 +101,8 @@ void qualify_shape(int n, int k, cudaStream_t stream) {
         const auto live = n * std::size_t(tokens);
         const auto* b = tokens % 2 ? bias.p : nullptr;
         check(cudaMemsetAsync(y.p, 0xA7, out.size()*2, stream));
-        require(try_packed_vision_mxfp8_sm120a(w, x.p, b, y.p, tokens, MxActivation::DynamicE4M3, scratch, stream),
-                "explicit SM120a candidate did not admit supported shape");
+        require(try_packed_vision_mxfp8_tc(w, x.p, b, y.p, tokens, MxActivation::DynamicE4M3, scratch, stream),
+                "explicit GB10 Tensor Core candidate did not admit supported shape");
         packed_linear_cuda(w, x.p, b, fallback.p, tokens, MxActivation::DynamicE4M3, scratch, stream);
         check(cudaMemcpyAsync(out.data(), y.p, out.size()*2, cudaMemcpyDeviceToHost, stream));
         check(cudaMemcpyAsync(ref.data(), fallback.p, live*2, cudaMemcpyDeviceToHost, stream));
@@ -123,36 +122,31 @@ void qualify_shape(int n, int k, cudaStream_t stream) {
                     }
                 }
                 require(out[std::size_t(t)*n + r] == canon::f32_to_bf16_rn(static_cast<float>(z)),
-                        "sm120a output disagreeing with independent CPU lattice oracle");
+                        "GB10 Tensor Core output disagreeing with independent CPU lattice oracle");
             }
         }
     }
-    std::cout << "native SM120a exact lattice [" << n << ',' << k << "] and tile tails passed\n";
+    std::cout << "native GB10 exact lattice [" << n << ',' << k << "] and tile tails passed\n";
 }
 } // namespace
 
 int main() {
     Weight bogus;
     bogus.qtype = QType::NVFP4_MUL; bogus.n = 8960; bogus.k = 1536;
-    require(!try_packed_vision_mxfp8_sm120a(bogus, nullptr, nullptr, nullptr, 1, MxActivation::A16Reference, {}, nullptr),
+    require(!try_packed_vision_mxfp8_tc(bogus, nullptr, nullptr, nullptr, 1, MxActivation::A16Reference, {}, nullptr),
             "A16/W4A16 was eligible for dynamic MXFP8");
     bogus.qtype = QType::FP8_E4M3FN_G32_E8M0; bogus.n = 1536;
     bool rejected = false;
-    try { (void)try_packed_vision_mxfp8_sm120a(bogus, nullptr, nullptr, nullptr, 1, MxActivation::DynamicE4M3, {}, nullptr); }
+    try { (void)try_packed_vision_mxfp8_tc(bogus, nullptr, nullptr, nullptr, 1, MxActivation::DynamicE4M3, {}, nullptr); }
     catch (const std::invalid_argument&) { rejected = true; }
     require(rejected, "malformed official-shape weight was not rejected before CUDA");
-    const auto* opted_in = std::getenv("INFERNIX_RUN_MUSE_VISION_MX_TC_DIAGNOSTIC");
-    if (!opted_in || std::string_view(opted_in) != "1") {
-        std::cout << "SKIP: private Muse MXFP8 Tensor Core device qualification has not been requested\n";
-        return 77;
-    }
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count < 1) { return 77; }
     int dev = 0, major = 0, minor = 0;
     check(cudaGetDevice(&dev));
     check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
     check(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
-    if (major != 12 || minor != 0) { return 77; }
+    if (major != 12 || minor != 1) { return 77; }
 
     const Stream stream;
     qualify_shape(4608, 1536, stream.s);

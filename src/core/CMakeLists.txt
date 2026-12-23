@@ -1,5 +1,11 @@
+if(WIN32)
+  set(INFERNIX_READ_ONLY_FILE_SOURCE read_only_file_win32.cpp)
+else()
+  set(INFERNIX_READ_ONLY_FILE_SOURCE read_only_file_posix.cpp)
+endif()
+
 add_library(infernix_core STATIC
-  read_only_file_posix.cpp
+  ${INFERNIX_READ_ONLY_FILE_SOURCE}
   arena.cu
   block_copy.cu
   copy_batch.cpp
@@ -39,3 +45,7 @@ add_library(infernix_core STATIC
 infernix_internal_includes(infernix_core)
 infernix_cuda_archive(infernix_core)
 target_link_libraries(infernix_core PUBLIC infernix_cuda_runtime CUDA::nvtx3 CUDA::cuda_driver Threads::Threads)
+if(WIN32)
+  # DXGI: the OS video-memory budget of the CUDA adapter; winmm: timer resolution.
+  target_link_libraries(infernix_core PRIVATE dxgi winmm)
+endif()

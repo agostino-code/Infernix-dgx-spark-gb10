@@ -144,9 +144,6 @@ void sample(const Tensor& logits, Tensor& out, std::int32_t token_domain,
             const SamplingConfig* configs, const Tensor& logical_positions, std::int32_t purpose,
             WorkspaceArena& workspace, cudaStream_t stream, bool full_vocabulary_rows = false);
 
-void increment_licensed_token_counts(const Tensor& licensed_tokens, const Tensor& licensed_counts,
-                                     const SamplingConfig* configs, cudaStream_t stream);
-
 /**
  * Filter active combined-branch grammar masks in place when the unconstrained penalty-adjusted
  * argmax prefers a token disallowed by the mask while both `branch_tool_token` and at least one

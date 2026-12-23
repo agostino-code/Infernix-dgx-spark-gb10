@@ -131,64 +131,9 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, W
  */
 inline constexpr std::int32_t kRoundedMlpFusedMinTokens = 256;
 [[nodiscard]] bool rounded_mlp_fused_nvfp4_eligible(const Weight& gate_up, const Weight& down, std::int32_t tokens);
-// Whether this build links the fused op. False on this branch (the Muse Glimmer MLP's fused kernel
-// is not ported yet), so callers with prompt-width calls take the split path instead of throwing.
-[[nodiscard]] bool rounded_mlp_fused_nvfp4_linked() noexcept;
 // For every T up to max_tokens; 0 below kRoundedMlpFusedMinTokens.
 [[nodiscard]] std::size_t rounded_mlp_fused_nvfp4_workspace_bytes(std::int32_t max_tokens);
 void rounded_mlp_fused_nvfp4(const Tensor& x, const Weight& gate_up, const Weight& down, Tensor& out, WorkspaceArena& ws,
                              cudaStream_t stream);
-
-// The column extents of dense_mlp_fused_rmsnorm_nvfp4: AllowA4Residual rounds of [kDenseMlpFusedMinTokens,
-// kDenseMlpFusedMaxTokens] columns, AllowA4 prompt calls of kDenseMlpFusedPromptMinTokens or more (the gate/up
-// projection's TMA tile; narrower prompt calls keep the separate Ops).
-inline constexpr std::int32_t kDenseMlpFusedMinTokens       = 5;
-inline constexpr std::int32_t kDenseMlpFusedMaxTokens       = 96;
-inline constexpr std::int32_t kDenseMlpFusedPromptMinTokens = 129;
-
-/**
- * Whether dense_mlp_fused_rmsnorm_nvfp4 serves these projections, policies and T (a host-side route
- * predicate; it does not validate the payloads): NVFP4 BlockScaleK16M128x4 gate/up [34816,5120] and
- * down [5120,17408], both under LinearPolicy::AllowA4Residual with T in [kDenseMlpFusedMinTokens,
- * kDenseMlpFusedMaxTokens], or both under LinearPolicy::AllowA4 with T >= kDenseMlpFusedPromptMinTokens.
- */
-[[nodiscard]] bool dense_mlp_fused_rmsnorm_nvfp4_eligible(const Weight& gate_up_weight, LinearPolicy gate_up_policy,
-                                                          const Weight& down_weight, LinearPolicy down_policy,
-                                                          std::int32_t tokens);
-
-// Caller-owned transient capacity of dense_mlp_fused_rmsnorm_nvfp4 for every T up to max_tokens (either policy), with
-// LoRA sites of these A rows (0: none).
-[[nodiscard]] std::size_t dense_mlp_fused_rmsnorm_nvfp4_workspace_bytes(std::int32_t max_tokens,
-                                                                        std::int32_t lora_gate_up_rows = 0,
-                                                                        std::int32_t lora_down_rows    = 0);
-
-/**
- * Op: dense MLP with its input norm, fused (NVFP4 A4 or A4 residual activations)
- *
- * Math / indexing:
- *   For every column t of residual (contiguous BF16 [5120,T]), with the Offset RMSNorm
- *   h = rmsnorm(residual, norm_weight, eps, unit_offset = true) (norm_weight contiguous BF16 [5120]):
- *     residual[:,t] += linear(down_weight, linear_swiglu(gate_up_weight, h)[:,t]).
- *
- * Numeric:
- *   Bit for bit the composition rmsnorm() into BF16 storage, linear_swiglu() under `policy` into BF16 storage and
- *   linear_add() under `policy`, each of which meets its own Op's criterion against its FP64 oracle; the BF16 h and
- *   SwiGLU product are not materialized: the norm writes the gate/up projection's activation planes (two under
- *   AllowA4Residual, one under AllowA4) and the SwiGLU epilogue the down projection's, the bytes those Ops'
- *   quantizers write.
- *
- * Domain / effects:
- *   dense_mlp_fused_rmsnorm_nvfp4_eligible(gate_up, policy, down, policy, T). Updates residual in place; no other
- *   output. The workspace (dense_mlp_fused_rmsnorm_nvfp4_workspace_bytes) overlaps no input. Three launches,
- *   capturable in a CUDA Graph; no persistent state.
- */
-// LoRA (include/infernix/ops/lora.h): with a gate/up site and/or a down site each projection takes its term over
-// U = A of its BF16 input, the bits of rmsnorm(), lora_shrink(), linear_swiglu(+term), lora_shrink() and
-// linear_add(+term); the norm then also stores h and the SwiGLU epilogue the product (the shrinks' inputs), in the
-// workspace (dense_mlp_fused_rmsnorm_nvfp4_workspace_bytes with the sites' rows). Five or six launches.
-void dense_mlp_fused_rmsnorm_nvfp4(Tensor& residual, const Tensor& norm_weight, float eps, const Weight& gate_up_weight,
-                                   const Weight& down_weight, LinearPolicy policy, WorkspaceArena& ws,
-                                   cudaStream_t stream, const LoraSite* gate_up_lora = nullptr,
-                                   const LoraSite* down_lora = nullptr);
 
 } // namespace infernix::ops

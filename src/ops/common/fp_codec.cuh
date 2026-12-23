@@ -46,10 +46,10 @@ __device__ __forceinline__ __half2 e4m3x2_to_half2(std::uint16_t pair) {
 }
 
 // Two codes (the low byte first) as a BF16 pair's bits, exactly: the native widening where the toolkit exposes it on
-// sm_120a, else through FP16 (every E4M3 value is an FP16 and a BF16 value).
+// sm_121a, else through FP16 (every E4M3 value is an FP16 and a BF16 value).
 __device__ __forceinline__ unsigned e4m3x2_to_bf16x2_bits(std::uint16_t pair) {
 #if __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)
-    // PTX 9.2 exposes the native pair widening on the project's sm_120a target.
+    // PTX 9.2 exposes the native pair widening on the project's sm_121a target.
     unsigned result;
     asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(result) : "h"(pair));
     return result;

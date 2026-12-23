@@ -12,7 +12,6 @@ set(infernix_op_tests
   gated_rmsnorm
   l2norm
   gated_delta_net
-  kimi_delta_attention
   causal_conv1d_silu
   layer_norm
   embedding
@@ -50,7 +49,6 @@ set(infernix_op_family_gated_rmsnorm elementwise)
 set(infernix_op_family_l2norm elementwise)
 set(infernix_op_family_gated_delta_net recurrent)
 set(infernix_op_family_gdp_scan recurrent)
-set(infernix_op_family_kimi_delta_attention recurrent)
 set(infernix_op_family_causal_conv1d_silu recurrent)
 set(infernix_op_family_layer_norm elementwise)
 set(infernix_op_family_embedding elementwise)

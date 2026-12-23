@@ -125,3 +125,115 @@ baseline (32K decode ratio 0.922, prefill 0.872); DSpine2 without `--lm-head-dra
 slower (decode 0.890, prefill 0.874). Acceptance was essentially equal (~93.5% vs ~93.3%).
 Conclusion: at 8K/32K the current FastQ-RHT16+DFlash2 configuration remains faster; DSpine2's
 long-agent claim was not observed on this local GB10 setup at these context lengths.
+
+## 8. DGX Spark-only (`sm_121a`) refactor and dead-code cleanup (2026-12-23)
+
+**Accounting.** Base `origin/main` is `82500f473`; branch HEAD is the merge commit `2b1c1d889`
+plus the working-tree changes below. The cleanup changes 149 tracked files by
+`+170 / -32,123` lines (`cuda-kernel-toolkit/` excluded from file enumeration), including the
+incomplete launcher tree and dead Op/runtime residue.
+
+**Why.** Infernix on this branch targets the DGX Spark / N1X (NVIDIA GB10-family) port only: `sm_121a`
+on `aarch64` (Linux, with the repository-pinned aarch64 libjpeg-turbo, or Windows ARM64 with the
+host/vcpkg libjpeg-turbo). Supporting `sm_120a`/RTX 5090 builds
+also kept a half-rate FP8 fallback, a 5090 cost preset and sm120-named Muse paths in the tree.
+
+What changed:
+- `CMakeLists.txt`: accepts only `121a` (normalizing plain `121`/`121-real` to `121a`); rejects
+  `120a` and all other architectures before `project()`. After `project()` it admits Linux or
+  Windows `aarch64`/ARM64 hosts and rejects x86/non-ARM hosts. `CMakePresets.json` pins `121a`;
+  `cmake/Dependencies.cmake` uses the pinned Linux aarch64 libjpeg-turbo archive and falls back to
+  the configured host/vcpkg libjpeg-turbo on Windows ARM64; `Dockerfile` is fixed to `121a`.
+- Ops/Muse: `mma_fp8_e4m3` no longer carries the sm_120a block-scaled fallback; Muse's private
+  MXFP8 Tensor Core path is compiled unconditionally, renamed to `try_packed_vision_mxfp8_tc`,
+  and checks for compute capability 12.1 (`INFERNIX_MUSE_VISION_MXFP8_TC` replaces the old
+  SM120A option/definition). Related codec/static-assert messages now name `sm_121a`.
+- Runtime/docs: removed the compiled RTX 5090 context-cost preset and its 5090 prefill
+  bindings, updated context-cost/request-log tests, removed the Windows release packaging, and
+  updated README/AGENTS/build-system documentation to state the DGX Spark-only contract.
+- Dead-code cleanup: removed dead Ops (`kimi_delta_attention`, `gdp_prepare`,
+  `mxfp4_dequant`, the unused direction-cut kernels), unused wrapper entries and headers,
+  orphan runtime/model source files, unregistered tests/fixtures, duplicate CMake source
+  entries, and the incomplete `src/launcher`/`apps/launcher` product tree with its docs/tests.
+
+Verification:
+- `cmake -S . -B /tmp/infernix-120a-check -DCMAKE_CUDA_ARCHITECTURES=120a`: rejected with exit 1
+  (`Infernix is a DGX Spark ... supports only CMAKE_CUDA_ARCHITECTURES=121a`).
+- `ninja -C build-native -j "$(nproc)"`: all 538 configured targets built successfully after the
+  refactor.
+- CPU checks: `infernix_context_cost_test` PASS; `infernix_artifact_ablate_sidecar_test`
+  95 checks, 0 failures; `infernix_nemochonk_fast_paths_test` PASS.
+- `infernix_request_log_test` could not run in this environment because CUDA device
+  initialization fails (`cudaErrorOperatingSystem`; no GPU/NVML available). GPU/real-artifact
+  tests remain pending on the DGX Spark host.
+- Windows ARM64 (N1X-class) is admitted by the CMake platform/input gate and uses the host/vcpkg
+  libjpeg-turbo; a Windows ARM64 build could not be run in this Linux environment and remains
+  unvalidated here.
+
+## 9. Windows ARM64 (N1X-class) support restored (2026-12-23)
+
+N1X shares the GB10-family `sm_121a` target, so the earlier Linux-only gate and the deletion of
+the Windows build surface were too broad. This pass restores the Windows ARM64 build path without
+re-introducing `sm_120a`/x86 support.
+
+What changed:
+- `CMakeLists.txt`/`cmake/Dependencies.cmake`: admit Linux and Windows `aarch64` hosts while keeping
+  `sm_121a` mandatory; restore MSVC `/utf-8` and `/Zc:preprocessor` options and the static CUDA
+  runtime on Windows; restore Windows FFmpeg/CURL resolution through the vcpkg tree and the
+  `FindFFMPEG.cmake` module.
+- Core/runtime: restored the Win32 `ReadOnlyFile` backend, overlapped `DirectReadQueue`, Windows
+  host-load/topology/VRAM-budget (DXGI) paths, artifact file I/O, product logging/media acquisition,
+  request-log/context-cost `_getpid` paths, serve Windows stop handlers/console routing, HTTP
+  keepalive socket options, and the UTF-8 code-page manifest with vcpkg DLL staging helpers.
+- Media: restored the native PNG decoder (`png_decode.cpp`, `png_chunks.h`) and Windows zlib link,
+  because the vcpkg FFmpeg tree ships without the PNG decoder.
+- CPU experts: removed x86-only files/branches (`x86_mad.h`, AVX/AVX2/AVX-512 routes, x86 affinity
+  and spin hints, SSE streaming copy) and made the NEON paths compile on MSVC/Windows ARM64
+  (baseline ASIMD when GNU target attributes/`getauxval` are unavailable).
+- Packaging: restored and adapted `packaging/windows/package_release.ps1` and
+  `packaging/windows/THIRD_PARTY_NOTICES.md` for `arm64-windows`, removing launcher and PDFium
+  requirements that no longer exist in this tree.
+
+Verification:
+- Linux `sm_121a` full configured build: exit 0 after the restore and x86 removal.
+- Affected CPU tests: all 8 `infernix_offloaded_moe_*_cpu`/`team` tests plus
+  `infernix_context_cost_test` passed; `git diff --check` clean; `sm_120a` configure still rejected.
+- Restored PNG decoder syntax-checks against the current media headers on Linux.
+- Windows ARM64 compile/run is not validated in this Linux environment (no Windows ARM64
+  toolchain/GPU); it needs an N1X-class Windows host before being called supported.
+
+## 10. Post-Windows cleanup: x86 residue, Muse shim, route audit, docs and tests (2026-12-23)
+
+What changed:
+- **x86 residue removed**: `CpuIsa` is now `{kScalar, kNeon}`; the x86 enum cases, test/probe ISA
+  loops, and stale AVX/SSE comments in the CPU expert code are gone. The CPU expert paths now have
+  no x86 implementation, and tests exercise scalar on any host plus NEON on aarch64.
+- **Muse link shim resolved**: removed `muse_glimmer_link_shim.cpp` and wired the real
+  `instance_common.cpp` plus `prefix_pressure.cpp` into `infernix_runtime_support`. `HostPressure`
+  was adapted to the current API: it resizes the prefix cache's Host tier only (the removed
+  `HostExpertTier` resize methods are no longer referenced); startup load statistics, prefix
+  restore summaries, and ablation diagnostics now have their real implementations rather than
+  no-op stubs. Unused declarations/implementations in `instance_common` were pruned.
+- **Route/shape audit**: verified every declared shape selector and every FP8/MXFP8/NVFP4 shape
+  symbol is referenced by a non-shape production source. Removed one genuinely dead registration,
+  `src/ops/linear/bf16/shapes/n256_k6656.cu` (`select_bf16_n256_k6656` had no declaration or
+  caller). No other unreferenced shape registrations were found.
+- **Active documentation cleaned**: removed the stale `vq2` format from README/CLI/serving/bench
+  KV lists, removed removed-launcher/dashboard references from ablate/LoRA docs, marked the RTX
+  5090 performance/roadmap material as historical provenance, and updated the GB10 inventory
+  (GB10 context-cost preset present, `vq2` removed). Restored the missing `tools/ablate` modules,
+  prompt data and `requirements-eval.txt` that active tests/README referenced; packaging includes
+  them again.
+- **Test/source audit**: the Muse MXFP8 vision Tensor Core device test is now always built and
+  registered (it skips without CUDA, and now runs without an opt-in environment variable on
+  `sm_121a`). No unregistered C++/CUDA source remains outside intentionally standalone
+  `bench/gb10_lab` and CMake-generated test source names.
+
+Verification:
+- Linux `sm_121a` full configured build: exit 0.
+- CTest selection (11 tests): 10 passed, 1 skipped (the new Muse device test, no CUDA device in
+  this environment); standalone `infernix_nemochonk_fast_paths_test` PASS and
+  `infernix_artifact_ablate_sidecar_test` 95 checks, 0 failures.
+- `python3 -m py_compile` succeeds for the restored `tools/ablate` payload. Its pytest suite could
+  not run here because the environment has no numpy/pytest conversion virtualenv.
+- Windows ARM64 hardware validation is still pending on an N1X host.

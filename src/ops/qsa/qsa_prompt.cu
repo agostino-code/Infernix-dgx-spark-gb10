@@ -2239,7 +2239,7 @@ void launch_grouped_prefix(const Tensor& q, const QsaKVLayer& layer, const QsaBa
                            std::int64_t gate_col_stride, Tensor& out, cudaStream_t stream) {
     constexpr int GroupQueries = kGroupRows / GroupHeadsPerKv;
     constexpr int bytes        = grouped_smem_bytes<Storage>();
-    static_assert(bytes <= 99 * 1024, "grouped prefix CTA shared memory on sm_120/sm_121");
+    static_assert(bytes <= 99 * 1024, "grouped prefix CTA shared memory on sm_121");
     static const cudaError_t configured = [&] {
         const cudaError_t e1 = cudaFuncSetAttribute(qsa_grouped_prefix_kernel<Storage, GroupHeadsPerKv>,
                                                     cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
@@ -2307,7 +2307,7 @@ void launch_split(const Tensor& q, const QsaKVLayer& layer, const QsaBatch& batc
                   int stages_choice) {
     const auto run = [&]<int Stages>() {
         constexpr int bytes = prompt_smem_bytes<Storage, Stages, SplitD, PairSparse>();
-        static_assert(bytes <= 99 * 1024, "one CTA's shared memory on sm_120");
+        static_assert(bytes <= 99 * 1024, "one CTA's shared memory on sm_121");
         static const cudaError_t configured = [&] {
             const cudaError_t e1 = cudaFuncSetAttribute(
                 qsa_prompt_kernel<Storage, Stages, SplitD, SkipGroupQueries, PairSparse, SkipSparsePair, SkipFp8Tc16>,

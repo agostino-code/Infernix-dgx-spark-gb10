@@ -1346,43 +1346,4 @@ void lora_shrink(const Tensor& x, const LoraShrinkWeight& a, Tensor& u, cudaStre
     detail::launch_split(x, a, u, stream);
 }
 
-LoraAddend lora_row_range(const LoraAddend& addend, std::int32_t first_row, std::int32_t rows) {
-    LoraAddend out = addend;
-    out.b          = static_cast<const std::uint16_t*>(addend.b) + static_cast<std::int64_t>(first_row) * addend.rank;
-    out.segments   = 0;
-    out.segment    = {};
-    for (int s = 0; s < addend.segments; ++s) {
-        const LoraSegment& seg = addend.segment[s];
-        if (seg.row_end <= first_row) { continue; }
-        const std::int32_t end = std::min(seg.row_end, first_row + rows) - first_row;
-        out.segment[out.segments++] = LoraSegment{end, seg.u_offset, seg.scale};
-        if (end == rows) { break; }
-    }
-    return out;
-}
-
-void validate_lora_addend(const LoraAddend& addend, std::int32_t parent_rows, std::int32_t tokens) {
-    const auto fail = [](const std::string& what) { throw std::invalid_argument("LoRA addend: " + what); };
-    if (addend.b == nullptr || addend.u == nullptr) { fail("B and U are required"); }
-    // The terms copy B's rows and U's columns in 16-byte pieces (8 values).
-    if (reinterpret_cast<std::uintptr_t>(addend.b) % 16 != 0 || reinterpret_cast<std::uintptr_t>(addend.u) % 16 != 0) {
-        fail("B and U must be 16-byte aligned");
-    }
-    if (addend.rank <= 0 || addend.rank % 16 != 0 || addend.rank > kLoraMaxRank) {
-        fail("the padded rank must be a positive multiple of 16 up to " + std::to_string(kLoraMaxRank));
-    }
-    if (addend.u_rows <= 0 || addend.u_rows % 8 != 0) { fail("U's rows must be a positive multiple of 8"); }
-    if (tokens <= 0) { fail("no columns"); }
-    if (addend.segments <= 0 || addend.segments > 4) { fail("one to four segments"); }
-    std::int32_t begin = 0;
-    for (int s = 0; s < addend.segments; ++s) {
-        const LoraSegment& seg = addend.segment[s];
-        if (seg.row_end <= begin || seg.row_end % 16 != 0) { fail("segment ends must increase in steps of 16 rows"); }
-        if (seg.u_offset >= 0 && (seg.u_offset + addend.rank > addend.u_rows)) { fail("a segment's U rows overrun U"); }
-        if (seg.u_offset >= 0 && seg.u_offset % 8 != 0) { fail("a segment's U offset must be a multiple of 8"); }
-        begin = seg.row_end;
-    }
-    if (begin != parent_rows) { fail("the segments must cover the parent's " + std::to_string(parent_rows) + " rows"); }
-}
-
 } // namespace infernix::ops

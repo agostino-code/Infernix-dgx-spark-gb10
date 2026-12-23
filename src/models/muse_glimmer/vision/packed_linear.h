@@ -21,11 +21,11 @@ void packed_linear_cuda(const Weight& matrix, const std::uint16_t* input, const 
                         std::uint16_t* output, std::uint32_t tokens, MxActivation mx,
                         std::span<std::byte> workspace, cudaStream_t stream);
 
-// Private opt-in: on sm_120a, tries the released dynamic MXFP8 QKV/O/FC2 packed
+// Private opt-in: on DGX Spark (sm_121a), tries the released dynamic MXFP8 QKV/O/FC2 packed
 // shapes, uses the same activation workspace as the scalar path, and leaves inputs and
 // outputs untouched on a false (no launch). Explicit A16/W4A16 always return false;
 // their caller keeps the existing path. A synchronous validation/launch error propagates.
-[[nodiscard]] bool try_packed_vision_mxfp8_sm120a(const Weight& matrix, const std::uint16_t* input,
+[[nodiscard]] bool try_packed_vision_mxfp8_tc(const Weight& matrix, const std::uint16_t* input,
     const std::uint16_t* bias, std::uint16_t* output, std::uint32_t tokens, MxActivation mx,
     std::span<std::byte> workspace, cudaStream_t stream);
 

@@ -59,7 +59,7 @@ using bf16 = __nv_bfloat16;
 constexpr int kWarps        = 8;      // K split of an item
 constexpr int kThreads      = kWarps * 32;
 constexpr int kItemRows     = 16;     // one m16 row tile
-constexpr int kSharedBudget = 101376; // a CTA's dynamic shared memory on sm_120 (99 KB)
+constexpr int kSharedBudget = 101376; // a CTA's dynamic shared memory on sm_121 (99 KB)
 
 // A width's item: its K split over the warps, its stage of the ring (16 rows of codes, then their scales), the ring's
 // stages, and the 8-column tiles of a pass: what the registers (Tiles * kWarpGroups * 4 of the columns' int8 copy a

@@ -127,7 +127,7 @@ infernix_bench --weights <artifact.ninfer>
           [--grammar-file <path> | --json-schema-file <path> | --json-object | --regex <pattern> | --choice <text> ...]
           [--mixed-constraints]
           [--max-ctx <tokens>] [--prefill-chunk <tokens>]
-          [--kv-dtype <bf16|int8|fp8|nvfp4|k8v4|vq2|k4v2>] [--use-original-int8-prefill-kernel]
+          [--kv-dtype <bf16|int8|fp8|nvfp4|k8v4|k4v2>] [--use-original-int8-prefill-kernel]
           [--use-original-nvfp4-prefill-kernel] [--prefill-split-workspace-mib <n>]
           [--reproducible] [--fast-path <name>]...
           [--spec <mtp|dflash|dflash2> --draft-tokens <n>] [--lm-head-draft]
@@ -922,7 +922,7 @@ cmake --build build --parallel --target infernix_packed_softmax_attention_bench
 `infernix_qsa_attention_bench` measures Qwen3.8-Flash-Next's public QSA attention (24/2 heads, D256,
 a 4 x 128 indexer, budget 2048 in blocks of 4) for one row of W columns at the end of a C-token
 context, in any KV storage:
-- It reports the whole call (selection, attention, merge; for vq2/k4v2 also the Op's own append,
+- It reports the whole call (selection, attention, merge; for k4v2 also the Op's own append,
   with a zeroed exact window) and the selection alone. Their difference is attention and merge.
 - Every sample is a captured graph launched after an L2 flush.
 - W = 1 is decode, 5 or 8 verification, and 86 or more columns the Tensor Core prompt route.

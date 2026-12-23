@@ -16,7 +16,8 @@ python tools/ablate/ablate.py choose RUN --trial 42 --out sidecars --name my-cut
 python tools/ablate/ablate.py --help                   # every command: list, pin, grade, chat, eval, export, gate
 ```
 
-Run the fitting tools from the command line. The launcher pairs an existing gate with a PEFT adapter. `prompts/harmbench-counterparts.txt` is the harmless half of the `harmbench-pairs` preset (its
+Run the fitting tools from the command line; `infernix-serve --dynamic-lora` pairs an existing gate with a PEFT
+adapter. `prompts/harmbench-counterparts.txt` is the harmless half of the `harmbench-pairs` preset (its
 sha256 is pinned in `datasets.py`).
 
 `ablatelib/` holds the parts: `production.py` reads the production setup, `serve_flags.py` classifies every

@@ -2,10 +2,8 @@
 
 #include "models/muse_glimmer/vision/mx_tensorcore_geometry.h"
 #include "ops/common/canonical_math.h"
-#if defined(INFERNIX_MUSE_VISION_MX_SM120A)
 #include "ops/common/mma.cuh"
 #include "ops/linear/mxfp8/mxfp8_format.h"
-#endif
 
 #include <cmath>
 #include <cstdint>
@@ -129,7 +127,6 @@ __global__ void projection(const std::uint16_t* x, const std::uint16_t* bias, st
     }
 }
 
-#if defined(INFERNIX_MUSE_VISION_MX_SM120A)
 // A CTA computes 64 output channels by 8, 16 or 32 input tokens. Each warp reuses
 // its raw weight registers and scale across up to four independent token fragments.
 // Row-major checkpoint codes and the 16-row transposed scale plane are consumed
@@ -210,8 +207,6 @@ bool overlap(const void* a, std::uint64_t a_bytes, const void* b, std::uint64_t 
     const auto x = reinterpret_cast<std::uintptr_t>(a), y = reinterpret_cast<std::uintptr_t>(b);
     return x <= y ? y - x < a_bytes : x - y < b_bytes;
 }
-#endif
-
 } // namespace
 
 std::size_t packed_linear_cuda_workspace(const Weight& w, std::uint32_t tokens, MxActivation mode) {
@@ -254,8 +249,7 @@ void packed_linear_cuda(const Weight& w, const std::uint16_t* input, const std::
     check_cuda(cudaGetLastError(), "Muse packed vision projection launch");
 }
 
-#if defined(INFERNIX_MUSE_VISION_MX_SM120A)
-bool try_packed_vision_mxfp8_sm120a(const Weight& w, const std::uint16_t* input, const std::uint16_t* bias,
+bool try_packed_vision_mxfp8_tc(const Weight& w, const std::uint16_t* input, const std::uint16_t* bias,
     std::uint16_t* output, std::uint32_t tokens, MxActivation mode, std::span<std::byte> workspace, cudaStream_t stream) {
     if (mode != MxActivation::DynamicE4M3 || w.qtype != QType::FP8_E4M3FN_G32_E8M0 ||
             !detail::muse_mx_tensorcore_shape(w.n, w.k) || tokens == 0 || tokens > detail::kMxMaxTokens) {
@@ -287,7 +281,7 @@ bool try_packed_vision_mxfp8_sm120a(const Weight& w, const std::uint16_t* input,
     check_cuda(cudaGetDevice(&device), "Muse MXFP8 Tensor Core device");
     check_cuda(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device), "Muse MXFP8 Tensor Core major");
     check_cuda(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device), "Muse MXFP8 Tensor Core minor");
-    if (major != 12 || (minor != 0 && minor != 1)) { return false; }
+    if (major != 12 || minor != 1) { return false; }
 
     auto* x = reinterpret_cast<std::uint8_t*>(workspace.data());
     auto* xs = x + count;
@@ -305,9 +299,5 @@ bool try_packed_vision_mxfp8_sm120a(const Weight& w, const std::uint16_t* input,
     check_cuda(cudaGetLastError(), "Muse private MXFP8 Tensor Core projection launch");
     return true;
 }
-#else
-bool try_packed_vision_mxfp8_sm120a(const Weight&, const std::uint16_t*, const std::uint16_t*,
-    std::uint16_t*, std::uint32_t, MxActivation, std::span<std::byte>, cudaStream_t) { return false; }
-#endif
 
 } // namespace infernix::models::muse_glimmer::vision

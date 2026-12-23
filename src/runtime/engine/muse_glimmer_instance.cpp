@@ -363,7 +363,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
     };
 
     std::string error;
-    if (device.compute_capability() != 120 && device.compute_capability() != 121) { error = "Muse Glimmer 1.5 NVFP4 needs an SM120/SM121 device"; }
+    if (device.compute_capability() != 121) { error = "Muse Glimmer 1.5 NVFP4 needs a DGX Spark SM121 device"; }
     const auto host_tier = [&](const VramSnapshot& vram, bool start) -> HostTierSize {
         if (!cache.enabled) { return {}; }
         if (cache.host_capacity_bytes) { return {*cache.host_capacity_bytes, 0}; }

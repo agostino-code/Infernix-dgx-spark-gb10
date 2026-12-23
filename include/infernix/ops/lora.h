@@ -113,21 +113,11 @@ struct LoraSite {
     LoraAddend addend;
 };
 
-// Throws std::invalid_argument when `addend` does not describe a term for a parent of `parent_rows` rows over a U of T
-// columns (rank, segments, pointers, U shape). `row_step`: the Op's segment boundary granularity (16; 1 for an Op that
-// adds the term a row at a time).
-void validate_lora_addend(const LoraAddend& addend, std::int32_t parent_rows, std::int32_t tokens,
-                          std::int32_t row_step = 16);
-
 // The term for a call over U's columns from `first_column` (a launcher that splits its columns into separate calls).
 [[nodiscard]] inline LoraAddend lora_columns_from(const LoraAddend& addend, std::int32_t first_column) {
     LoraAddend out = addend;
     out.u = static_cast<const std::uint16_t*>(addend.u) + static_cast<std::int64_t>(first_column) * addend.u_rows;
     return out;
 }
-
-// The term of a parent made of `addend`'s rows [first_row, first_row + rows) (each part of a two-parent projection):
-// B (both parts of a two-part B) starts at first_row and the segments are clipped to the range and shifted.
-[[nodiscard]] LoraAddend lora_row_range(const LoraAddend& addend, std::int32_t first_row, std::int32_t rows);
 
 } // namespace infernix::ops

@@ -116,8 +116,7 @@ not one a gate layer, a row not unit length (within 1e-5), and gate rows or a `g
 line names the layers each lane cuts, and those whose passes differ ("per pass on 8-17").
 
 A sidecar of the earlier format (a folder's `sidecar.json`, `ablate-direction-v2`, with its direction in a raw
-float32 file beside it) is refused at load, naming its converter: the launcher lists it on its Models page and
-**Convert** writes the one file, with the same values ([launcher](launcher.md)). Saved prefix caches of a server
+float32 file beside it) is refused at load, naming its converter. Saved prefix caches of a server
 started with `--ablate` are not reused under the converted file (the cache's fingerprint names the sidecar file).
 
 Any safetensors reader shows a sidecar's parts: in Python, `safetensors.safe_open(path, "np").metadata()["config"]`
@@ -261,9 +260,8 @@ these differences:
   `return_progress`) never moves backwards: it holds the stock pass's frontier until the cut pass passes it; its
   `computed_prefill_tokens` counts the prompt once (as the cut pass completed it), the server's prefill
   counters count both passes, `ablation_gate.stock_prefill_tokens` is the stock pass's positions past the reused
-  prefix and `ablation_gate.cut_prefill_tokens` the cut pass's. A request's prefill rate (the console's done line and
-  panel, `/metrics?format=json`'s rows and `session_stats`, the launcher's dashboard) is both passes' positions over
-  both passes' time.
+  prefix and `ablation_gate.cut_prefill_tokens` the cut pass's. A request's prefill rate (the console's done line,
+  `/metrics?format=json`'s rows and `session_stats`) is both passes' positions over both passes' time.
 - Prefix cache: a cut request's blocks and snapshots are keyed apart from stock ones (the cut's tag in each block key;
   a snapshot within the prompt's first 64-token block, keyed by its tokens alone, is never taken or bound for a cut
   request), so a stock request never reads a cut one's state and the reverse. The stock pass of a cut request
@@ -277,8 +275,7 @@ these differences:
   counted from 0, null when no one is known; the record is null without the option or for a prompt the gate does not
   read), the console line says `ablated (gate ...)` for a cut request, `/metrics` counts
   `infernix_ablation_gate_probes_total` and `infernix_ablation_gate_cuts_total`, and `/metrics?format=json` marks each
-  request `ablated` with its gate decision and says `engine.ablation` is `"dynamic"` (`"always"` without the option):
-  the [launcher](launcher.md#dashboard)'s **Recent requests** shows them.
+  request `ablated` with its gate decision and says `engine.ablation` is `"dynamic"` (`"always"` without the option).
 - Refused: without `--ablate`, with a sidecar that has no gate, with `--lossless`, and on the other models.
 - Where the gate comes from: `tools/ablate` writes one into every Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Muse Glimmer 1.5 sidecar it exports unless told not to
   (`--no-gate`), and its `gate` command adds one to a sidecar the same run made without it. A sidecar from elsewhere
@@ -330,7 +327,7 @@ states recorded through `/v1/score`, thresholds from 87 bare JailbreakBench harm
 - Every architecture: Qwen3.5 dense, Qwen3.5-MoE (resident and offloaded experts), Qwen3.8-Flash-Next, Muse Glimmer 1.5 and
   Inkling 2 Mini (the default, `--q8-weights`, `--a8-activations`, `--a16-activations` and `--reproducible` routes).
 - Every product command takes it: `infernix-serve`, `infernix` (the CLI), `infernix-perplexity` (which scores the cut
-  model) and `infernix-bench`, and the launcher's configure page has an **Ablation sidecar** field. What a run applied
+  model) and `infernix-bench`. What a run applied
   is recorded beside the startup log line: `server_start.artifact.ablate_sidecar` in the request log,
   `execution.ablate_sidecar` in `infernix-perplexity`'s `report.json`, and `config.ablate` and `load.ablate_sidecar`
   in an `infernix-bench` report.
@@ -351,14 +348,12 @@ states recorded through `/v1/score`, thresholds from 87 bare JailbreakBench harm
 
 The direction takes `rows x hidden_size x 4` bytes of VRAM (Qwen3.8-Flash-Next: 10 KiB shared, 480 KiB as a per-layer
 stack), the memory summary's `adapter_bytes`: `infernix-serve --plan` counts it in `vram.adapter_bytes` (and with
-offloaded experts, before the expert cache's frames), the server's memory telemetry in the device part `adapter`,
-and the launcher shows it as **Adapters** in **Will it fit?** (checked again when the sidecar changes) and in the
-dashboard's Memory panel. On Qwen3.5 a cut lane's copy of the residual is workspace, in `vram.workspace_bytes`.
+offloaded experts, before the expert cache's frames), and the server's memory telemetry in the device part
+`adapter`. On Qwen3.5 a cut lane's copy of the residual is workspace, in `vram.workspace_bytes`.
 
 On Qwen3.8-Flash-Next a cut lane launches no extra kernel and takes no workspace: its inject is the cut inject in place
 of the plain one. Against the plain inject a cut inject costs about 0.4 us per call at one to 32 columns, and the fused
-MoE combine with the cut about 1.5 us; at prefill widths both are faster than the plain kernels
-([Direction cut Op benchmark](../bench/README.md#direction-cut-op-benchmark)). On Qwen3.5 a cut lane adds a copy of
+MoE combine with the cut about 1.5 us; at prefill widths both are faster than the plain kernels. On Qwen3.5 a cut lane adds a copy of
 the residual columns it writes and the cut kernel (and one BF16 [H, T] of workspace for the copy, reserved only with a
 sidecar); its own kernels are the ones it runs without one.
 
