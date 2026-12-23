@@ -33,7 +33,7 @@ Model selections for `--model` / `--models` (comma-separated or repeated):
 | `qwen` | Qwen3.8-Flash-Next FastQ-RHT16 (3 shards) + shared n-gram volume + DFlash2 drafter | `presets/qwen3.8-fastq.sh` |
 | `qwen4` | Qwen4-35B-A3B FastQ-RHT16 + n-gram volume + DFlash2-IncoAI, DSpine2, Multilingual-Fix LoRA (`peft/`) | `presets/qwen4-35b-a3b.sh` |
 | `inkling2` | Inkling 2 Mini + DFlash2 drafter | `presets/inkling2-mini.sh` |
-| `nemochonk-nano` | NemoChonk-Nano-95B-A7B-Preview NVFP4 (2 shards) | `presets/nemochonk-nano.sh` |
+| `nemochonk-nano` | NemoChonk-Nano-95B-A7B-Preview NVFP4 (2 shards) + DFlash2 drafter | `presets/nemochonk-nano.sh` |
 | `muse-glimmer` | Muse Glimmer 1.5 30B NVFP4 (text + vision + DFlash2 in one file) | `presets/muse-glimmer.sh` |
 
 `qwen` is the download selection for Qwen3.8-Flash-Next. The build configures `build-native` with
@@ -71,6 +71,7 @@ The repositories and default destinations under `models/`:
 | Qwen4 Multilingual-Fix LoRA | `LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA` | `Qwen4-35B-A3B-Multilingual-Fix-LoRA/peft/` | 18.5 MB |
 | Inkling 2 Mini | `wallawalla47/Inkling-2-Mini-Infernix` | `Inkling-2-Mini-Infernix/` | 20.29 GB + 515.1 MB drafter |
 | NemoChonk-Nano-95B-A7B-Preview | `agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix` | `NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix/` | 2 shards, 57.44 GB |
+| NemoChonk-Nano DFlash2 | `eugene-kamenev/NemoChonk-Nano-95B-A7B-DFlash2-Infernix` | `NemoChonk-Nano-95B-A7B-DFlash2-Infernix/` | 752.3 MB |
 | Muse Glimmer 1.5 30B | `wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix` | `Muse-Glimmer-1.5-30B-NVFP4-Infernix/` | 19.30 GB |
 
 The Muse Glimmer download also contains its `config.json`, `README.md`, `LICENSE`, `NOTICE`, and

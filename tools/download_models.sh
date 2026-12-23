@@ -5,7 +5,7 @@
 #   ./tools/download_models.sh --qwen          # Qwen3.8-Flash-Next FastQ-RHT16, n-gram volume and DFlash2 drafter
 #   ./tools/download_models.sh --qwen4         # Qwen4-35B-A3B NVFP4 FastQ-RHT16, n-gram volume, DFlash2-IncoAI/DSpine2 drafters and optional LoRA
 #   ./tools/download_models.sh --inkling2      # Inkling 2 Mini and its DFlash2 drafter
-#   ./tools/download_models.sh --nemochonk-nano # NemoChonk-Nano-95B-A7B-Preview NVFP4 (alias: nemochonk-nano)
+#   ./tools/download_models.sh --nemochonk-nano # NemoChonk-Nano-95B-A7B-Preview NVFP4 + DFlash2 companion (alias: nemochonk-nano)
 #   ./tools/download_models.sh --muse-glimmer  # Muse Glimmer 1.5 30B NVFP4 (text, vision and DFlash2 in one file)
 #   ./tools/download_models.sh --check         # verify what is present (names and sizes); download nothing
 #   DEST=/data/models ./tools/download_models.sh
@@ -55,6 +55,7 @@ QWEN4_DSPINE2_REPO="wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix"
 QWEN4_LORA_REPO="LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA"
 INKLING_REPO="wallawalla47/Inkling-2-Mini-Infernix"
 NEMOCHONK_NANO_REPO="agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix"
+NEMOCHONK_DFLASH2_REPO="eugene-kamenev/NemoChonk-Nano-95B-A7B-DFlash2-Infernix"
 MUSE_GLIMMER_REPO="wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix"
 QWEN_DIR="$DEST/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix"
 QWEN4_DIR="$DEST/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix"
@@ -64,6 +65,7 @@ QWEN4_DSPINE2_DIR="$DEST/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix"
 QWEN4_LORA_DIR="$DEST/Qwen4-35B-A3B-Multilingual-Fix-LoRA"
 INKLING_DIR="$DEST/Inkling-2-Mini-Infernix"
 NEMOCHONK_NANO_DIR="$DEST/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix"
+NEMOCHONK_DFLASH2_DIR="$DEST/NemoChonk-Nano-95B-A7B-DFlash2-Infernix"
 MUSE_GLIMMER_DIR="$DEST/Muse-Glimmer-1.5-30B-NVFP4-Infernix"
 
 check_file() { # path expected-bytes label
@@ -116,6 +118,7 @@ check_nemochonk_nano() {
     check_file "$NEMOCHONK_NANO_DIR/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix.infernix" 32000000000 "NemoChonk-Nano shard 0" || ok=1
     check_file "$NEMOCHONK_NANO_DIR/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix.infernix.part-0001" 25439320320 "NemoChonk-Nano shard 1" || ok=1
     check_file "$NEMOCHONK_NANO_DIR/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix.infernix.conversion.json" 17218341 "NemoChonk-Nano conversion report" || ok=1
+    check_file "$NEMOCHONK_DFLASH2_DIR/NemoChonk-Nano-95B-A7B-DFlash2-Infernix.infernix" 752301056 "NemoChonk-Nano DFlash2 drafter" || ok=1
     return $ok
 }
 
@@ -173,6 +176,8 @@ fi
 if [[ $WANT_NEMOCHONK_NANO -eq 1 ]]; then
     echo "== $NEMOCHONK_NANO_REPO -> $NEMOCHONK_NANO_DIR"
     hf download "$NEMOCHONK_NANO_REPO" --local-dir "$NEMOCHONK_NANO_DIR"
+    echo "== $NEMOCHONK_DFLASH2_REPO -> $NEMOCHONK_DFLASH2_DIR"
+    hf download "$NEMOCHONK_DFLASH2_REPO" --local-dir "$NEMOCHONK_DFLASH2_DIR"
 fi
 if [[ $WANT_MUSE_GLIMMER -eq 1 ]]; then
     echo "== $MUSE_GLIMMER_REPO -> $MUSE_GLIMMER_DIR"
