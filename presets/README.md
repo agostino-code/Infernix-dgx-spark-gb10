@@ -31,30 +31,6 @@ PORT=8000 ./presets/qwen3.8-fastq-262k-4lane.sh --reasoning-effort medium
 The binary listens on `127.0.0.1:8080` by default. Set `HOST`/`PORT` (or pass `--host`/`--port`) to
 change it. `_qwen3_8_common.sh` is the shared launcher and is not meant to be run on its own.
 
-## Qwen3.8-Flash-Next abliterated (uncensored, Huihui)
-
-The `qwen3.8-uncensored-*.sh` launchers run the Huihui-abliterated NVIDIA FP4-Local conversion
-(`wallawalla47/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix`, three parts) with the same
-recipes, serving profiles and shared n-gram volume as the FastQ launchers above:
-
-| Script | Recipe | Use |
-|---|---|---|
-| `qwen3.8-uncensored-262k-1lane.sh` | `qwen3.8-fastq-262k-1lane.toml` | one session at the full native 262,144-token window |
-| `qwen3.8-uncensored-1m-1lane.sh` | `qwen3.8-fastq-1m-1lane.toml` | one session at the YaRN-extended 1,048,576-token window |
-| `qwen3.8-uncensored-524k-2lane.sh` | `qwen3.8-fastq-524k-2lane.toml` | two sessions at the YaRN-extended 524,288-token window |
-| `qwen3.8-uncensored-262k-4lane-524k-pool.sh` | `qwen3.8-fastq-262k-4lane-524k-pool.toml` | four lanes at the native window sharing one 524K-token KV pool |
-| `qwen3.8-uncensored-262k-4lane.sh` | `qwen3.8-fastq-262k-4lane.toml` | four sessions, each at the full native window |
-| `qwen3.8-uncensored-262k-8lane-nvfp4.sh` | `qwen3.8-fastq-262k-8lane-nvfp4.toml` | eight subagent sessions, NVFP4 KV |
-| `qwen3.8-uncensored-exact.sh` | `qwen3.8-fastq-exact.toml` | deterministic reference route: BF16 KV, no fast paths, no speculation |
-
-Download it once with `./tools/download_models.sh --uncensored`. The artifact is the bit-exact NVIDIA
-FP4-Local checkpoint with Huihui's abliteration (the card measures +0.21 % perplexity, KL 0.018 and
-95.2 % top-1 agreement against the non-abliterated conversion). It has no guardrails: it answers
-requests the aligned model declines, and its output is unfiltered. `MODEL`/`NGRAM` override the
-defaults; the shared Qwen3.8 n-gram now lives in
-`models/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-Infernix/`. The orcarouter uncensored
-conversion or another drive can be selected with those overrides.
-
 ## Qwen4-35B-A3B (NVFP4 FastQ-RHT16)
 
 The `qwen4-35b-a3b-*.sh` launchers run the NVFP4 FastQ-RHT16 artifact (one `.infernix` file plus its
@@ -145,10 +121,6 @@ draft length, and vision enabled (images and video). Download the artifact first
 | `PORT` | the binary's default (`8080`) |
 | `INFERNIX_DRAFT_EXPERT_PRUNE` | `0.10` (`0.0` for `qwen3.8-fastq-exact.sh`) |
 | `EXPERT_TAIL_SKIP` | `0` (off; passed as `--expert-tail-skip` when non-zero) |
-
-The `qwen3.8-uncensored-*.sh` launchers default `MODEL` to the Huihui artifact (part 1 of 3 under
-`models/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix/`) and `NGRAM` to the shared volume;
-the other variables and the `expert-a4-activations`/exact-route behavior of the recipes apply unchanged.
 
 The launchers export `INFERNIX_DRAFT_EXPERT_PRUNE` (the repository's default draft-expert pruning on
 GB10) and pin it to `0` for the qwen3.8-fastq-exact route, because the prune is a fast path that would
