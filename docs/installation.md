@@ -84,10 +84,10 @@ Each locally served model has one launcher in [`presets/`](../presets/README.md)
 reads the matching TOML recipe in [`recipes/`](../recipes/README.md). Download everything once, then:
 
 ```bash
-# Qwen3.8-Flash-Next: 4 lanes at native 262K, 524K FP8 KV pool, DFlash2 + n-gram, A8 activations
+# Qwen3.8-Flash-Next: 8 lanes at native 262K, 2M NVFP4 KV pool, DFlash2 + 31-token n-gram, A8
 ./presets/qwen3.8-fastq.sh
 
-# Qwen4-35B-A3B: 8 lanes, 262K context, 524K shared FP8 KV pool, DFlash2-IncoAI, --ban-cjk
+# Qwen4-35B-A3B: 4 lanes, native 1M context, INT8 KV auto pool, DFlash2-IncoAI, --ban-cjk
 ./presets/qwen4-35b-a3b.sh
 
 # Optional Multilingual-Fix lm_head LoRA, off by default:
@@ -97,13 +97,13 @@ QWEN4_LORA=/path/to/peft QWEN4_LORA_SCALE=0.8 ./presets/qwen4-35b-a3b.sh
 # DSpine2 alternative to the default DFlash2-IncoAI drafter:
 QWEN4_SPEC=dspine ./presets/qwen4-35b-a3b.sh
 
-# Muse Glimmer 1.5 30B: 4 lanes, 1M context, INT8 KV, DFlash2, vision
+# Muse Glimmer 1.5 30B: 8 lanes, 1M context, INT8 KV, DFlash2, vision
 ./presets/muse-glimmer.sh
 
-# NemoChonk-Nano-95B-A7B-Preview: 8 lanes, 262K context, DFlash2 drafter, vision, MTP + n-gram
+# NemoChonk-Nano-95B-A7B-Preview: 4 lanes, native 1M context, DFlash2 drafter, vision, MTP + n-gram
 ./presets/nemochonk-nano.sh
 
-# Inkling 2 Mini: Eugene's single window (1 lane, 1,048,576 tokens, INT8 KV, DFlash2)
+# Inkling 2 Mini: 4 lanes at the native 1M tokens (4,194,304-token INT8 pool), DFlash2, vision
 ./presets/inkling2-mini.sh
 ```
 

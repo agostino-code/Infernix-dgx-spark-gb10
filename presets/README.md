@@ -7,11 +7,11 @@ passed through.
 
 | Model | Launcher | Recipe | Selected profile |
 |---|---|---|---|
-| Qwen3.8-Flash-Next | [`qwen3.8-fastq.sh`](qwen3.8-fastq.sh) | [`qwen3.8-fastq.toml`](../recipes/qwen3.8-fastq.toml) | 4 lanes at the native 262,144-token window, shared 524K FP8 KV pool, DFlash2 + 63-token n-gram drafts, A4 experts, A8 activations |
-| Qwen4-35B-A3B | [`qwen4-35b-a3b.sh`](qwen4-35b-a3b.sh) | [`qwen4-35b-a3b.toml`](../recipes/qwen4-35b-a3b.toml) | 8 lanes at 262,144 tokens, shared 524K FP8 KV pool, DFlash2-IncoAI + 63-token n-gram drafts, A4 experts, A8 prefill, `--ban-cjk`, vision |
-| Inkling 2 Mini | [`inkling2-mini.sh`](inkling2-mini.sh) | [`inkling2-mini.toml`](../recipes/inkling2-mini.toml) | one lane at the native 1,048,576-token window, INT8 KV, W4 weights, vision, DFlash2 drafter |
-| NemoChonk-Nano-95B-A7B-Preview | [`nemochonk-nano.sh`](nemochonk-nano.sh) | [`nemochonk-nano.toml`](../recipes/nemochonk-nano.toml) | 8 lanes at 262,144 max context, shared 512K FP8 KV pool, vision, 20,480-token prefill chunks, DFlash2 companion drafter + SuffixAutomaton n-gram |
-| Muse Glimmer 1.5 30B | [`muse-glimmer.sh`](muse-glimmer.sh) | [`muse-glimmer-1.5-30b.toml`](../recipes/muse-glimmer-1.5-30b.toml) | 4 lanes at the native 1,048,576-token window, INT8 KV, vision, bundled DFlash2 drafter |
+| Qwen3.8-Flash-Next | [`qwen3.8-fastq.sh`](qwen3.8-fastq.sh) | [`qwen3.8-fastq.toml`](../recipes/qwen3.8-fastq.toml) | 8 lanes at the full native 262,144-token window, 2M NVFP4 KV pool, DFlash2 + 31-token n-gram drafts, A4 experts, A8 activations |
+| Qwen4-35B-A3B | [`qwen4-35b-a3b.sh`](qwen4-35b-a3b.sh) | [`qwen4-35b-a3b.toml`](../recipes/qwen4-35b-a3b.toml) | 4 lanes at the native 1,048,576-token window, INT8 KV auto pool, DFlash2-IncoAI + 63-token n-gram drafts, A4 experts, A8 prefill, `--ban-cjk`, vision |
+| Inkling 2 Mini | [`inkling2-mini.sh`](inkling2-mini.sh) | [`inkling2-mini.toml`](../recipes/inkling2-mini.toml) | 4 lanes at the native 1,048,576-token window (4M INT8 KV pool), W4 weights, vision, DFlash2 drafter |
+| NemoChonk-Nano-95B-A7B-Preview | [`nemochonk-nano.sh`](nemochonk-nano.sh) | [`nemochonk-nano.toml`](../recipes/nemochonk-nano.toml) | 4 lanes at the native 1,048,576 max context, shared CUDA VMM FP8 KV pool (`kv-capacity = "auto"`), vision, 20,480-token prefill chunks, DFlash2 companion drafter + SuffixAutomaton n-gram (MTP fallback; `--spec off/mtp/dflash2` overrides) |
+| Muse Glimmer 1.5 30B | [`muse-glimmer.sh`](muse-glimmer.sh) | [`muse-glimmer-1.5-30b.toml`](../recipes/muse-glimmer-1.5-30b.toml) | 8 lanes at the native 1,048,576-token window, INT8 KV, vision, bundled DFlash2 drafter |
 
 Build `infernix-serve` first, download the matching artifact with
 [`../tools/download_models.sh`](../tools/download_models.sh), then start the launcher:

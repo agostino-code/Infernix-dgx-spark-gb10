@@ -1,7 +1,8 @@
-# Qwen4-35B-A3B NVFP4 FastQ-RHT16 on DGX Spark GB10 — the best llama-benchy profile.
-# Eight lanes at 262,144 tokens sharing a 524,288-token FP8 KV pool, the DFlash2-IncoAI drafter with
+# Qwen4-35B-A3B NVFP4 FastQ-RHT16 on DGX Spark GB10 — native 1M window, maximum even concurrency.
+# Four lanes at the model's native 1,048,576-token window (2^20, no YaRN), INT8 KV with an automatic
+# pool sized to max-context x max-concurrency, the DFlash2-IncoAI drafter with
 # lm-head drafting, 63-token n-gram proposals, A4 routed experts, A8 activations and 4,096-token
-# prefill chunks. `ban-cjk = true` refuses CJK, kana, hangul and fullwidth characters in the
+# prefill chunks. Six or eight 1M lanes do not fit the 128 GiB unified pool. `ban-cjk = true` refuses CJK, kana, hangul and fullwidth characters in the
 # Qwen4Exp sampler (66,541 of 248,077 tokens) so a Latin-script answer cannot drift into Chinese.
 # The Multilingual-Fix lm_head LoRA is deliberately NOT configured here: the launcher keeps it
 # optional and off by default (QWEN4_LORA=1 enables it at scale 0.8). The launcher also enables the
@@ -22,10 +23,10 @@ expert-a4-activations = true
 a8-activations = true
 content-guard = "stop"
 vision = true
-max-context = 262144
-max-concurrency = 8
-kv-capacity = 524288
-kv-dtype = "fp8"
+max-context = 1048576
+max-concurrency = 4
+kv-capacity = "auto"
+kv-dtype = "int8"
 prefill-chunk = 4096
 default-max-tokens = 65536
 decode-share = 0.5

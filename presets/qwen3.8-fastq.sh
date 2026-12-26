@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Qwen3.8-Flash-Next FastQ-RHT16 launcher — fastest measured GB10 profile:
-# 4 lanes at the native 262,144-token window sharing a 524,288-token FP8 KV pool, DFlash2 drafter,
-# 63-token n-gram drafts, A4 routed experts and A8 activations with the fast-path bundle.
+# Qwen3.8-Flash-Next FastQ-RHT16 launcher — eight-lane GB10 profile:
+# 8 lanes at the full native 262,144-token window (NVFP4 KV, 2,097,152-token pool), DFlash2 drafter,
+# 31-token n-gram drafts, A4 routed experts and A8 activations with the fast-path bundle.
 # Usage: ./presets/qwen3.8-fastq.sh [infernix-serve options...]
 set -euo pipefail
 

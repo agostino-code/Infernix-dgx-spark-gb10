@@ -8,7 +8,7 @@ A from-scratch C++20/CUDA single-GPU inference engine retuned for the **NVIDIA D
 - **OpenAI & Anthropic HTTP Server**: `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, and `/v1/decide` with streaming, reasoning controls, tolerant tool-call recovery, and constrained decoding (JSON Schema, regex, GBNF, choice grammars).
 - **Multimodal Vision**: Built-in vision encoder support via `--vision`.
 - **Speculative Decoding**: Multi-Token Prediction (`--spec mtp`), DFlash2 companion drafting (`--spec dflash2 --draft-model`), and n-gram copy drafting.
-- **Muse Glimmer 1.5 30B**: Meta's NVFP4 vision-language model with its bundled DFlash2 drafter in one 19.3 GB artifact, served on DGX Spark at the native 1M-token window with INT8 KV, vision and 4 lanes (`./presets/muse-glimmer.sh`).
+- **Muse Glimmer 1.5 30B**: Meta's NVFP4 vision-language model with its bundled DFlash2 drafter in one 19.3 GB artifact, served on DGX Spark at the native 1M-token window with INT8 KV, vision and 8 lanes (`./presets/muse-glimmer.sh`).
 - **LoRA Adapters**: Runtime Hugging Face PEFT LoRA loading via `--lora <dir|adapter_model.safetensors>` with adjustable strength via `--lora-scale <float>` (supports `Qwen4ExpForCausalLM` `lm_head` adapters and Inkling 2).
 - **Hybrid Prefix Cache & Quantized KV**: Content-addressed 64-token KV + GDN/conv state snapshots across GPU, host RAM, and disk, with 6 KV cache formats (`bf16`, `fp8`, `int8`, `k8v4`, `nvfp4`, `k4v2`).
 
@@ -21,7 +21,7 @@ A from-scratch C++20/CUDA single-GPU inference engine retuned for the **NVIDIA D
 | **Qwen4-35B-A3B (Dense8)** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen4-35B-A3B-NVFP4-Dense8-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-Dense8-Infernix) | `Dense8` (`21.8 GiB`), `--vision`, W4A16 two-term A4R experts, PLE n-gram volume, MTP, DFlash2. |
 | **Qwen4-35B-A3B DFlash2** | `Qwen4ExpForCausalLM` (draft) | [eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix) | Companion DFlash2 draft artifact (`525 MiB`) for `Qwen4-35B-A3B` via `--spec dflash2 --draft-model`. |
 | **Inkling 2 Mini** | — | [wallawalla47/Inkling-2-Mini-Infernix](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix) | Pre-converted `.infernix` artifact. |
-| **NemoChonk-Nano-95B-A7B-Preview** | `NemoChonkForCausalLM` | [agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix](https://huggingface.co/agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix) | NVFP4 / MXFP4 MoE (`53.5 GiB`, 2 parts), `--vision` (Pixtral + Mistral3 `patch_merge`), FP8 KV & indexer (`PromptPv8`), FP16 GDP, MTP, DFlash2, SuffixAutomaton n-gram, `262K` context (`./tools/download_models.sh --nemochonk-nano`). |
+| **NemoChonk-Nano-95B-A7B-Preview** | `NemoChonkForCausalLM` | [agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix](https://huggingface.co/agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix) | NVFP4 / MXFP4 MoE (`53.5 GiB`, 2 parts), `--vision` (Pixtral + Mistral3 `patch_merge`), FP8 KV & indexer (`PromptPv8`), FP16 GDP, MTP, DFlash2, SuffixAutomaton n-gram, native `1M` context (`./tools/download_models.sh --nemochonk-nano`). |
 | **NemoChonk-Nano-95B-A7B DFlash2** | `NemoChonkForCausalLM` (draft) | [eugene-kamenev/NemoChonk-Nano-95B-A7B-DFlash2-Infernix](https://huggingface.co/eugene-kamenev/NemoChonk-Nano-95B-A7B-DFlash2-Infernix) | Companion 5-layer NVFP4+Q8 DFlash2 draft artifact (`752 MB`) for `NemoChonk-Nano-95B-A7B-Preview` via `--draft-model`; downloaded by `./tools/download_models.sh --nemochonk-nano`. |
 | **Muse Glimmer 1.5 30B** | `MuseGlimmerForConditionalGeneration` | [wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix](https://huggingface.co/wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix) | NVFP4 (`19.3 GiB`, one file with text, vision and DFlash2 drafter), `--vision`, `--kv-dtype int8`, `--spec dflash2 --draft-tokens auto`, native `1M` context (`./tools/download_models.sh --muse-glimmer`; preset `./presets/muse-glimmer.sh`). |
 | **Qwen3.5 / Qwen3.6 / Qwen3.8** | `Qwen3_5ForCausalLM`, `Qwen3_5MoeForCausalLM` | [huggingface.co/wallawalla47](https://huggingface.co/wallawalla47) | Dense and MoE checkpoints. |
@@ -103,23 +103,23 @@ matching artifact and companion files:
 ```bash
 ninja -C build-native infernix-serve
 
-# Qwen4-35B-A3B (FastQ-RHT16): 8 lanes at 262K, shared 524K FP8 KV pool, DFlash2-IncoAI, --ban-cjk
+# Qwen4-35B-A3B (FastQ-RHT16): 4 lanes at the native 1M window, INT8 KV auto pool, DFlash2-IncoAI, --ban-cjk
 ./tools/download_models.sh --qwen4
 ./presets/qwen4-35b-a3b.sh
 
-# Qwen3.8-Flash-Next (FastQ-RHT16): 4 lanes at native 262K, shared 524K FP8 KV pool, DFlash2
+# Qwen3.8-Flash-Next (FastQ-RHT16): 8 lanes at native 262K, 2M NVFP4 KV pool, DFlash2
 ./tools/download_models.sh --qwen
 ./presets/qwen3.8-fastq.sh
 
-# Inkling 2 Mini: one lane at the native 1M-token window, INT8 KV, DFlash2, vision
+# Inkling 2 Mini: 4 lanes at the native 1M window, 4M INT8 KV pool, DFlash2, vision
 ./tools/download_models.sh --inkling2
 ./presets/inkling2-mini.sh
 
-# NemoChonk-Nano-95B-A7B-Preview (NVFP4/MXFP4) + DFlash2 drafter: 8 lanes at 262K context
+# NemoChonk-Nano-95B-A7B-Preview (NVFP4/MXFP4) + DFlash2 drafter: 4 lanes at the native 1M context
 ./tools/download_models.sh --nemochonk-nano
 HOST=0.0.0.0 PORT=8080 ./presets/nemochonk-nano.sh
 
-# Muse Glimmer 1.5 30B (NVFP4): 4 lanes at the native 1M-token window, INT8 KV, DFlash2 and vision
+# Muse Glimmer 1.5 30B (NVFP4): 8 lanes at the native 1M-token window, INT8 KV, DFlash2 and vision
 ./tools/download_models.sh --muse-glimmer
 ./presets/muse-glimmer.sh
 ```

@@ -16,15 +16,16 @@ overrides.
 
 ## Selected profiles
 
-- **Qwen3.8-Flash-Next (`qwen3.8-fastq.toml`)**: the fastest measured GB10 profile — four lanes at
-  the native 262,144-token window sharing a 524,288-token FP8 KV pool, DFlash2 drafting, 63-token
-  n-gram proposals, A4 routed experts and A8 activations. The upstream-launcher measurement
-  (T=0.0, pp2k/tg128) recorded 3.48k tok/s prefill at pp2k and 4.06k at pp16k, with decode
-  c1 93.0–111.1, c2 146.8 and c4 204.3 tok/s. The target artifact is
-  `eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ`; `--qwen` also fetches the
-  matching DFlash2 drafter.
-- **Qwen4-35B-A3B (`qwen4-35b-a3b.toml`)**: eight lanes at 262,144 tokens sharing a 524,288-token
-  FP8 KV pool, DFlash2-IncoAI drafting with `lm-head-draft`, 63-token n-gram proposals, A4 routed
+- **Qwen3.8-Flash-Next (`qwen3.8-fastq.toml`)**: eight lanes at the full native 262,144-token
+  window (2,097,152 tokens resident), with a 2M NVFP4 KV pool, DFlash2 drafting, 31-token n-gram
+  proposals, A4 routed experts, A8 activations, 12,288-token prefill chunks and a 2 GiB n-gram
+  cache. NVFP4 KV is required at this size and changes output bits; validate with the quality gate
+  before scored work. The earlier four-lane FP8 measurements (3.48k tok/s pp2k, 4.06k pp16k,
+  decode c1 93.0–111.1, c2 146.8, c4 204.3 tok/s) are for that smaller profile. The target
+  artifact is `eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ`; `--qwen` also
+  fetches the matching DFlash2 drafter.
+- **Qwen4-35B-A3B (`qwen4-35b-a3b.toml`)**: four lanes at the model's native 1,048,576-token window
+  (2^20, no YaRN) with an INT8 KV pool sized to max-context x max-concurrency, DFlash2-IncoAI drafting with `lm-head-draft`, 63-token n-gram proposals, A4 routed
   experts, A8 activations, 4,096-token prefill chunks, vision and `content-guard = "stop"`.
   `ban-cjk = true` keeps CJK, kana, hangul and fullwidth tokens out of the Qwen4 sampler. The
   measured best `llama-benchy` profile recorded 158.4/236.8/335.2 decode tok/s at c1/c2/c4
@@ -32,19 +33,25 @@ overrides.
   for its accepted-length policy; the optional Multilingual-Fix `lm_head` LoRA is off unless
   `QWEN4_LORA=1` (or a PEFT path) is set, and the launcher drops `--fast-path screened-lm-head`
   when that adapter is active.
-- **Inkling 2 Mini (`inkling2-mini.toml`)**: the validated single-window profile — one lane at the
-  native 1,048,576-token context, INT8 KV (~16.5 GiB), W4 weights, vision, the DFlash2 drafter,
-  n-gram copy drafts 7/4, reasoning loop off and thinking preserved. No current `llama-benchy`
-  result exists for this artifact in this checkout; this is the validated configuration and is not
-  claimed as a measured throughput winner.
-- **NemoChonk-Nano-95B-A7B-Preview (`nemochonk-nano.toml`)**: eight lanes at 262,144 max context
-  with a 524,288-token shared block-paged FP8 prefix KV pool, 20,480-token prefill chunks, Pixtral +
-  Mistral3 `patch_merge` vision, FP16 GDP state, FP8 KV and indexer, DFlash2 companion drafter +
-  SuffixAutomaton n-gram and the GB10 fast-path environment defaults. `--nemochonk-nano` downloads
-  the target and the `NemoChonk-Nano-95B-A7B-DFlash2-Infernix` companion; the launcher passes
-  `--draft-model` and the recipe uses `spec = "dflash2"`. See the recipe and launcher for the
-  measured prefill/decode numbers and sampling alignment.
-- **Muse Glimmer 1.5 30B (`muse-glimmer-1.5-30b.toml`)**: four lanes at the native 1,048,576-token
+- **Inkling 2 Mini (`inkling2-mini.toml`)**: four lanes at the model's native 1,048,576-token window
+  (4,194,304-token INT8 KV pool; six or eight full 1M lanes do not fit in UMA),
+  W4 weights, vision, the DFlash2 drafter, n-gram copy drafts 7/4, reasoning loop off and thinking
+  preserved. No current `llama-benchy` result exists for this artifact in this checkout; this is
+  the validated configuration and is not claimed as a measured throughput winner.
+- **NemoChonk-Nano-95B-A7B-Preview (`nemochonk-nano.toml`)**: four lanes at the model's native
+  1,048,576 max context sharing one dynamic CUDA VMM physical KV pool (`kv-capacity = "auto"`:
+  main FP8 DSA KV, optional MTP KV when DFlash2 is inactive, and DFlash2 full-attention layer 4 KV
+  draw from one 2 MiB-granularity pool; fixed GDP state, FP8 scales, indexer `cached_idx`, and
+  DFlash2 cyclic sliding-window rings remain statically resident for CUDA Graph pointer stability;
+  the device prefix cache is bounded separately by `INFERNIX_NEMOCHONK_PREFIX_CACHE_MIB`, default
+  `8192` MiB), 20,480-token prefill chunks, Pixtral + Mistral3 `patch_merge` vision, FP16 GDP state,
+  FP8 KV and indexer, DFlash2 companion drafter (32K 3-bit hot drafter index, exact target screen)
+  + SuffixAutomaton n-gram, official Mistral 5 sampling (`temperature = 1.0`, `top-p = 1.0`,
+  `min-p = 0.005`), `reasoning-loop = "conclude"`, and thinking answer room enabled.
+  `--nemochonk-nano` downloads the target and the `NemoChonk-Nano-95B-A7B-DFlash2-Infernix`
+  companion; the launcher uses the DFlash2 profile when the companion is present, falls back to MTP
+  when it is absent, and accepts explicit `--spec off`/`--spec mtp`/`--spec dflash2` overrides.
+- **Muse Glimmer 1.5 30B (`muse-glimmer-1.5-30b.toml`)**: eight lanes at the native 1,048,576-token
   context, INT8 KV, vision (images and video) and the bundled DFlash2 drafter with automatic draft
   length. CLI prefill on the 2,370-token prompt at `prefill-chunk = 512` measured about 2.02k tok/s
   with the A4 fast path versus 1.03k with the old A16 fallback; the artifact card's sampling stays
