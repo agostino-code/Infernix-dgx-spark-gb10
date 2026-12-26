@@ -111,6 +111,4 @@ All presets listen on `127.0.0.1:8080` unless `HOST`/`PORT` or `--host`/`--port`
 `MODELS_DIR=/data/models` (or per-preset `MODEL`, `NGRAM`, `DRAFT` overrides) to serve artifacts from
 another root. Extra `infernix-serve` arguments after the preset name are passed through; for example
 `./presets/muse-glimmer.sh --plan`. See [`presets/README.md`](../presets/README.md) for the measured
-llama-benchy results and current limitations (the Muse Glimmer split-MLP fallback with
-`prefill-chunk = 512` while `rounded_mlp_fused_nvfp4` remains unlinked, and the DSpine2 vs
-DFlash2-IncoAI Qwen4 tradeoff).
+llama-benchy results and current limitations (the DSpine2 vs DFlash2-IncoAI Qwen4 tradeoff).

@@ -25,9 +25,11 @@ inline void refuse_nvfp4_static_a4_as_a16(const Weight& w) {
 
 inline bool nvfp4_static_a4_every_width(std::int32_t, std::int32_t) { return true; }
 
-// The down projection [6656,19968]'s tensor-map tile, of 128 tokens or 256. Both make 52 CTAs a token tile, one an
-// SM: the smaller one waits less for the last round, until the larger one's fewer reads win (RTX 5090, 2026-12-20).
+// The down projection [6656,19968]'s tensor-map tile, of 128 tokens or 256. On GB10 (48 SMs), the 128-token route's
+// 64-row panel beats 256-token 128-row only through 256 columns (494.6 vs 508.5 us); from 512 upward, the 256-token
+// 128-row panel avoids re-reading the 74.8 MiB weights (682 vs 715 us at 512, 844 vs 1118 us at 768, 1041 vs 1393 us
+// at 1024, 1394 vs 1658 us at 1152).
 inline Nvfp4ScaleLayout nvfp4_n6656_k19968_tma_layout(std::int32_t tokens) {
-    return tokens <= 1152 ? Nvfp4ScaleLayout::Tiled128 : Nvfp4ScaleLayout::Tiled256;
+    return tokens <= 256 ? Nvfp4ScaleLayout::Tiled128 : Nvfp4ScaleLayout::Tiled256;
 }
 } // namespace infernix::ops::detail

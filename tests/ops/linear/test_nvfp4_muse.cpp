@@ -284,7 +284,7 @@ int run_fused_mlp(std::uint32_t seed) {
     product.copy_from_host(activated.data(), product.bytes);
     const auto want = run(down.weight, product, output, arena, ops::LinearPolicy::AllowA4, 0, kWidest);
     int failures    = 0;
-    for (const int t : {256, 300, 1024, 1152, 1153, kWidest}) {
+    for (const int t : {1, 8, 16, 24, 32, 48, 64, 96, 128, 129, 192, 255, 256, 300, 1024, 1152, 1153, kWidest}) {
         const Tensor x(input.p, DType::BF16, {kH, t});
         Tensor y(output.p, DType::BF16, {kH, t});
         cuda_check(cudaMemset(output.p, 0xff, output.bytes), "poison");

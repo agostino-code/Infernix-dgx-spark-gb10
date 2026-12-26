@@ -59,14 +59,12 @@ struct MuseGlimmerNvfp4Shape {
             if (tokens <= 128) return nvfp4_a4_mma_route<Geometry, T128R128Pipelined>();
             return nvfp4_a4_mma_route<Geometry, T128R128Resident>();
         } else if constexpr (N == 6656 && K == 19968) {
-            using T16R64  = Nvfp4A4MmaSchedule<16, 64, 256, 1, 4, 2, 2>;
-            using T32R64  = Nvfp4A4MmaSchedule<32, 64, 256, 2, 4, 2, 2>;
-            using T32R128 = Nvfp4A4MmaSchedule<32, 128, 256, 2, 4, 2, 1>;
-            using T64R128 = Nvfp4A4MmaSchedule<64, 128, 256, 4, 2, 2, 1>;
+            using T16R64           = Nvfp4A4MmaSchedule<16, 64, 256, 1, 4, 2, 2>;
+            using T32R64           = Nvfp4A4MmaSchedule<32, 64, 256, 2, 4, 2, 2>;
+            using T128R128Resident = Nvfp4A4MmaSchedule<128, 128, 256, 4, 2, 1, 2>;
             if (tokens <= 16) return nvfp4_a4_mma_route<Geometry, T16R64>();
-            if (tokens <= 64) return nvfp4_a4_mma_route<Geometry, T32R64>();
-            if (tokens <= 128) return nvfp4_a4_mma_route<Geometry, T32R128>();
-            if (tokens <= 192) return nvfp4_a4_mma_route<Geometry, T64R128>();
+            if (tokens <= 32) return nvfp4_a4_mma_route<Geometry, T32R64>();
+            if (tokens <= 128) return nvfp4_a4_mma_route<Geometry, T128R128Resident>();
             if (nvfp4_n6656_k19968_tma_layout(tokens) == Nvfp4ScaleLayout::Tiled128) {
                 return nvfp4_a4_tma_reciprocal_route<Nvfp4ScaleLayout::Tiled128>();
             }
@@ -87,11 +85,26 @@ struct MuseGlimmerNvfp4Shape {
         if (tokens <= 8)
             return nvfp4_linear_a16_sliced_k_dyn<Geometry, Nvfp4SlicedInstance<8, 8, 2>>(x, w, y,
                                                                                          stream);
-        if (tokens <= 16)
+        if (tokens <= 16) {
+            if constexpr (N == 6656 && K == 4096) {
+                return nvfp4_linear_a16_sliced_k<Geometry, Nvfp4SlicedInstance<16, 8, 2>>(x, w, y,
+                                                                                          stream);
+            }
             return nvfp4_linear_a16_sliced_k_dyn<Geometry, Nvfp4SlicedInstance<16, 8, 2, 2>>(
                 x, w, y, stream);
-        if (tokens <= 128) return nvfp4_linear_invariant_ring<Geometry, 8>(x, w, y, stream);
-        nvfp4_linear_a16_sliced_k_dyn<Geometry, Nvfp4SlicedInstance<64, 8, 1>>(x, w, y, stream);
+        }
+        if (tokens <= 24)
+            return nvfp4_linear_a16_sliced_k_dyn<Geometry, Nvfp4SlicedInstance<24, 8, 1>>(x, w, y,
+                                                                                          stream);
+        if (tokens <= 32) {
+            if constexpr (N == 6656 && K == 4096) {
+                return nvfp4_linear_a16_sliced_k<Geometry, Nvfp4SlicedInstance<32, 8, 2, 2>>(
+                    x, w, y, stream);
+            }
+            return nvfp4_linear_a16_sliced_k_dyn<Geometry, Nvfp4SlicedInstance<32, 8, 1>>(x, w, y,
+                                                                                          stream);
+        }
+        nvfp4_linear_invariant_ring<Geometry, 8>(x, w, y, stream);
     }
 
     // AllowA4Residual (nvfp4_column_terms.cuh): the DFlash2 drafter's blocks of several lanes and the

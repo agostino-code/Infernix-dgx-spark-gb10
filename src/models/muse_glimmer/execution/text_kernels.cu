@@ -143,24 +143,6 @@ __global__ void __launch_bounds__(128) move_rows_kernel(const RowMoves* moves, s
     }
 }
 
-// Feature `lane` of one normalized (and, on a local layer, rotated) query or key head.
-__device__ __forceinline__ Bf qk_feature(const Bf* src, const Bf* trig, int lane, bool query, float eps, float q_scale,
-                                         bool local) {
-    const float a = as_float(src[lane]);
-    const float inv = rsqrtf(block_sum(a * a) / d + eps);
-    const auto norm = [&](float z) {
-        const float n = round_bf(z * inv);
-        return query ? round_bf(n * q_scale) : n;
-    };
-    const float value = norm(a);
-    if (!local) { return bf(value); }
-    const int column = lane & (d / 2 - 1);
-    const float rot = norm(as_float(src[lane ^ (d / 2)])) * (lane < d / 2 ? -1.F : 1.F);
-    const float c = round_bf(value * as_float(trig[column]));
-    const float s = round_bf(rot * as_float(trig[column + d / 2]));
-    return bf(c + s);
-}
-
 // A row of 128 values, held by each of the block's four warps, into its vq2 code and scale.
 __device__ __forceinline__ void store_vq2(const float (&x)[4], std::uint8_t* codes, std::uint8_t* side, bool value) {
     namespace codec = ops::inkling2::detail;
@@ -169,47 +151,96 @@ __device__ __forceinline__ void store_vq2(const float (&x)[4], std::uint8_t* cod
     (void)codec::kv_encode_vq2<warps>(x, static_cast<int>(threadIdx.x & 31), codes, side, value, static_cast<int>(threadIdx.x >> 5), finds);
 }
 
-// Value `lane` of a head row into its INT8-G64 codes and scales.
-__device__ __forceinline__ void store_int8(std::int8_t* codes, __half* scales, int lane, float value) {
+// Value `lane` (4 contiguous values) of a head row into its INT8-G64 codes and scales, zero shared memory.
+__device__ __forceinline__ void store_int8_vec4(std::int8_t* codes, __half* scales, int lane, const float (&x)[4]) {
     constexpr int kGroup = ops::kKVCacheInt8Group;
-    static_assert(kGroup == 64 && d == threads);
-    __shared__ float largest[warps];
-    float top = fabsf(value);
-    for (int stride = 16; stride > 0; stride /= 2) { top = fmaxf(top, __shfl_xor_sync(0xffffffff, top, stride)); }
-    const int warp = lane >> 5, group = lane / kGroup;
-    if ((lane & 31) == 0) { largest[warp] = top; }
-    __syncthreads();
-    const auto params = ops::kv_cache_int8_quant_params(fmaxf(largest[2 * group], largest[2 * group + 1]));
-    codes[lane]       = ops::kv_cache_int8_quant_code(value, params.inverse_scale);
-    if (lane % kGroup == 0) { scales[group] = params.scale; }
+    static_assert(kGroup == 64 && d == 128);
+    float top = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
+#pragma unroll
+    for (int stride = 8; stride > 0; stride >>= 1) {
+        top = fmaxf(top, __shfl_xor_sync(0xffffffffU, top, stride));
+    }
+    const auto params = ops::kv_cache_int8_quant_params(top);
+    std::uint32_t packed = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const auto c = static_cast<std::uint8_t>(ops::kv_cache_int8_quant_code(x[j], params.inverse_scale));
+        packed |= static_cast<std::uint32_t>(c) << (8 * j);
+    }
+    reinterpret_cast<std::uint32_t*>(codes)[lane] = packed;
+    if ((lane & 15) == 0) { scales[lane >> 4] = params.scale; }
 }
 
+// Four heads per CTA (one warp per head), 4 contiguous BF16 values per lane via uint2, zero __syncthreads().
+// Preserves qkv_rows' exact block_sum quarter order for Q/K and exact BF16/FP16/INT8 rounding boundaries.
 template <bool Int8>
-__global__ void qkv_rows_kernel(const Bf* packed, const Bf* rope, Bf* q, Bf* k, __half* v, float eps, float q_scale,
-                                bool local, const int* rows, __half* ks, __half* vs) {
+__global__ __launch_bounds__(threads) void qkv_rows_kernel(const Bf* packed, const Bf* rope, Bf* q, Bf* k, __half* v, float eps,
+                                                           float q_scale, bool local, const int* rows, __half* ks, __half* vs) {
     pdl::enter();
-    const int head = blockIdx.x, token = blockIdx.y, lane = threadIdx.x;
-    const Bf* src = packed + static_cast<std::size_t>(token) * qkvg + head * d;
-    const int row = rows != nullptr ? rows[token] : token;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int head = 4 * static_cast<int>(blockIdx.x) + warp, token = static_cast<int>(blockIdx.y);
+    const int row  = rows != nullptr ? rows[token] : token;
     if (row < 0 && head >= kTargetQueryHeads) { return; }
+    const Bf* src     = packed + static_cast<std::size_t>(token) * qkvg + head * d;
+    const uint2 raw   = reinterpret_cast<const uint2*>(src)[lane];
+    const Bf* raw_bf  = reinterpret_cast<const Bf*>(&raw);
+    float x[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) { x[j] = as_float(raw_bf[j]); }
     const auto kv_row = static_cast<std::size_t>(row) * kvwidth;
-    if constexpr (Int8) {
-        if (head >= kTargetQueryHeads) {
-            const bool value = head >= kTargetQueryHeads + kTargetKvHeads;
-            const int at     = head - kTargetQueryHeads - (value ? kTargetKvHeads : 0);
-            const float x    = as_float(value ? src[lane] : qk_feature(src, rope + token * d, lane, false, eps, q_scale, local));
-            store_int8(reinterpret_cast<std::int8_t*>(value ? static_cast<void*>(v) : static_cast<void*>(k)) + kv_row + at * d,
-                       (value ? vs : ks) + static_cast<std::size_t>(row) * (2 * kTargetKvHeads) + at * 2, lane, x);
-            return;
-        }
-    }
     if (head >= kTargetQueryHeads + kTargetKvHeads) {
-        v[kv_row + (head - kTargetQueryHeads - kTargetKvHeads) * d + lane] = __float2half_rn(as_float(src[lane]));
+        const int at = head - kTargetQueryHeads - kTargetKvHeads;
+        if constexpr (Int8) {
+            store_int8_vec4(reinterpret_cast<std::int8_t*>(v) + kv_row + at * d,
+                            vs + static_cast<std::size_t>(row) * (2 * kTargetKvHeads) + at * 2, lane, x);
+        } else {
+            const __half2 h0 = __floats2half2_rn(x[0], x[1]);
+            const __half2 h1 = __floats2half2_rn(x[2], x[3]);
+            reinterpret_cast<uint2*>(v + kv_row + at * d)[lane] =
+                make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
+        }
         return;
     }
     const bool query = head < kTargetQueryHeads;
-    Bf* dst = query ? q + static_cast<std::size_t>(token) * qwidth + head * d : k + kv_row + (head - kTargetQueryHeads) * d;
-    dst[lane] = qk_feature(src, rope + token * d, lane, query, eps, q_scale, local);
+    float quarter[4];
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const float a = as_float(src[32 * w + lane]);
+        quarter[w]    = warp_sum(a * a);
+    }
+    const float sum = (quarter[0] + quarter[2]) + (quarter[1] + quarter[3]);
+    const float inv = rsqrtf(__shfl_sync(0xffffffffU, sum, 0) / d + eps);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        x[j] = round_bf(x[j] * inv);
+        if (query) { x[j] = round_bf(x[j] * q_scale); }
+    }
+    if (local) {
+        const int col      = (lane & 15) * 4;
+        const uint2 raw_c  = reinterpret_cast<const uint2*>(rope + static_cast<std::size_t>(token) * d + col)[0];
+        const uint2 raw_s  = reinterpret_cast<const uint2*>(rope + static_cast<std::size_t>(token) * d + d / 2 + col)[0];
+        const Bf* tc       = reinterpret_cast<const Bf*>(&raw_c);
+        const Bf* ts       = reinterpret_cast<const Bf*>(&raw_s);
+        const float sign   = lane < 16 ? -1.F : 1.F;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float rot = __shfl_xor_sync(0xffffffffU, x[j], 16) * sign;
+            x[j]            = as_float(bf(round_bf(x[j] * as_float(tc[j])) + round_bf(rot * as_float(ts[j]))));
+        }
+    }
+    if (query) {
+        reinterpret_cast<uint2*>(q + static_cast<std::size_t>(token) * qwidth + head * d)[lane] =
+            make_uint2(pack_pair(x[0], x[1]), pack_pair(x[2], x[3]));
+        return;
+    }
+    const int at = head - kTargetQueryHeads;
+    if constexpr (Int8) {
+        store_int8_vec4(reinterpret_cast<std::int8_t*>(k) + kv_row + at * d,
+                        ks + static_cast<std::size_t>(row) * (2 * kTargetKvHeads) + at * 2, lane, x);
+    } else {
+        reinterpret_cast<uint2*>(k + kv_row + at * d)[lane] =
+            make_uint2(pack_pair(x[0], x[1]), pack_pair(x[2], x[3]));
+    }
 }
 
 // A block: four heads of a column, a warp each, a lane four adjacent values: 32 query heads in blocks 0 to 7, then both key and both
@@ -339,8 +370,9 @@ void prepare_rope_at(Tensor& table, const int* positions, float theta, cudaStrea
 
 void qkv_rows(const Tensor& packed, const Tensor& rope, Tensor& q, const CacheRows& rows, float eps, float q_scale,
               bool local, cudaStream_t stream) {
-    const dim3 grid(kTargetQueryHeads + 2 * kTargetKvHeads, packed.ne[1]);
-    CUDA_CHECK(pdl::launch_consumer({grid, dim3(d), 0, stream},
+    static_assert((kTargetQueryHeads + 2 * kTargetKvHeads) % warps == 0);
+    const dim3 grid((kTargetQueryHeads + 2 * kTargetKvHeads) / warps, packed.ne[1]);
+    CUDA_CHECK(pdl::launch_consumer({grid, dim3(threads), 0, stream},
                                     rows.key_scales != nullptr ? qkv_rows_kernel<true> : qkv_rows_kernel<false>, in(packed), in(rope),
                                     out(q), reinterpret_cast<Bf*>(rows.key), reinterpret_cast<__half*>(rows.value), eps,
                                     q_scale, local, rows.rows, reinterpret_cast<__half*>(rows.key_scales),

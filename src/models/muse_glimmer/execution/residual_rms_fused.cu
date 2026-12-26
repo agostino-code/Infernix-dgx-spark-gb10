@@ -31,14 +31,16 @@ void post_residual_next(const BF* __restrict__ branch, const BF* __restrict__ po
     const auto tid = static_cast<int>(threadIdx.x);
     const auto base = static_cast<std::size_t>(blockIdx.x) * h;
     __shared__ float post_tree[threads], next_tree[threads];
+    BF hold[features_per_thread];
     float post_sq = 0.F;
 #pragma unroll
     for (int j = 0; j < features_per_thread; ++j) {
-        const float x = __bfloat162float(branch[base + tid + j * threads]);
+        const BF b = branch[base + tid + j * threads];
+        hold[j]    = b;
+        const float x = __bfloat162float(b);
         post_sq += x * x;
     }
     const float post_inv = ops::rmsnorm_generic_inv(post_sq, post_tree, d, post_eps);
-    BF hold[features_per_thread];
     float next_sq = 0.F;
     float removed = 0.F; // fl32(alpha c)
     if constexpr (Cut) {
@@ -48,9 +50,9 @@ void post_residual_next(const BF* __restrict__ branch, const BF* __restrict__ po
 #pragma unroll
             for (int j = 0; j < features_per_thread; ++j) {
                 const int feature = tid + j * threads;
-                hold[j] = __float2bfloat16_rn(ops::rmsnorm_epilogue<ops::RmsEpilogue::Offset>(
-                    __bfloat162float(branch[base + feature]), post_inv, __bfloat162float(post_gain[feature]), 0.F));
-                dot += cut.direction[feature] * __bfloat162float(hold[j]);
+                const BF post = __float2bfloat16_rn(ops::rmsnorm_epilogue<ops::RmsEpilogue::Offset>(
+                    __bfloat162float(hold[j]), post_inv, __bfloat162float(post_gain[feature]), 0.F));
+                dot += cut.direction[feature] * __bfloat162float(post);
             }
             cut_tree[tid] = dot;
             __syncthreads();
@@ -66,7 +68,7 @@ void post_residual_next(const BF* __restrict__ branch, const BF* __restrict__ po
         const int feature = tid + j * threads;
         const auto i = base + feature;
         const BF post = __float2bfloat16_rn(ops::rmsnorm_epilogue<ops::RmsEpilogue::Offset>(
-            __bfloat162float(branch[i]), post_inv, __bfloat162float(post_gain[feature]), 0.F));
+            __bfloat162float(hold[j]), post_inv, __bfloat162float(post_gain[feature]), 0.F));
         float added = __bfloat162float(post);
         if constexpr (Cut) {
             if (removed != 0.F) { added = fmaf(-removed, cut.direction[feature], added); }
