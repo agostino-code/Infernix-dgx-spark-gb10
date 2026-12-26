@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Muse Glimmer 1.5 30B NVFP4 launcher — 4 lanes, native 1M-token context, INT8 KV, bundled DFlash2
+# Muse Glimmer 1.5 30B NVFP4 launcher — 8 lanes, native 1M-token context, INT8 KV, bundled DFlash2
 # drafter and vision (images and video). Artifact card sampling: temperature 1.0, top-p 0.95, top-k 64.
 # Usage: ./presets/muse-glimmer.sh [infernix-serve options...]
 set -euo pipefail

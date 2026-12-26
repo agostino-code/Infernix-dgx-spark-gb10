@@ -116,7 +116,7 @@ Or run the CLI/server directly with the downloaded file (or the one you prepared
 ```bash
 model='./models/Muse-Glimmer-1.5-30B-NVFP4-Infernix/Muse-Glimmer-1.5-30B-NVFP4-Infernix.infernix'
 ./build-native/apps/infernix "$model" --spec dflash2 --draft-tokens auto --prompt 'Explain how a bicycle stays upright.'
-./build-native/apps/infernix-serve "$model" --spec dflash2 --draft-tokens auto --vision --max-concurrency 4 --host 127.0.0.1 --port 8080
+./build-native/apps/infernix-serve "$model" --spec dflash2 --draft-tokens auto --vision --max-concurrency 8 --host 127.0.0.1 --port 8080
 ```
 
 - **Drafter.** `--spec dflash2` (or `auto`) uses the artifact's DFlash2 drafter; `--draft-model FILE` a companion's. A request's output is the same with and without

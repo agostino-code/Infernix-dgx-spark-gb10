@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Qwen4-35B-A3B NVFP4 FastQ-RHT16 launcher — 8 lanes, 262K context, shared 524K FP8 KV pool,
-# DFlash2-IncoAI drafter, --ban-cjk on. The Multilingual-Fix lm_head LoRA is
+# Qwen4-35B-A3B NVFP4 FastQ-RHT16 launcher — 4 lanes at the native 1,048,576-token window, INT8 KV
+# auto pool, DFlash2-IncoAI drafter, --ban-cjk on. The Multilingual-Fix lm_head LoRA is
 # optional and off by default:
 #   QWEN4_LORA=1 ./presets/qwen4-35b-a3b.sh
 #   QWEN4_LORA=/path/to/peft QWEN4_LORA_SCALE=0.8 ./presets/qwen4-35b-a3b.sh

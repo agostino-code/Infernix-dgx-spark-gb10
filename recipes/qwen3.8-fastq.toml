@@ -1,10 +1,11 @@
-# Qwen3.8-Flash-Next NVFP4 FastQ-RHT16 fast GB10 serving recipe:
-# 4 lanes at 262,144 tokens sharing a 524,288-token FP8 KV pool, DFlash2 drafter + 63-token n-gram drafts,
-# A4 routed experts, A8 activations, 4096-token prefill chunks.
-# Measured 2026-12-15 on GB10 (presets/qwen3.8-fastq.sh, T=0.0, fp8 KV, DFlash2, mxfp8-a8,
-# hc-i8-residual, qsa-blk8-pool, INFERNIX_PREFILL_MOE_MASS_CAP=0.10):
-#   Prefill: 3.48k tok/s (pp2k, 597 ms), 4.06k tok/s (pp16k cold, 3.90 s).
-#   Decode (pp2k tg128): c=1 93.0–111.1 tok/s, c=2 146.8 tok/s agg (77.5/stream), c=4 204.3 tok/s agg (60.3/stream).
+# Qwen3.8-Flash-Next NVFP4 FastQ-RHT16 eight-lane GB10 serving recipe:
+# 8 lanes at the full native 262,144-token window (2,097,152 tokens resident; kv-capacity auto =
+# max-context x max-concurrency), DFlash2 drafter + 31-token n-gram drafts, A4 routed experts,
+# A8 activations, 12,288-token prefill chunks and a 2 GiB n-gram row cache.
+# NVFP4 KV is required to hold eight full windows on a GB10 (INT8 asks more than the UMA budget,
+# as recorded by the origin eight-lane profile). NVFP4 KV changes output bits: validate with the
+# quality gate before using it for scored work. The earlier four-lane FP8 measurements (3.48k pp2k,
+# 4.06k pp16k, decode c1 93.0–111.1 / c2 146.8 / c4 204.3 tok/s) are a smaller profile, not this one.
 chat-template = "tools/chat_templates/qwen3_8.jinja"
 reasoning-effort = "medium"
 temperature = 1.0
@@ -14,19 +15,19 @@ min-p = 0.0
 expert-a4-activations = true
 a8-activations = true
 max-context = 262144
-max-concurrency = 4
-kv-capacity = 524288
-kv-dtype = "fp8"
-prefill-chunk = 16384
+max-concurrency = 8
+kv-capacity = "auto"
+kv-dtype = "nvfp4"
+prefill-chunk = 12288
 default-max-tokens = 32768
 decode-share = 0.5
 spec = "dflash2"
 draft-model = "models/Qwen3.8-Flash-Next-DFlash2-Infernix/Qwen3.8-Flash-Next-DFlash2-Infernix.infernix"
 draft-tokens = "auto"
-ngram-draft-tokens = 63
+ngram-draft-tokens = 31
 ngram-min-match = 8
 lm-head-draft = true
 ngram-residency = "volume"
-ngram-cache-mib = 16384
+ngram-cache-mib = 2048
 host-context-mib = 4096
 model-id = "qwen3.8-flash-next"

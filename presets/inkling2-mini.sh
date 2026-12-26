@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Inkling 2 Mini launcher — Eugene's single-window recipe: 1 lane, native 1,048,576-token context,
-# INT8 KV, W4 weights, vision, DFlash2 drafter, n-gram drafts 7/4, reasoning loop off.
+# Inkling 2 Mini launcher — four lanes at the native 1,048,576-token window (4,194,304-token
+# INT8 pool), W4 weights, vision, DFlash2 drafter, n-gram drafts 7/4, reasoning loop off.
 # Usage: ./presets/inkling2-mini.sh [infernix-serve options...]
 set -euo pipefail
 
