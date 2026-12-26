@@ -155,10 +155,14 @@ TextTrunk::TextTrunk(const TextBindings& binding, const artifact::MaterializedAr
 std::size_t TextTrunk::workspace_bytes(std::uint32_t rows, std::uint32_t split_rows, bool lora) {
     // A prompt's last call may be as narrow as a verification: it splits its attention too.
     const std::uint32_t narrow = std::max(split_rows, 16U);
-    const std::uint32_t apart  = std::min(rows, static_cast<std::uint32_t>(ops::kRoundedMlpFusedMinTokens) - 1);
-    const std::size_t tail     = target_attention_scratch_bytes(kTargetTailRows);
-    return std::max({layout(rows, tail, lora).bytes, layout(apart, tail, lora).bytes,
-                     layout(narrow, target_attention_scratch_bytes(narrow), lora).bytes});
+    const std::size_t tail = target_attention_scratch_bytes(kTargetTailRows);
+    std::size_t bytes      = std::max(layout(rows, tail, lora).bytes,
+                                      layout(narrow, target_attention_scratch_bytes(narrow), lora).bytes);
+    if constexpr (ops::kRoundedMlpFusedMinTokens > 1) {
+        const std::uint32_t apart = std::min(rows, static_cast<std::uint32_t>(ops::kRoundedMlpFusedMinTokens) - 1);
+        bytes = std::max(bytes, layout(apart, tail, lora).bytes);
+    }
+    return bytes;
 }
 
 void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, DeviceSpan backing, DeviceSpan workspace,

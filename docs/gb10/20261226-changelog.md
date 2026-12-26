@@ -33,3 +33,31 @@
 - **One preset/recipe per model**: keep `presets/nemochonk-nano.sh` and `recipes/nemochonk-nano.toml` (delete upstream `presets/nemochonk-nano-fast.sh` and `recipes/nemochonk-nano-mtp.toml` on sync).
 - **LM head policy**: preserve `tiered_head_for_target = false` default on NemoChonk target with 32K 3-bit hot rows on DFlash2 draft proposals, while accepting upstream `tiered_lm_head.cu` kernel fixes and VMM KV pool hardening.
 - **Serving & reasoning**: prefer model-neutral `PromptSummary::allows_reasoning` from `origin/main` over hardcoded architecture checks where equivalent.
+
+## Muse Glimmer 1.5 30B GB10 optimization campaign (M0 → M5)
+
+### Changes kept (`10` files, `+200 / -92`, `0` new stack/local spills)
+
+| Subsystem | Action | Files & changes |
+|---|---|---|
+| NVFP4 shapes & TMA cutoff | `M` | `src/ops/linear/nvfp4/shapes/muse_glimmer.cu` (`down [6656,19968]` A4: `T<=16 -> T16R64`, `T<=32 -> T32R64`, `T<=128 -> T128R128Resident`, `T>128 -> TMA`; `qkvg [8704,6656]` & `output [6656,4096]` `launch_invariant`: `w8` `sliced_k` through `T=32`, `nvfp4_linear_invariant_ring<Geometry, 8>` for all `T>32` removing the `T>128 -> sliced<64,8,1>` cliff); `src/ops/linear/nvfp4/nvfp4_static_a4.h` (`nvfp4_n6656_k19968_tma_layout` threshold `1152 -> 256`). |
+| Fused decode/verify MLP | `M` | `include/infernix/ops/linear_swiglu.h` (`kRoundedMlpFusedMinTokens = 1`); `src/ops/linear_swiglu/nvfp4/nvfp4_rounded_mlp_fused.cu` (extend `rounded_mlp_fused_nvfp4` to `T=1..255` via MMA + `SwiGluA4PlanesEpilogue<1, ..., RoundedSwiGluProduct>`, using `T128R128Pipelined` at `T=129..255` for `0` spills); `src/models/muse_glimmer/execution/trunk.cpp` (guard `apart` with `if constexpr (ops::kRoundedMlpFusedMinTokens > 1)`); `tests/ops/linear/test_nvfp4_muse.cpp` (expand fused MLP test widths to `1..1160`). |
+| Prefill chunk & elementwise | `M` | `src/models/muse_glimmer/execution/text_kernels.cu` (vectorize `qkv_rows_kernel` to 4 heads/CTA, 1 warp/head, `uint2` loads/stores, warp-local RoPE and INT8-G64 reduction with zero `__syncthreads()`, preserving `block_sum` order; drop unused `qk_feature`); `src/models/muse_glimmer/execution/residual_rms_fused.cu` (reuse `hold[]` so `branch` is read once in `post_residual_next`, preserving exact BF16 order); `recipes/muse-glimmer-1.5-30b.toml` (`prefill-chunk = 2048`, max supported Muse chunk; drop stale unlinked comment); `docs/installation.md`. |
+
+### Rejected / reverted experiments (not left in tree)
+
+- **`Wide<6656>::kPassTiles = 4` (`src/ops/screened_head/screened_head_wide.cu`)**: spilled `REG:254 STACK:72` in `infernix_cuda_stack_check` (`xr[13][4]` takes 208 regs/thread); immediately reverted (`Tiles=3` stays `REG:244 STACK:0`).
+- **`T128R128Resident` fused MLP epilogue at `T=129..255`**: spilled `STACK:16/24`; replaced with `T128R128Pipelined` (`0` spills).
+- **`ngram-draft-tokens = "auto"` default**: `+0.5%` on `muse_2k.json` (`78.8` vs `78.4 tok/s`, same `36` rounds / `219` accepted); left opt-in.
+
+### Measured results (GB10 `sm_121a`, CUDA 13 aarch64)
+
+- **Cold-L2 microbenchmarks (`infernix_linear_bench --flush-mib 32`)**:
+  - `down [6656,19968] A4`: `T=40..64` `544.6–562.0 -> 362.3–367.6 us` (`-33.5%` to `-34.6%`); `T=96` `695.7 -> 372.5 us` (`-46.5%`); `T=128` `809.8 -> 383.8 us` (`-52.6%`); `T=192` `1072.2 -> 473.9 us` (`-55.8%`); `T=512..1152` `-5.3%` to `-24.4%`.
+  - `qkvg [8704,6656] A16-invariant`: `T=20..32` `273–274 -> 173.9–223.0 us` (`-18.4%` to `-36.6%`); `T=256..2048` `1691.6–13591.6 -> 554.8–5312.3 us` (`-60.9%` to `-68.0%`).
+  - `output [6656,4096] A16-invariant`: `T=16` `77.7 -> 73.5 us` (`-5.4%`); `T=20..32` `138.1–147.3 -> 81.7–106.5 us` (`-27.7%` to `-40.8%`); `T=256..2048` `788.3–6393.6 -> 264.0–1971.3 us` (`-66.5%` to `-69.2%`).
+- **Deterministic CLI (`muse_2k.json`, `max-new=256, seed=42, temp=0.0`)**: prefill `3.06k` (`chunk=512`) / `3.83k` (`chunk=2048`) → `4.11–4.15k tok/s` (`+35%` vs `chunk=512`); decode `74.7 -> 78.4–79.4 tok/s` (`+5.0%` to `+6.3%`, `37 -> 36` rounds, `217 -> 219` accepted). 8K prompt prefill: `3.50k` (`chunk=512`) → `4.14k tok/s` (`+18.3%`).
+- **`llama-benchy` M0 → M5 (`--tokenizer gpt2 --pp 2048 --tg 128 --runs 2`, exact coherence match `EXACT_MATCH_M0=True`)**:
+  - `pp2048`: `c1 d0` `2902 -> 3377` (`+16.4%`), `c1 d8192` `3050 -> 3889` (`+27.5%`), `c1 d16384` `2959 -> 3783` (`+27.9%`), `c2 d0` `2879 -> 3350` (`+16.4%`), `c4 d0` `2765 -> 3290` (`+19.0%`), `c2 d8192` `3052 -> 3847` (`+26.1%`), `c4 d8192` `3019 -> 3800` (`+25.9%`).
+  - `tg128`: dominated by unseeded `temperature=1.0` acceptance variance across random text slices (`mean_acc` `49.3%` in M0 vs `39.4%` in M5); server-side `d0` mean `ms/round` `97.6 -> 95.6 ms` (`-2.0%`), `d8k` `97.5 -> 98.5 ms` (`+1.0%`), `req#4` coherence `55.5 -> 62.0 tok/s` (`+11.7%`), `req#1` `49.2 -> 48.9 tok/s` (M5 auto-widened trees from `1,444` to `2,441` drafted cols after faster wide `down`).
+- **Verification**: `infernix_cuda_stack_check` PASS (`0` spills, `11,936` kernels), `infernix_muse_glimmer_text_kernels_test` PASS, `infernix_screened_head_test` PASS, `infernix_linear_nvfp4_muse_test` PASS (`T=1..1160`), `infernix_muse_glimmer_text_forward_real_test` PASS (`82.45s`), `infernix_muse_glimmer_lossless_real_test` PASS (`456.35s`), `./presets/muse-glimmer.sh --plan` PASS (`1,048,576` tokens/lane, `42.2 GiB` remaining). Skipped: `infernix_muse_glimmer_residual_rms_fused_test` (`cc == 120` guard) and `infernix_muse_glimmer_program_real_test` (separate DFlash2 artifact env var unset).

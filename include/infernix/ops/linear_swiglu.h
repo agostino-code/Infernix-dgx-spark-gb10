@@ -127,9 +127,9 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, W
  * with GU the calibrated NVFP4 BlockScaleK16M128x4 gate/up [39936,6656] (M = 19968), D the down projection [6656,19968], x
  * and a encoded as the A4 activations each matrix's input_scale defines (Muse Glimmer 1.5's MLP). Every rounding above is
  * semantic: out has the bits of linear(AllowA4), the model's SwiGLU and linear(AllowA4) as separate launches, at every T,
- * so a call may switch between the two. For T >= kRoundedMlpFusedMinTokens (the gate/up projection's tensor-map tile).
+ * so a call may switch between the two. For T >= kRoundedMlpFusedMinTokens (MMA at T < 256, TMA from T >= 256).
  */
-inline constexpr std::int32_t kRoundedMlpFusedMinTokens = 256;
+inline constexpr std::int32_t kRoundedMlpFusedMinTokens = 1;
 [[nodiscard]] bool rounded_mlp_fused_nvfp4_eligible(const Weight& gate_up, const Weight& down, std::int32_t tokens);
 // For every T up to max_tokens; 0 below kRoundedMlpFusedMinTokens.
 [[nodiscard]] std::size_t rounded_mlp_fused_nvfp4_workspace_bytes(std::int32_t max_tokens);

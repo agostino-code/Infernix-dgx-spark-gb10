@@ -1,14 +1,17 @@
-// rounded_mlp_fused_nvfp4 (include/infernix/ops/linear_swiglu.h): Muse Glimmer 1.5's MLP at
-// prompt widths. The gate/up projection's TMA epilogue applies the rounded SwiGLU and encodes
-// the product directly as the down projection's A4 activation plane (row-major codes, tiled
-// scales for the down TMA route), so neither BF16 product reaches global memory.
+// rounded_mlp_fused_nvfp4 (include/infernix/ops/linear_swiglu.h): Muse Glimmer 1.5's fused MLP.
+// The gate/up projection's epilogue (MMA at T < 256, TMA from T >= 256) applies the rounded SwiGLU
+// and encodes the product directly as the down projection's A4 activation plane (row-major codes,
+// row-major or tiled scales to match the down route), so neither BF16 product reaches global memory.
 #include "infernix/ops/linear_swiglu.h"
 
 #include "core/arena.h"
+#include "ops/linear/nvfp4/nvfp4_a4_mma.cuh"
 #include "ops/linear/nvfp4/nvfp4_a4_plan.h"
 #include "ops/linear/nvfp4/nvfp4_a4_tma.cuh"
 #include "ops/linear/nvfp4/nvfp4_a4_tma_launch.h"
+#include "ops/linear/nvfp4/nvfp4_geometry.h"
 #include "ops/linear/nvfp4/nvfp4_instances.cuh"
+#include "ops/linear/nvfp4/nvfp4_launch.cuh"
 #include "ops/linear/nvfp4/nvfp4_static_a4.h"
 #include "ops/linear_swiglu/token_major_mma_epilogue.cuh"
 
@@ -32,6 +35,21 @@ struct RoundedSwiGluProduct {
     }
 };
 
+template <class Schedule, Nvfp4ScaleLayout DownLayout>
+void launch_gate_up_mma(const Nvfp4A4Operands& operands, const Nvfp4A4Workspace& product,
+                        float divisor, cudaStream_t stream) {
+    using S = Nvfp4ScheduleInstance<Schedule, kHidden>;
+    SwiGluA4PlanesEpilogue<1, DownLayout, RoundedSwiGluProduct> epilogue{};
+    epilogue.codes               = product.codes;
+    epilogue.scales              = product.scales;
+    epilogue.code_plane          = product.code_plane;
+    epilogue.scale_plane         = product.scale_plane;
+    epilogue.input_scale_divisor = divisor;
+    epilogue.down_input_rows     = kInner;
+    launch_nvfp4_a4_mma<S>(operands, LinearBf16Output{nullptr, kInner}, epilogue, stream,
+                           SwiGluTokenMajorMmaRows<S>{}, pdl::Dependency::Programmatic);
+}
+
 template <Nvfp4ScaleLayout Layout>
 void launch_gate_up(const Nvfp4A4Operands& operands, const Nvfp4A4Workspace& product, float divisor,
                     cudaStream_t stream) {
@@ -40,6 +58,8 @@ void launch_gate_up(const Nvfp4A4Operands& operands, const Nvfp4A4Workspace& pro
     SwiGluA4PlanesEpilogue<1, Layout, RoundedSwiGluProduct> epilogue{};
     epilogue.codes               = product.codes;
     epilogue.scales              = product.scales;
+    epilogue.code_plane          = product.code_plane;
+    epilogue.scale_plane         = product.scale_plane;
     epilogue.input_scale_divisor = divisor;
     epilogue.down_input_rows     = kInner;
     launch_nvfp4_a4_tma_mma<Schedule>(operands, LinearBf16Output{nullptr, kInner}, epilogue, stream,
@@ -82,9 +102,49 @@ void rounded_mlp_fused_nvfp4(const Tensor& x, const Weight& gate_up, const Weigh
         out.ne[1] != tokens || !x.data || !out.data) {
         throw std::invalid_argument("rounded_mlp_fused_nvfp4: operands outside its profile");
     }
-    auto scope           = ws.scope();
-    const Planes planes  = allocate(ws, tokens);
-    const auto in_layout = Nvfp4ScaleLayout::Tiled256;
+    auto scope          = ws.scope();
+    const Planes planes = allocate(ws, tokens);
+    if (tokens < 256) {
+        using DownGeom         = Nvfp4Geometry<kHidden, kInner>;
+        using T16R64           = Nvfp4A4MmaSchedule<16, 64, 256, 1, 4, 2, 2>;
+        using T32R64           = Nvfp4A4MmaSchedule<32, 64, 256, 2, 4, 2, 2>;
+        using T32R128          = Nvfp4A4MmaSchedule<32, 128, 256, 2, 4, 2, 1>;
+        using T64R128          = Nvfp4A4MmaSchedule<64, 128, 256, 4, 4, 2, 1>;
+        using T128R128Pipelined = Nvfp4A4MmaSchedule<128, 128, 256, 4, 2, 2, 1>;
+        using T128R128Resident  = Nvfp4A4MmaSchedule<128, 128, 256, 4, 2, 1, 2>;
+        launch_nvfp4_a4_quantize(x, gate_up, planes.input, Nvfp4ScaleLayout::RowMajor, stream, true);
+        const Nvfp4A4Operands operands =
+            nvfp4_a4_operands(gate_up, planes.input, tokens, Nvfp4ScaleLayout::RowMajor);
+        if (tokens <= 128) {
+            if (tokens <= 16) {
+                launch_gate_up_mma<T16R64, Nvfp4ScaleLayout::RowMajor>(
+                    operands, planes.product, down.input_scale_divisor, stream);
+                nvfp4_linear_a4_mma<DownGeom, T16R64>(down, out, planes.product, tokens, stream);
+            } else if (tokens <= 32) {
+                launch_gate_up_mma<T32R128, Nvfp4ScaleLayout::RowMajor>(
+                    operands, planes.product, down.input_scale_divisor, stream);
+                nvfp4_linear_a4_mma<DownGeom, T32R64>(down, out, planes.product, tokens, stream);
+            } else if (tokens <= 64) {
+                launch_gate_up_mma<T64R128, Nvfp4ScaleLayout::RowMajor>(
+                    operands, planes.product, down.input_scale_divisor, stream);
+                nvfp4_linear_a4_mma<DownGeom, T128R128Resident>(down, out, planes.product, tokens,
+                                                                stream);
+            } else {
+                launch_gate_up_mma<T128R128Pipelined, Nvfp4ScaleLayout::RowMajor>(
+                    operands, planes.product, down.input_scale_divisor, stream);
+                nvfp4_linear_a4_mma<DownGeom, T128R128Resident>(down, out, planes.product, tokens,
+                                                                stream);
+            }
+            return;
+        }
+        launch_gate_up_mma<T128R128Pipelined, Nvfp4ScaleLayout::Tiled128>(
+            operands, planes.product, down.input_scale_divisor, stream);
+        launch_nvfp4_a4_tma_linear(
+            nvfp4_a4_operands(down, planes.product, tokens, Nvfp4ScaleLayout::Tiled128),
+            static_cast<__nv_bfloat16*>(out.data), stream);
+        return;
+    }
+    const auto in_layout   = Nvfp4ScaleLayout::Tiled256;
     const auto down_layout = nvfp4_n6656_k19968_tma_layout(tokens);
     launch_nvfp4_a4_quantize(x, gate_up, planes.input, in_layout, stream, true);
     const Nvfp4A4Operands operands = nvfp4_a4_operands(gate_up, planes.input, tokens, in_layout);
