@@ -726,6 +726,33 @@ int main() {
         require(calls.size() == 1 && calls[0].name == call["name"].get_ref<const std::string&>() &&
                 Json::parse(calls[0].arguments_json) == call["arguments"], "ATEM normalization failed");
 
+        // Constrained tool calls stream incremental ToolCallDelta fragments that join to the final call.
+        {
+            auto streamed = f.make_output_session(prepared, {});
+            require(streamed.constrained(), "expected constrained Muse session");
+            std::string call_name, call_args;
+            std::size_t arg_pieces = 0;
+            bool call_done = false;
+            for (std::size_t i = 0; i < input.size(); ++i) {
+                const auto step = streamed.preview_model(std::span(input).subspan(i, 1), 4096, FinishReason::OutputLimit);
+                require(step.accepted_tokens == 1, "constrained single-token replay rejected token");
+                for (const auto& d : streamed.commit_preview().tool_calls()) {
+                    require(d.index == 0, "unexpected Muse streamed call index");
+                    if (!d.name.empty()) { call_name = d.name; }
+                    if (!d.arguments.empty()) {
+                        call_args += d.arguments;
+                        ++arg_pieces;
+                    }
+                    if (d.complete) { call_done = true; }
+                }
+            }
+            const auto streamed_calls = streamed.take_tool_calls();
+            require(arg_pieces > 1 && call_done && call_name == call["name"].get_ref<const std::string&>() &&
+                        streamed_calls.size() == 1 && streamed_calls[0].arguments_json == call_args &&
+                        Json::parse(call_args) == call["arguments"],
+                    "constrained Muse tool-call argument streaming mismatch");
+        }
+
         // The default mode protects every call, so its turn cannot be empty; a free one can.
         auto guarded = f.make_output_session(prepared, {});
         require(guarded.constrained() && !walk(f, guarded, "<|eot|>").legal, "a protected turn may be empty");
