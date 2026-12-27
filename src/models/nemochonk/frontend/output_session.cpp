@@ -451,7 +451,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         if (token == m.thinking_end) {
             if (state.phase == Impl::Phase::Reasoning) {
                 if (!state.loop_partial.empty()) {
-                    qwen3_5::append_words(" ", state.loop_partial, m.preview_loop_words);
+                    append_words(" ", state.loop_partial, m.preview_loop_words);
                 }
                 m.flush_channel_utf8(state, OutputChannel::Reasoning);
                 m.publish(state, m.preview_output, OutputChannel::Reasoning,
