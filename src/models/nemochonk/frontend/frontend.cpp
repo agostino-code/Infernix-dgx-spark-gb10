@@ -422,8 +422,9 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const 
     settings.answer_opened    = false;
     settings.tools            = tool_choice.mode == ToolChoiceMode::None ? nullptr : prompt.data().tools;
     settings.grammar          = std::move(matcher);
-    settings.parse_tool_calls = tool_choice.mode != ToolChoiceMode::None;
-    settings.parallel_calls   = tool_choice.parallel;
+    settings.parse_tool_calls  = tool_choice.mode != ToolChoiceMode::None;
+    settings.parallel_calls    = tool_choice.parallel;
+    settings.constrained_calls = tools.has_value() && settings.tools != nullptr;
     settings.policy           = caller_stop;
     if (caller_stop.include_model_defaults) {
         for (const TokenId token : stop_policy_.token_ids) {

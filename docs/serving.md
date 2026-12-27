@@ -413,10 +413,14 @@ For `auto` without JSON output, text can precede the first call. Required/named 
 (after thinking, if enabled). Once a constrained call starts, the suffix consists of complete calls
 and model EOS. Active tool constraints require model EOS and reject custom stop strings.
 Custom stops are rejected when a Qwen tool grammar is active, including Automatic lazy mode.
-Token limits and cancellation can still stop generation: only completed calls are published.
-A later call truncated by the token limit keeps `length`/`max_tokens`/Responses `incomplete` as the
-terminal status. Streaming publishes each completed call in the terminal event sequence;
-arguments are not streamed incrementally.
+Token limits and cancellation can still stop generation: only completed calls are included in the
+aggregate response and stored history. Constrained tool calls stream their name and JSON argument
+deltas incrementally as they are generated across Qwen, Inkling 2, and NemoChonk (on Inkling 2 and
+NemoChonk, lone surrogate escapes inside JSON string arguments are normalized to `\ufffd` so streamed
+arguments remain valid for clients to replay). A call truncated by the token limit or cancellation
+keeps the fragments it streamed, ends with `length`/`max_tokens`/Responses `incomplete`, and stays
+out of the aggregate tool calls and stored history. Free (unconstrained) tool output still publishes
+completed calls whole in the terminal event sequence.
 Assistant continuation may finish a partial call; a prefix containing a completed call is rejected.
 
 Messages enter the selected template in their input order. The maintained Qwen templates keep
