@@ -69,6 +69,10 @@ infernix_add_test(infernix_request_log_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_request_log.cpp"
   LIBRARIES infernix_serve)
 
+infernix_add_test(infernix_output_overlap_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_output_overlap.cpp"
+  LIBRARIES infernix_serve)
+
 infernix_add_test(infernix_metrics_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_metrics.cpp"
   LIBRARIES infernix_serve)
