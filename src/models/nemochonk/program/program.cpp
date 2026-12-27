@@ -1668,6 +1668,8 @@ public:
         std::size_t vision_emb_cap   = 0;
         std::vector<std::uint32_t> vision_emb_offsets;
         std::vector<std::uint8_t> vision_img_encoded;
+        std::optional<std::size_t> vision_step_idx;
+        execution::VisionStepProgress vision_step_progress;
         bool vision_layout_ready = false;
         bool vision_encoded      = false;
         std::uint32_t reused_tokens = 0;
@@ -1776,6 +1778,7 @@ public:
         bool dflash_cal_inited = false;
         std::uint32_t dflash_auto_rounds = 0;
         std::uint64_t prefill_ns = 0;  // the prompt calls' wall time
+        std::uint64_t vision_ns  = 0;  // the vision tower's encode wall time
         std::uint64_t decode_ns = 0;   // the decode rounds' wall time
         bool terminal = false;
         std::uint64_t transaction = 0;
@@ -3019,6 +3022,8 @@ public:
         }
         lane.vision_emb_offsets.clear();
         lane.vision_img_encoded.clear();
+        lane.vision_step_idx.reset();
+        lane.vision_step_progress = {};
         lane.vision_layout_ready = false;
         lane.vision_encoded      = false;
     }
@@ -3077,6 +3082,64 @@ public:
         return count;
     }
 
+    // Interleaved vision encoding beside active decode rounds: encodes one step (vision_step_blocks
+    // Pixtral layers) of the next unencoded image overlapping [begin, begin + count). Returns true
+    // when a step was enqueued and vision work for this chunk is still pending so advance_prefill
+    // yields back to the scheduler for an active decode round.
+    bool step_chunk_vision_images(Lane& lane, std::uint32_t begin, std::uint32_t count) {
+        if (lane.images.empty() || lane.vision_encoded || count == 0U) { return false; }
+        ensure_lane_vision_layout(lane, begin);
+        if (lane.vision_encoded) { return false; }
+        const std::uint32_t end = begin + count;
+        std::optional<std::size_t> target;
+        if (lane.vision_step_idx && *lane.vision_step_idx < lane.images.size() &&
+            lane.vision_img_encoded[*lane.vision_step_idx] == 0U &&
+            lane.vision_emb_offsets[*lane.vision_step_idx] != UINT32_MAX) {
+            target = lane.vision_step_idx;
+        } else {
+            for (std::size_t i = 0; i < lane.images.size(); ++i) {
+                if (lane.vision_emb_offsets[i] == UINT32_MAX || lane.vision_img_encoded[i] != 0U) {
+                    continue;
+                }
+                const auto& img = lane.images[i];
+                if (img.first_token + img.token_count <= begin || img.first_token >= end) { continue; }
+                target = i;
+                break;
+            }
+        }
+        if (!target) { return false; }
+        const std::size_t i     = *target;
+        const std::uint32_t off = lane.vision_emb_offsets[i];
+        const auto& img         = lane.images[i];
+        const std::int32_t nm   = img.merged_tokens();
+        Tensor img_out(lane.vision_emb_buf + static_cast<std::size_t>(off) * H * 2U, DType::BF16,
+                       {H, nm});
+        execution::VisionImageInput input{
+            .patch_height = img.patch_height,
+            .patch_width  = img.patch_width,
+            .patches      = *img.patches,
+        };
+        const std::size_t step_layers =
+            execution::vision_step_blocks(img.patch_height * img.patch_width);
+        lane.vision_step_idx = i;
+        const bool done = execution::encode_vision_image_step(
+            params, config, input, img_out, *arena, lane.vision_step_progress, step_layers, stream);
+        if (done) {
+            lane.vision_img_encoded[i] = 1U;
+            lane.vision_step_idx.reset();
+            lane.vision_step_progress = {};
+            bool all_done             = true;
+            for (std::size_t j = 0; j < lane.images.size(); ++j) {
+                if (lane.vision_emb_offsets[j] != UINT32_MAX && lane.vision_img_encoded[j] == 0U) {
+                    all_done = false;
+                    break;
+                }
+            }
+            if (all_done) { lane.vision_encoded = true; }
+        }
+        return true;
+    }
+
     void encode_chunk_vision_images(Lane& lane, std::uint32_t begin, std::uint32_t count) {
         if (lane.images.empty() || lane.vision_encoded || count == 0U) { return; }
         ensure_lane_vision_layout(lane, begin);
@@ -3099,7 +3162,23 @@ public:
                 .patch_width  = img.patch_width,
                 .patches      = *img.patches,
             };
-            execution::encode_vision_image(params, config, input, img_out, *arena, stream);
+            const auto t0 = std::chrono::steady_clock::now();
+            if (lane.vision_step_idx && *lane.vision_step_idx == i &&
+                lane.vision_step_progress.layers_done > 0) {
+                const std::size_t remain =
+                    params.vision ? params.vision->layers.size() : 30U;
+                (void)execution::encode_vision_image_step(params, config, input, img_out, *arena,
+                                                          lane.vision_step_progress, remain, stream);
+                lane.vision_step_idx.reset();
+                lane.vision_step_progress = {};
+            } else {
+                execution::encode_vision_image(params, config, input, img_out, *arena, stream);
+            }
+            sync_stream("the vision encode timing wait");
+            lane.vision_ns += static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - t0)
+                    .count());
             lane.vision_img_encoded[i] = 1U;
         }
         if (all_done) { lane.vision_encoded = true; }
@@ -3309,6 +3388,18 @@ public:
                 is_structural_tap = true;
                 break;
             }
+        }
+        if (other_lane_decoding(idx) && !lane.images.empty() && !lane.vision_encoded &&
+            step_chunk_vision_images(lane, begin, count)) {
+            sync_stream("the interleaved vision step wait");
+            lane.vision_ns += static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - prefill_start)
+                    .count());
+            progress.processed_prompt_tokens = 0U;
+            progress.complete                = false;
+            progress.timing                  = timing.finish();
+            return progress;
         }
         const bool is_final = (begin + count >= n);
         if (!ensure_lane_kv(idx, kv_target_for_span(begin + count))) {
@@ -6922,6 +7013,7 @@ public:
                                      last_hiddens + static_cast<std::size_t>(idx) * H * 2,
                                      true);
             }
+            row.timings.vision_seconds  = static_cast<double>(lane.vision_ns) * 1e-9;
             row.timings.prefill_seconds = static_cast<double>(lane.prefill_ns) * 1e-9;
             row.timings.decode_seconds = static_cast<double>(lane.decode_ns) * 1e-9;
             row.timings.decode_share_seconds = static_cast<double>(lane.decode_ns) * 1e-9;
@@ -6990,6 +7082,7 @@ public:
     }
 
     void lane_timings(const Lane& lane, GenerationTimings& timings) const {
+        timings.vision_seconds  = static_cast<double>(lane.vision_ns) * 1e-9;
         timings.prefill_seconds = static_cast<double>(lane.prefill_ns) * 1e-9;
         timings.decode_seconds = static_cast<double>(lane.decode_ns) * 1e-9;
         timings.decode_share_seconds = static_cast<double>(lane.decode_ns) * 1e-9;
