@@ -4,6 +4,7 @@
 
 #include "models/nemochonk/frontend/output_session.h"
 
+#include "models/json_argument_stream.h"
 #include "models/output_text.h"
 #include "models/reasoning_loop.h"
 #include "runtime/contract/execution.h"
@@ -24,6 +25,15 @@ void PublishedOutput::append(OutputChannel channel, std::string_view text) {
     } else {
         values_.push_back(OutputDelta{channel, std::string(text)});
     }
+}
+
+void PublishedOutput::append(ToolCallDelta step) {
+    if (tool_calls_.empty() || tool_calls_.back().index != step.index || tool_calls_.back().complete) {
+        tool_calls_.push_back(std::move(step));
+        return;
+    }
+    tool_calls_.back().arguments.append(step.arguments);
+    tool_calls_.back().complete = step.complete;
 }
 
 namespace {
@@ -164,6 +174,13 @@ public:
         std::string pending_reasoning_utf8;
         std::string pending_content_utf8;
         std::string calls_text;
+        // Live constrained tool-call streaming state (`Settings::constrained_calls`).
+        bool call_open      = false;
+        bool call_in_args   = false;
+        bool call_cut_short = false;
+        std::string call_name;
+        std::string call_arguments;
+        JsonArgumentStream call_stream;
         std::size_t published_reasoning = 0;
         std::size_t published_content = 0;
         std::vector<GeneratedToolCall> calls;
@@ -183,6 +200,7 @@ public:
     TokenId thinking_start = -1;
     TokenId thinking_end = -1;
     TokenId tool_calls = -1;
+    TokenId args_token = -1;
     State committed;
     State preview;
     std::vector<LoopWord> committed_loop_words;
@@ -219,6 +237,36 @@ public:
         state.loop_coverage = static_cast<float>(coverage);
         state.loop_run_on   = run_on >= kLoopRunOnChars ? static_cast<std::uint32_t>(run_on) : 0U;
         return true;
+    }
+
+    static void publish_call_step(const State& state, PublishedOutput& emitted, std::string name,
+                                  std::string arguments, bool complete) {
+        emitted.append(ToolCallDelta{.index     = static_cast<std::uint32_t>(state.calls.size()),
+                                     .name      = std::move(name),
+                                     .arguments = std::move(arguments),
+                                     .complete  = complete});
+    }
+
+    static void reset_streamed_call(State& state) {
+        state.call_open    = false;
+        state.call_in_args = false;
+        state.call_name.clear();
+        state.call_arguments.clear();
+        state.call_stream = {};
+    }
+
+    void close_streamed_call(State& state, PublishedOutput& emitted, bool require_complete) const {
+        if (!state.call_open) { return; }
+        if (!state.call_in_args || !state.call_stream.complete()) {
+            if (require_complete) { state.call_cut_short = true; }
+            reset_streamed_call(state);
+            return;
+        }
+        publish_call_step(state, emitted, {}, {}, true);
+        state.calls.push_back(
+            GeneratedToolCall{.name = std::move(state.call_name), .arguments_json = std::move(state.call_arguments)});
+        ++state.diagnostics.structured_call_count;
+        reset_streamed_call(state);
     }
 
     std::string raw_bytes(TokenId token) const {
@@ -320,6 +368,7 @@ OutputSession::OutputSession(Settings settings) : impl_(std::make_unique<Impl>()
     m.thinking_start = m.s.controls.begin_think;
     m.thinking_end   = m.s.controls.end_think;
     m.tool_calls     = m.s.controls.tool_calls;
+    m.args_token     = m.s.controls.args;
     if (m.eos < 0 || m.thinking_start < 0 || m.thinking_end < 0 || m.tool_calls < 0) {
         throw std::invalid_argument("nemochonk output session: the control token ids are incomplete");
     }
@@ -357,6 +406,9 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
     const auto complete = [&](std::uint32_t count, FinishReason reason,
                               runtime::ContinuationAction continuation = runtime::ContinuationAction::Decode) {
         m.accept_grammar(tokens.first(count));
+        if (state.call_cut_short) {
+            throw std::logic_error("nemochonk: the turn's grammar let a call end before its arguments");
+        }
         m.preview_finish = reason;
         m.preview_ready = true;
         return runtime::OutputDecision{.accepted_tokens = count, .finish_reason = reason, .continuation = continuation};
@@ -370,11 +422,15 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         // ordinary generation includes them in Frontend::make_output_session.
         if ((token == m.eos && m.s.policy.include_model_defaults) || m.stop_token(token)) {
             if (state.phase == Impl::Phase::Calls) {
-                const ParseResult parsed = parse_calls(state.calls_text, state.calls, state.diagnostics);
-                if (parsed != ParseResult::Complete) {
-                    state.calls.clear();
-                    state.diagnostics.fallback_reason =
-                        ToolCallParseFallbackReason::MalformedStructure;
+                if (m.s.constrained_calls) {
+                    m.close_streamed_call(state, m.preview_output, true);
+                } else {
+                    const ParseResult parsed = parse_calls(state.calls_text, state.calls, state.diagnostics);
+                    if (parsed != ParseResult::Complete) {
+                        state.calls.clear();
+                        state.diagnostics.fallback_reason =
+                            ToolCallParseFallbackReason::MalformedStructure;
+                    }
                 }
             }
             m.flush_pending_utf8(state);
@@ -419,13 +475,25 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
             continue;
         }
         if (m.s.parse_tool_calls && token == m.tool_calls &&
-            (state.phase == Impl::Phase::Reasoning || state.phase == Impl::Phase::Content)) {
-            // A tool call ends the reasoning (and the content before it) implicitly.
-            m.flush_pending_utf8(state);
-            state.phase           = Impl::Phase::Calls;
-            state.opened_call     = true;
-            state.calls_text      = m.raw_bytes(token);
-            state.diagnostics.marker_seen = true;
+            (state.phase == Impl::Phase::Reasoning || state.phase == Impl::Phase::Content ||
+             (m.s.constrained_calls && state.phase == Impl::Phase::Calls))) {
+            if (m.s.constrained_calls && state.phase == Impl::Phase::Calls) {
+                m.close_streamed_call(state, m.preview_output, true);
+                state.call_open = true;
+            } else {
+                // A tool call ends the reasoning (and the content before it) implicitly.
+                m.flush_pending_utf8(state);
+                m.publish(state, m.preview_output, OutputChannel::Reasoning, state.reasoning.size());
+                m.publish(state, m.preview_output, OutputChannel::Content, state.content.size());
+                state.phase                   = Impl::Phase::Calls;
+                state.opened_call             = true;
+                state.calls_text              = m.raw_bytes(token);
+                state.diagnostics.marker_seen = true;
+                if (m.s.constrained_calls) {
+                    Impl::reset_streamed_call(state);
+                    state.call_open = true;
+                }
+            }
         } else if (!m.s.output.raw && !m.s.output.preserve_special_tokens &&
                    (state.phase == Impl::Phase::Reasoning || state.phase == Impl::Phase::Content) &&
                    m.tokenizer->is_special_token(static_cast<int>(token))) {
@@ -448,9 +516,29 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
             state.opened_content = true;
             m.feed_channel_utf8(state, OutputChannel::Content, m.raw_bytes(token));
         } else if (state.phase == Impl::Phase::Calls) {
-            state.calls_text += m.raw_bytes(token);
-            const ParseResult parsed = parse_calls(state.calls_text, state.calls, state.diagnostics);
-            if (parsed == ParseResult::Malformed) { state.calls.clear(); }
+            if (m.s.constrained_calls) {
+                if (state.call_open && !state.call_in_args) {
+                    if (m.args_token >= 0 && token == m.args_token) {
+                        if (!state.call_name.empty()) {
+                            state.call_in_args = true;
+                            Impl::publish_call_step(state, m.preview_output, state.call_name, {}, false);
+                        }
+                    } else if (!m.tokenizer->is_special_token(static_cast<int>(token))) {
+                        state.call_name += m.raw_bytes(token);
+                    }
+                } else if (state.call_open && state.call_in_args &&
+                           !m.tokenizer->is_special_token(static_cast<int>(token))) {
+                    std::string piece = state.call_stream.feed(m.raw_bytes(token));
+                    if (!piece.empty()) {
+                        state.call_arguments.append(piece);
+                        Impl::publish_call_step(state, m.preview_output, {}, std::move(piece), false);
+                    }
+                }
+            } else {
+                state.calls_text += m.raw_bytes(token);
+                const ParseResult parsed = parse_calls(state.calls_text, state.calls, state.diagnostics);
+                if (parsed == ParseResult::Malformed) { state.calls.clear(); }
+            }
         } else {
             // After the calls: only the stop tokens matter.
         }
@@ -476,6 +564,9 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
     }
     const auto count = static_cast<std::uint32_t>(tokens.size());
     if (tokens.size() == total_budget_remaining) {
+        if (state.phase == Impl::Phase::Calls && m.s.constrained_calls) {
+            m.close_streamed_call(state, m.preview_output, false);
+        }
         m.flush_pending_utf8(state);
         m.publish(state, m.preview_output, OutputChannel::Reasoning, state.reasoning.size());
         m.publish(state, m.preview_output, OutputChannel::Content, state.content.size());
@@ -576,10 +667,14 @@ runtime::OutputDecision OutputSession::preview_terminal(FinishReason reason) {
     m.preview_output.clear();
     m.preview_stop_string.reset();
     if (m.preview.phase == Impl::Phase::Calls) {
-        const ParseResult parsed = parse_calls(m.preview.calls_text, m.preview.calls, m.preview.diagnostics);
-        if (parsed != ParseResult::Complete) {
-            m.preview.calls.clear();
-            m.preview.diagnostics.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
+        if (m.s.constrained_calls) {
+            m.close_streamed_call(m.preview, m.preview_output, false);
+        } else {
+            const ParseResult parsed = parse_calls(m.preview.calls_text, m.preview.calls, m.preview.diagnostics);
+            if (parsed != ParseResult::Complete) {
+                m.preview.calls.clear();
+                m.preview.diagnostics.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
+            }
         }
     }
     // Flush any incomplete UTF-8 code point as U+FFFD and publish held-back text.

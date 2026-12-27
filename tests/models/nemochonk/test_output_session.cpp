@@ -449,6 +449,74 @@ int main() {
                       "reasoning-loop Stop did not record loop_detected");
             }
         }
+        // Constrained tool-call argument streaming: emits ToolCallDelta incrementally across single
+        // and parallel calls, joining to the exact final arguments_json; a cut call keeps streamed
+        // chunks and stays out of take_tool_calls().
+        {
+            auto settings = settings_for();
+            settings.constrained_calls = true;
+            OutputSession session(std::move(settings));
+            std::vector<TokenId> tokens = encode_text(tokenizer, "Calling ");
+            tokens.push_back(ids.tool_calls);
+            append(tokens, encode_text(tokenizer, "write_file"));
+            tokens.push_back(ids.args);
+            append(tokens, encode_text(tokenizer, "{\"path\":\"a.txt\",\"body\":\"line1\\nline2\"}"));
+            tokens.push_back(ids.tool_calls);
+            append(tokens, encode_text(tokenizer, "ping"));
+            tokens.push_back(ids.args);
+            append(tokens, encode_text(tokenizer, "{}"));
+            tokens.push_back(ids.eos);
+
+            std::vector<ToolCallDelta> deltas;
+            std::string content;
+            for (std::size_t i = 0; i < tokens.size(); ++i) {
+                const auto dec = session.preview_model(std::span(tokens).subspan(i, 1), 1000,
+                                                       FinishReason::OutputLimit);
+                check(dec.accepted_tokens == 1, "constrained stream token rejected");
+                PublishedOutput out = session.commit_preview();
+                content += channel_text(out, OutputChannel::Content);
+                for (auto& d : out.tool_calls()) { deltas.push_back(std::move(d)); }
+            }
+            check(content == "Calling ", "constrained stream content mismatch");
+            std::array<std::string, 2> names;
+            std::array<std::string, 2> args;
+            std::array<bool, 2> done{false, false};
+            std::size_t call0_pieces = 0;
+            for (const auto& d : deltas) {
+                check(d.index < 2, "unexpected call index");
+                if (!d.name.empty()) { names[d.index] = d.name; }
+                if (!d.arguments.empty()) {
+                    args[d.index] += d.arguments;
+                    if (d.index == 0) { ++call0_pieces; }
+                }
+                if (d.complete) { done[d.index] = true; }
+            }
+            check(call0_pieces > 1, "constrained tool call did not stream incrementally");
+            check(names[0] == "write_file" && args[0] == "{\"path\":\"a.txt\",\"body\":\"line1\\nline2\"}" && done[0],
+                  "first streamed call mismatch");
+            check(names[1] == "ping" && args[1] == "{}" && done[1], "second streamed call mismatch");
+            const auto calls = session.take_tool_calls();
+            check(calls.size() == 2 && calls[0].name == "write_file" && calls[0].arguments_json == args[0] &&
+                      calls[1].name == "ping" && calls[1].arguments_json == "{}",
+                  "final constrained calls differ from streamed deltas");
+        }
+        {
+            auto settings = settings_for();
+            settings.constrained_calls = true;
+            OutputSession session(std::move(settings));
+            std::vector<TokenId> tokens{ids.tool_calls};
+            append(tokens, encode_text(tokenizer, "write_file"));
+            tokens.push_back(ids.args);
+            append(tokens, encode_text(tokenizer, "{\"path\":\"half"));
+            const auto dec = session.preview_model(tokens, static_cast<std::uint32_t>(tokens.size()),
+                                                   FinishReason::OutputLimit);
+            check(dec.finish_reason == FinishReason::OutputLimit, "cut constrained call did not hit limit");
+            const PublishedOutput out = session.commit_preview();
+            check(!out.tool_calls().empty() && out.tool_calls().front().name == "write_file" &&
+                      !out.tool_calls().front().complete,
+                  "cut constrained call did not publish partial delta");
+            check(!session.has_tool_calls(), "incomplete cut call must not enter take_tool_calls");
+        }
         std::cout << (failures == 0 ? "nemochonk output session: ok\n" : "nemochonk output session: FAIL\n");
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {
