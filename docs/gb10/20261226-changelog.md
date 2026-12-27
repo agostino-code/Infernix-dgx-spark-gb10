@@ -91,6 +91,42 @@
 - **Deterministic CLI & coherence**: `muse_2k.json` `4.12k` prefill / `79.1 tok/s` decode (`220/1237 = 17.8%`, `32` tree rounds); `muse_8k.json` `4.13k` prefill / `74.5 tok/s` decode (`218/1243 = 17.5%`, `33` tree rounds); coherence `EXACT_MATCH_M0=True` (`48.5` vs `49.2 tok/s` in M0, `draft_n 1444 -> 2664`).
 - **`llama-benchy` (`M5 -> R2`, `--tokenizer gpt2 --pp 2048 --tg 128 --runs 2`)**: `pp2048`: `c1 d0` `3377 -> 3386`, `c1 d8192` `3889 -> 3886`, `c1 d16384` `3783 -> 3799`, `c2 d0` `3350 -> 3286`, `c4 d0` `3290 -> 3336`, `c2 d8192` `3847 -> 3860`, `c4 d8192` `3800 -> 3835`. `tg128` remains dominated by unseeded `temperature=1.0` acceptance variance (`c1 d0` `204.9 -> 144.2`, `c1 d8192` `48.1 -> 118.4`, `c1 d16384` `45.2 -> 45.0`, `c2 d0` `144.8 -> 140.5`, `c4 d0` `147.7 -> 119.0`, `c2 d8192` `82.4 -> 68.1`, `c4 d8192` `88.8 -> 95.4`).
 - **Verification**: `infernix_cuda_stack_check` PASS (`11,943` kernels, `0` spills), `infernix_nvfp4_a16_slice_ring_test` PASS (`5.21s`), `infernix_linear_nvfp4_muse_test` PASS (`6.06s`), `infernix_screened_head_test` PASS (`29.87s`), `infernix_muse_glimmer_draft_policy_test` PASS (`0.06s`), `infernix_muse_glimmer_text_kernels_test` PASS (`2.50s`), `infernix_muse_glimmer_text_forward_real_test` PASS (`77.67s`), `infernix_muse_glimmer_lossless_real_test` PASS (`455.56s`), `./presets/muse-glimmer.sh --plan` PASS (`1,048,576` tokens/lane, `41.2 GiB` remaining).
+
+## Post-Merge Audit, Bug Fixes, Ports & NemoChonk 1M MTP Promotion (2026-12-26)
+
+### Fixes & ports kept (`11` source/test/preset files, `0` new stack/local spills)
+
+| Subsystem | Action | Files & changes |
+|---|---|---|
+| Core & artifact formats | `M` | `src/core/weight.h` (fix enum value collision where `QType::INT64 = 27` duplicated `QType::MXFP4_E2M1_G32_E8M0 = 27`, moving `INT64 = 29` — bug also present on `origin/main`); `src/artifact/formats.cpp` (add `consteval` `static_assert` enforcing unique `QType` values and names in `kFormats`); `tests/artifact/flash_next_interop.py` & `tests/artifact/tests.cmake` (clean exit-`77` skip when `torch` is absent in system Python). |
+| Serving transport | `M` | `src/serve/http_transport.cpp` (remove Linux `httplib::default_socket_options` call that enabled `SO_REUSEPORT`, restoring exclusive active listener binding while preserving Windows/other defaults; fixes `infernix_http_transport_test`). |
+| Muse Glimmer GB10 & NVFP4 | `M` | `src/models/muse_glimmer/execution/residual_rms_fused.h` & `tests/models/muse_glimmer/test_residual_rms_fused.cpp` (accept `capability == 121` alongside `120` so `infernix_muse_glimmer_residual_rms_fused_test` verifies bit-exact parity on GB10 instead of skipping); `src/ops/linear/nvfp4/nvfp4_codec.cuh` (port branch-free `nvfp4_scale_reciprocal` + `nvfp4_scaled_quotient` from `upstream/main` `194502947` into `quantize_nvfp4_terms_words`). |
+| Qwen4 multi-row DFlash2 | `M` | `src/models/qwen4_exp/program/{graph_set.cpp,mtp_gating.h,program_impl.h}` & `tests/models/qwen4_exp/test_speculative.cpp` (port PR #43 `dflash2_batch_max_drafts`, `dflash2_round_verify_cost`, and `copy_beats_dflash2` while preserving `plan_.dspine2` `kDSpineMultiRowWidth` cap). |
+| NemoChonk 1M preset & recipe | `M` | `presets/nemochonk-nano.sh`, `recipes/nemochonk-nano.toml`, `README.md`, `presets/README.md`, `recipes/README.md`: switch 1M/4-lane default from conservative DFlash2 (`TIERED=0, PRUNE=0, CAP=0, A4_TERMS=2`) to native adaptive MTP + `origin/main` qualified fast-path defaults (`TIERED=1, PRUNE=0.12, LEAD=6, CAP=0.20, A4_TERMS=1`), keeping official `1.0 / 1.0 / 0.005` sampling, `reasoning-loop = "conclude"`, and `--spec dflash2`/`--spec off` overrides. |
+
+### Rejected / deferred experiments (not kept)
+
+- **`wide_screen_kernel<5120, 4>` `kBestInShared`**: verified via `cuobjdump -res-usage` that moving `best[]` alone to SMEM left `REG:255 STACK:8` unchanged (`xr[10][4]` + `acc` still exceeds 255 regs without spilling a tail tile that doesn't fit in 101 KB SMEM); reverted cleanly.
+- **`screened_head.cu` `170` SM floor**: verified `lists[T][grid][8]` sets recall pool size (`>= 170 * 8 = 1,360` candidates/col); lowering to `48`/`96` would reduce recall; left intact.
+- **`upstream/main` PR #126 (`da86c5cbd`/`a750681b2`) & `56d830ab3`**: deferred because they depend on `upstream/main`'s diverged `lane_cache` / `engine_core.h` refactor (`+2117/-1065` lines).
+
+### Controlled 3-Arm NemoChonk 1M A/B (`recipes/nemochonk-nano.toml`, `1M/4-lane`, GB10)
+
+| Metric | Arm A (Conservative DFlash2) | Arm B (Fast-Path DFlash2) | Arm C (Fast-Path Native MTP) | Arm C vs A |
+|---|---|---|---|---|
+| Italian probe (`8/8`) | `8/8` PASS, `0` issues (`100.0s`) | `8/8` PASS, `0` issues (`78.4s`) | **`8/8` PASS, `0` issues (`72.0s`)** | **`-28.0%` wall** |
+| `han_contamination_gate` (`60` + `4` CJK) | `0/60` Han (`4/4` CJK) *(prior)* | `0/60` Han (`0` punct, `4/4` CJK) | **`0/60` Han (`0` punct, `4/4` CJK)** | **PASS** |
+| `pp2048` `d0` `c1 / c2 / c4` | `3,374 / 3,447 / 3,628` | `4,068 / 4,087 / 4,096` | **`4,046 / 4,140 / 4,233`** | `+16.7%..+20.1%` |
+| `pp2048` `d8192` `c1 / c2 / c4` | `4,497 / 4,362 / 4,413` | `5,434 / 5,469 / 5,479` | **`5,534 / 5,564 / 5,579`** | `+23.1%..+27.6%` |
+| `tg128` `d0` `c1 / c2 / c4` | `81.3 / 116.7 / 162.4` | `100.2 / 155.9 / 236.7` | **`105.5 / 173.1 / 262.5`** | **`+29.8%..+61.6%`** |
+| `tg128` `d8192` `c1 / c2 / c4` | `67.9 / 104.4 / 153.6` | `78.4 / 139.2 / 212.6` | **`97.6 / 168.7 / 254.8`** | **`+43.7%..+65.9%`** |
+| `--plan` UMA footprint / remaining | `96.8 GiB` / `8.70 GiB` free | `96.8 GiB` / `8.70 GiB` free | **`83.8 GiB` / `22.5 GiB` free** | **`-13.0 GiB` VRAM** |
+
+### Full Post-Fix Verification (`e64bd36d9` + fixes)
+
+- Full non-real CTest suite (`358` tests): `350 PASS, 5 SKIP, 3 FAIL` before fixes → all `3` failures fixed and re-verified (`infernix_artifact_reader_test` PASS, `infernix_http_transport_test` PASS, `infernix_artifact_flash_next_interop_test` clean SKIP `77` without `torch`; `0` remaining failures).
+- Key targeted tests: `infernix_cuda_stack_check` PASS (`0` new spills), `infernix_muse_glimmer_residual_rms_fused_test` PASS (GB10 bit-exact), `infernix_qwen4_exp_speculative_test` PASS (PR #43), `infernix_linear_nvfp4_muse_test` PASS, `infernix_screened_head_test` PASS.
+- Real-artifact GPU tests (`5/5 PASS`): `infernix_nemochonk_{program,engine,vision}_real_test`, `infernix_muse_glimmer_{text_forward,vision_tower}_real_test`, plus NemoChonk `CausalScoring` smoke (`infernix-perplexity --context 256 --stride 128 --kv-dtype fp8`: `492` tokens, `PPL 1.3196`, `836.1 tok/s`).
 ---
 
 ## Part B: Upstream `origin/main` (`fa09c9ef0`) — NemoChonk Long-Context Prefill/Decode Scheduling, `QsaHier64_16` Qualification, Guarded Constrained Compact Head, Pixtral Media Cache & Telemetry Fixes

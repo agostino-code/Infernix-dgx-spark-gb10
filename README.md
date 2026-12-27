@@ -115,7 +115,7 @@ ninja -C build-native infernix-serve
 ./tools/download_models.sh --inkling2
 ./presets/inkling2-mini.sh
 
-# NemoChonk-Nano-95B-A7B-Preview (NVFP4/MXFP4) + DFlash2 drafter: 4 lanes at the native 1M context
+# NemoChonk-Nano-95B-A7B-Preview (NVFP4/MXFP4): 4 lanes at the native 1M context (native adaptive MTP + n-gram)
 ./tools/download_models.sh --nemochonk-nano
 HOST=0.0.0.0 PORT=8080 ./presets/nemochonk-nano.sh
 # Upstream 8-lane 262K fast/MTP launchers are also preserved:

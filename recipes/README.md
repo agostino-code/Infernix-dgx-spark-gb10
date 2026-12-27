@@ -43,22 +43,21 @@ overrides.
   the validated configuration and is not claimed as a measured throughput winner.
 - **NemoChonk-Nano-95B-A7B-Preview (`nemochonk-nano.toml`)**: four lanes at the model's native
   1,048,576 max context sharing one dynamic CUDA VMM physical KV pool (`kv-capacity = "auto"`:
-  main FP8 DSA KV, optional MTP KV when DFlash2 is inactive, and DFlash2 full-attention layer 4 KV
-  draw from one 2 MiB-granularity pool; fixed GDP state, FP8 scales, indexer `cached_idx`, and
-  DFlash2 cyclic sliding-window rings remain statically resident for CUDA Graph pointer stability;
+  main FP8 DSA KV + MTP KV draw from one 2 MiB-granularity pool, leaving ~`22.5 GiB` UMA free;
   the device prefix cache is bounded separately by `INFERNIX_NEMOCHONK_PREFIX_CACHE_MIB`, default
-  `8192` MiB), 20,480-token prefill chunks, Pixtral + Mistral3 `patch_merge` vision, FP16 GDP state,
-  FP8 KV and indexer, DFlash2 companion drafter (32K 3-bit hot drafter index, exact target screen)
-  + SuffixAutomaton n-gram, official Mistral 5 sampling (`temperature = 1.0`, `top-p = 1.0`,
-  `min-p = 0.005`), `reasoning-loop = "conclude"`, and thinking answer room enabled.
-  `--nemochonk-nano` downloads the target and the `NemoChonk-Nano-95B-A7B-DFlash2-Infernix`
-  companion; the launcher uses the DFlash2 profile when the companion is present, falls back to MTP
-  when it is absent, and accepts explicit `--spec off`/`--spec mtp`/`--spec dflash2` overrides.
+  `16384` MiB on >=64 GiB UMA), 20,480-token prefill chunks, Pixtral + Mistral3 `patch_merge`
+  vision (1 GiB LRU media cache), FP16 GDP state, FP8 KV and indexer (`QsaBlk8Pool` +
+  `QsaHier64_16`), native adaptive MTP + SuffixAutomaton n-gram, official Mistral 5 sampling
+  (`temperature = 1.0`, `top-p = 1.0`, `min-p = 0.005`), `reasoning-loop = "conclude"`, and
+  thinking answer room enabled. Measured on GB10 (2026-12-26, `llama-benchy pp2048 tg128 runs=2`):
+  `d0` `c1/c2/c4` `105.5 / 173.1 / 262.5 tok/s` (`4,046–4,233 pp`), `d8192` `97.6 / 168.7 / 254.8`
+  (`5,534–5,579 pp`), `8/8` Italian probe PASS (`0` issues), `han_contamination_gate` `0/60` Han
+  (`4/4` CJK PASS). Explicit `--spec dflash2` or `--spec off` overrides MTP.
 - **Muse Glimmer 1.5 30B (`muse-glimmer-1.5-30b.toml`)**: eight lanes at the native 1,048,576-token
-  context, INT8 KV, vision (images and video) and the bundled DFlash2 drafter with automatic draft
-  length. CLI prefill on the 2,370-token prompt at `prefill-chunk = 512` measured about 2.02k tok/s
-  with the A4 fast path versus 1.03k with the old A16 fallback; the artifact card's sampling stays
-  the default.
+  context, INT8 KV, `prefill-chunk = 2048`, vision (images and video) and the bundled DFlash2
+  drafter with automatic draft length (`4.12–4.15k` CLI prefill, `79.1 tok/s` deterministic CLI
+  decode on `muse_2k`, `3,386–3,886` `llama-benchy pp2048`); the artifact card's sampling stays the
+  default.
 
 The artifact and n-gram paths in the recipes are resolved by the launchers under `models/`; a direct
 invocation passes them explicitly:
