@@ -48,6 +48,14 @@ void hc_down_from_norm_q8_mma(const Tensor& normalized, const Weight& down, std:
 [[nodiscard]] std::size_t hc_mix_fused_workspace_bytes(std::int32_t down_rows, std::int32_t streams,
                                                        std::int32_t columns) noexcept;
 
+// The tensor-core route (hyper_connection_mix_mma.cu): bf16_p12 or Q8_G32_FP16 RowSplit matrices at
+// rank = hidden / 8 (H = 2048 or 2560), 1..16 columns.
+[[nodiscard]] bool hc_mix_mma_supported(const Tensor& norm_weight, const Weight& down, const Weight& up,
+                                        std::int32_t hidden, std::int32_t rank,
+                                        const Weight* inject_rows = nullptr) noexcept;
+void hc_mix_mma(const Tensor& residual, const Tensor& norm_weight, const Weight& down, const Weight& up, float eps,
+                Tensor& x, Tensor* inject, void* workspace, cudaStream_t stream, const Weight* inject_rows = nullptr);
+
 // K1a then K1b. `partials` holds hc_mix_fused_workspace_bytes; inject (FP32 [S, T]) may be null.
 void hc_mix_fused(const Tensor& residual, const Tensor& norm_weight, const Weight& down, const Weight& up,
                   std::int32_t streams, std::int32_t rank, float eps, Tensor& x, Tensor* inject, void* partials,
