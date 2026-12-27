@@ -3,6 +3,7 @@
 #include "models/inkling2/frontend/constraints.h"
 #include "models/output_text.h"
 #include "runtime/prefix_cache/block_hash.h"
+#include "runtime/speculative/ngram_listings.h"
 #include "text/grammar.h"
 #include "text/jinja.h"
 #include "text/tokenizer.h"
@@ -180,6 +181,7 @@ struct Frontend::Impl {
     ModelSamplingDefaults sampling;
     std::shared_ptr<const std::vector<TokenId>> thinking_control;
     std::uint32_t max_context = 0;
+    bool ngram_sources_enabled = false;
     std::optional<VisionConfig> vision; // --vision
     std::uint32_t max_cells = 0;
     TokenId image_token     = -1;       // one per image cell (the template renders one an image part)
@@ -220,7 +222,8 @@ struct Frontend::Impl {
     Impl(const FrontendResources& resources, const FrontendOptions& options)
         : tokenizer(resources.tokenizer),
           tmpl(std::string(resources.chat_template_jinja), "chat_template.jinja"),
-          max_context(options.max_context), vision(options.vision), max_cells(options.vision_max_cells),
+          max_context(options.max_context), ngram_sources_enabled(options.ngram_sources_enabled),
+          vision(options.vision), max_cells(options.vision_max_cells),
           grammar_cache_bytes(options.grammar_cache_bytes) {
         if (tokenizer == nullptr) { throw std::invalid_argument("inkling2 frontend: no tokenizer"); }
         if (max_context == 0) { throw std::invalid_argument("frontend max_context must be nonzero"); }
@@ -567,6 +570,16 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         }
         data->block_hashes = pc::block_lookup_hashes(data->token_ids, data->block_extras);
         data->tap_hints    = impl_->tap_hints(data->token_ids);
+    }
+    if (impl_->ngram_sources_enabled) {
+        check_control(control);
+        data->listings = runtime::speculative::tool_listings(
+            input.messages, impl_->max_context, runtime::speculative::ListingText::JsonString,
+            [&](std::string_view text, std::size_t most) {
+                const std::vector<int> ids =
+                    impl_->tokenizer->encode(text, {.parse_added_tokens = false, .max_tokens = most});
+                return std::vector<TokenId>(ids.begin(), ids.end());
+            });
     }
     data->stats.seconds          = std::chrono::duration<double>(Clock::now() - start).count();
     data->stats.tokenize_seconds = std::chrono::duration<double>(encoded - start).count();

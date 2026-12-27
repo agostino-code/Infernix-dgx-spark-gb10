@@ -63,7 +63,9 @@ models::inkling2::FrontendOptions frontend_options(const models::inkling2::Model
             .thinking_budget_message = options.thinking_budget_message,
             .vision                  = model.config().vision,
             .vision_max_cells        = vision_max_cells(options),
-            .grammar_cache_bytes     = options.grammar_cache_bytes};
+            .grammar_cache_bytes     = options.grammar_cache_bytes,
+            .ngram_sources_enabled   = options.purpose == EnginePurpose::Generation && !options.lossless &&
+                                     !options.reference && options.speculative.ngram_draft_tokens != 0};
 }
 
 // The sliding windows' storage: --kv-window-dtype's, or --kv-dtype's default (normalize_inkling2_options refuses a

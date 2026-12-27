@@ -34,10 +34,13 @@ struct FrontendOptions {
     // Retained decoded-media cache capacity (EngineOptions::media_cache_bytes; 0 disables cache).
     std::size_t media_cache_bytes = 0;
     std::uint32_t media_preprocess_threads = 0;
+    // Extract tool-output copy sources (JSON-string spelled) when n-gram drafting is active.
+    bool ngram_sources_enabled = false;
 };
 
 struct PreparedPromptData {
     std::vector<TokenId> token_ids;
+    std::vector<std::vector<TokenId>> listings; // tool-output copy sources for the n-gram proposer
     std::vector<PreparedVisionImage> images;
     std::vector<std::uint32_t> tap_frontiers;
     std::shared_ptr<const ToolNames> tools;

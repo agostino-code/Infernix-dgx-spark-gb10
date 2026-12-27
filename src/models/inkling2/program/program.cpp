@@ -62,6 +62,7 @@ struct ConstraintPlan {
 struct BasePlanImpl {
     std::shared_ptr<const ConstraintPlan> constraint; // null: unconstrained
     std::vector<TokenId> tokens;
+    std::vector<std::vector<TokenId>> listings; // tool-output copy sources for the n-gram proposer
     std::shared_ptr<const std::vector<PromptImage>> images; // null: a text prompt
     runtime::RequestPlanSummary summary;
     runtime::ResolvedExecutionOptions options;
@@ -346,6 +347,7 @@ struct Lane {
     bool bound          = false;
     std::uint64_t epoch = 0;
     std::vector<TokenId> tokens;       // the prompt, then the committed output and forced tokens
+    std::vector<std::vector<TokenId>> listings; // tool-output copy sources ingested into the n-gram proposer
     std::vector<std::uint32_t> forced; // the positions in `tokens` of forced tokens (the penalties count sampled ones)
     std::shared_ptr<const std::vector<PromptImage>> images; // the prompt's images (null: none)
     std::uint32_t prompt_tokens = 0;
@@ -656,6 +658,7 @@ public:
             base->images = std::make_shared<const std::vector<PromptImage>>(std::move(data->images));
         }
         base->tokens                          = std::move(data->token_ids);
+        base->listings                        = std::move(data->listings);
         base->options                         = options;
         // A request that may not reuse history also publishes none. A background request (the Engine's idle next-turn
         // prefill: a finished turn's history as the next request renders it, one output token) reuses and publishes
@@ -980,6 +983,7 @@ public:
         } else {
             lane               = Lane{};
             lane.tokens        = base.impl_->tokens;
+            lane.listings      = base.impl_->listings;
             lane.images        = base.impl_->images;
             lane.prompt_tokens = base.impl_->summary.prompt_tokens;
             lane.options       = base.impl_->options;
@@ -3066,6 +3070,7 @@ private:
         if (!proposer) { return; }
         if (ngram_indexed_[index] == 0 && !lane.tokens.empty()) {
             proposer->ingest(lane.tokens);
+            for (const auto& source : lane.listings) { proposer->ingest(source); }
             ngram_indexed_[index] = lane.tokens.size();
             return;
         }

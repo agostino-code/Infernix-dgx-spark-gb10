@@ -40,6 +40,8 @@ struct FrontendOptions {
     std::uint32_t vision_max_cells = 32768;
     // The constraint compiler's cache of compiled grammars (EngineOptions::grammar_cache_bytes).
     std::size_t grammar_cache_bytes = 0;
+    // Extract tool-output copy sources (JSON-string spelled) when n-gram drafting is active.
+    bool ngram_sources_enabled = false;
 };
 
 // One image of a prompt: its image tokens [first_token, first_token + cells) and its processed patches.
@@ -50,6 +52,7 @@ struct PromptImage {
 
 struct PreparedPromptData {
     std::vector<TokenId> token_ids;
+    std::vector<std::vector<TokenId>> listings; // tool-output copy sources for the n-gram proposer
     std::shared_ptr<const ToolNames> tools; // null: the prompt declares no tools
     std::vector<PromptImage> images;        // in prompt order
     // Prefix-cache lookup keys over token_ids (runtime/prefix_cache/block_hash.h): one chained hash per full 64-token

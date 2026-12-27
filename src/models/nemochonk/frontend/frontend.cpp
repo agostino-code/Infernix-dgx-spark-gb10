@@ -3,6 +3,7 @@
 
 #include "models/nemochonk/frontend/frontend.h"
 #include "models/nemochonk/frontend/constraints.h"
+#include "runtime/speculative/ngram_listings.h"
 #include "text/grammar.h"
 
 #include <algorithm>
@@ -312,6 +313,13 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     data->media_cache_misses       = encoded.media_cache_misses;
     data->built_patch_bytes        = encoded.built_patch_bytes;
     data->reused_patch_bytes       = encoded.reused_patch_bytes;
+    if (impl_->options.ngram_sources_enabled) {
+        data->listings = runtime::speculative::tool_listings(
+            input.messages, impl_->options.max_context, runtime::speculative::ListingText::JsonString,
+            [&](std::string_view text, std::size_t most) {
+                return impl_->resources.tokenizer->encode(text, {.parse_added_tokens = false, .max_tokens = most});
+            });
+    }
     data->tokenize_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     return PreparedPrompt(std::move(data));
