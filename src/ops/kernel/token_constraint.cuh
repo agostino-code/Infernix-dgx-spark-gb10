@@ -94,8 +94,9 @@ __launch_bounds__(BlockSize) __global__
         for (std::int32_t i = 0; i < kTokenConstraintChoices; ++i) {
             record[i] = i < n ? expf(logprob_logit(saved[i]) - maximum) / sum : 0.0f;
         }
-        record[kTokenConstraintChoices] =
-            fminf(1.0f, expf(maximum + logf(sum) - full.maximum - full.log_sum));
+        const float log_mass = fminf(0.0f, maximum + logf(sum) - full.maximum - full.log_sum);
+        record[kTokenConstraintChoices]     = expf(log_mass);
+        record[kTokenConstraintChoices + 1] = log_mass;
         if (argmax != nullptr) { argmax[column] = permitted[best]; }
     }
     __syncthreads();

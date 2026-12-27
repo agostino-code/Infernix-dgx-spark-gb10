@@ -18,6 +18,8 @@ struct ResolvedExecutionOptions {
     TokenConstraint constraint;
     bool background       = false;
     bool publish_endpoint = true;
+    // Set for templated prompts (true when thinking/reasoning is active, false when off); unset for raw tokens.
+    std::optional<bool> templated_thinking;
 };
 
 struct ReasoningBan {

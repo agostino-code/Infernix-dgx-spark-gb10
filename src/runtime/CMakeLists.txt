@@ -19,6 +19,7 @@ add_library(infernix_runtime_support STATIC
   prefix_cache/tap_planner.cpp
   expert_offload/prefix_pressure.cpp
   speculative/ngram.cpp
+  engine/muse_glimmer_link_shim.cpp
 )
 infernix_internal_includes(infernix_runtime_support)
 target_link_libraries(infernix_runtime_support PUBLIC infernix_core PRIVATE infernix::json)
@@ -27,12 +28,12 @@ target_link_libraries(infernix_runtime_support PUBLIC infernix_core PRIVATE infe
 add_library(infernix_engine STATIC
   engine/engine_plan.cpp
   engine/expert_memory.cpp
+  engine/instance_common.cpp
   engine/model_instance.cpp
   engine/qwen4_exp_instance.cpp
   engine/nemochonk_instance.cpp
   engine/inkling2_instance.cpp
   engine/muse_glimmer_instance.cpp
-  engine/instance_common.cpp
   contract/sampling.cpp
   engine/engine.cpp
 )

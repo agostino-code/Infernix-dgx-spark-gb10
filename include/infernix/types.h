@@ -1025,13 +1025,13 @@ struct TokenConstraint {
 
 // One constrained output token and the model's distribution over its step's permitted tokens.
 struct ConstrainedDraw {
-    bool log_mass = false;
     TokenId token = 0;
     // Renormalized over the step's permitted tokens, in the step's order (temperature 1, before
     // penalties).
     std::vector<float> probabilities;
-    // The permitted tokens' share of the whole next-token distribution.
-    float mass = 0.0F;
+    // The permitted tokens' share of the whole next-token distribution, and its natural logarithm.
+    float mass     = 0.0F;
+    float log_mass = 0.0F;
     // For a step with an observe list: the log-probabilities of its tokens in their order, and
     // the step's largest log-probability (both over the whole distribution, temperature 1, from
     // the logits the sampler reads, before penalties). Empty and 0 otherwise.

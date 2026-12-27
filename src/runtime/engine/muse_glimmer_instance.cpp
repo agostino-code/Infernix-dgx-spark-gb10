@@ -368,7 +368,13 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
         if (!cache.enabled) { return {}; }
         if (cache.host_capacity_bytes) { return {*cache.host_capacity_bytes, 0}; }
         const auto demand = resident_weights_ram_demand(options, pinned, start, vram);
-        const auto size   = auto_host_tier(options, host_memory_snapshot(), demand, start);
+        auto size         = auto_host_tier(options, host_memory_snapshot(), demand, start);
+        if (vram.integrated) {
+            // Unified memory shares one physical pool with device weights and the KV pool; keep the automatic Host
+            // tier bounded (<= 4 GiB) without background growth so it cannot double-allocate RAM.
+            size.bytes   = std::min<std::uint64_t>(size.bytes, 4ULL << 30U);
+            size.ceiling = 0;
+        }
         if (start) { reserve_expert_working_set(options, demand); }
         return size;
     };

@@ -115,14 +115,11 @@ struct HostTierSize {
     std::uint64_t ceiling = 0;
 };
 
-[[nodiscard]] inline expert_offload::HostMemoryDemand resident_weights_ram_demand(
-    const EngineOptions&, std::uint64_t, bool, const VramSnapshot&) {
-    return {};
-}
+[[nodiscard]] expert_offload::HostMemoryDemand resident_weights_ram_demand(
+    const EngineOptions& options, std::uint64_t pinned_bytes, bool start, const VramSnapshot& vram);
 
-[[nodiscard]] inline HostTierSize auto_host_tier(
-    const EngineOptions&, const HostMemorySnapshot&, const expert_offload::HostMemoryDemand&, bool) {
-    return {};
-}
+[[nodiscard]] HostTierSize auto_host_tier(
+    const EngineOptions& options, const HostMemorySnapshot& snapshot,
+    const expert_offload::HostMemoryDemand& demand, bool report);
 
 } // namespace infernix::runtime

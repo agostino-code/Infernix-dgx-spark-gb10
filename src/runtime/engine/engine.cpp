@@ -234,13 +234,14 @@ public:
 
     template <class Prepared>
     Impl(PromptSummary prompt_summary, PromptPreparationStats preparation, SamplingMode mode,
-         Prepared prepared)
+         Prepared prepared, bool templated_prompt = false)
         : summary(std::move(prompt_summary)), prepare(std::move(preparation)), sampling_mode(mode),
-          value(std::move(prepared)) {}
+          templated(templated_prompt), value(std::move(prepared)) {}
 
     PromptSummary summary;
     PromptPreparationStats prepare;
     SamplingMode sampling_mode = SamplingMode::Thinking;
+    bool templated             = false;
     Value value;
 };
 
@@ -686,7 +687,7 @@ PreparedPrompt Engine::prepare(PromptInput input, const PreparationControl& cont
         }
         const PromptPreparationStats preparation = prepared.preparation_stats();
         return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(info, preparation, sampling_mode,
-                                                                     std::move(prepared)));
+                                                                     std::move(prepared), true));
     });
 }
 
@@ -863,6 +864,10 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     }
     if (!resolved_options.execution.constraint.empty()) {
         resolved_options.execution.thinking.end_turn_in_thinking = true;
+    }
+    if (prompt.impl_->templated) {
+        resolved_options.execution.templated_thinking =
+            prompt.impl_->summary.starts_in_reasoning || prompt.impl_->summary.opens_reasoning;
     }
 
     const PromptSummary prompt_summary = prompt.impl_->summary;

@@ -70,7 +70,7 @@ int main() {
     check(cudaGetDevice(&dev));
     check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
     check(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
-    if (major != 12 || minor != 0) { return 77; }
+    if (major != 12 || (minor != 0 && minor != 1)) { return 77; }
 
     const Stream stream;
     const Storage<std::uint16_t> source(h * media_rows), destination(h * token_rows);

@@ -207,6 +207,7 @@ struct RequestRecord {
     GenerationAdmissionStats admission;
     std::optional<Clock::time_point> source_wait_started;
     bool recovery_pending                  = false;
+    bool ablation_restarting               = false;
     std::uint64_t committed_decode_tokens  = 0;
     GenerationRecoveryRoute recovery_route = GenerationRecoveryRoute::None;
     std::uint64_t preemption_count         = 0;

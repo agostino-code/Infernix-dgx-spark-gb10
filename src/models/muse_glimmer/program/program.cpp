@@ -407,7 +407,10 @@ RequestBasePlan Program::plan_request(PreparedPrompt&& prompt, const runtime::Re
         .publish_endpoint        = false};
     RequestBasePlan plan{std::move(data), options, limits, {}};
     // Raw tokens and the Engine's own background prompts run on the stock model.
-    // Local ResolvedExecutionOptions has no templated_thinking (dynamic ablation gate skipped).
+    if (gate_ && !options.background && options.templated_thinking) {
+        plan.gate = ablate::plan_request_gate(user_turns(*plan.prompt), *options.templated_thinking, *gate_, gate_table_);
+        if (plan.gate.cut()) { plan.prompt = cut_prompt(*plan.prompt); }
+    }
     return plan;
 }
 

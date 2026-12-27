@@ -4390,7 +4390,8 @@ private:
             const float* record     = records.data() + row * ops::kTokenConstraintRecord;
             ConstrainedDraw draw{.token         = sampled_tokens_[row],
                                  .probabilities = std::vector<float>(record, record + count),
-                                 .mass          = record[ops::kTokenConstraintChoices]};
+                                 .mass          = record[ops::kTokenConstraintChoices],
+                                 .log_mass      = record[ops::kTokenConstraintChoices + 1]};
             if (staged_steps_[row] < p.observe.size()) {
                 const float* values = observed.data() + row * ops::kTokenObserveRecord;
                 draw.observed_logprobs.assign(values, values + p.observe[staged_steps_[row]].size());

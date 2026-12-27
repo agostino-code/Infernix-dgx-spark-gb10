@@ -97,21 +97,28 @@ Expected oracle(const std::vector<std::uint16_t>& logits, std::int32_t physical_
         double top  = -std::numeric_limits<double>::infinity();
         for (std::int32_t row = 0; row < valid_rows; ++row) { top = std::max(top, value(row)); }
         for (std::int32_t row = 0; row < valid_rows; ++row) { full += std::exp(value(row) - top); }
-        double restricted = 0.0;
-        std::int32_t best = permitted.front();
+        double restricted_top = -std::numeric_limits<double>::infinity();
+        std::int32_t best     = permitted.front();
         for (const std::int32_t token : permitted) {
-            restricted += std::exp(value(token) - top);
+            restricted_top = std::max(restricted_top, value(token));
             if (value(token) > value(best) || (value(token) == value(best) && token < best)) {
                 best = token;
             }
         }
+        double restricted = 0.0;
+        for (const std::int32_t token : permitted) {
+            restricted += std::exp(value(token) - restricted_top);
+        }
         for (std::int32_t i = 0; i < kChoices; ++i) {
             expected.records[column * kRecord + i] =
                 i < static_cast<std::int32_t>(permitted.size())
-                    ? std::exp(value(permitted[i]) - top) / restricted
+                    ? std::exp(value(permitted[i]) - restricted_top) / restricted
                     : 0.0;
         }
-        expected.records[column * kRecord + kChoices] = restricted / full;
+        const double log_mass =
+            std::min(0.0, restricted_top + std::log(restricted) - top - std::log(full));
+        expected.records[column * kRecord + kChoices]     = std::exp(log_mass);
+        expected.records[column * kRecord + kChoices + 1] = log_mass;
         expected.argmax[column]                       = best;
         if (!observe.empty()) {
             const double log_full = top + std::log(full);
