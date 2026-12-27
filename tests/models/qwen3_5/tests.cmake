@@ -1,5 +1,6 @@
 infernix_add_test(infernix_ngram_proposer_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_proposer.cpp")
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_proposer.cpp"
+  LIBRARIES infernix::json)
 
 infernix_add_test(infernix_suffix_automaton_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_suffix_automaton.cpp")
