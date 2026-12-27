@@ -113,6 +113,9 @@ void launch_nvfp4_a4_tma_linear_narrow(const Nvfp4A4Operands& p, __nv_bfloat16* 
     case 17408:
         launch<17408, 128, 4>(p, output, stream);
         return;
+    case 19968:
+        launch<19968, 128, 4>(p, output, stream);
+        return;
     }
     throw std::invalid_argument("NVFP4 narrow-token TMA linear: unsupported geometry");
 }

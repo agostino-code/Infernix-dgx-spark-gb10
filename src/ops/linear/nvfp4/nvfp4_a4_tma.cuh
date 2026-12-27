@@ -176,16 +176,24 @@ struct Nvfp4A4TmaSharedStorage {
 // stock grid -- x over weight-row tiles, y over token tiles -- puts a different weight tile
 // in every CTA that runs at the same time, and the whole weight matrix is re-read from
 // memory once per token tile. Grouping token tiles into L2-resident bands of `group_n`
-// (8 token tiles for K <= 6144, 4 token tiles for K = 17408) and walking token index fastest
-// within each band makes `active_n` SMs share each weight tile simultaneously while keeping
-// the active activation band (< 10 MiB) resident in GB10's 24 MiB L2 across all weight rows.
+// and walking token index fastest within each band makes `active_n` SMs share each weight
+// tile simultaneously while keeping the active activation band (< 10 MiB) resident in GB10's
+// 24 MiB L2 across all weight rows.
+template <int BlockTokens, int Terms>
 __device__ __forceinline__ void nvfp4_tma_raster_blocks(int& block_x, int& block_y,
                                                         int token_count, int k) {
     (void)token_count;
     const int tiles_m     = static_cast<int>(gridDim.x);
     const int tiles_n     = static_cast<int>(gridDim.y);
     const int linear      = static_cast<int>(blockIdx.y) * tiles_m + static_cast<int>(blockIdx.x);
-    const int max_group_n = k <= 2560 ? 12 : (k > 6144 ? 4 : 8);
+    // Keep the grouped activation band under ~10 MiB in GB10's 24 MiB L2 (K=6656 x 2048 tokens
+    // is 7.67 MiB for 1-term Tiled256 or 2-term 1024-token Tiled128; K=4096 x 2048 2-term is 9.44 MiB).
+    int max_group_n;
+    if constexpr (BlockTokens == 128 && Terms == 2) {
+        max_group_n = k <= 4096 ? 16 : (k <= 6656 ? 8 : 4);
+    } else {
+        max_group_n = k <= 2560 ? 12 : (k > 6656 ? 4 : 8);
+    }
     const int num_groups  = (tiles_n + max_group_n - 1) / max_group_n;
     const int group_n     = (tiles_n + num_groups - 1) / num_groups;
     const int group_span  = tiles_m * group_n;
@@ -265,7 +273,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_t
         *reinterpret_cast<Nvfp4A4TmaSharedStorage<Schedule, Rows, Epilogue>*>(shared_bytes);
     int block_x = 0;
     int block_y = 0;
-    nvfp4_tma_raster_blocks(block_x, block_y, token_count - token_offset, K);
+    nvfp4_tma_raster_blocks<Schedule::kBlockTokens, Schedule::kTerms>(
+        block_x, block_y, token_count - token_offset, K);
     const int token_begin = token_offset + block_y * Schedule::kBlockTokens;
     const int row_begin   = block_x * loaded_rows;
 
@@ -372,8 +381,9 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_t
     const int a_matrix      = lane >> 3;
     const int a_row_offset  = (lane & 7) + ((a_matrix & 1) << 3);
     const int a_column_byte = (a_matrix >> 1) * 16;
-    const int b_row_offset  = lane & 7;
-    const int b_column_byte = ((lane >> 3) & 1) * 16;
+    const int b_row_offset_x4 = (lane & 7) + ((lane >> 4) << 3);
+    const int b_row_offset    = lane & 7;
+    const int b_column_byte   = ((lane >> 3) & 1) * 16;
     const int sfa_row       = ((lane & 1) << 3) | (lane >> 2);
     const int sfb_row       = lane >> 2;
 
@@ -418,22 +428,56 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_t
                 }
             };
 
+            constexpr int per_branch = Schedule::kMmaRows / branches;
+            if constexpr ((per_branch % 2) == 0) {
 #pragma unroll
-            for (int mma_n = 0; mma_n < Schedule::kMmaRows; ++mma_n) {
-                constexpr int per_branch = Schedule::kMmaRows / branches;
-                const int branch = mma_n / per_branch, fragment = mma_n % per_branch;
-                const int pair_row     = warp_n * (Schedule::kWarpRows / branches) + fragment * 8;
-                const int row          = branch * loaded_rows + pair_row + b_row_offset;
-                const int logical_byte = local_k64 * 32 + b_column_byte;
-                const int physical_byte =
-                    ((logical_byte >> 4) ^ ((row >> 1) & 3)) * 16 + (logical_byte & 15);
-                const auto* address =
-                    tensors.b_codes[stage] + row * Schedule::kCodeRowBytes + physical_byte;
-                ldmatrix_x2(b_fragments[mma_n][0], b_fragments[mma_n][1], smem_addr(address));
-                const int scale_row = (row_begin & 127) + pair_row + sfb_row;
-                b_scales[mma_n]     = load_vec<unsigned>(tensors.b_scales[stage][branch] +
-                                                         (local_k64 * 32 + (scale_row & 31)) * 16 +
-                                                         (scale_row >> 5) * 4);
+                for (int mma_n = 0; mma_n < Schedule::kMmaRows; mma_n += 2) {
+                    const int branch = mma_n / per_branch, fragment = mma_n % per_branch;
+                    const int pair_row     = warp_n * (Schedule::kWarpRows / branches) + fragment * 8;
+                    const int row          = branch * loaded_rows + pair_row + b_row_offset_x4;
+                    const int logical_byte = local_k64 * 32 + b_column_byte;
+                    const int physical_byte =
+                        ((logical_byte >> 4) ^ ((row >> 1) & 3)) * 16 + (logical_byte & 15);
+                    const auto* address =
+                        tensors.b_codes[stage] + row * Schedule::kCodeRowBytes + physical_byte;
+                    ldmatrix_x4(b_fragments[mma_n][0], b_fragments[mma_n][1],
+                                b_fragments[mma_n + 1][0], b_fragments[mma_n + 1][1],
+                                smem_addr(address));
+                }
+            } else {
+#pragma unroll
+                for (int mma_n = 0; mma_n < Schedule::kMmaRows; ++mma_n) {
+                    const int branch = mma_n / per_branch, fragment = mma_n % per_branch;
+                    const int pair_row     = warp_n * (Schedule::kWarpRows / branches) + fragment * 8;
+                    const int row          = branch * loaded_rows + pair_row + b_row_offset;
+                    const int logical_byte = local_k64 * 32 + b_column_byte;
+                    const int physical_byte =
+                        ((logical_byte >> 4) ^ ((row >> 1) & 3)) * 16 + (logical_byte & 15);
+                    const auto* address =
+                        tensors.b_codes[stage] + row * Schedule::kCodeRowBytes + physical_byte;
+                    ldmatrix_x2(b_fragments[mma_n][0], b_fragments[mma_n][1], smem_addr(address));
+                }
+            }
+            if constexpr (branches == 1 && per_branch == 8) {
+#pragma unroll
+                for (int fragment = 0; fragment < 4; ++fragment) {
+                    const int scale_row = warp_n * 64 + fragment * 8 + sfb_row;
+                    const uint2 pair = load_vec<uint2>(tensors.b_scales[stage][0] +
+                                                       (local_k64 * 32 + (scale_row & 31)) * 16 +
+                                                       (scale_row >> 5) * 4);
+                    b_scales[fragment]     = pair.x;
+                    b_scales[fragment + 4] = pair.y;
+                }
+            } else {
+#pragma unroll
+                for (int mma_n = 0; mma_n < Schedule::kMmaRows; ++mma_n) {
+                    const int branch = mma_n / per_branch, fragment = mma_n % per_branch;
+                    const int pair_row  = warp_n * (Schedule::kWarpRows / branches) + fragment * 8;
+                    const int scale_row = (row_begin & 127) + pair_row + sfb_row;
+                    b_scales[mma_n]     = load_vec<unsigned>(tensors.b_scales[stage][branch] +
+                                                             (local_k64 * 32 + (scale_row & 31)) * 16 +
+                                                             (scale_row >> 5) * 4);
+                }
             }
 
             load_a_fragment(0, 0);

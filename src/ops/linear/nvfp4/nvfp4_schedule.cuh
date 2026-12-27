@@ -257,12 +257,13 @@ enum class Nvfp4ActivationStage : std::uint8_t { ActiveOnly, PaddedZero };
 template <int KWarps, int TileTokens, int MinBlocksPerSm, Cache ActivationCache = Cache::ca,
           Cache WeightCache                    = Cache::cg,
           Nvfp4ActivationStage ActivationStage = Nvfp4ActivationStage::ActiveOnly, int Stages = 1,
-          int RowTiles = 1>
+          int RowTiles = 1, int ActStages = Stages>
 struct Nvfp4A16SlicedKMmaSchedule {
     static_assert(KWarps == 2 || KWarps == 4 || KWarps == 8 || KWarps == 16);
     static_assert(TileTokens > 0 && TileTokens % 8 == 0);
     static_assert(Stages == 1 || Stages == 2);
-    static_assert(RowTiles == 1 || RowTiles == 2);
+    static_assert(ActStages == 1 || ActStages == Stages);
+    static_assert(RowTiles == 1 || RowTiles == 2 || RowTiles == 4);
     static_assert(MinBlocksPerSm > 0);
     static constexpr int kStaticK           = 0;
     static constexpr int kTokenCapacity     = TileTokens;
@@ -275,14 +276,17 @@ struct Nvfp4A16SlicedKMmaSchedule {
     static constexpr auto kWeightCache      = WeightCache;
     static constexpr auto kActivationStage  = ActivationStage;
     static constexpr int kStages            = Stages;
+    static constexpr int kActStages         = ActStages;
     static constexpr int kThreads           = KWarps * 32;
     static constexpr int kTileKPerWarp      = 64;
     static constexpr int kBlockK            = KWarps * kTileKPerWarp;
     static constexpr int kBlockRows         = 16 * RowTiles;
     static constexpr int kRowsPerLoaderWarp = kBlockRows / KWarps;
     static constexpr int kStagingBytes =
-        Stages * (kBlockRows * (kBlockK / 2) + KWarps * TileTokens * 64 * 2);
-    static constexpr int kPartialBytes = KWarps * RowTiles * (TileTokens / 8) * 32 * 4 * 4;
+        Stages * (kBlockRows * (kBlockK / 2)) + ActStages * (KWarps * TileTokens * 64 * 2);
+    static constexpr int kPartialRowTiles = RowTiles > 2 ? 2 : RowTiles;
+    static constexpr int kPartialBytes =
+        KWarps * kPartialRowTiles * (TileTokens / 8) * 32 * 4 * 4;
     static constexpr int kSharedBytes =
         kStagingBytes > kPartialBytes ? kStagingBytes : kPartialBytes;
     static_assert(kSharedBytes <= 99 * 1024);
@@ -295,10 +299,11 @@ struct Nvfp4A16SlicedKMmaSchedule {
 // Every consumer warp holds three accumulator sets (the chain, the even slice's kept chain, the
 // running total) of kWarpRows x kWarpTokens.
 template <int KSlices, int BlockRows, int BlockTokens, int WarpsRows, int WarpsTokens, int Stages,
-          int MinBlocksPerSm>
+          int MinBlocksPerSm, int ProducerWarps = 1>
 struct Nvfp4A16SliceRingSchedule {
     static_assert(KSlices == 2 || KSlices == 4 || KSlices == 8 || KSlices == 16);
     static_assert(Stages >= 2 && Stages <= 8 && MinBlocksPerSm > 0);
+    static_assert(ProducerWarps == 1 || ProducerWarps == 2 || ProducerWarps == 4);
     static constexpr int kStaticK         = 0;
     static constexpr int kTokenCapacity   = 0;
     static constexpr bool kExactTokens    = false;
@@ -312,7 +317,7 @@ struct Nvfp4A16SliceRingSchedule {
     static constexpr int kStages          = Stages;
     static constexpr int kMinBlocksPerSm  = MinBlocksPerSm;
     static constexpr int kConsumerWarps   = WarpsRows * WarpsTokens;
-    static constexpr int kProducerThreads = 32;
+    static constexpr int kProducerThreads = ProducerWarps * 32;
     static constexpr int kThreads         = kProducerThreads + kConsumerWarps * 32;
     static constexpr int kWarpRows        = BlockRows / WarpsRows;
     static constexpr int kWarpTokens      = BlockTokens / WarpsTokens;

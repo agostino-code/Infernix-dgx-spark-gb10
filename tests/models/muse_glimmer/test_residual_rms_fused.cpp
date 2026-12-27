@@ -1,8 +1,11 @@
 #include "models/muse_glimmer/execution/residual_rms_fused.h"
 
+#include "core/arena.h"
 #include "core/device.h"
+#include "infernix/ops/linear.h"
 #include "infernix/ops/rmsnorm.h"
 #include "models/muse_glimmer/execution/text_kernels.h"
+#include "ops/quantized_weight.h"
 
 #include <array>
 #include <bit>
@@ -33,12 +36,13 @@ std::uint16_t bf16(float x) {
 float fp32(std::uint16_t bits) { return std::bit_cast<float>(static_cast<std::uint32_t>(bits) << 16); }
 
 void host_contract() {
-    require(mr::select(h, 1, 120) == mr::Route::Fused && mr::select(h, 32, 120) == mr::Route::Fused,
-            "exact hidden and low-M ends eligible");
+    require(mr::select(h, 1, 120) == mr::Route::Fused && mr::select(h, 32, 120) == mr::Route::Fused &&
+            mr::select(h, 1, 121) == mr::Route::Fused && mr::select(h, 32, 121) == mr::Route::Fused,
+            "exact hidden and low-M ends eligible on SM120/SM121");
     require(mr::select(h, 0, 120) == mr::Route::ShapeFallback &&
             mr::select(h, mr::kMaxRows + 1, 120) == mr::Route::ShapeFallback &&
             mr::select(h - 256, 2, 120) == mr::Route::ShapeFallback, "unqualified shape falls back");
-    require(mr::select(h, 1, 121) == mr::Route::DeviceFallback &&
+    require(mr::select(h, 1, 100) == mr::Route::DeviceFallback &&
             mr::select(h, 1, 90) == mr::Route::DeviceFallback, "fail closed outside the validated SM family");
     // The branch's first BF16 store is semantically material. This CPU witness
     // separates the required path from the common fused-but-wrong removal of that round.
@@ -126,24 +130,25 @@ struct Scenario {
         ops::rmsnorm(ref_r, gain, mr::kNextEps, true, ref_y, stream);
     }
 
-    void fused(cudaStream_t stream) {
-        const auto r = mr::try_fused(input, post, fast_r, gain, fast_y, 120, stream);
+    void fused(cudaStream_t stream, int capability) {
+        const auto r = mr::try_fused(input, post, fast_r, gain, fast_y, capability, stream);
         require(r.route == mr::Route::Fused && r.rows == static_cast<std::uint32_t>(input.ne[1]) && r.launches == 1,
                 "real fused launch receipt");
     }
 
     void parity(DeviceContext& device) {
+        const int cc = device.compute_capability();
         // Rejected dispatch happens before eligibility checks or any kernel launch.
         const auto fallback = mr::try_fused(input, post, fast_r, gain, fast_y, 90, device.stream);
         require(fallback.route == mr::Route::DeviceFallback && fallback.launches == 0 &&
                 fused_residual.read() == original && fused_next.read() == untouched, "fallback touched device storage");
         auto alias = fast_r;
         bool rejected = false;
-        try { (void)mr::try_fused(input, post, fast_r, gain, alias, 120, device.stream); }
+        try { (void)mr::try_fused(input, post, fast_r, gain, alias, cc, device.stream); }
         catch (const std::invalid_argument&) { rejected = true; }
         require(rejected, "same residual and next output was not rejected");
         baseline(device.stream);
-        fused(device.stream);
+        fused(device.stream, cc);
         device.synchronize();
         const auto a = warm_residual.read(), b = fused_residual.read();
         const auto u = warm_next.read(), v = fused_next.read();
@@ -202,7 +207,7 @@ struct Scenario {
                 plan.width   = width;
             }
             reset();
-            const auto r = mr::try_fused(input, post, fast_r, gain, fast_y, 120, device.stream, plan);
+            const auto r = mr::try_fused(input, post, fast_r, gain, fast_y, device.compute_capability(), device.stream, plan);
             require(r.route == mr::Route::Fused && r.launches == 1, "cut launch receipt");
             ops::rmsnorm(fast_r, gain, mr::kNextEps, true, expected_next, device.stream);
             device.synchronize();
@@ -245,9 +250,50 @@ struct Scenario {
         for (const float alpha : {-1.F, 4.5F}) {
             plan.alpha    = alpha;
             bool rejected = false;
-            try { (void)mr::try_fused(input, post, fast_r, gain, fast_y, 120, device.stream, plan); }
+            try { (void)mr::try_fused(input, post, fast_r, gain, fast_y, device.compute_capability(), device.stream, plan); }
             catch (const std::invalid_argument&) { rejected = true; }
             require(rejected, "an alpha outside (0, 4] was accepted");
+        }
+    }
+
+    void column_terms_parity(DeviceContext& device, const Weight& qkvg, WorkspaceArena& ws,
+                             const ops::DirectionCut& cut) {
+        const int rows = static_cast<int>(input.ne[1]);
+        const int cc   = device.compute_capability();
+        DeviceWords ref_out_buf(static_cast<std::size_t>(rows) * 8704),
+            fused_out_buf(static_cast<std::size_t>(rows) * 8704);
+        Tensor ref_out   = ref_out_buf.view(8704, rows);
+        Tensor fused_out = fused_out_buf.view(8704, rows);
+
+        reset();
+        const auto r0 = mr::try_fused(input, post, ref_r, gain, ref_y, cc, device.stream, cut);
+        require(r0.route == mr::Route::Fused, "reference try_fused route");
+        ws.reset();
+        ops::linear(ref_y, qkvg, ref_out, ops::LinearPolicy::AllowA4Residual, ws, device.stream);
+
+        ws.reset();
+        auto scope = ws.scope();
+        mr::PreencodedColumnTerms pre{};
+        const auto r1 =
+            mr::try_fused_column_terms(input, post, fast_r, gain, ws, pre, cc, device.stream, cut);
+        require(r1.route == mr::Route::Fused && r1.launches == 1, "fused column_terms receipt");
+        mr::launch_qkvg_column_terms(qkvg, pre, fused_out, device.stream);
+        device.synchronize();
+
+        const auto a = warm_residual.read(), b = fused_residual.read();
+        const auto oa = ref_out_buf.read(), ob = fused_out_buf.read();
+        for (std::size_t i = 0; i < n; ++i) {
+            if (a[i] != b[i]) {
+                throw std::runtime_error("fused column_terms residual differs from try_fused");
+            }
+        }
+        for (std::size_t i = n; i < n + 19; ++i) {
+            require(a[i] == guard && b[i] == guard, "fused column_terms crossed residual rows");
+        }
+        for (std::size_t i = 0; i < oa.size(); ++i) {
+            if (oa[i] != ob[i]) {
+                throw std::runtime_error("fused column_terms qkvg output differs from try_fused + linear");
+            }
         }
     }
 
@@ -259,7 +305,7 @@ struct Scenario {
             reset();
             clock.start();
             for (unsigned i = 0; i < repeats; ++i) {
-                if (use_fast) { fused(device.stream); }
+                if (use_fast) { fused(device.stream, device.compute_capability()); }
                 else { baseline(device.stream); }
             }
             const auto elapsed = clock.stop_ms();
@@ -281,12 +327,43 @@ int main() {
         int count = 0;
         if (cudaGetDeviceCount(&count) != cudaSuccess || count < 1) { return 77; }
         DeviceContext device;
-        if (device.compute_capability() != 120) { return 77; }
+        if (device.compute_capability() != 120 && device.compute_capability() != 121) { return 77; }
         for (int rows : {1, 2, 4, 5, 8, 9, 16, 31, 32}) {
             Scenario s(rows);
             s.parity(device);
             s.cut(device);
             if (enabled("INFERNIX_BENCH_MUSE_RESIDUAL_RMS_FUSED")) { s.bench(device); }
+        }
+        {
+            auto packed = test::quantized_weight::make_patterned_weight(
+                QType::NVFP4, 8704, h, 1777U, {.weight_scale_divisor = 0.125F, .input_scale_divisor = 1.0F});
+            void* d_w = nullptr;
+            CUDA_CHECK(cudaMalloc(&d_w, packed.payload.size()));
+            CUDA_CHECK(cudaMemcpy(d_w, packed.payload.data(), packed.payload.size(), cudaMemcpyHostToDevice));
+            const Weight qkvg = packed.device_weight(d_w);
+            const std::size_t ws_bytes = ops::linear_workspace_capacity_bytes(
+                QType::NVFP4, 8704, h, ops::LinearPolicy::AllowA4Residual, 1, 300);
+            WorkspaceArena ws(std::max<std::size_t>(ws_bytes, 64ULL << 20));
+            std::vector<float> direction(h);
+            double norm = 0;
+            for (std::uint32_t i = 0; i < h; ++i) {
+                direction[i] = static_cast<float>(static_cast<int>(pseudo(i + 91u) % 201u) - 100);
+                norm += static_cast<double>(direction[i]) * direction[i];
+            }
+            for (float& d : direction) { d = static_cast<float>(d / std::sqrt(norm)); }
+            DeviceWords d_dir(2 * h);
+            Words raw(2 * h);
+            std::memcpy(raw.data(), direction.data(), raw.size() * sizeof(std::uint16_t));
+            d_dir.set(raw);
+            ops::DirectionCut cut{};
+            cut.direction = static_cast<const float*>(d_dir.view(h, 1).data);
+            cut.alpha     = 1.25F;
+            for (int rows : {129, 256, 300}) {
+                Scenario s(rows);
+                s.column_terms_parity(device, qkvg, ws, {});
+                s.column_terms_parity(device, qkvg, ws, cut);
+            }
+            CUDA_CHECK(cudaFree(d_w));
         }
         std::cout << "PASS: Muse fused residual/next RMS bit-exact to three eager CUDA operators\n";
     } catch (const std::exception& e) {

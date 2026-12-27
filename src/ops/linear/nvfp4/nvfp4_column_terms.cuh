@@ -126,7 +126,7 @@ __global__ __launch_bounds__(256, 2) void nvfp4_column_terms_kernel(const __nv_b
 }
 
 struct Nvfp4ColumnScaleEpilogue {
-    const float* inverse;
+    const float* __restrict__ inverse;
 
     __device__ __forceinline__ float apply(int, int token, float value) const { return __fmul_rn(value, inverse[token]); }
 };
@@ -169,6 +169,6 @@ void launch_nvfp4_column_terms_gemm(const Weight& w, const Nvfp4ColumnTerms& x, 
 
 template <int Terms, int BlockTokens, int BlockRows, int BlockK, int WarpsTokens, int WarpsRows, int Stages, int PerSm>
 using Nvfp4TermsTile = Nvfp4A4MmaSchedule<BlockTokens, BlockRows, BlockK, WarpsTokens, WarpsRows, Stages, PerSm, Cache::cg,
-                                          Cache::cg, Terms>;
+                                          Cache::ca, Terms>;
 
 } // namespace infernix::ops::detail

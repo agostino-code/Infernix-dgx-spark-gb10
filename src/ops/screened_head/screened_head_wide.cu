@@ -63,7 +63,8 @@ constexpr int kSharedBudget = 101376; // a CTA's dynamic shared memory on sm_120
 
 // A width's item: its K split over the warps, its stage of the ring (16 rows of codes, then their scales), the ring's
 // stages, and the 8-column tiles of a pass: what the registers (Tiles * kWarpGroups * 4 of the columns' int8 copy a
-// thread) and the shared memory hold. 5,120: three stages, 32 columns. 6,656: two stages of 30.2 KB, 24 columns.
+// thread) and the shared memory hold. 5,120: three stages, 32 columns. 6,656: two stages of 30.2 KB, 32 columns (with
+// the 4-tile best lists and 3/52 x-register slots staged in the remaining shared-memory headroom to keep 0 stack spills).
 template <int K>
 struct Wide {
     static constexpr int kGroups         = K / 64; // weight groups of 64 per row
@@ -74,23 +75,38 @@ struct Wide {
     static constexpr int kStageCodeBytes = kItemRows * kCodePitch;
     static constexpr int kStageBytes     = kStageCodeBytes + kItemRows * kScaleRowBytes;
     static constexpr int kStages         = K == kScreenedTopkHidden ? 3 : 2;
-    static constexpr int kPassTiles      = K == kScreenedTopkHidden ? 4 : 3;
+    static constexpr int kPassTiles      = 4;
     static_assert(kGroups % kWarps == 0 && kStageBytes % 16 == 0 && kStageCodeBytes % 16 == 0);
 };
+
+// At four tiles, moving per-column best lists to shared memory frees 16 registers across all warps (only warp 0 touches
+// them). At K = 6,656 and four tiles, staging 3 of the 52 (group, tile) int8 slices in the remaining 12 KB of shared
+// memory keeps the kernel within 255 registers/thread with zero local/stack spills while cutting 32-column calls (e.g.
+// DFlash2 c=4) from two 378 MB weight passes to one.
+template <int K, int Tiles>
+constexpr bool kBestInShared = (Tiles == 4);
+template <int K, int Tiles>
+constexpr int kSharedXrSlots = (K == kScreenedTopkWideHidden && Tiles == 4) ? 3 : 0;
+template <int K, int Tiles>
+constexpr int kBestSharedBytes = kBestInShared<K, Tiles> ? (Tiles * 8 * kListLength * 8) : 0;
+template <int K, int Tiles>
+constexpr int kXrSharedBytes = kSharedXrSlots<K, Tiles> * kThreads * static_cast<int>(sizeof(uint4));
 
 // The eight warps' partial sums of an item (then its scores), and whether they take the item's ring stage.
 template <int Tiles>
 constexpr int kPartialBytes = kWarps * kItemRows * Tiles * 8 * 4;
 template <int K, int Tiles>
 constexpr bool kPartialsInStage =
-    Wide<K>::kStages * Wide<K>::kStageBytes + Tiles * 8 * Wide<K>::kGroups * 8 + kPartialBytes<Tiles> > kSharedBudget;
+    Wide<K>::kStages * Wide<K>::kStageBytes + Tiles * 8 * Wide<K>::kGroups * 8 + kBestSharedBytes<K, Tiles> +
+        kXrSharedBytes<K, Tiles> + kPartialBytes<Tiles> > kSharedBudget;
 
-// Dynamic shared memory of the screen: the item ring, each (column, group)'s FP32 scale and twice its code sum, and
-// (unless they take the item's stage) the partial sums.
+// Dynamic shared memory of the screen: the item ring, each (column, group)'s FP32 scale and twice its code sum,
+// optional shared best lists and overflow x-register slices, and (unless they take the item's stage) the partial sums.
 template <int K, int Tiles>
 constexpr int wide_screen_shared_bytes() {
     constexpr int C = Tiles * 8;
-    return Wide<K>::kStages * Wide<K>::kStageBytes + C * Wide<K>::kGroups * 8 + (kPartialsInStage<K, Tiles> ? 0 : kPartialBytes<Tiles>);
+    return Wide<K>::kStages * Wide<K>::kStageBytes + C * Wide<K>::kGroups * 8 + kBestSharedBytes<K, Tiles> +
+           kXrSharedBytes<K, Tiles> + (kPartialsInStage<K, Tiles> ? 0 : kPartialBytes<Tiles>);
 }
 template <int K>
 constexpr bool kScreenFits = wide_screen_shared_bytes<K, Wide<K>::kPassTiles>() <= kSharedBudget &&
@@ -110,56 +126,88 @@ struct WideScreenParams {
     float2* lists;              // [T][grid][kListLength]: (score, row bits)
 };
 
+template <int C>
+__device__ __forceinline__ void list_insert_shared(float* best, int* best_row, int col, float v, int row) {
+    if (!ranks_above(v, row, best[(kListLength - 1) * C + col], best_row[(kListLength - 1) * C + col])) { return; }
+    bool placed = false;
+#pragma unroll
+    for (int i = kListLength - 1; i > 0; --i) {
+        if (!placed) {
+            const float prev_v = best[(i - 1) * C + col];
+            const int prev_r   = best_row[(i - 1) * C + col];
+            if (ranks_above(v, row, prev_v, prev_r)) {
+                best[i * C + col]     = prev_v;
+                best_row[i * C + col] = prev_r;
+            } else {
+                best[i * C + col]     = v;
+                best_row[i * C + col] = row;
+                placed                = true;
+            }
+        }
+    }
+    if (!placed) {
+        best[col]     = v;
+        best_row[col] = row;
+    }
+}
+
 // Thread (warp w, quad g, lane t) holds, for its tile nt's column c = 8 nt + g and each of its groups
-// j (group 10 w + j), chunk t of the group's int8 copy in the MMA's K order: byte 4f + b holds the value 4b + f of
-// the chunk (the 2,560-wide screen's quantize_columns layout). The quad's four chunks are the whole group, so its
-// max-abs and code sum reduce over the quad; lane t = 0 publishes the group's (scale, twice the code sum).
-template <int K, int Tiles>
-__device__ __forceinline__ void quantize_registers(const WideScreenParams& p, int warp, int g, int t,
-                                                   uint4 (&xr)[Wide<K>::kWarpGroups][Tiles], float2* xs) {
+// j (group kWarpGroups * w + j), chunk t of the group's int8 copy in the MMA's K order: byte 4f + b holds the value
+// 4b + f of the chunk (the 2,560-wide screen's quantize_columns layout). The quad's four chunks are the whole group,
+// so its max-abs and code sum reduce over the quad; lane t = 0 publishes the group's (scale, twice the code sum).
+template <int K, int Tiles, int RegSlots>
+__device__ __forceinline__ void quantize_registers(const WideScreenParams& p, int tid, int warp, int g, int t,
+                                                   uint4 (&xr_reg)[RegSlots], uint4* xr_smem, float2* xs) {
+    constexpr int kRegSlots = Wide<K>::kWarpGroups * Tiles - kSharedXrSlots<K, Tiles>;
+    static_assert(RegSlots == kRegSlots);
 #pragma unroll
     for (int nt = 0; nt < Tiles; ++nt) {
         const int column = nt * 8 + g;
 #pragma unroll
         for (int j = 0; j < Wide<K>::kWarpGroups; ++j) {
             const int group = warp * Wide<K>::kWarpGroups + j;
-            float v[16];
+            uint4 a = make_uint4(0u, 0u, 0u, 0u), b = make_uint4(0u, 0u, 0u, 0u);
             if (column < p.columns) {
                 const auto* source = reinterpret_cast<const uint4*>(p.x + static_cast<std::size_t>(column) * K +
                                                                     group * 64 + t * 16);
-                const uint4 a = __ldcg(source), b = __ldcg(source + 1);
-                const bf16* lo = reinterpret_cast<const bf16*>(&a);
-                const bf16* hi = reinterpret_cast<const bf16*>(&b);
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    v[i]     = __bfloat162float(lo[i]);
-                    v[8 + i] = __bfloat162float(hi[i]);
-                }
-            } else {
-#pragma unroll
-                for (int i = 0; i < 16; ++i) { v[i] = 0.0f; }
+                a = __ldcg(source);
+                b = __ldcg(source + 1);
             }
-            float amax = 0.0f;
+            const bf16* lo = reinterpret_cast<const bf16*>(&a);
+            const bf16* hi = reinterpret_cast<const bf16*>(&b);
+            float amax     = 0.0f;
 #pragma unroll
-            for (int i = 0; i < 16; ++i) { amax = fmaxf(amax, fabsf(v[i])); }
+            for (int i = 0; i < 8; ++i) {
+                amax = fmaxf(amax, fabsf(__bfloat162float(lo[i])));
+                amax = fmaxf(amax, fabsf(__bfloat162float(hi[i])));
+            }
             amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
             amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
             const float inverse = amax > 0.0f ? 127.0f / amax : 0.0f;
-            int q[16];
-            int sum = 0;
+            int sum             = 0;
+            std::uint32_t w[4];
+            const auto quant = [&](bf16 x) {
+                const int q = max(-127, min(127, __float2int_rn(__bfloat162float(x) * inverse)));
+                sum += q;
+                return static_cast<std::uint32_t>(q) & 0xFFu;
+            };
 #pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                q[i] = max(-127, min(127, __float2int_rn(v[i] * inverse)));
-                sum += q[i];
+            for (int f = 0; f < 4; ++f) {
+                w[f] = quant(lo[f]) | (quant(lo[4 + f]) << 8) | (quant(hi[f]) << 16) | (quant(hi[4 + f]) << 24);
             }
             sum += __shfl_xor_sync(0xffffffffu, sum, 1);
             sum += __shfl_xor_sync(0xffffffffu, sum, 2);
-            const auto word = [&](int f) {
-                return (static_cast<std::uint32_t>(q[f]) & 0xFFu) | ((static_cast<std::uint32_t>(q[4 + f]) & 0xFFu) << 8) |
-                       ((static_cast<std::uint32_t>(q[8 + f]) & 0xFFu) << 16) |
-                       ((static_cast<std::uint32_t>(q[12 + f]) & 0xFFu) << 24);
-            };
-            xr[j][nt] = make_uint4(word(0), word(1), word(2), word(3));
+            const uint4 packed = make_uint4(w[0], w[1], w[2], w[3]);
+            const int slot     = j * Tiles + nt;
+            if constexpr (kSharedXrSlots<K, Tiles> > 0) {
+                if (slot < kRegSlots) {
+                    xr_reg[slot] = packed;
+                } else {
+                    xr_smem[(slot - kRegSlots) * kThreads + tid] = packed;
+                }
+            } else {
+                xr_reg[slot] = packed;
+            }
             if (t == 0) { xs[column * Wide<K>::kGroups + group] = make_float2(amax / 127.0f, static_cast<float>(2 * sum)); }
         }
     }
@@ -170,10 +218,15 @@ __device__ __forceinline__ void quantize_registers(const WideScreenParams& p, in
 template <int K, int Tiles>
 __global__ void __launch_bounds__(kThreads, 1) wide_screen_kernel(WideScreenParams p) {
     extern __shared__ __align__(16) std::uint8_t shared[];
-    constexpr int C      = Tiles * 8;
-    std::uint8_t* stages  = shared;
-    float2* xs            = reinterpret_cast<float2*>(shared + Wide<K>::kStages * Wide<K>::kStageBytes);
-    float* partial_buffer = reinterpret_cast<float*>(xs + C * Wide<K>::kGroups);
+    constexpr int C           = Tiles * 8;
+    constexpr int kRegSlots   = Wide<K>::kWarpGroups * Tiles - kSharedXrSlots<K, Tiles>;
+    std::uint8_t* stages      = shared;
+    float2* xs                = reinterpret_cast<float2*>(shared + Wide<K>::kStages * Wide<K>::kStageBytes);
+    std::uint8_t* after_xs    = reinterpret_cast<std::uint8_t*>(xs + C * Wide<K>::kGroups);
+    float* best_shared        = reinterpret_cast<float*>(after_xs);
+    int* best_row_shared      = reinterpret_cast<int*>(after_xs + C * kListLength * sizeof(float));
+    uint4* xr_smem            = reinterpret_cast<uint4*>(after_xs + kBestSharedBytes<K, Tiles>);
+    float* partial_buffer     = reinterpret_cast<float*>(after_xs + kBestSharedBytes<K, Tiles> + kXrSharedBytes<K, Tiles>);
     const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
     const int g = lane >> 2, t = lane & 3;
     const int items = p.rows / kItemRows;
@@ -202,16 +255,26 @@ __global__ void __launch_bounds__(kThreads, 1) wide_screen_kernel(WideScreenPara
         cp_commit();
     }
     pdl::enter_streaming();
-    uint4 xr[Wide<K>::kWarpGroups][Tiles];
-    quantize_registers<K, Tiles>(p, warp, g, t, xr, xs);
+    uint4 xr_reg[kRegSlots];
+    quantize_registers<K, Tiles, kRegSlots>(p, tid, warp, g, t, xr_reg, xr_smem, xs);
 
     // Thread c < T keeps column c's best rows (descending).
-    float best[kListLength];
-    int best_row[kListLength];
+    float best_reg[kBestInShared<K, Tiles> ? 1 : kListLength];
+    int best_row_reg[kBestInShared<K, Tiles> ? 1 : kListLength];
+    if constexpr (kBestInShared<K, Tiles>) {
+        if (tid < p.columns) {
 #pragma unroll
-    for (int j = 0; j < kListLength; ++j) {
-        best[j]     = negative_infinity();
-        best_row[j] = INT_MAX;
+            for (int j = 0; j < kListLength; ++j) {
+                best_shared[j * C + tid]     = negative_infinity();
+                best_row_shared[j * C + tid] = INT_MAX;
+            }
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < kListLength; ++j) {
+            best_reg[j]     = negative_infinity();
+            best_row_reg[j] = INT_MAX;
+        }
     }
 
     for (int k = 0; k < mine; ++k) {
@@ -238,7 +301,13 @@ __global__ void __launch_bounds__(kThreads, 1) wide_screen_kernel(WideScreenPara
             constexpr std::uint32_t kLevels = 0x03030303u;
 #pragma unroll
             for (int nt = 0; nt < Tiles; ++nt) {
-                const uint4 b = xr[j][nt];
+                const int slot = j * Tiles + nt;
+                uint4 b;
+                if constexpr (kSharedXrSlots<K, Tiles> > 0) {
+                    b = slot < kRegSlots ? xr_reg[slot] : xr_smem[(slot - kRegSlots) * kThreads + tid];
+                } else {
+                    b = xr_reg[slot];
+                }
                 int c0, c1, c2, c3;
                 mma_s8s8_k32_zero(c0, c1, c2, c3, w0 & kLevels, w1 & kLevels, (w0 >> 2) & kLevels, (w1 >> 2) & kLevels,
                                   b.x, b.y);
@@ -281,7 +350,13 @@ __global__ void __launch_bounds__(kThreads, 1) wide_screen_kernel(WideScreenPara
 #pragma unroll 4
             for (int r = 0; r < kItemRows; ++r) {
                 const int row = row0 + r;
-                if (row < p.valid_rows) { list_insert(best, best_row, partial[r * C + tid], row); }
+                if (row < p.valid_rows) {
+                    if constexpr (kBestInShared<K, Tiles>) {
+                        list_insert_shared<C>(best_shared, best_row_shared, tid, partial[r * C + tid], row);
+                    } else {
+                        list_insert(best_reg, best_row_reg, partial[r * C + tid], row);
+                    }
+                }
             }
         }
     }
@@ -289,7 +364,13 @@ __global__ void __launch_bounds__(kThreads, 1) wide_screen_kernel(WideScreenPara
     if (tid < p.columns) {
         float2* list = p.lists + (static_cast<std::size_t>(tid) * gridDim.x + blockIdx.x) * kListLength;
 #pragma unroll
-        for (int j = 0; j < kListLength; ++j) { list[j] = make_float2(best[j], __int_as_float(best_row[j])); }
+        for (int j = 0; j < kListLength; ++j) {
+            if constexpr (kBestInShared<K, Tiles>) {
+                list[j] = make_float2(best_shared[j * C + tid], __int_as_float(best_row_shared[j * C + tid]));
+            } else {
+                list[j] = make_float2(best_reg[j], __int_as_float(best_row_reg[j]));
+            }
+        }
     }
 }
 

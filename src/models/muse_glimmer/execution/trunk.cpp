@@ -242,13 +242,22 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
         kernels::prepare_rope_at(rope, w.positions(), static_cast<float>(config_.layers[0].rope_theta), stream);
         ops::rmsnorm(x, layers_[0].input_norm, eps, true, normed, stream);
     }
+    std::optional<WorkspaceArena::Scope> preencoded_scope;
+    residual_rms::PreencodedColumnTerms preencoded_qkvg{};
+    bool have_preencoded_qkvg = false;
     for (std::uint32_t i = call.begin; i < call.end; ++i) {
         const Layer& layer   = layers_[i];
         const bool global    = target_global_layer(i);
         const bool trial     = wide && !global;
         const TargetPlanes h = state.planes(backing, i);
-        ops::linear(normed, layer.qkvg, part, dense, scratch, stream);
-        adapt(i, LoraSite::AttentionInput, normed, part);
+        if (have_preencoded_qkvg) {
+            residual_rms::launch_qkvg_column_terms(layer.qkvg, preencoded_qkvg, part, stream);
+            preencoded_scope.reset();
+            have_preencoded_qkvg = false;
+        } else {
+            ops::linear(normed, layer.qkvg, part, dense, scratch, stream);
+            adapt(i, LoraSite::AttentionInput, normed, part);
+        }
         // The call's keys and values go straight to their history rows, but a wide call's local ones would overwrite
         // history its first rows still read: those wait beside it.
         Tensor key = trial ? temporary(s.key, KV) : Tensor{}, value = trial ? temporary(s.value, KV) : Tensor{};
@@ -316,19 +325,38 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
         }
         ops::linear(context, layer.output, branch, dense, scratch, stream);
         adapt(i, LoraSite::AttentionOutput, context, branch);
-        residual(layer.post_attention_norm, layer.mlp_norm, cut_of(i, Lane::Attn));
-        if (!split_mlp(live, apply_lora)) {
-            ops::rounded_mlp_fused_nvfp4(normed, layer.gate_up, layer.down, branch, scratch, stream);
+        if (!split_mlp(live, apply_lora) && live >= 64 &&
+            residual_rms::select(H, static_cast<std::int32_t>(live), 120) == residual_rms::Route::Fused) {
+            ops::rounded_mlp_fused_nvfp4_from_residual(
+                branch, layer.post_attention_norm, x, layer.mlp_norm, residual_rms::kPostEps,
+                residual_rms::kNextEps, layer.gate_up, layer.down, branch, scratch, stream,
+                cut_of(i, Lane::Attn));
         } else {
-            ops::linear(normed, layer.gate_up, gate_up, Policy::AllowA4, scratch, stream);
-            adapt(i, LoraSite::MlpInput, normed, gate_up);
-            kernels::swiglu(gate_up, activated, stream);
-            ops::linear(activated, layer.down, branch, Policy::AllowA4, scratch, stream);
-            adapt(i, LoraSite::MlpOutput, activated, branch);
+            residual(layer.post_attention_norm, layer.mlp_norm, cut_of(i, Lane::Attn));
+            if (!split_mlp(live, apply_lora)) {
+                ops::rounded_mlp_fused_nvfp4(normed, layer.gate_up, layer.down, branch, scratch, stream);
+            } else {
+                ops::linear(normed, layer.gate_up, gate_up, Policy::AllowA4, scratch, stream);
+                adapt(i, LoraSite::MlpInput, normed, gate_up);
+                kernels::swiglu(gate_up, activated, stream);
+                ops::linear(activated, layer.down, branch, Policy::AllowA4, scratch, stream);
+                adapt(i, LoraSite::MlpOutput, activated, branch);
+            }
         }
         const ops::DirectionCut cut = cut_of(i, Lane::Mlp);
         if (i + 1 < kTargetLayers) {
-            residual(layer.post_mlp_norm, layers_[i + 1].input_norm, cut);
+            if (i + 1 < call.end && dense == Policy::AllowA4Residual && rows > 128 && !apply_lora &&
+                residual_rms::select(H, rows, 120) == residual_rms::Route::Fused) {
+                preencoded_scope.emplace(scratch.scope());
+                if (residual_rms::try_fused_column_terms(
+                        branch, layer.post_mlp_norm, x, layers_[i + 1].input_norm, scratch,
+                        preencoded_qkvg, 120, stream, cut).route != residual_rms::Route::Fused) {
+                    throw std::logic_error("Muse Glimmer: fused residual column terms refused its shape");
+                }
+                have_preencoded_qkvg = true;
+            } else {
+                residual(layer.post_mlp_norm, layers_[i + 1].input_norm, cut);
+            }
         } else if (cut.active()) {
             residual(layer.post_mlp_norm, final_norm_, cut); // only x is read
         } else {

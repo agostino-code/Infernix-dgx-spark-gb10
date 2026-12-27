@@ -22,6 +22,7 @@
 #include "core/arena.h"
 #include "core/device.h"
 #include "infernix/ops/linear_swiglu.h"
+#include "models/muse_glimmer/execution/residual_rms_fused.h"
 
 #include <cuda_runtime.h>
 
@@ -304,6 +305,71 @@ int run_fused_mlp(std::uint32_t seed) {
         if (!(distance < 1.0e-3)) {
             std::cerr << "FAIL: the fused MLP differs from its projections\n";
             ++failures;
+        }
+    }
+    // Consumer-fused post_residual_next + rounded_mlp_fused_nvfp4 must match try_fused +
+    // rounded_mlp_fused_nvfp4 bit-for-bit (both plain and --ablate cut) across RowMajor and Tiled256.
+    {
+        namespace mr = infernix::models::muse_glimmer::residual_rms;
+        const auto residual_bits = activations(kH, 300, seed + 3);
+        const auto post_g_bits   = activations(kH, 1, seed + 4);
+        const auto next_g_bits   = activations(kH, 1, seed + 5);
+        std::vector<float> dir(kH);
+        double dir_norm = 0;
+        for (int i = 0; i < kH; ++i) {
+            dir[i] = bf16_to_f32(post_g_bits[i]);
+            dir_norm += static_cast<double>(dir[i]) * dir[i];
+        }
+        for (float& d : dir) { d = static_cast<float>(d / std::sqrt(dir_norm)); }
+        DeviceBuffer d_post_g(kH * 2), d_next_g(kH * 2), d_dir(kH * sizeof(float)),
+            d_ref_res(std::size_t{kH} * 300 * 2), d_fus_res(std::size_t{kH} * 300 * 2),
+            d_normed(std::size_t{kH} * 300 * 2), d_ref_out(std::size_t{kH} * 300 * 2),
+            d_fus_out(std::size_t{kH} * 300 * 2);
+        d_post_g.copy_from_host(post_g_bits.data(), d_post_g.bytes);
+        d_next_g.copy_from_host(next_g_bits.data(), d_next_g.bytes);
+        d_dir.copy_from_host(dir.data(), d_dir.bytes);
+        const Tensor post_g(d_post_g.p, DType::BF16, {kH, 1});
+        const Tensor next_g(d_next_g.p, DType::BF16, {kH, 1});
+        ops::DirectionCut cut{};
+        cut.direction = static_cast<const float*>(d_dir.p);
+        cut.alpha     = 1.125F;
+        for (const bool with_cut : {false, true}) {
+            const ops::DirectionCut active_cut = with_cut ? cut : ops::DirectionCut{};
+            for (const int t : {64, 128, 129, 255, 256, 300}) {
+                const std::size_t bytes = std::size_t{kH} * t * 2;
+                d_ref_res.copy_from_host(residual_bits.data(), bytes);
+                d_fus_res.copy_from_host(residual_bits.data(), bytes);
+                const Tensor br(input.p, DType::BF16, {kH, t});
+                Tensor ref_r(d_ref_res.p, DType::BF16, {kH, t}),
+                    fus_r(d_fus_res.p, DType::BF16, {kH, t}),
+                    norm_t(d_normed.p, DType::BF16, {kH, t}),
+                    ref_y(d_ref_out.p, DType::BF16, {kH, t}),
+                    fus_y(d_fus_out.p, DType::BF16, {kH, t});
+                arena.reset();
+                const auto rc = mr::try_fused(br, post_g, ref_r, next_g, norm_t, 120, nullptr, active_cut);
+                if (rc.route != mr::Route::Fused) {
+                    std::cerr << "FAIL: try_fused refused T=" << t << '\n';
+                    ++failures;
+                    continue;
+                }
+                ops::rounded_mlp_fused_nvfp4(norm_t, gate_up.weight, down.weight, ref_y, arena, nullptr);
+                arena.reset();
+                ops::rounded_mlp_fused_nvfp4_from_residual(
+                    br, post_g, fus_r, next_g, mr::kPostEps, mr::kNextEps, gate_up.weight,
+                    down.weight, fus_y, arena, nullptr, active_cut);
+                cuda_check(cudaDeviceSynchronize(), "fused MLP from residual");
+                std::vector<std::uint16_t> ra(std::size_t{kH} * t), rb(std::size_t{kH} * t),
+                    ya(std::size_t{kH} * t), yb(std::size_t{kH} * t);
+                cuda_check(cudaMemcpy(ra.data(), d_ref_res.p, bytes, cudaMemcpyDeviceToHost), "ra");
+                cuda_check(cudaMemcpy(rb.data(), d_fus_res.p, bytes, cudaMemcpyDeviceToHost), "rb");
+                cuda_check(cudaMemcpy(ya.data(), d_ref_out.p, bytes, cudaMemcpyDeviceToHost), "ya");
+                cuda_check(cudaMemcpy(yb.data(), d_fus_out.p, bytes, cudaMemcpyDeviceToHost), "yb");
+                if (ra != rb || ya != yb) {
+                    std::cerr << "FAIL: rounded_mlp_fused_nvfp4_from_residual mismatch at T=" << t
+                              << " cut=" << with_cut << '\n';
+                    ++failures;
+                }
+            }
         }
     }
     return failures;

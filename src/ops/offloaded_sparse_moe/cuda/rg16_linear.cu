@@ -307,8 +307,7 @@ __global__ void __launch_bounds__(kThreads) narrow_kernel(const Act* __restrict_
 // 24 for the matrices of whole 24-block multiples (the 122B head's 192 among them) and 8 for the Muse
 // head's 416 (kStreamed).
 template <class D>
-constexpr int kStreamWarps = std::is_same_v<D, MuseHead> ? 25 : 32; // 12,628 row groups on 170 SMs: 2.97 rounds of 25 warps,
-                                                                    // where 32 warps' 2.32 leave most of the third idle
+constexpr int kStreamWarps = std::is_same_v<D, MuseHead> ? 20 : 32; // 20 warps (96 regs/thr) keeps kStreamDepth=13 spill-free on MuseHead
 template <class D>
 constexpr int kStreamThreads = kStreamWarps<D> * 32;
 
@@ -436,15 +435,16 @@ constexpr int kTileUnits      = wide::ScheduleA16::kUnitsPerKTile; // 8 units, 1
 constexpr int kTileRunBytes   = kTileUnits * static_cast<int>(moe::kUnitBytes);
 constexpr int kTileRowStride  = wide::ScheduleA16::kRowStride;
 
-// A CTA of `Columns` columns: 16, 32 or 64. Its row groups: of the Muse head's 12,628 on 170 SMs, 25 make 2.97 rounds; 13 pairs of
-// warps make 5.71 with 72 registers a thread (15 pairs make 4.95 with 64, and spill between the products).
+// A CTA of `Columns` columns: 16, 32 or 64. For 64 columns, giving each consumer warp all 64 columns (kSides = 1,
+// kMmas = 4, kGroups = 15 -> 16 warps = 4 warps/SMSP -> 128 regs/thr) halves unit/e2m1/scale decoding, eliminates
+// warp-side branch divergence, and avoids the 5-warp/SMSP 96-reg cap that caused stack spills at 17 warps.
 template <int Columns>
 struct TileShape {
     static_assert(Columns == 16 || Columns == 32 || Columns == 64);
     static constexpr int kColumns     = Columns;
-    static constexpr int kSides       = Columns > 32 ? 2 : 1; // warps of a row group, each 32 columns
-    static constexpr int kMmas        = Columns > 16 ? 2 : 1; // a warp's 16-column products
-    static constexpr int kGroups      = Columns > 32 ? 13 : 25;
+    static constexpr int kSides       = 1;
+    static constexpr int kMmas        = Columns / 16; // a warp's 16-column products (1, 2 or 4)
+    static constexpr int kGroups      = Columns > 32 ? 15 : 23; // 16/24 warps -> 128/80 regs/thr, zero stack spills
     static constexpr int kConsumers   = kGroups * kSides;
     static constexpr int kThreads     = (kConsumers + 1) * 32;
 };
@@ -507,6 +507,7 @@ __global__ void __launch_bounds__(Shape::kThreads, 1)
     const int stride = static_cast<int>(gridDim.x) * Shape::kGroups;
     int it = 0;
     if (warp == Shape::kConsumers) { // the producer
+        const std::uint64_t evict_first = l2_evict_first_policy();
 #pragma unroll 1
         for (int first = static_cast<int>(blockIdx.x) * Shape::kGroups; first < D::kGroups; first += stride) {
             const int groups = min(Shape::kGroups, D::kGroups - first);
@@ -522,8 +523,8 @@ __global__ void __launch_bounds__(Shape::kThreads, 1)
                 }
                 __syncwarp();
                 if (lane < groups) {
-                    wide::bulk_load(shared.units[stage] + lane * kTileRunBytes, units + k * kTileRunBytes, kTileRunBytes,
-                                    &shared.full[stage]);
+                    wide::bulk_load_hinted(shared.units[stage] + lane * kTileRunBytes, units + k * kTileRunBytes,
+                                           kTileRunBytes, &shared.full[stage], evict_first);
                 }
 #pragma unroll
                 for (int column = lane; column < Shape::kColumns; column += 32) {
@@ -545,15 +546,20 @@ __global__ void __launch_bounds__(Shape::kThreads, 1)
             for (int k = 0; k < D::kStages; ++k, ++it) {
                 const int stage = it % kTileStages;
                 cta_mbarrier_wait(&shared.full[stage], (static_cast<unsigned>(it) / kTileStages) & 1U);
-#pragma unroll
+                constexpr int kUnrollU = Shape::kMmas > 2 ? 1 : 2;
+#pragma unroll kUnrollU
                 for (int u = 0; u < kTileUnits; ++u) {
                     const std::uint8_t* unit = shared.units[stage] + slot * kTileRunBytes + u * static_cast<int>(moe::kUnitBytes);
                     const std::uint32_t word = *reinterpret_cast<const std::uint32_t*>(unit + 32 * t + 4 * g);
                     const unsigned c[2]      = {canon::e2m1_x2_quad(word & 0x0F0F0F0FU), canon::e2m1_x2_quad((word >> 4) & 0x0F0F0F0FU)};
+                    const unsigned c_hi[2]   = {(c[0] << 3) & 0xF8F8F8F8U, (c[1] << 3) & 0xF8F8F8F8U};
                     const unsigned scales[2] = {*reinterpret_cast<const std::uint16_t*>(unit + 128 + 2 * t),
                                                 *reinterpret_cast<const std::uint16_t*>(unit + 136 + 2 * t)};
+                    const int w0[2]          = {shared.scaled[scales[0] & 0xFFU], shared.scaled[scales[1] & 0xFFU]};
+                    const int w1[2]          = {shared.scaled[scales[0] >> 8], shared.scaled[scales[1] >> 8]};
 #pragma unroll
                     for (int m = 0; m < Shape::kMmas; ++m) {
+                        if (side + 16 * m >= n) { break; }
                         const std::uint8_t* row = shared.limbs[stage] + (side + 16 * m + a_row) * kTileRowStride +
                                                   (u / 4) * wide::kA16LimbTileBytes + (u % 4) * 16;
                         unsigned high[4], low[4], small[2];
@@ -569,17 +575,16 @@ __global__ void __launch_bounds__(Shape::kThreads, 1)
 #pragma unroll
                         for (int r = 0; r < 2; ++r) {
                             mma_s8s8_k32_zero(p[r][0], p[r][1], p[r][2], p[r][3], high[0], high[1], high[2], high[3],
-                                              (c[r] << 3) & 0xF8F8F8F8U, c[r]);
+                                              c_hi[r], c[r]);
                         }
 #pragma unroll
                         for (int r = 0; r < 2; ++r) {
 #pragma unroll
                             for (int v = 0; v < 4; ++v) { p[r][v] *= 2048; }
                             mma_u8s8_k32(p[r][0], p[r][1], p[r][2], p[r][3], low[0], low[1], low[2], low[3],
-                                         (c[r] << 3) & 0xF8F8F8F8U, c[r]);
-                            const int w0 = shared.scaled[scales[r] & 0xFFU], w1 = shared.scaled[scales[r] >> 8];
+                                         c_hi[r], c[r]);
 #pragma unroll
-                            for (int v = 0; v < 4; ++v) { wide::fold(s[m][r][v], p[r][v], v % 2 == 0 ? w0 : w1); }
+                            for (int v = 0; v < 4; ++v) { wide::fold(s[m][r][v], p[r][v], v % 2 == 0 ? w0[r] : w1[r]); }
                         }
                     }
                 }
@@ -970,11 +975,10 @@ void run(const Tensor& x, const Weight& weight, Tensor& out, WorkspaceArena& wor
     const bool f32    = out.dtype == DType::FP32;
     auto scope        = workspace.scope();
     if constexpr (kTiled<D>) {
-        if (columns >= kTileMinColumns) {
-            f32 ? tile_passes<D, true, false>(x, weight, out.data, {}, nullptr, nullptr, workspace, stream)
-                : tile_passes<D, false, false>(x, weight, out.data, {}, nullptr, nullptr, workspace, stream);
-            return;
-        }
+        // MuseHead uses TMA bulk-copied tile_kernel from T=1 (~3.3 ms @ 230 GB/s vs stream_kernel's ~4.3 ms).
+        f32 ? tile_passes<D, true, false>(x, weight, out.data, {}, nullptr, nullptr, workspace, stream)
+            : tile_passes<D, false, false>(x, weight, out.data, {}, nullptr, nullptr, workspace, stream);
+        return;
     }
     if (columns <= D::kNarrow) {
         if (f32 ? dispatch_stream<D, true>(x, weight, columns, out.data, stream)
@@ -1001,8 +1005,8 @@ std::size_t rg16_linear_workspace_bytes(std::int32_t rows, std::int32_t input_ro
     require(columns > 0, "empty call");
     return with_dense(rows, input_rows, [&]<class D>() -> std::size_t {
         WorkspaceLayoutBuilder layout;
-        if (kTiled<D> && columns >= kTileMinColumns) {
-            (void)carve_tile<D>(layout, columns, true);
+        if (kTiled<D>) {
+            (void)carve_tile<D>(layout, columns, columns >= kTileMinColumns);
         } else if (columns <= D::kNarrow) {
             (void)carve_narrow<D>(layout, columns);
         } else {
