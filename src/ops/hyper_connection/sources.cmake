@@ -2,4 +2,5 @@
 target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/hyper_connection.cu"
   "${CMAKE_CURRENT_LIST_DIR}/hyper_connection_down_norm.cu"
   "${CMAKE_CURRENT_LIST_DIR}/hyper_connection_mix_fused.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/hyper_connection_mix_mma.cu"
   "${CMAKE_CURRENT_LIST_DIR}/hyper_connection_up_collapse.cu")

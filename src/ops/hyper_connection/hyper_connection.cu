@@ -1425,7 +1425,13 @@ void hyper_connection_norm(const Tensor& residual, const Tensor& weight, std::in
 
 bool hyper_connection_mix_is_fused(const Weight& down, const Weight& up, std::int32_t hidden,
                                    std::int32_t streams, std::int32_t rank, std::int32_t columns) {
-    return columns > 0 && detail::hc_mix_fused_supported(down, up, hidden, streams, rank, columns);
+    if (columns <= 0) { return false; }
+    if (detail::hc_mix_fused_supported(down, up, hidden, streams, rank, columns)) { return true; }
+    return columns <= detail::kHcMixFusedMaxColumns && streams == 4 &&
+           (hidden == 2048 || hidden == 2560) && rank == hidden / 8 &&
+           down.qtype == QType::BF16_P12 && up.qtype == QType::BF16_P12 &&
+           down.layout == QuantLayout::P12Rows && up.layout == QuantLayout::P12Rows &&
+           aligned_16(down.qdata) && aligned_16(down.qhigh) && aligned_16(up.qdata) && aligned_16(up.qhigh);
 }
 
 bool hyper_connection_mix_inv_rms_supported(const Weight& down, const Weight& up,
@@ -1547,6 +1553,20 @@ void hyper_connection_mix(const Tensor& residual, const Tensor& norm_weight, con
     }
     require(eps > 0, "mix epsilon must be positive");
     auto scope = workspace.scope();
+    // On GB10 (sm_121a), Q8 hc_mix_mma beats hc_mix_fused at T = 5..8 across both geometries and beats
+    // norm + hc_down_from_norm_q8_mma at H = 2048 T = 9..16 (2 blk/SM), while at H = 2560 T = 9..16
+    // hc_down_gates_mma_kernel<2560, bf16, 16, Q8Rows> drops to 1 blk/SM (REG=129) and regresses vs
+    // norm_vec8 + hc_down_from_norm_q8_mma<2560, 16> + hc_up_collapse.
+    const std::int32_t q8_mma_max =
+        hidden == 2560 ? detail::kHcMixFusedMaxColumnsQ8 : detail::kHcMixFusedMaxColumns;
+    if (aligned_16(residual.data) && streams == 4 &&
+        ((down.qtype == QType::BF16_P12 && T <= detail::kHcMixFusedMaxColumns) ||
+         (down.qtype == QType::Q8_G32_FP16 && T >= 5 && T <= q8_mma_max)) &&
+        detail::hc_mix_mma_supported(norm_weight, down, up, hidden, rank)) {
+        const DeviceSpan partials = workspace.alloc_bytes(detail::hc_mix_fused_workspace_bytes(down.n, streams, T));
+        detail::hc_mix_mma(residual, norm_weight, down, up, eps, x, inject, partials.data, stream);
+        return;
+    }
     if (detail::hc_mix_fused_supported(down, up, hidden, streams, rank, T)) {
         const DeviceSpan partials = workspace.alloc_bytes(detail::hc_mix_fused_workspace_bytes(down.n, streams, T));
         detail::hc_mix_fused(residual, norm_weight, down, up, streams, rank, eps, x, inject, partials.data, stream);
@@ -1733,6 +1753,13 @@ void hyper_connection_mix_split(const Tensor& residual, const Tensor& norm_weigh
             "split mix inject output must be FP32 [S, T]");
     require(eps > 0, "split mix epsilon must be positive");
     auto scope = workspace.scope();
+    if (aligned_16(residual.data) && T <= detail::kHcMixFusedMaxColumns && streams == 4 &&
+        detail::hc_mix_mma_supported(norm_weight, down, up, hidden, rank, &inject_rows)) {
+        const DeviceSpan partials =
+            workspace.alloc_bytes(detail::hc_mix_fused_workspace_bytes(down.n + streams, streams, T));
+        detail::hc_mix_mma(residual, norm_weight, down, up, eps, x, &inject, partials.data, stream, &inject_rows);
+        return;
+    }
     Tensor normalized = workspace.alloc(DType::BF16, {residual.ne[0], T});
     hyper_connection_norm(residual, norm_weight, streams, eps, normalized, stream);
     Tensor z_mix    = workspace.alloc(DType::BF16, {rank, T});
