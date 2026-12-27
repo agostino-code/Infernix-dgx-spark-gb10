@@ -212,7 +212,8 @@ public:
     std::optional<std::string> last_matched_stop;
 
     bool guarded(const State& state) const noexcept {
-        return !s.output.raw && s.thinking.loop != ReasoningLoopAction::Off && state.loop_tokens == 0;
+        return !s.output.raw && s.thinking.loop != ReasoningLoopAction::Off &&
+               state.loop_tokens == 0 && !state.applied && !state.spent;
     }
 
     bool looping(State& state) const {
@@ -449,6 +450,9 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         }
         if (token == m.thinking_end) {
             if (state.phase == Impl::Phase::Reasoning) {
+                if (!state.loop_partial.empty()) {
+                    qwen3_5::append_words(" ", state.loop_partial, m.preview_loop_words);
+                }
                 m.flush_channel_utf8(state, OutputChannel::Reasoning);
                 m.publish(state, m.preview_output, OutputChannel::Reasoning,
                           m.safe_len(state, OutputChannel::Reasoning));
@@ -474,6 +478,8 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
             }
             continue;
         }
+        const bool drop_special = !m.s.output.raw && !m.s.output.preserve_special_tokens &&
+                                  m.tokenizer->is_special_token(static_cast<int>(token));
         if (m.s.parse_tool_calls && token == m.tool_calls &&
             (state.phase == Impl::Phase::Reasoning || state.phase == Impl::Phase::Content ||
              (m.s.constrained_calls && state.phase == Impl::Phase::Calls))) {
@@ -482,6 +488,9 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
                 state.call_open = true;
             } else {
                 // A tool call ends the reasoning (and the content before it) implicitly.
+                if (state.phase == Impl::Phase::Reasoning && !state.loop_partial.empty()) {
+                    append_words(" ", state.loop_partial, m.preview_loop_words);
+                }
                 m.flush_pending_utf8(state);
                 m.publish(state, m.preview_output, OutputChannel::Reasoning, state.reasoning.size());
                 m.publish(state, m.preview_output, OutputChannel::Content, state.content.size());
@@ -494,12 +503,6 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
                     state.call_open = true;
                 }
             }
-        } else if (!m.s.output.raw && !m.s.output.preserve_special_tokens &&
-                   (state.phase == Impl::Phase::Reasoning || state.phase == Impl::Phase::Content) &&
-                   m.tokenizer->is_special_token(static_cast<int>(token))) {
-            // Drop unhandled Tekken control tokens (<SPECIAL_...>, [INST], <unk>, etc.) from
-            // visible reasoning/content streams instead of leaking raw control text.
-            continue;
         } else if (state.phase == Impl::Phase::Reasoning) {
             ++state.reasoning_tokens;
             ++state.model_thinking_tokens;
@@ -511,10 +514,14 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
                 append_words(bytes, state.loop_partial, m.preview_loop_words);
                 append_tail(bytes, state.loop_tail);
             }
-            m.feed_channel_utf8(state, OutputChannel::Reasoning, bytes);
+            // Drop unhandled Tekken control tokens (<SPECIAL_...>, [INST], <unk>, etc.) from
+            // visible reasoning after accounting for token budgets and loop detection.
+            if (!drop_special) { m.feed_channel_utf8(state, OutputChannel::Reasoning, bytes); }
         } else if (state.phase == Impl::Phase::Content) {
-            state.opened_content = true;
-            m.feed_channel_utf8(state, OutputChannel::Content, m.raw_bytes(token));
+            if (!drop_special) {
+                state.opened_content = true;
+                m.feed_channel_utf8(state, OutputChannel::Content, m.raw_bytes(token));
+            }
         } else if (state.phase == Impl::Phase::Calls) {
             if (m.s.constrained_calls) {
                 if (state.call_open && !state.call_in_args) {
@@ -581,7 +588,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
     if (budget_hit || loop_hit) {
         const std::uint64_t remaining = total_budget_remaining - count;
         const std::size_t control = m.s.thinking_control ? m.s.thinking_control->size() : 0;
-        if (remaining < control + 1U ||
+        if (control == 0 || remaining < control + 1U ||
             (loop_hit && m.s.thinking.loop == ReasoningLoopAction::Stop)) {
             m.flush_pending_utf8(state);
             m.publish(state, m.preview_output, OutputChannel::Reasoning, state.reasoning.size());
@@ -696,6 +703,10 @@ PublishedOutput OutputSession::commit_preview() {
     m.preview_ready = false;
     if (!m.guarded(m.committed) || m.committed.terminal) {
         m.committed_loop_words.clear();
+        m.committed_loop_words.shrink_to_fit();
+        m.committed.loop_tail.clear();
+        m.committed.loop_tail.shrink_to_fit();
+        m.committed.loop_partial.clear();
     } else if (!m.preview_loop_words.empty()) {
         m.committed_loop_words.insert(m.committed_loop_words.end(), m.preview_loop_words.begin(),
                                       m.preview_loop_words.end());
