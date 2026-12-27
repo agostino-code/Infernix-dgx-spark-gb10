@@ -165,8 +165,17 @@ struct SwiGluA4PlanesEpilogue : SwiGluTokenMajorMmaEpilogue {
             if (!Full && column >= token_end) {
                 if constexpr (Layout != Nvfp4ScaleLayout::RowMajor) {
                     const std::int64_t scale_at = scale_offset(column, group, groups_per_row);
+                    if constexpr (rows % 64 == 0) {
+                        if ((tid & 3) == 0) {
 #pragma unroll
-                    for (int term = 0; term < Terms; ++term) { scales[term * scale_plane + scale_at] = 0; }
+                            for (int term = 0; term < Terms; ++term) {
+                                store_vec(scales + term * scale_plane + scale_at, std::uint32_t{0});
+                            }
+                        }
+                    } else {
+#pragma unroll
+                        for (int term = 0; term < Terms; ++term) { scales[term * scale_plane + scale_at] = 0; }
+                    }
                 }
                 continue;
             }
@@ -179,7 +188,12 @@ struct SwiGluA4PlanesEpilogue : SwiGluTokenMajorMmaEpilogue {
             for (int term = 0; term < Terms; ++term) {
                 store_vec(codes + term * code_plane + code_at,
                           make_uint2(group_codes[term].codes_lo, group_codes[term].codes_hi));
-                scales[term * scale_plane + scale_at] = group_codes[term].scale;
+                if constexpr (rows % 64 == 0) {
+                    store_nvfp4_scale_quad<false>(scales + term * scale_plane, scale_at,
+                                                  group_codes[term].scale, tid);
+                } else {
+                    scales[term * scale_plane + scale_at] = group_codes[term].scale;
+                }
             }
         }
     }

@@ -6,12 +6,18 @@
 namespace infernix::ops::detail {
 namespace {
 
-template <int K>
+inline constexpr Nvfp4A4TmaPromotions kColumnTermsL2_256B{
+    CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+    CU_TENSOR_MAP_L2_PROMOTION_L2_256B};
+
+template <int K, Nvfp4A4TmaPromotions Promotions = kColumnTermsL2_256B>
 void launch(const Nvfp4A4Operands& operands, const Nvfp4ColumnTerms& x, Tensor& y, cudaStream_t stream) {
-    using Schedule = Nvfp4A4TmaMmaSchedule<128, 3, 1, kNvfp4A4TmaNoPromotions, kNvfp4ColumnTerms>;
+    using Schedule = Nvfp4A4TmaMmaSchedule<128, 3, 1, Promotions, kNvfp4ColumnTerms>;
     static_assert(Schedule::kScaleLayout == kNvfp4ColumnTermsTiled);
     launch_nvfp4_a4_tma_mma<Nvfp4ScheduleInstance<Schedule, K>>(
-        operands, LinearBf16Output{static_cast<__nv_bfloat16*>(y.data), operands.rows}, Nvfp4ColumnScaleEpilogue{x.inverse}, stream);
+        operands, LinearBf16Output{static_cast<__nv_bfloat16*>(y.data), operands.rows},
+        Nvfp4ColumnScaleEpilogue{x.inverse}, stream, Nvfp4IdentityRows{},
+        pdl::Dependency::Programmatic);
 }
 
 } // namespace

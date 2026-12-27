@@ -5,6 +5,7 @@
 #include "core/weight.h"
 #include "core/arena.h"
 #include "core/tensor.h"
+#include "infernix/ops/direction_cut.h"
 #include "infernix/ops/linear.h"
 #include "infernix/ops/lora.h"
 
@@ -135,5 +136,15 @@ inline constexpr std::int32_t kRoundedMlpFusedMinTokens = 1;
 [[nodiscard]] std::size_t rounded_mlp_fused_nvfp4_workspace_bytes(std::int32_t max_tokens);
 void rounded_mlp_fused_nvfp4(const Tensor& x, const Weight& gate_up, const Weight& down, Tensor& out, WorkspaceArena& ws,
                              cudaStream_t stream);
+
+// Bit-exact consumer fusion of Muse Glimmer's residual/next RMSNorm into rounded_mlp_fused_nvfp4's
+// A4 input quantizer: updates `residual` identically to post_residual_next, stages the rounded BF16
+// normed row in shared memory, and writes the quantized A4 input plane directly without materializing
+// the intermediate BF16 normed tensor in global memory. `branch` and `out` may alias.
+void rounded_mlp_fused_nvfp4_from_residual(const Tensor& branch, const Tensor& post_gain,
+                                           Tensor& residual, const Tensor& next_gain,
+                                           float post_eps, float next_eps, const Weight& gate_up,
+                                           const Weight& down, Tensor& out, WorkspaceArena& ws,
+                                           cudaStream_t stream, const DirectionCut& cut = {});
 
 } // namespace infernix::ops

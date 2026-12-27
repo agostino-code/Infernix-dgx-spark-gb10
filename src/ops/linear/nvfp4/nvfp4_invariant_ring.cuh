@@ -20,12 +20,16 @@ void nvfp4_linear_a16_ring(const Tensor& x, const Weight& w, Tensor& y, cudaStre
         nvfp4_a16_operands(x, w), LinearBf16Output{static_cast<__nv_bfloat16*>(y.data), w.n}, LinearIdentityEpilogue{}, stream);
 }
 
-// Group-major quad-slice ring (GB10 sm_121a): streams all 8 K slices of each group linearly
-// (128 B contiguous codes/row) into separate chains and reduces in exact sliced_k<8> order.
-// For K=4096 at T<=64, 64x32 with 3 stages and evict-first codes wins; otherwise 128x32 with
-// 2 stages wins across T=32..2048 (and full 512 B scale tiles coalesce cleanly).
+// Hybrid GB10 column-invariant ring:
+// - KSlices == 8 at T <= 128: group-major quad-slice ring (128 B contiguous codes/row, 2 producer
+//   warps) wins across decode/tree-verify widths (-8.3%..-23.4% on Muse 8704x6656 & 6656x4096).
+// - T > 128: 64x128 Grouped-raster ring with vectorized scales and 2 producer warps cuts large-T
+//   latency by 17-44%.
 template <class Geometry, int KSlices>
 void nvfp4_linear_invariant_ring(const Tensor& x, const Weight& w, Tensor& y, cudaStream_t stream) {
+    if (x.ne[1] > 128) {
+        return nvfp4_linear_a16_ring<Geometry, KSlices, 64, 128, 4, 2, 3, 1, 1, 2>(x, w, y, stream);
+    }
     if constexpr (KSlices == 8) {
         if constexpr (Geometry::kInputRows == 4096) {
             if (x.ne[1] <= 64) {

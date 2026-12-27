@@ -118,6 +118,11 @@ constexpr Nvfp4A4Route nvfp4_a4_tma_narrow_route() {
             false};
 }
 
+constexpr Nvfp4A4Route nvfp4_a4_tma_narrow_reciprocal_route() {
+    return {nvfp4_linear_a4_tma_narrow<Nvfp4ScaleLayout::Tiled128>, Nvfp4ScaleLayout::Tiled128,
+            true};
+}
+
 // The 1-term TMA prefill route for a shape, with the token tile chosen by the shared rule in
 // nvfp4_a4_plan.h.
 template <class Geometry>

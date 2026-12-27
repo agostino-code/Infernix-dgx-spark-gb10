@@ -19,9 +19,17 @@ struct MuseGlimmerNvfp4Shape {
     static Nvfp4Launch select_a16(int tokens) {
         if (tokens == 1) return nvfp4_linear_a16_gemv<Geometry, Gemv>;
         if constexpr ((K % 512) == 0) {
+            using T24R32S2A1 = Nvfp4A16SlicedKMmaSchedule<8, 24, 2, Cache::ca, Cache::cg_evict_first,
+                                                          Nvfp4ActivationStage::ActiveOnly, 2, 2, 1>;
+            using T32R32S2A1 = Nvfp4A16SlicedKMmaSchedule<8, 32, 2, Cache::ca, Cache::cg_evict_first,
+                                                          Nvfp4ActivationStage::ActiveOnly, 2, 2, 1>;
+            using T64R64S2A1 = Nvfp4A16SlicedKMmaSchedule<8, 64, 1, Cache::ca, Cache::cg_evict_first,
+                                                          Nvfp4ActivationStage::ActiveOnly, 2, 4, 1>;
             if (tokens <= 8) return nvfp4_linear_a16_sliced_k_dyn<Geometry, Nvfp4SlicedInstance<8, 8, 2>>;
             if (tokens <= 16) return nvfp4_linear_a16_sliced_k_dyn<Geometry, Nvfp4SlicedInstance<16, 8, 2, 2>>;
-            if (tokens <= 24) return nvfp4_linear_a16_sliced_k_dyn<Geometry, Nvfp4SlicedInstance<24, 4, 2>>;
+            if (tokens <= 24) return nvfp4_linear_a16_sliced_k_dyn<Geometry, T24R32S2A1>;
+            if (tokens <= 32) return nvfp4_linear_a16_sliced_k_dyn<Geometry, T32R32S2A1>;
+            if (tokens <= 64) return nvfp4_linear_a16_sliced_k_dyn<Geometry, T64R64S2A1>;
         } else {
             if (tokens <= 24) return nvfp4_linear_a16_mma<Geometry, Nvfp4A16MmaSchedule<32, 16, 128, 16, 8, 2, 3>>;
         }
@@ -47,26 +55,29 @@ struct MuseGlimmerNvfp4Shape {
     // route; the A16 launch refuses a calibrated matrix instead of skipping its quantizer.
     static Nvfp4A4Route select_a4(std::int32_t tokens) {
         if constexpr (N == 39936 && K == 6656) {
-            using T16R64            = Nvfp4A4MmaSchedule<16, 64, 256, 1, 4, 2, 2>;
-            using T32R128           = Nvfp4A4MmaSchedule<32, 128, 256, 2, 4, 2, 1>;
-            using T64R128           = Nvfp4A4MmaSchedule<64, 128, 256, 4, 4, 2, 1>;
-            using T128R128Pipelined = Nvfp4A4MmaSchedule<128, 128, 256, 4, 2, 2, 1>;
-            using T128R128Resident  = Nvfp4A4MmaSchedule<128, 128, 256, 4, 2, 1, 2>;
+            using T16R64           = Nvfp4A4MmaSchedule<16, 64, 256, 1, 4, 2, 2>;
+            using T32R64           = Nvfp4A4MmaSchedule<32, 64, 256, 2, 4, 2, 2>;
+            using T64R64           = Nvfp4A4MmaSchedule<64, 64, 256, 2, 4, 2, 2>;
+            using T128R64          = Nvfp4A4MmaSchedule<128, 64, 256, 4, 2, 2, 1>;
+            using T128R128Resident = Nvfp4A4MmaSchedule<128, 128, 256, 4, 2, 1, 2>;
             if (tokens >= 256) return nvfp4_a4_tma_reciprocal_route<Nvfp4ScaleLayout::Tiled256>();
             if (tokens <= 16) return nvfp4_a4_mma_route<Geometry, T16R64>();
-            if (tokens <= 32) return nvfp4_a4_mma_route<Geometry, T32R128>();
-            if (tokens <= 64) return nvfp4_a4_mma_route<Geometry, T64R128>();
-            if (tokens <= 128) return nvfp4_a4_mma_route<Geometry, T128R128Pipelined>();
+            if (tokens <= 32) return nvfp4_a4_mma_route<Geometry, T32R64>();
+            if (tokens <= 64) return nvfp4_a4_mma_route<Geometry, T64R64>();
+            if (tokens <= 128) return nvfp4_a4_mma_route<Geometry, T128R64>();
             return nvfp4_a4_mma_route<Geometry, T128R128Resident>();
         } else if constexpr (N == 6656 && K == 19968) {
             using T16R64           = Nvfp4A4MmaSchedule<16, 64, 256, 1, 4, 2, 2>;
             using T32R64           = Nvfp4A4MmaSchedule<32, 64, 256, 2, 4, 2, 2>;
+            using T64R32           = Nvfp4A4MmaSchedule<64, 32, 256, 2, 2, 2, 3, Cache::cg, Cache::ca>;
             using T128R128Resident = Nvfp4A4MmaSchedule<128, 128, 256, 4, 2, 1, 2>;
             if (tokens <= 16) return nvfp4_a4_mma_route<Geometry, T16R64>();
             if (tokens <= 32) return nvfp4_a4_mma_route<Geometry, T32R64>();
+            if (tokens <= 64) return nvfp4_a4_mma_route<Geometry, T64R32>();
             if (tokens <= 128) return nvfp4_a4_mma_route<Geometry, T128R128Resident>();
             if (nvfp4_n6656_k19968_tma_layout(tokens) == Nvfp4ScaleLayout::Tiled128) {
-                return nvfp4_a4_tma_reciprocal_route<Nvfp4ScaleLayout::Tiled128>();
+                return tokens > 256 ? nvfp4_a4_tma_narrow_reciprocal_route()
+                                    : nvfp4_a4_tma_reciprocal_route<Nvfp4ScaleLayout::Tiled128>();
             }
             return nvfp4_a4_tma_reciprocal_route<Nvfp4ScaleLayout::Tiled256>();
         } else {
@@ -93,15 +104,21 @@ struct MuseGlimmerNvfp4Shape {
             return nvfp4_linear_a16_sliced_k_dyn<Geometry, Nvfp4SlicedInstance<16, 8, 2, 2>>(
                 x, w, y, stream);
         }
+        // Double-buffered 256B-coalesced weight staging with 1-stage L2-hot activation staging
+        // keeps T=17..64 near DRAM bandwidth without slice-ring's 2x strided DRAM amplification;
+        // T>64 runs the paired-slice 64x128 ring with Grouped CTA rasterization.
+        using T24R32S2A1 = Nvfp4A16SlicedKMmaSchedule<8, 24, 2, Cache::ca, Cache::cg_evict_first,
+                                                      Nvfp4ActivationStage::ActiveOnly, 2, 2, 1>;
+        using T32R32S2A1 = Nvfp4A16SlicedKMmaSchedule<8, 32, 2, Cache::ca, Cache::cg_evict_first,
+                                                      Nvfp4ActivationStage::ActiveOnly, 2, 2, 1>;
+        using T64R64S2A1 = Nvfp4A16SlicedKMmaSchedule<8, 64, 1, Cache::ca, Cache::cg_evict_first,
+                                                      Nvfp4ActivationStage::ActiveOnly, 2, 4, 1>;
         if (tokens <= 24)
-            return nvfp4_linear_a16_sliced_k_dyn<Geometry, Nvfp4SlicedInstance<24, 8, 1>>(x, w, y,
-                                                                                          stream);
-        if constexpr (N == 6656 && K == 4096) {
-            if (tokens <= 32) {
-                return nvfp4_linear_a16_sliced_k<Geometry, Nvfp4SlicedInstance<32, 8, 2, 2>>(
-                    x, w, y, stream);
-            }
-        }
+            return nvfp4_linear_a16_sliced_k_dyn<Geometry, T24R32S2A1>(x, w, y, stream);
+        if (tokens <= 32)
+            return nvfp4_linear_a16_sliced_k_dyn<Geometry, T32R32S2A1>(x, w, y, stream);
+        if (tokens <= 64)
+            return nvfp4_linear_a16_sliced_k_dyn<Geometry, T64R64S2A1>(x, w, y, stream);
         nvfp4_linear_invariant_ring<Geometry, 8>(x, w, y, stream);
     }
 
@@ -119,9 +136,12 @@ struct MuseGlimmerNvfp4Shape {
                 return launch_nvfp4_column_terms_tma(w, terms, y, stream);
             }
             launch_nvfp4_column_terms_encode<kK, kNvfp4ColumnTerms>(x, terms, stream);
-            using Tile16 = Nvfp4TermsTile<kNvfp4ColumnTerms, 16, 64, 256, 1, 4, 3, 2>;
-            using Tile32 = Nvfp4TermsTile<kNvfp4ColumnTerms, 32, 64, 256, 2, 4, 2, 2>;
-            using Tile64 = Nvfp4TermsTile<kNvfp4ColumnTerms, 64, 64, 256, 4, 2, 2, 1>;
+            using Tile16    = Nvfp4TermsTile<kNvfp4ColumnTerms, 16, 64, 256, 1, 4, 3, 2>;
+            using Tile32    = Nvfp4TermsTile<kNvfp4ColumnTerms, 32, 64, 256, 2, 4, 2, 2>;
+            using Tile64    = std::conditional_t<
+                N == 6656,
+                Nvfp4TermsTile<kNvfp4ColumnTerms, 64, 32, 256, 4, 2, 2, 2>,
+                Nvfp4TermsTile<kNvfp4ColumnTerms, 64, 64, 256, 4, 2, 2, 1>>;
             if (tokens <= 16) return launch_nvfp4_column_terms_gemm<kK, Tile16>(w, terms, y, stream);
             if (tokens <= 32) return launch_nvfp4_column_terms_gemm<kK, Tile32>(w, terms, y, stream);
             launch_nvfp4_column_terms_gemm<kK, Tile64>(w, terms, y, stream);
@@ -136,8 +156,15 @@ struct MuseGlimmerNvfp4Shape {
                 return launch_nvfp4_column_terms_tma(w, terms, y, stream);
             }
             launch_nvfp4_column_terms_encode<kK, kNvfp4ColumnTerms>(x, terms, stream);
-            launch_nvfp4_column_terms_gemm<kK, Nvfp4TermsTile<kNvfp4ColumnTerms, 64, 64, 256, 4, 2, 2, 1>>(
-                w, terms, y, stream);
+            using Tile16    = Nvfp4TermsTile<kNvfp4ColumnTerms, 16, 64, 256, 1, 4, 3, 2>;
+            using Tile32    = Nvfp4TermsTile<kNvfp4ColumnTerms, 32, 64, 256, 2, 4, 2, 2>;
+            using Tile64    = std::conditional_t<
+                N == 6656,
+                Nvfp4TermsTile<kNvfp4ColumnTerms, 64, 32, 256, 4, 2, 2, 2>,
+                Nvfp4TermsTile<kNvfp4ColumnTerms, 64, 64, 256, 4, 2, 2, 1>>;
+            if (tokens <= 16) return launch_nvfp4_column_terms_gemm<kK, Tile16>(w, terms, y, stream);
+            if (tokens <= 32) return launch_nvfp4_column_terms_gemm<kK, Tile32>(w, terms, y, stream);
+            launch_nvfp4_column_terms_gemm<kK, Tile64>(w, terms, y, stream);
         } else if constexpr (N == 6656 && K == 33280) {
             constexpr int kK = K;
             auto scope       = workspace.scope();

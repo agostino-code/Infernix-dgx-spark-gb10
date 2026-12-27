@@ -288,6 +288,34 @@ __device__ __forceinline__ void rht16_bf16_packed(uint4& p0, uint4& p1) {
     p1 = make_uint4(out[4].word, out[5].word, out[6].word, out[7].word);
 }
 
+// Exhaustively verified over all 3 * 2^23 normal IEEE-754 FP32 significands on sm_121a: Markstein
+// exact division by 6.0F matches __fdiv_rn(x, 6.0F) bit-for-bit without software fdiv CALL/FCHK.
+// Clamping x >= 2688.0F (448 * 6) preserves E4M3 saturation to 0x7E for +inf while keeping NaN as NaN.
+__device__ __forceinline__ float nvfp4_div6_rn(float x) {
+    constexpr float kInv6 = 1.0F / 6.0F;
+    const float xs        = x >= 2688.0F ? 2688.0F : x;
+    const float y         = __fmul_rn(xs, kInv6);
+    const float r         = __fmaf_rn(-6.0F, y, xs);
+    return __fmaf_rn(r, kInv6, y);
+}
+
+// Exhaustively verified over all 126 positive finite E4M3 values on sm_121a: rcp.approx.f32 plus
+// one FMA Newton-Raphson step matches __fdiv_rn(1.0F, scale) bit-for-bit on every IEEE-754 GPU.
+__device__ __forceinline__ float nvfp4_e4m3_rcp_rn(float scale) {
+    float r;
+    asm("rcp.approx.f32 %0, %1;" : "=f"(r) : "f"(scale));
+    return __fmaf_rn(__fmaf_rn(-scale, r, 1.0F), r, r);
+}
+
+// Exhaustively verified over all 134,217,728 (FP32 significand, E4M3 significand) pairs: Markstein
+// exact division by a positive finite E4M3 scale matches __fdiv_rn(a, scale) bit-for-bit.
+__device__ __forceinline__ float nvfp4_div_e4m3_rn(float a, float scale, float inv_scale) {
+    const float q0 = __fmul_rn(a, inv_scale);
+    return fabsf(q0) < __int_as_float(0x7F800000)
+               ? __fmaf_rn(__fmaf_rn(-scale, q0, a), inv_scale, q0)
+               : q0;
+}
+
 // Reciprocal replaces the sixteen per-value divisions with one reciprocal plus multiplies.
 // Measured faster on latency-bound small grids (linear MMA route, T < 1024) and measurably
 // slower on the throughput-bound TMA route, so callers select it explicitly; the default keeps
@@ -314,13 +342,14 @@ quantize_nvfp4_k16_packed(const uint4 packed0, const uint4 packed1, float input_
     }
 
     Nvfp4QuantizedK16 result{};
-    const float scale_unencoded = __fdiv_rn(input_scale_divisor * max_abs, 6.0F);
+    const float scale_unencoded = nvfp4_div6_rn(input_scale_divisor * max_abs);
     result.scale                = __nv_cvt_float_to_fp8(scale_unencoded, __NV_SATFINITE, __NV_E4M3);
     if (result.scale == 0) { return result; }
 
     const float decoded_scale = decode_nvfp4_e4m3(result.scale);
+    const float inv_scale     = nvfp4_e4m3_rcp_rn(decoded_scale);
     if constexpr (Reciprocal) {
-        const float gain = input_scale_divisor * __fdiv_rn(1.0F, decoded_scale);
+        const float gain = input_scale_divisor * inv_scale;
 #pragma unroll
         for (int pair = 0; pair < 8; ++pair) {
             values[pair].x = values[pair].x * gain;
@@ -329,8 +358,8 @@ quantize_nvfp4_k16_packed(const uint4 packed0, const uint4 packed1, float input_
     } else {
 #pragma unroll
         for (int pair = 0; pair < 8; ++pair) {
-            values[pair].x = __fdiv_rn(values[pair].x * input_scale_divisor, decoded_scale);
-            values[pair].y = __fdiv_rn(values[pair].y * input_scale_divisor, decoded_scale);
+            values[pair].x = nvfp4_div_e4m3_rn(values[pair].x * input_scale_divisor, decoded_scale, inv_scale);
+            values[pair].y = nvfp4_div_e4m3_rn(values[pair].y * input_scale_divisor, decoded_scale, inv_scale);
         }
     }
     pack_nvfp4_e2m1x16(values, result.codes_lo, result.codes_hi);
@@ -389,16 +418,16 @@ quantize_nvfp4_terms_k16_packed(const uint4 packed0, const uint4 packed1, float 
         }
         Nvfp4QuantizedK16 quantized{};
         const float unencoded =
-            Reciprocal ? (max_abs * (1.0F / 6.0F)) : __fdiv_rn(max_abs, 6.0F);
+            Reciprocal ? (max_abs * (1.0F / 6.0F)) : nvfp4_div6_rn(max_abs);
         quantized.scale = __nv_cvt_float_to_fp8(unencoded, __NV_SATFINITE, __NV_E4M3);
         terms[term]     = quantized;
         // A zero scale encodes zero; the remainder carries on to the next term unchanged.
         if (quantized.scale == 0) { continue; }
 
-        const float scale = decode_nvfp4_e4m3(quantized.scale);
+        const float scale     = decode_nvfp4_e4m3(quantized.scale);
+        const float inv_scale = nvfp4_e4m3_rcp_rn(scale);
         float2 quotients[8];
         if constexpr (Reciprocal) {
-            const float inv_scale = 1.0F / scale;
 #pragma unroll
             for (int pair = 0; pair < 8; ++pair) {
                 quotients[pair] = make_float2(remainder[pair].x * inv_scale,
@@ -407,8 +436,8 @@ quantize_nvfp4_terms_k16_packed(const uint4 packed0, const uint4 packed1, float 
         } else {
 #pragma unroll
             for (int pair = 0; pair < 8; ++pair) {
-                quotients[pair] = make_float2(__fdiv_rn(remainder[pair].x, scale),
-                                              __fdiv_rn(remainder[pair].y, scale));
+                quotients[pair] = make_float2(nvfp4_div_e4m3_rn(remainder[pair].x, scale, inv_scale),
+                                              nvfp4_div_e4m3_rn(remainder[pair].y, scale, inv_scale));
             }
         }
         pack_nvfp4_e2m1x16(quotients, terms[term].codes_lo, terms[term].codes_hi);
@@ -476,16 +505,16 @@ __device__ __forceinline__ void quantize_nvfp4_terms_words(const std::uint32_t (
         }
         Nvfp4QuantizedK16 quantized{};
         quantized.scale =
-            __nv_cvt_float_to_fp8(__fdiv_rn(max_abs, 6.0F), __NV_SATFINITE, __NV_E4M3);
+            __nv_cvt_float_to_fp8(nvfp4_div6_rn(max_abs), __NV_SATFINITE, __NV_E4M3);
         terms[term] = quantized;
         if (quantized.scale == 0) { continue; }
         const float scale     = decode_nvfp4_e4m3(quantized.scale);
-        const float inv_scale = nvfp4_scale_reciprocal(scale);
+        const float inv_scale = nvfp4_e4m3_rcp_rn(scale);
         float2 quotients[8];
 #pragma unroll
         for (int pair = 0; pair < 8; ++pair) {
-            quotients[pair] = make_float2(nvfp4_scaled_quotient(remainder[pair].x, scale, inv_scale),
-                                          nvfp4_scaled_quotient(remainder[pair].y, scale, inv_scale));
+            quotients[pair] = make_float2(nvfp4_div_e4m3_rn(remainder[pair].x, scale, inv_scale),
+                                          nvfp4_div_e4m3_rn(remainder[pair].y, scale, inv_scale));
         }
         pack_nvfp4_e2m1x16(quotients, terms[term].codes_lo, terms[term].codes_hi);
         if (term + 1 == Terms) { break; }

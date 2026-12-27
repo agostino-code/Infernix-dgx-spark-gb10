@@ -106,6 +106,15 @@ stage_nvfp4_a4_activation(const std::uint8_t* __restrict__ x,
     }
 }
 
+template <class RowPolicy>
+__host__ __device__ constexpr bool nvfp4_contiguous_pairs() {
+    if constexpr (requires { RowPolicy::kContiguousPairs; }) {
+        return RowPolicy::kContiguousPairs;
+    } else {
+        return false;
+    }
+}
+
 template <class Schedule, class RowPolicy>
 __device__ __forceinline__ void
 stage_nvfp4_a4_weight(const std::uint8_t* __restrict__ codes,
@@ -145,6 +154,35 @@ stage_nvfp4_a4_weight(const std::uint8_t* __restrict__ codes,
             const int first_quartile   = (global_row_begin & 127) / 32;
             auto* destination          = shared.b_scales[stage] +
                                 ((row_tile * Schedule::kK64PerStage + local_k64) * 32 + row_mod32) *
+                                    kScaleBytesPerTask;
+            const auto* input =
+                scales + static_cast<std::int64_t>(persistent_tile * (k / 64) + global_k64) * 512 +
+                row_mod32 * 16 + first_quartile * 4;
+            cp_async<kScaleBytesPerTask>(destination, input);
+        }
+    } else if constexpr (nvfp4_contiguous_pairs<RowPolicy>() &&
+                         (Schedule::kBlockRows == 64 || Schedule::kBlockRows == 128)) {
+        // Paired gate/up tile: kHalfRows (32 or 64) contiguous rows from [row_begin, +kHalfRows)
+        // and kHalfRows contiguous rows from [row_begin + rows/2, +kHalfRows). Since rows is a
+        // multiple of Schedule::kBlockRows, each half starts on a kHalfRows boundary inside one
+        // 128-row scale tile; indexing row_mod32 innermost coalesces all 32 lanes of a warp onto
+        // one 512B persistent scale block (4B for 32-row halves, 8B for 64-row halves).
+        constexpr int kHalfRows          = Schedule::kBlockRows / 2;
+        constexpr int kQuartilesPerHalf  = kHalfRows / 32;
+        constexpr int kScaleBytesPerTask = kQuartilesPerHalf * 4;
+        constexpr int kScaleTasks        = 2 * Schedule::kK64PerStage * 32;
+        for (int task = static_cast<int>(threadIdx.x); task < kScaleTasks;
+             task += Schedule::kThreads) {
+            const int branch           = task / (Schedule::kK64PerStage * 32);
+            const int remainder        = task - branch * (Schedule::kK64PerStage * 32);
+            const int local_k64        = remainder / 32;
+            const int row_mod32        = remainder - local_k64 * 32;
+            const int global_k64       = k_tile * Schedule::kK64PerStage + local_k64;
+            const int global_row_begin = row_begin + branch * (rows / 2);
+            const int persistent_tile  = global_row_begin / 128;
+            const int first_quartile   = (global_row_begin & 127) / 32;
+            auto* destination          = shared.b_scales[stage] +
+                                ((branch * Schedule::kK64PerStage + local_k64) * 32 + row_mod32) *
                                     kScaleBytesPerTask;
             const auto* input =
                 scales + static_cast<std::int64_t>(persistent_tile * (k / 64) + global_k64) * 512 +
@@ -286,6 +324,23 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_m
                     scale_address =
                         shared.b_scales[stage] +
                         ((row_tile * Schedule::kK64PerStage + local_k64) * 32 + row_mod32) *
+                            kScaleBytesPerTask +
+                        row_quartile * 4;
+                } else if constexpr (nvfp4_contiguous_pairs<RowPolicy>() &&
+                                     (Schedule::kBlockRows == 64 || Schedule::kBlockRows == 128)) {
+                    constexpr int kHalfRows          = Schedule::kBlockRows / 2;
+                    constexpr int kHalfWarp          = Schedule::kWarpRows / 2;
+                    constexpr int kQuartilesPerHalf  = kHalfRows / 32;
+                    constexpr int kScaleBytesPerTask = kQuartilesPerHalf * 4;
+                    const int within                 = mma_n * 8 + sfb_row;
+                    const int branch                 = within >= kHalfWarp ? 1 : 0;
+                    const int local_in_half          = warp_n * kHalfWarp +
+                                              (branch ? within - kHalfWarp : within);
+                    const int row_mod32    = local_in_half & 31;
+                    const int row_quartile = local_in_half >> 5;
+                    scale_address =
+                        shared.b_scales[stage] +
+                        ((branch * Schedule::kK64PerStage + local_k64) * 32 + row_mod32) *
                             kScaleBytesPerTask +
                         row_quartile * 4;
                 } else {

@@ -1,6 +1,8 @@
 #pragma once
 
+#include "core/arena.h"
 #include "core/tensor.h"
+#include "core/weight.h"
 #include "infernix/ops/direction_cut.h"
 #include "models/muse_glimmer/geometry.h"
 
@@ -38,5 +40,25 @@ struct Receipt {
 [[nodiscard]] Receipt try_fused(const Tensor& branch, const Tensor& post_gain, Tensor& residual,
                                 const Tensor& next_gain, Tensor& next, int capability, cudaStream_t stream,
                                 const ops::DirectionCut& cut = {});
+
+struct PreencodedColumnTerms {
+    void* codes               = nullptr;
+    void* scales              = nullptr;
+    float* inverse            = nullptr;
+    std::int64_t code_plane   = 0;
+    std::int64_t scale_plane  = 0;
+};
+
+// Bit-exact consumer fusion of post_residual_next with 2-term Tiled128 column-terms encoding for
+// H = 6656 (qkvg prompt calls > 128 tokens): updates `residual` identically and writes the 2-term
+// NVFP4 activation planes directly from shared memory without materializing `next` in DRAM.
+[[nodiscard]] Receipt try_fused_column_terms(const Tensor& branch, const Tensor& post_gain,
+                                             Tensor& residual, const Tensor& next_gain,
+                                             WorkspaceArena& workspace, PreencodedColumnTerms& terms,
+                                             int capability, cudaStream_t stream,
+                                             const ops::DirectionCut& cut = {});
+
+void launch_qkvg_column_terms(const Weight& qkvg, const PreencodedColumnTerms& terms, Tensor& out,
+                              cudaStream_t stream);
 
 } // namespace infernix::models::muse_glimmer::residual_rms

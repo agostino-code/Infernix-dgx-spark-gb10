@@ -22,7 +22,8 @@ namespace infernix::ops::detail {
 template <class Schedule, class Output, class Epilogue, class RowPolicy>
 __device__ __forceinline__ void nvfp4_a16_sliced_k_mma_body(
     Nvfp4A16Operands operands, Output output, Epilogue epilogue, RowPolicy row_policy,
-    int block_row_idx, int token_offset) {
+    int block_row_idx, int token_offset,
+    int block_token_idx = static_cast<int>(blockIdx.y)) {
     std::uint64_t weight_policy = 0ULL;
     if constexpr (Schedule::kWeightCache == Cache::cg_evict_first) {
         weight_policy = l2_evict_first_policy();
@@ -46,13 +47,16 @@ __device__ __forceinline__ void nvfp4_a16_sliced_k_mma_body(
     static_assert((kWarps & 1) == 0);
     static_assert(kRowTiles == 1 || !RowPolicy::kPaired);
 
+    constexpr int kActStages       = Schedule::kActStages;
+    constexpr int kPartialRowTiles = Schedule::kPartialRowTiles;
+
     union SharedStorage {
         struct {
             std::uint8_t codes[Schedule::kStages][kBlockRows][kBlockK / 2];
-            __nv_bfloat16 activations[Schedule::kStages][kWarps][kBlockTokens * kTileK];
+            __nv_bfloat16 activations[kActStages][kWarps][kBlockTokens * kTileK];
         } staging;
 
-        float partial[kWarps * kRowTiles * kTokenMmas * 32 * 4];
+        float partial[kWarps * kPartialRowTiles * kTokenMmas * 32 * 4];
     };
 
     static_assert(sizeof(SharedStorage) == Schedule::kSharedBytes);
@@ -67,7 +71,7 @@ __device__ __forceinline__ void nvfp4_a16_sliced_k_mma_body(
     const int gid  = lane >> 2;
     const int lid  = lane & 3;
     const int row0 = block_row_idx * (kBlockRows / (RowPolicy::kPaired ? 2 : 1));
-    const int token_begin = token_offset + static_cast<int>(blockIdx.y) * ActiveTokens;
+    const int token_begin = token_offset + block_token_idx * ActiveTokens;
     const int live_columns =
         MaskedColumns ? min(ActiveTokens, operands.tokens - token_begin) : ActiveTokens;
 
@@ -158,17 +162,26 @@ __device__ __forceinline__ void nvfp4_a16_sliced_k_mma_body(
         stage_activation(0, 0);
         cp_commit();
     }
+    if constexpr (kActStages == Schedule::kStages) {
 #pragma unroll
-    for (int stage = 1; stage < Schedule::kStages; ++stage) {
-        if (stage < kGroups) {
-            stage_codes(stage, stage * kBlockK);
-            stage_activation(stage, stage * kBlockK);
+        for (int stage = 1; stage < Schedule::kStages; ++stage) {
+            if (stage < kGroups) {
+                stage_codes(stage, stage * kBlockK);
+                stage_activation(stage, stage * kBlockK);
+                cp_commit();
+            }
+        }
+    } else {
+        static_assert(Schedule::kStages == 2 && kActStages == 1);
+        if (1 < kGroups) {
+            stage_codes(1, kBlockK);
             cp_commit();
         }
     }
 #pragma unroll
     for (int group_index = 0; group_index < kGroups; ++group_index) {
-        const int stage = group_index % Schedule::kStages;
+        const int stage     = group_index % Schedule::kStages;
+        const int act_stage = kActStages == 1 ? 0 : stage;
         if (group_index + Schedule::kStages - 1 < kGroups)
             cp_wait<Schedule::kStages - 1>();
         else
@@ -208,7 +221,6 @@ __device__ __forceinline__ void nvfp4_a16_sliced_k_mma_body(
 #pragma unroll
                 for (int tile = 0; tile < kRowTiles; ++tile) {
                     const int top = tile * 16 + gid;
-                    // The row pair's two E4M3 scales go through one cvt.rn.f16x2.e4m3x2.
                     std::uint32_t mult_top, mult_bot;
                     nvfp4_unpack_two_scales_f16x2(
                         static_cast<std::uint8_t>(scale_top[tile] >> (k_step * 8)),
@@ -232,7 +244,6 @@ __device__ __forceinline__ void nvfp4_a16_sliced_k_mma_body(
 #pragma unroll
                 for (int tile = 0; tile < kRowTiles; ++tile) {
                     const int top = tile * 16 + gid;
-                    // The row pair's two E4M3 scales go through one cvt.rn.f16x2.e4m3x2.
                     std::uint32_t mult_top, mult_bot;
                     nvfp4_unpack_two_scales_f16x2(
                         static_cast<std::uint8_t>(scale_top[tile] >> (k_step * 8)),
@@ -249,9 +260,9 @@ __device__ __forceinline__ void nvfp4_a16_sliced_k_mma_body(
                 const int row = token_mma * 8 + b_row;
                 ldmatrix_x2(
                     b0, b1,
-                    smem_addr(
-                        &x_shared[stage][warp][row * kTileK + nvfp4_a16_shared_col_64(
-                                                                  row, k_step * 16 + b_k_offset)]));
+                    smem_addr(&x_shared[act_stage][warp]
+                                       [row * kTileK + nvfp4_a16_shared_col_64(
+                                                           row, k_step * 16 + b_k_offset)]));
 #pragma unroll
                 for (int tile = 0; tile < kRowTiles; ++tile) {
                     mma_bf16(accumulators[tile][token_mma][0], accumulators[tile][token_mma][1],
@@ -262,47 +273,39 @@ __device__ __forceinline__ void nvfp4_a16_sliced_k_mma_body(
         }
 
         __syncthreads();
-        const int next = group_index + Schedule::kStages;
-        if (next < kGroups) {
-            stage_codes(stage, next * kBlockK);
-            stage_activation(stage, next * kBlockK);
-            cp_commit();
-        }
-    }
-
-    __syncthreads();
-    auto* partial            = shared.partial;
-    const auto partial_index = [&](int split, int tile, int token_mma) {
-        return (((split * kRowTiles + tile) * kTokenMmas + token_mma) * 32 + lane) * 4;
-    };
-    if ((warp & 1) != 0) {
-#pragma unroll
-        for (int tile = 0; tile < kRowTiles; ++tile) {
-#pragma unroll
-            for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
-                store_vec(partial + partial_index(warp, tile, token_mma),
-                          make_float4(accumulators[tile][token_mma][0],
-                                      accumulators[tile][token_mma][1],
-                                      accumulators[tile][token_mma][2],
-                                      accumulators[tile][token_mma][3]));
+        if constexpr (kActStages == Schedule::kStages) {
+            const int next = group_index + Schedule::kStages;
+            if (next < kGroups) {
+                stage_codes(stage, next * kBlockK);
+                stage_activation(stage, next * kBlockK);
+                cp_commit();
+            }
+        } else {
+            if (group_index + 1 < kGroups) {
+                stage_activation(0, (group_index + 1) * kBlockK);
+                cp_commit();
+            }
+            if (group_index + 2 < kGroups) {
+                stage_codes(stage, (group_index + 2) * kBlockK);
+                cp_commit();
             }
         }
     }
-    __syncthreads();
 
-    if ((warp & 1) == 0) {
+    auto* partial            = shared.partial;
+    const auto partial_index = [&](int split, int local_tile, int token_mma) {
+        return (((split * kPartialRowTiles + local_tile) * kTokenMmas + token_mma) * 32 + lane) * 4;
+    };
 #pragma unroll
-        for (int tile = 0; tile < kRowTiles; ++tile) {
+    for (int tile_base = 0; tile_base < kRowTiles; tile_base += kPartialRowTiles) {
+        __syncthreads();
+        if ((warp & 1) != 0) {
 #pragma unroll
-            for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
-                const float4 partner =
-                    load_vec<float4>(partial + partial_index(warp + 1, tile, token_mma));
-                accumulators[tile][token_mma][0] += partner.x;
-                accumulators[tile][token_mma][1] += partner.y;
-                accumulators[tile][token_mma][2] += partner.z;
-                accumulators[tile][token_mma][3] += partner.w;
-                if (warp != 0) {
-                    store_vec(partial + partial_index(warp, tile, token_mma),
+            for (int local_tile = 0; local_tile < kPartialRowTiles; ++local_tile) {
+                const int tile = tile_base + local_tile;
+#pragma unroll
+                for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
+                    store_vec(partial + partial_index(warp, local_tile, token_mma),
                               make_float4(accumulators[tile][token_mma][0],
                                           accumulators[tile][token_mma][1],
                                           accumulators[tile][token_mma][2],
@@ -310,79 +313,104 @@ __device__ __forceinline__ void nvfp4_a16_sliced_k_mma_body(
                 }
             }
         }
-    }
-    __syncthreads();
+        __syncthreads();
 
-    if (warp == 0) {
-        const auto destination =
-            linear_output_tile<kBlockRows / (RowPolicy::kPaired ? 2 : 1)>(output, row0);
-        const float top_scale = operands.alpha, bottom_scale = operands.alpha;
-
+        if ((warp & 1) == 0) {
 #pragma unroll
-        for (int tile = 0; tile < kRowTiles; ++tile) {
-            const int tile_row = tile * 16;
+            for (int local_tile = 0; local_tile < kPartialRowTiles; ++local_tile) {
+                const int tile = tile_base + local_tile;
 #pragma unroll
-            for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
-                float4 sum = make_float4(accumulators[tile][token_mma][0],
-                                         accumulators[tile][token_mma][1],
-                                         accumulators[tile][token_mma][2],
-                                         accumulators[tile][token_mma][3]);
-#pragma unroll
-                for (int split = 2; split < kWarps; split += 2) {
-                    const float4 value =
-                        load_vec<float4>(partial + partial_index(split, tile, token_mma));
-                    sum.x += value.x;
-                    sum.y += value.y;
-                    sum.z += value.z;
-                    sum.w += value.w;
+                for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
+                    const float4 partner =
+                        load_vec<float4>(partial + partial_index(warp + 1, local_tile, token_mma));
+                    accumulators[tile][token_mma][0] += partner.x;
+                    accumulators[tile][token_mma][1] += partner.y;
+                    accumulators[tile][token_mma][2] += partner.z;
+                    accumulators[tile][token_mma][3] += partner.w;
+                    if (warp != 0) {
+                        store_vec(partial + partial_index(warp, local_tile, token_mma),
+                                  make_float4(accumulators[tile][token_mma][0],
+                                              accumulators[tile][token_mma][1],
+                                              accumulators[tile][token_mma][2],
+                                              accumulators[tile][token_mma][3]));
+                    }
                 }
-                const int local_token = token_mma * 8 + 2 * lid;
-                const int token0      = token_begin + local_token;
-                const int row_a       = row_policy.weight_row(row0, tile_row + gid, operands.rows);
-                const int row_b = row_policy.weight_row(row0, tile_row + gid + 8, operands.rows);
-                if constexpr (RowPolicy::kPaired) {
-                    if (local_token < live_columns)
-                        epilogue.apply_pair(destination, row_a, token0, sum.x * top_scale,
-                                            sum.z * bottom_scale);
-                    if (local_token + 1 < live_columns)
-                        epilogue.apply_pair(destination, row_a, token0 + 1, sum.y * top_scale,
-                                            sum.w * bottom_scale);
-                } else if constexpr (kPrefetchWords != 0 && requires(const float (&vals)[2]) {
-                                         epilogue.apply_row(destination, row_a, token0, vals, 2,
-                                                            static_cast<const std::uint32_t*>(
-                                                                nullptr));
-                                     }) {
-                    const int active = max(0, min(2, live_columns - local_token));
-                    if (active > 0) {
-                        const float values_a[2]{sum.x * top_scale, sum.y * top_scale};
-                        const float values_b[2]{sum.z * bottom_scale, sum.w * bottom_scale};
-                        epilogue.apply_row(destination, row_a, token0, values_a, active,
-                                           row_prefetch + (tile_row + gid) * kPrefetchWords);
-                        epilogue.apply_row(destination, row_b, token0, values_b, active,
-                                           row_prefetch + (tile_row + gid + 8) * kPrefetchWords);
+            }
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            const auto destination =
+                linear_output_tile<kBlockRows / (RowPolicy::kPaired ? 2 : 1)>(output, row0);
+            const float top_scale = operands.alpha, bottom_scale = operands.alpha;
+
+#pragma unroll
+            for (int local_tile = 0; local_tile < kPartialRowTiles; ++local_tile) {
+                const int tile     = tile_base + local_tile;
+                const int tile_row = tile * 16;
+#pragma unroll
+                for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
+                    float4 sum = make_float4(accumulators[tile][token_mma][0],
+                                             accumulators[tile][token_mma][1],
+                                             accumulators[tile][token_mma][2],
+                                             accumulators[tile][token_mma][3]);
+#pragma unroll
+                    for (int split = 2; split < kWarps; split += 2) {
+                        const float4 value =
+                            load_vec<float4>(partial + partial_index(split, local_tile, token_mma));
+                        sum.x += value.x;
+                        sum.y += value.y;
+                        sum.z += value.z;
+                        sum.w += value.w;
                     }
-                } else if constexpr (requires(const float (&vals)[2]) {
-                                         epilogue.apply_row(destination, row_a, token0, vals, 2);
-                                     }) {
-                    const int active = max(0, min(2, live_columns - local_token));
-                    if (active > 0) {
-                        const float values_a[2]{sum.x * top_scale, sum.y * top_scale};
-                        const float values_b[2]{sum.z * bottom_scale, sum.w * bottom_scale};
-                        epilogue.apply_row(destination, row_a, token0, values_a, active);
-                        epilogue.apply_row(destination, row_b, token0, values_b, active);
-                    }
-                } else {
-                    if (local_token < live_columns) {
-                        destination.store(row_a, token0,
-                                          epilogue.apply(row_a, token0, sum.x * top_scale));
-                        destination.store(row_b, token0,
-                                          epilogue.apply(row_b, token0, sum.z * bottom_scale));
-                    }
-                    if (local_token + 1 < live_columns) {
-                        destination.store(row_a, token0 + 1,
-                                          epilogue.apply(row_a, token0 + 1, sum.y * top_scale));
-                        destination.store(row_b, token0 + 1,
-                                          epilogue.apply(row_b, token0 + 1, sum.w * bottom_scale));
+                    const int local_token = token_mma * 8 + 2 * lid;
+                    const int token0      = token_begin + local_token;
+                    const int row_a       = row_policy.weight_row(row0, tile_row + gid, operands.rows);
+                    const int row_b = row_policy.weight_row(row0, tile_row + gid + 8, operands.rows);
+                    if constexpr (RowPolicy::kPaired) {
+                        if (local_token < live_columns)
+                            epilogue.apply_pair(destination, row_a, token0, sum.x * top_scale,
+                                                sum.z * bottom_scale);
+                        if (local_token + 1 < live_columns)
+                            epilogue.apply_pair(destination, row_a, token0 + 1, sum.y * top_scale,
+                                                sum.w * bottom_scale);
+                    } else if constexpr (kPrefetchWords != 0 && requires(const float (&vals)[2]) {
+                                             epilogue.apply_row(destination, row_a, token0, vals, 2,
+                                                                static_cast<const std::uint32_t*>(
+                                                                    nullptr));
+                                         }) {
+                        const int active = max(0, min(2, live_columns - local_token));
+                        if (active > 0) {
+                            const float values_a[2]{sum.x * top_scale, sum.y * top_scale};
+                            const float values_b[2]{sum.z * bottom_scale, sum.w * bottom_scale};
+                            epilogue.apply_row(destination, row_a, token0, values_a, active,
+                                               row_prefetch + (tile_row + gid) * kPrefetchWords);
+                            epilogue.apply_row(destination, row_b, token0, values_b, active,
+                                               row_prefetch + (tile_row + gid + 8) * kPrefetchWords);
+                        }
+                    } else if constexpr (requires(const float (&vals)[2]) {
+                                             epilogue.apply_row(destination, row_a, token0, vals, 2);
+                                         }) {
+                        const int active = max(0, min(2, live_columns - local_token));
+                        if (active > 0) {
+                            const float values_a[2]{sum.x * top_scale, sum.y * top_scale};
+                            const float values_b[2]{sum.z * bottom_scale, sum.w * bottom_scale};
+                            epilogue.apply_row(destination, row_a, token0, values_a, active);
+                            epilogue.apply_row(destination, row_b, token0, values_b, active);
+                        }
+                    } else {
+                        if (local_token < live_columns) {
+                            destination.store(row_a, token0,
+                                              epilogue.apply(row_a, token0, sum.x * top_scale));
+                            destination.store(row_b, token0,
+                                              epilogue.apply(row_b, token0, sum.z * bottom_scale));
+                        }
+                        if (local_token + 1 < live_columns) {
+                            destination.store(row_a, token0 + 1,
+                                              epilogue.apply(row_a, token0 + 1, sum.y * top_scale));
+                            destination.store(row_b, token0 + 1,
+                                              epilogue.apply(row_b, token0 + 1, sum.w * bottom_scale));
+                        }
                     }
                 }
             }
@@ -395,8 +423,17 @@ __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_sliced_k_mma_kernel(
     Nvfp4A16Operands operands, Output output, Epilogue epilogue, RowPolicy row_policy,
     int token_offset) {
+    int row_block  = static_cast<int>(blockIdx.x);
+    int token_tile = static_cast<int>(blockIdx.y);
+    if (gridDim.y > 1) {
+        // Keep token tiles of the same row block adjacent so co-resident CTAs share weight lines in L2.
+        const int linear =
+            static_cast<int>(blockIdx.y) * static_cast<int>(gridDim.x) + static_cast<int>(blockIdx.x);
+        token_tile = linear % static_cast<int>(gridDim.y);
+        row_block  = linear / static_cast<int>(gridDim.y);
+    }
     nvfp4_a16_sliced_k_mma_body<Schedule, Output, Epilogue, RowPolicy>(
-        operands, output, epilogue, row_policy, static_cast<int>(blockIdx.x), token_offset);
+        operands, output, epilogue, row_policy, row_block, token_offset, token_tile);
 }
 
 } // namespace infernix::ops::detail
