@@ -1418,7 +1418,11 @@ void hyper_connection_norm(const Tensor& residual, const Tensor& weight, std::in
 
 bool hyper_connection_mix_is_fused(const Weight& down, const Weight& up, std::int32_t hidden,
                                    std::int32_t streams, std::int32_t rank, std::int32_t columns) {
-    return columns > 0 && detail::hc_mix_fused_supported(down, up, hidden, streams, rank, columns);
+    if (columns <= 0) { return false; }
+    if (detail::hc_mix_fused_supported(down, up, hidden, streams, rank, columns)) { return true; }
+    return columns <= detail::kHcMixFusedMaxColumns && streams == 4 &&
+           (hidden == 2048 || hidden == 2560) && rank == hidden / 8 &&
+           down.qtype == QType::BF16_P12 && up.qtype == QType::BF16_P12;
 }
 
 bool hyper_connection_mix_inv_rms_supported(const Weight& down, const Weight& up,
@@ -1540,6 +1544,13 @@ void hyper_connection_mix(const Tensor& residual, const Tensor& norm_weight, con
     }
     require(eps > 0, "mix epsilon must be positive");
     auto scope = workspace.scope();
+    if (T <= detail::kHcMixFusedMaxColumns && streams == 4 &&
+        (down.qtype == QType::BF16_P12 || (down.qtype == QType::Q8_G32_FP16 && T >= 5)) &&
+        detail::hc_mix_mma_supported(norm_weight, down, up, hidden, rank)) {
+        const DeviceSpan partials = workspace.alloc_bytes(detail::hc_mix_fused_workspace_bytes(down.n, streams, T));
+        detail::hc_mix_mma(residual, norm_weight, down, up, eps, x, inject, partials.data, stream);
+        return;
+    }
     if (detail::hc_mix_fused_supported(down, up, hidden, streams, rank, T)) {
         const DeviceSpan partials = workspace.alloc_bytes(detail::hc_mix_fused_workspace_bytes(down.n, streams, T));
         detail::hc_mix_fused(residual, norm_weight, down, up, streams, rank, eps, x, inject, partials.data, stream);
@@ -1726,6 +1737,13 @@ void hyper_connection_mix_split(const Tensor& residual, const Tensor& norm_weigh
             "split mix inject output must be FP32 [S, T]");
     require(eps > 0, "split mix epsilon must be positive");
     auto scope = workspace.scope();
+    if (T <= detail::kHcMixFusedMaxColumns && streams == 4 &&
+        detail::hc_mix_mma_supported(norm_weight, down, up, hidden, rank, &inject_rows)) {
+        const DeviceSpan partials =
+            workspace.alloc_bytes(detail::hc_mix_fused_workspace_bytes(down.n + streams, streams, T));
+        detail::hc_mix_mma(residual, norm_weight, down, up, eps, x, &inject, partials.data, stream, &inject_rows);
+        return;
+    }
     Tensor normalized = workspace.alloc(DType::BF16, {residual.ne[0], T});
     hyper_connection_norm(residual, norm_weight, streams, eps, normalized, stream);
     Tensor z_mix    = workspace.alloc(DType::BF16, {rank, T});

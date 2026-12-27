@@ -10,11 +10,14 @@
 //   infernix_hyper_connection_bench [--columns 1,2,5] [--codec q8|q4|bf16] [--layers 48] [--warmup 5] [--repeat 50]
 //                                   [--seed N]
 
+#include "infernix/ops/bf16_p12.h"
 #include "infernix/ops/hyper_connection.h"
 
 #include "core/arena.h"
 #include "core/device.h"
+#include "core/weight_view.h"
 #include "infernix_bench_common.h"
+#include "ops/hyper_connection/hyper_connection_mix_fused.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -35,17 +38,16 @@ using namespace infernix;
 namespace {
 
 constexpr int kStreams = 4;
-constexpr int kHidden  = 2560;
-constexpr int kRank    = 320;
-constexpr int kWidth   = kStreams * kHidden;
 
-enum class BenchCodec { Q8, Q4, Bf16 };
+enum class BenchCodec { Q8, Q8Mma, Q4, Bf16, Bf16P12 };
 
 const char* codec_name(BenchCodec codec) noexcept {
     switch (codec) {
     case BenchCodec::Q8: return "q8";
+    case BenchCodec::Q8Mma: return "q8_mma";
     case BenchCodec::Q4: return "q4";
     case BenchCodec::Bf16: return "bf16";
+    case BenchCodec::Bf16P12: return "bf16_p12";
     }
     return "q8";
 }
@@ -53,6 +55,7 @@ const char* codec_name(BenchCodec codec) noexcept {
 struct Options {
     std::vector<int> columns{1, 2, 5};
     BenchCodec codec   = BenchCodec::Q8;
+    int hidden         = 2560;
     int layers         = 48;
     int warmup         = 5;
     int repeat         = 50;
@@ -85,12 +88,21 @@ Options parse_options(int argc, char** argv) {
             const std::string v = value();
             if (v == "q8") {
                 options.codec = BenchCodec::Q8;
+            } else if (v == "q8_mma") {
+                options.codec = BenchCodec::Q8Mma;
             } else if (v == "q4") {
                 options.codec = BenchCodec::Q4;
             } else if (v == "bf16") {
                 options.codec = BenchCodec::Bf16;
+            } else if (v == "bf16_p12") {
+                options.codec = BenchCodec::Bf16P12;
             } else {
-                throw std::invalid_argument("--codec takes q8, q4, or bf16");
+                throw std::invalid_argument("--codec takes q8, q8_mma, q4, bf16, or bf16_p12");
+            }
+        } else if (arg == "--hidden") {
+            options.hidden = std::stoi(value());
+            if (options.hidden != 2048 && options.hidden != 2560) {
+                throw std::invalid_argument("--hidden takes 2048 or 2560");
             }
         } else if (arg == "--layers") {
             options.layers = std::stoi(value());
@@ -115,20 +127,43 @@ struct BenchWeight {
     Weight weight;
     double bytes = 0;
 
-    BenchWeight(int rows, int k, BenchCodec codec, std::mt19937& rng) {
+    BenchWeight(int rows, int k, BenchCodec codec, std::mt19937& rng, cudaStream_t stream) {
         std::uniform_real_distribution<float> lg(-12.0F, -8.0F);
         weight.n = rows;
         weight.k = k;
         weight.ndim = 2;
         weight.shape[0] = weight.padded_shape[0] = rows;
         weight.shape[1] = k;
-        if (codec == BenchCodec::Bf16) {
+        if (codec == BenchCodec::Bf16 || codec == BenchCodec::Bf16P12) {
             weight.padded_shape[1] = k;
-            data          = bench::make_bf16(static_cast<std::size_t>(rows) * k, rng(), -0.03F, 0.03F);
-            weight.qtype  = QType::BF16;
-            weight.layout = QuantLayout::Contiguous;
-            weight.qdata  = data.p;
-            bytes         = static_cast<double>(data.bytes);
+            data                   = bench::make_bf16(static_cast<std::size_t>(rows) * k, rng(), -0.03F, 0.03F);
+            if (codec == BenchCodec::Bf16) {
+                weight.qtype  = QType::BF16;
+                weight.layout = QuantLayout::Contiguous;
+                weight.qdata  = data.p;
+                bytes         = static_cast<double>(data.bytes);
+                return;
+            }
+            DeviceBuffer scratch(ops::bf16_p12_pack_scratch_bytes(rows));
+            DeviceBuffer esc_dev(sizeof(std::uint32_t));
+            ops::bf16_p12_count(data.p, rows, k, scratch.p, static_cast<std::uint32_t*>(esc_dev.p), stream);
+            std::uint32_t escapes = 0;
+            CUDA_CHECK(cudaMemcpyAsync(&escapes, esc_dev.p, sizeof(escapes), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            const WeightGeometry g = bf16_p12_geometry(static_cast<std::uint64_t>(rows),
+                                                       static_cast<std::uint64_t>(k), escapes);
+            DeviceBuffer packed(g.bytes);
+            ops::bf16_p12_pack(data.p, rows, k, escapes, scratch.p, packed.p, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            data          = std::move(packed);
+            auto* base    = static_cast<const std::byte*>(data.p);
+            weight.qtype  = QType::BF16_P12;
+            weight.layout = QuantLayout::P12Rows;
+            weight.qdata  = base;
+            weight.qhigh  = base + g.high_offset;
+            weight.scales = base + g.scale_offset;
+            weight.escapes = base + g.escape_offset;
+            bytes         = static_cast<double>(g.bytes);
             return;
         }
         if (codec == BenchCodec::Q4) {
@@ -183,40 +218,51 @@ int main(int argc, char** argv) {
         DeviceContext context;
         std::mt19937 rng(options.seed);
         if (options.layers < 1) { throw std::invalid_argument("--layers must be positive"); }
+        const int hidden = options.hidden;
+        const int rank   = hidden / 8;
+        const int width  = kStreams * hidden;
         std::vector<std::unique_ptr<BenchWeight>> downs, ups;
         for (int l = 0; l < options.layers; ++l) {
-            downs.push_back(std::make_unique<BenchWeight>(kRank + kStreams, kWidth, options.codec, rng));
-            ups.push_back(std::make_unique<BenchWeight>(kWidth, kRank, options.codec, rng));
+            downs.push_back(std::make_unique<BenchWeight>(rank + kStreams, width, options.codec, rng, context.stream));
+            ups.push_back(std::make_unique<BenchWeight>(width, rank, options.codec, rng, context.stream));
         }
         const BenchWeight& down = *downs.front();
         const BenchWeight& up   = *ups.front();
-        const DeviceBuffer norm = bench::make_bf16(kWidth, options.seed + 1, -0.2F, 0.2F);
+        const DeviceBuffer norm = bench::make_bf16(width, options.seed + 1, -0.2F, 0.2F);
         int max_columns = 1;
         for (const int c : options.columns) { max_columns = std::max(max_columns, c); }
         WorkspaceArena workspace(std::max<std::size_t>(
             ops::hyper_connection_mix_workspace_capacity_bytes(down.weight, up.weight, ops::LinearPolicy::A16Only,
-                                                               kStreams, kRank, max_columns),
+                                                               kStreams, rank, max_columns),
             1));
         std::printf("# gpu=%s timed=hyper_connection_mix (graph of %d calls, distinct weights) codec=%s S=%d H=%d "
                     "rank=%d weights=%.2f MB per call\n",
-                    context.props.name, options.layers, codec_name(options.codec), kStreams, kHidden, kRank,
+                    context.props.name, options.layers, codec_name(options.codec), kStreams, hidden, rank,
                     (down.bytes + up.bytes) / 1e6);
         for (const int columns : options.columns) {
-            const DeviceBuffer residual = bench::make_bf16(static_cast<std::size_t>(kWidth) * columns,
+            const DeviceBuffer residual = bench::make_bf16(static_cast<std::size_t>(width) * columns,
                                                            options.seed + 10 + columns, -2.0F, 2.0F);
-            DeviceBuffer x(sizeof(std::uint16_t) * kHidden * columns);
+            DeviceBuffer x(sizeof(std::uint16_t) * hidden * columns);
             DeviceBuffer inject(sizeof(float) * kStreams * columns);
-            const Tensor tr(residual.p, DType::BF16, {kWidth, columns});
-            const Tensor tw(norm.p, DType::BF16, {kWidth});
-            Tensor tx(x.p, DType::BF16, {kHidden, columns});
+            const Tensor tr(residual.p, DType::BF16, {width, columns});
+            const Tensor tw(norm.p, DType::BF16, {width});
+            Tensor tx(x.p, DType::BF16, {hidden, columns});
             Tensor ti(inject.p, DType::FP32, {kStreams, columns});
             bench::TimedGraph graph;
             graph.capture(context.stream, [&](cudaStream_t s) {
                 for (int l = 0; l < options.layers; ++l) {
                     auto scope = workspace.scope();
-                    ops::hyper_connection_mix(tr, tw, downs[static_cast<std::size_t>(l)]->weight,
-                                              ups[static_cast<std::size_t>(l)]->weight, ops::LinearPolicy::A16Only,
-                                              kStreams, kRank, 1e-6F, tx, &ti, workspace, s);
+                    if (options.codec == BenchCodec::Q8Mma && columns <= ops::detail::kHcMixFusedMaxColumns) {
+                        const DeviceSpan partials = workspace.alloc_bytes(
+                            ops::detail::hc_mix_fused_workspace_bytes(rank + kStreams, kStreams, columns));
+                        ops::detail::hc_mix_mma(tr, tw, downs[static_cast<std::size_t>(l)]->weight,
+                                                ups[static_cast<std::size_t>(l)]->weight, 1e-6F, tx, &ti,
+                                                partials.data, s);
+                    } else {
+                        ops::hyper_connection_mix(tr, tw, downs[static_cast<std::size_t>(l)]->weight,
+                                                  ups[static_cast<std::size_t>(l)]->weight, ops::LinearPolicy::A16Only,
+                                                  kStreams, rank, 1e-6F, tx, &ti, workspace, s);
+                    }
                 }
             });
             const auto timing = bench::measure_graph(graph, context.stream, options.warmup, options.repeat);

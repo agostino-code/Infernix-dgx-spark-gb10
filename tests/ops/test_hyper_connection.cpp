@@ -32,7 +32,9 @@
 // differs, so T = 5 stays on the FP64-oracle bound above (measured 2026-11-05: 3882/12800 BF16
 // values differ there, all within that bound). A BF16 W_up takes the separate steps.
 
+#include "infernix/ops/bf16_p12.h"
 #include "infernix/ops/hyper_connection.h"
+#include "core/weight_view.h"
 #include "ops/op_family.h"
 #include "ops/hyper_connection/hyper_connection_mix_fused.h"
 #include "ops/hyper_connection/hyper_connection_up_collapse.h"
@@ -1022,6 +1024,171 @@ INFERNIX_OP_TEST(hyper_connection) {
         }
         inv_rms_route_checks(2048, true, stream);
         inv_rms_route_checks(2560, false, stream);
+
+        // bf16_p12 tensor-core route (hyper_connection_mix_mma.cu, upstream 646297779): oracle,
+        // column invariance, split inject_rows bit-identity, and CUDA graph capture at H = 2560 and H = 2048.
+        {
+            struct PackedWeight {
+                std::unique_ptr<Device> storage;
+                infernix::Weight weight;
+            };
+            const auto pack_p12 = [&](const void* bf16_dev, int rows, int cols) {
+                Device scratch(infernix::ops::bf16_p12_pack_scratch_bytes(rows));
+                Device esc_dev(sizeof(std::uint32_t));
+                infernix::ops::bf16_p12_count(bf16_dev, rows, cols, scratch.p,
+                                              static_cast<std::uint32_t*>(esc_dev.p), stream);
+                std::uint32_t escapes = 0;
+                t::cuda_check(cudaMemcpyAsync(&escapes, esc_dev.p, sizeof(escapes), cudaMemcpyDeviceToHost, stream),
+                              "p12 count");
+                t::cuda_check(cudaStreamSynchronize(stream), "p12 count sync");
+                const infernix::WeightGeometry g = infernix::bf16_p12_geometry(
+                    static_cast<std::uint64_t>(rows), static_cast<std::uint64_t>(cols), escapes);
+                PackedWeight out;
+                out.storage = std::make_unique<Device>(g.bytes);
+                infernix::ops::bf16_p12_pack(bf16_dev, rows, cols, escapes, scratch.p, out.storage->p, stream);
+                t::cuda_check(cudaStreamSynchronize(stream), "p12 pack sync");
+                auto* base         = static_cast<const std::byte*>(out.storage->p);
+                out.weight.n       = rows;
+                out.weight.k       = cols;
+                out.weight.ndim    = 2;
+                out.weight.shape[0] = out.weight.padded_shape[0] = rows;
+                out.weight.shape[1] = out.weight.padded_shape[1] = cols;
+                out.weight.qtype   = infernix::QType::BF16_P12;
+                out.weight.layout  = infernix::QuantLayout::P12Rows;
+                out.weight.qdata   = base;
+                out.weight.qhigh   = base + g.high_offset;
+                out.weight.scales  = base + g.scale_offset;
+                out.weight.escapes = base + g.escape_offset;
+                return out;
+            };
+            for (const auto [hidden, rank] : {std::pair{2560, 320}, std::pair{2048, 256}}) {
+                const int width     = kS * hidden;
+                const int down_rows = rank + kS;
+                std::uint32_t st    = 7121U + static_cast<std::uint32_t>(hidden);
+                std::vector<std::uint16_t> norm_bf16(width);
+                std::vector<double> norm_d(width);
+                for (int i = 0; i < width; ++i) {
+                    norm_bf16[i] = t::f32_to_bf16(0.25F * uniform(st));
+                    norm_d[i]    = t::bf16_to_f32(norm_bf16[i]);
+                }
+                std::vector<std::uint16_t> down_bf16(static_cast<std::size_t>(down_rows) * width);
+                std::vector<float> down_f(down_bf16.size());
+                for (std::size_t i = 0; i < down_bf16.size(); ++i) {
+                    down_bf16[i] = t::f32_to_bf16(0.05F * uniform(st));
+                    down_f[i]    = t::bf16_to_f32(down_bf16[i]);
+                }
+                std::vector<std::uint16_t> up_bf16(static_cast<std::size_t>(width) * rank);
+                std::vector<float> up_f(up_bf16.size());
+                for (std::size_t i = 0; i < up_bf16.size(); ++i) {
+                    up_bf16[i] = t::f32_to_bf16(0.05F * uniform(st));
+                    up_f[i]    = t::bf16_to_f32(up_bf16[i]);
+                }
+                Device norm_dev(norm_bf16.size() * 2), down_dev(down_bf16.size() * 2), up_dev(up_bf16.size() * 2);
+                t::cuda_check(cudaMemcpy(norm_dev.p, norm_bf16.data(), norm_bf16.size() * 2, cudaMemcpyHostToDevice),
+                              "p12 norm");
+                t::cuda_check(cudaMemcpy(down_dev.p, down_bf16.data(), down_bf16.size() * 2, cudaMemcpyHostToDevice),
+                              "p12 down");
+                t::cuda_check(cudaMemcpy(up_dev.p, up_bf16.data(), up_bf16.size() * 2, cudaMemcpyHostToDevice),
+                              "p12 up");
+                const PackedWeight down_p12   = pack_p12(down_dev.p, down_rows, width);
+                const PackedWeight up_p12     = pack_p12(up_dev.p, width, rank);
+                const PackedWeight rank_p12   = pack_p12(down_dev.p, rank, width);
+                const auto* inj_src           = static_cast<const std::byte*>(down_dev.p) +
+                                      static_cast<std::size_t>(rank) * width * 2;
+                const PackedWeight inject_p12 = pack_p12(inj_src, kS, width);
+
+                const auto policy = infernix::ops::LinearPolicy::A16Only;
+                const std::size_t cap = std::max(
+                    infernix::ops::hyper_connection_mix_workspace_capacity_bytes(down_p12.weight, up_p12.weight, policy,
+                                                                                 kS, rank, 16),
+                    infernix::ops::hyper_connection_mix_split_workspace_capacity_bytes(
+                        rank_p12.weight, inject_p12.weight, up_p12.weight, policy, policy, kS, rank, 16));
+                infernix::WorkspaceArena ws(cap);
+
+                std::vector<std::uint16_t> r16(static_cast<std::size_t>(width) * 16);
+                for (auto& v : r16) { v = t::f32_to_bf16(0.5F * uniform(st)); }
+
+                auto run_p12 = [&](const std::vector<std::uint16_t>& r, int T, bool split_mode, bool graph_mode) {
+                    Device rd(r.size() * 2), xd(static_cast<std::size_t>(hidden) * T * 2),
+                        id(static_cast<std::size_t>(kS) * T * 4);
+                    t::cuda_check(cudaMemcpy(rd.p, r.data(), r.size() * 2, cudaMemcpyHostToDevice), "p12 r");
+                    const Tensor R(rd.p, DType::BF16, {width, T}), w(norm_dev.p, DType::BF16, {width});
+                    Tensor x(xd.p, DType::BF16, {hidden, T}), inj(id.p, DType::FP32, {kS, T});
+                    auto invoke = [&](cudaStream_t s) {
+                        if (split_mode) {
+                            infernix::ops::hyper_connection_mix_split(R, w, rank_p12.weight, inject_p12.weight,
+                                                                      up_p12.weight, policy, policy, kS, rank, kEps, x,
+                                                                      inj, ws, s);
+                        } else {
+                            infernix::ops::hyper_connection_mix(R, w, down_p12.weight, up_p12.weight, policy, kS, rank,
+                                                                kEps, x, &inj, ws, s);
+                        }
+                    };
+                    if (graph_mode) {
+                        cudaGraph_t graph = nullptr;
+                        cudaGraphExec_t exec = nullptr;
+                        t::cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "begin cap");
+                        invoke(stream);
+                        t::cuda_check(cudaStreamEndCapture(stream, &graph), "end cap");
+                        t::cuda_check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "inst");
+                        t::cuda_check(cudaGraphLaunch(exec, stream), "launch");
+                        t::cuda_check(cudaStreamSynchronize(stream), "graph sync");
+                        cudaGraphExecDestroy(exec);
+                        cudaGraphDestroy(graph);
+                    } else {
+                        invoke(stream);
+                        t::cuda_check(cudaStreamSynchronize(stream), "p12 sync");
+                    }
+                    std::pair<std::vector<std::uint16_t>, std::vector<float>> out;
+                    out.first.resize(static_cast<std::size_t>(hidden) * T);
+                    out.second.resize(static_cast<std::size_t>(kS) * T);
+                    t::cuda_check(cudaMemcpy(out.first.data(), xd.p, out.first.size() * 2, cudaMemcpyDeviceToHost),
+                                  "p12 x");
+                    t::cuda_check(cudaMemcpy(out.second.data(), id.p, out.second.size() * 4, cudaMemcpyDeviceToHost),
+                                  "p12 inj");
+                    return out;
+                };
+
+                const auto all = run_p12(r16, 16, false, false);
+                for (const int T : {1, 2, 4, 5, 8, 9, 16}) {
+                    const std::string label =
+                        "H=" + std::to_string(hidden) + " bf16_p12 mma T=" + std::to_string(T);
+                    const std::vector<std::uint16_t> r(r16.begin(), r16.begin() + static_cast<std::ptrdiff_t>(T) * width);
+                    const auto got = run_p12(r, T, false, false);
+                    const auto ref = oracle_geom(hidden, rank, r, norm_d, down_f, down_rows, up_f, T);
+                    double ref_ss = 0.0;
+                    for (double v : ref.x) { ref_ss += v * v; }
+                    const double rms = std::sqrt(ref_ss / static_cast<double>(ref.x.size()));
+                    for (std::size_t i = 0; i < got.first.size(); ++i) {
+                        const double err = std::abs(t::bf16_to_f32(got.first[i]) - ref.x[i]);
+                        const double lim = std::ldexp(std::abs(ref.x[i]), -8) + std::ldexp(rms, -12);
+                        if (err > lim) {
+                            check(false, label + " x exceeded fused oracle bound");
+                            break;
+                        }
+                    }
+                    for (std::size_t i = 0; i < got.second.size(); ++i) {
+                        const double err = std::abs(static_cast<double>(got.second[i]) - ref.inject[i]);
+                        const double lim = 1e-5 * std::abs(ref.inject[i]) + 1e-6;
+                        if (err > lim) {
+                            check(false, label + " inject exceeded fused oracle bound");
+                            break;
+                        }
+                    }
+                    check(std::equal(got.first.begin(), got.first.end(), all.first.begin()) &&
+                              std::equal(got.second.begin(), got.second.end(), all.second.begin()),
+                          label + " column invariance against T=16");
+                    const auto split_out = run_p12(r, T, true, false);
+                    check(split_out.first == got.first && split_out.second == got.second,
+                          label + " split inject_rows bit-identical");
+                }
+                const std::vector<std::uint16_t> r5(r16.begin(), r16.begin() + 5 * width);
+                const auto cap_out = run_p12(r5, 5, false, true);
+                check(std::equal(cap_out.first.begin(), cap_out.first.end(), all.first.begin()) &&
+                          std::equal(cap_out.second.begin(), cap_out.second.end(), all.second.begin()),
+                      "H=" + std::to_string(hidden) + " bf16_p12 graph capture matches eager");
+            }
+        }
         cudaStreamDestroy(stream);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
