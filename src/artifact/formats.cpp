@@ -37,6 +37,16 @@ constexpr std::array kFormats = {
     std::pair{QType::MXFP6_E2M3_G32_E8M0, std::string_view{"mxfp6_e2m3_g32_e8m0"}},
     std::pair{QType::MXFP4_E2M1_G32_E8M0, std::string_view{"mxfp4_e2m1_g32_e8m0"}},
 };
+static_assert([]() consteval {
+    for (std::size_t i = 0; i < kFormats.size(); ++i) {
+        for (std::size_t j = i + 1; j < kFormats.size(); ++j) {
+            if (kFormats[i].first == kFormats[j].first || kFormats[i].second == kFormats[j].second) {
+                return false;
+            }
+        }
+    }
+    return true;
+}(), "kFormats must have unique QType values and names");
 constexpr std::array kLayouts = {
     std::pair{QuantLayout::Contiguous, std::string_view{"contiguous_le_v1"}},
     std::pair{QuantLayout::RowSplit, std::string_view{"row_split_k128_v1"}},

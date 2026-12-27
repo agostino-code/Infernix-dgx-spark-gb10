@@ -23,7 +23,7 @@ struct Receipt {
     if (features != static_cast<std::int32_t>(kTargetHiddenSize) || rows < 1 || rows > kMaxRows) {
         return Route::ShapeFallback;
     }
-    return capability == 120 ? Route::Fused : Route::DeviceFallback;
+    return (capability == 120 || capability == 121) ? Route::Fused : Route::DeviceFallback;
 }
 
 // Private ModelOpt target glue, not an Engine route. For pinned dimensions:

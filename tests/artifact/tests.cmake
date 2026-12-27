@@ -37,3 +37,7 @@ set_tests_properties(
 add_test(NAME infernix_artifact_flash_next_interop_test
   COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/flash_next_interop.py"
     $<TARGET_FILE:infernix_artifact_reader_test>)
+
+set_tests_properties(
+  infernix_artifact_flash_next_interop_test
+  PROPERTIES SKIP_RETURN_CODE 77)

@@ -245,10 +245,10 @@ bool SseTransport::poll(Clock::time_point now) {
 }
 
 void configure_http_server_socket(socket_t socket) noexcept {
-    httplib::default_socket_options(socket);
 #if defined(__linux__)
     const int enabled = 1;
-    // Reuse closed connections' addresses while keeping the active listener exclusive.
+    // Reuse closed connections' addresses while keeping the active listener exclusive
+    // (avoid httplib::default_socket_options, which enables SO_REUSEPORT on Linux).
     set_socket_option(socket, SOL_SOCKET, SO_REUSEADDR, enabled);
     set_socket_option(socket, SOL_SOCKET, SO_KEEPALIVE, enabled);
     set_socket_option(socket, IPPROTO_TCP, TCP_KEEPIDLE, kKeepAliveIdleSeconds);
@@ -256,6 +256,7 @@ void configure_http_server_socket(socket_t socket) noexcept {
     set_socket_option(socket, IPPROTO_TCP, TCP_KEEPCNT, kKeepAliveProbeCount);
     set_socket_option(socket, IPPROTO_TCP, TCP_USER_TIMEOUT, kTcpUserTimeoutMilliseconds);
 #elif defined(_WIN32)
+    httplib::default_socket_options(socket);
     const DWORD enabled = 1;
     set_socket_option(socket, SOL_SOCKET, SO_KEEPALIVE, enabled);
     set_socket_option(socket, IPPROTO_TCP, TCP_KEEPIDLE, static_cast<DWORD>(kKeepAliveIdleSeconds));
@@ -265,7 +266,7 @@ void configure_http_server_socket(socket_t socket) noexcept {
     set_socket_option(socket, IPPROTO_TCP, TCP_MAXRTMS,
                       static_cast<DWORD>(kTcpUserTimeoutMilliseconds));
 #else
-    (void)socket;
+    httplib::default_socket_options(socket);
 #endif
 }
 

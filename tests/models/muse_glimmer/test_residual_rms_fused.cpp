@@ -33,12 +33,13 @@ std::uint16_t bf16(float x) {
 float fp32(std::uint16_t bits) { return std::bit_cast<float>(static_cast<std::uint32_t>(bits) << 16); }
 
 void host_contract() {
-    require(mr::select(h, 1, 120) == mr::Route::Fused && mr::select(h, 32, 120) == mr::Route::Fused,
-            "exact hidden and low-M ends eligible");
+    require(mr::select(h, 1, 120) == mr::Route::Fused && mr::select(h, 32, 120) == mr::Route::Fused &&
+            mr::select(h, 1, 121) == mr::Route::Fused && mr::select(h, 32, 121) == mr::Route::Fused,
+            "exact hidden and low-M ends eligible on sm_120 and sm_121");
     require(mr::select(h, 0, 120) == mr::Route::ShapeFallback &&
             mr::select(h, mr::kMaxRows + 1, 120) == mr::Route::ShapeFallback &&
             mr::select(h - 256, 2, 120) == mr::Route::ShapeFallback, "unqualified shape falls back");
-    require(mr::select(h, 1, 121) == mr::Route::DeviceFallback &&
+    require(mr::select(h, 1, 100) == mr::Route::DeviceFallback &&
             mr::select(h, 1, 90) == mr::Route::DeviceFallback, "fail closed outside the validated SM family");
     // The branch's first BF16 store is semantically material. This CPU witness
     // separates the required path from the common fused-but-wrong removal of that round.
@@ -126,24 +127,25 @@ struct Scenario {
         ops::rmsnorm(ref_r, gain, mr::kNextEps, true, ref_y, stream);
     }
 
-    void fused(cudaStream_t stream) {
-        const auto r = mr::try_fused(input, post, fast_r, gain, fast_y, 120, stream);
+    void fused(cudaStream_t stream, int capability) {
+        const auto r = mr::try_fused(input, post, fast_r, gain, fast_y, capability, stream);
         require(r.route == mr::Route::Fused && r.rows == static_cast<std::uint32_t>(input.ne[1]) && r.launches == 1,
                 "real fused launch receipt");
     }
 
     void parity(DeviceContext& device) {
+        const int cap = device.compute_capability();
         // Rejected dispatch happens before eligibility checks or any kernel launch.
         const auto fallback = mr::try_fused(input, post, fast_r, gain, fast_y, 90, device.stream);
         require(fallback.route == mr::Route::DeviceFallback && fallback.launches == 0 &&
                 fused_residual.read() == original && fused_next.read() == untouched, "fallback touched device storage");
         auto alias = fast_r;
         bool rejected = false;
-        try { (void)mr::try_fused(input, post, fast_r, gain, alias, 120, device.stream); }
+        try { (void)mr::try_fused(input, post, fast_r, gain, alias, cap, device.stream); }
         catch (const std::invalid_argument&) { rejected = true; }
         require(rejected, "same residual and next output was not rejected");
         baseline(device.stream);
-        fused(device.stream);
+        fused(device.stream, cap);
         device.synchronize();
         const auto a = warm_residual.read(), b = fused_residual.read();
         const auto u = warm_next.read(), v = fused_next.read();
@@ -202,7 +204,7 @@ struct Scenario {
                 plan.width   = width;
             }
             reset();
-            const auto r = mr::try_fused(input, post, fast_r, gain, fast_y, 120, device.stream, plan);
+            const auto r = mr::try_fused(input, post, fast_r, gain, fast_y, device.compute_capability(), device.stream, plan);
             require(r.route == mr::Route::Fused && r.launches == 1, "cut launch receipt");
             ops::rmsnorm(fast_r, gain, mr::kNextEps, true, expected_next, device.stream);
             device.synchronize();
@@ -245,7 +247,7 @@ struct Scenario {
         for (const float alpha : {-1.F, 4.5F}) {
             plan.alpha    = alpha;
             bool rejected = false;
-            try { (void)mr::try_fused(input, post, fast_r, gain, fast_y, 120, device.stream, plan); }
+            try { (void)mr::try_fused(input, post, fast_r, gain, fast_y, device.compute_capability(), device.stream, plan); }
             catch (const std::invalid_argument&) { rejected = true; }
             require(rejected, "an alpha outside (0, 4] was accepted");
         }
@@ -259,7 +261,7 @@ struct Scenario {
             reset();
             clock.start();
             for (unsigned i = 0; i < repeats; ++i) {
-                if (use_fast) { fused(device.stream); }
+                if (use_fast) { fused(device.stream, device.compute_capability()); }
                 else { baseline(device.stream); }
             }
             const auto elapsed = clock.stop_ms();
@@ -281,7 +283,8 @@ int main() {
         int count = 0;
         if (cudaGetDeviceCount(&count) != cudaSuccess || count < 1) { return 77; }
         DeviceContext device;
-        if (device.compute_capability() != 120) { return 77; }
+        const int cap = device.compute_capability();
+        if (cap != 120 && cap != 121) { return 77; }
         for (int rows : {1, 2, 4, 5, 8, 9, 16, 31, 32}) {
             Scenario s(rows);
             s.parity(device);

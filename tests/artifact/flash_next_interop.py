@@ -6,7 +6,11 @@ import subprocess
 import sys
 import tempfile
 
-import torch
+try:
+    import torch
+except ModuleNotFoundError:
+    print("skip: torch is not installed in this Python environment")
+    sys.exit(77)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 

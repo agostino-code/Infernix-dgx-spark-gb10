@@ -14,7 +14,7 @@ enum class QType : std::uint16_t {
     BF16                = 4,
     FP32                = 5,
     INT32               = 6,
-    INT64               = 27,
+    INT64               = 29,
     NVFP4               = 7,
     FP8_E4M3FN_ROW_BF16 = 8,
     // ModelOpt NVFP4: E2M1 codes, E4M3FN scale per 16, FP32 *multiplier* per matrix.
