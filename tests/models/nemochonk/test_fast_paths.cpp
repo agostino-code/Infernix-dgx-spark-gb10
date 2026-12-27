@@ -1,4 +1,5 @@
 #include "models/nemochonk/program/fast_paths.h"
+#include "models/nemochonk/execution/parameters.h"
 
 #include <iostream>
 #include <stdexcept>
@@ -192,6 +193,84 @@ int main() {
         opts.fast_paths = false;
         opts.fast_path_candidates = {FastPath::Nvfp4A4Pair};
         check_throws([&] { (void)select_fast_paths(bf16_no_screen, opts); }, "Nvfp4A4Pair on bf16");
+    }
+
+    // 5. Decoupled 3-bit DFlash2 head vs target screen policy (INFERNIX_TIERED_LM_HEAD=0/1).
+    {
+        // Decoupled mode (INFERNIX_TIERED_LM_HEAD=0 + DFlash2): 3-bit tiered head is built for
+        // draft proposals, while target verification must route to the 2-bit certified screen.
+        const execution::TargetHeadScreenSupport decoupled_dflash{
+            .has_2bit_screen        = true,
+            .has_tiered_head        = true,
+            .tiered_hot_rows        = 32768,
+            .tiered_head_for_target = false,
+            .output_head_qtype      = QType::FP8_E4M3FN_ROW_BF16,
+        };
+        check(!decoupled_dflash.uses_tiered_target(),
+              "decoupled DFlash2 must not use tiered head for target verification");
+        check(decoupled_dflash.has_target_screen(),
+              "decoupled DFlash2 with 2-bit screen must still advertise target screen");
+
+        // Tiered head present for DFlash2 only without 2-bit screen must NOT advertise a target
+        // screen (prevents DFlash2 tree verify from calling batch_trunk_forward with do_compact=false).
+        const execution::TargetHeadScreenSupport tiered_draft_only{
+            .has_2bit_screen        = false,
+            .has_tiered_head        = true,
+            .tiered_hot_rows        = 32768,
+            .tiered_head_for_target = false,
+            .output_head_qtype      = QType::FP8_E4M3FN_ROW_BF16,
+        };
+        check(!tiered_draft_only.uses_tiered_target() && !tiered_draft_only.has_target_screen(),
+              "draft-only tiered head without 2-bit screen must not advertise target screen");
+        FastPathConfiguration draft_only_cfg = nvfp4_screen;
+        draft_only_cfg.has_screened_head     = tiered_draft_only.has_target_screen();
+        EngineOptions dflash_opts;
+        dflash_opts.fast_paths          = true;
+        dflash_opts.speculative.backend = SpeculativeBackend::DFlash2;
+        check(!select_fast_paths(draft_only_cfg, dflash_opts).selected(FastPath::ScreenedLmHead),
+              "draft-only tiered head without 2-bit screen selected ScreenedLmHead");
+
+        // 2-bit screen alone (no tiered head) still supports screened target verification.
+        const execution::TargetHeadScreenSupport screen_only{
+            .has_2bit_screen        = true,
+            .has_tiered_head        = false,
+            .tiered_hot_rows        = 0,
+            .tiered_head_for_target = false,
+            .output_head_qtype      = QType::FP8_E4M3FN_ROW_BF16,
+        };
+        check(!screen_only.uses_tiered_target() && screen_only.has_target_screen(),
+              "2-bit screen alone must advertise target screen");
+
+        // Default tiered target (INFERNIX_TIERED_LM_HEAD=1) requires FP8 head and hot_rows > 0.
+        const execution::TargetHeadScreenSupport tiered_target{
+            .has_2bit_screen        = false,
+            .has_tiered_head        = true,
+            .tiered_hot_rows        = 32768,
+            .tiered_head_for_target = true,
+            .output_head_qtype      = QType::FP8_E4M3FN_ROW_BF16,
+        };
+        check(tiered_target.uses_tiered_target() && tiered_target.has_target_screen(),
+              "default FP8 tiered target with 32K hot rows must enable tiered target");
+
+        const execution::TargetHeadScreenSupport tiered_zero_hot{
+            .has_2bit_screen        = false,
+            .has_tiered_head        = true,
+            .tiered_hot_rows        = 0,
+            .tiered_head_for_target = true,
+            .output_head_qtype      = QType::FP8_E4M3FN_ROW_BF16,
+        };
+        check(!tiered_zero_hot.uses_tiered_target() && !tiered_zero_hot.has_target_screen(),
+              "tiered head with hot_rows=0 must not enable target screen");
+
+        const execution::TargetHeadScreenSupport tiered_bf16_head{
+            .has_2bit_screen        = false,
+            .has_tiered_head        = true,
+            .tiered_hot_rows        = 32768,
+            .tiered_head_for_target = true,
+            .output_head_qtype      = QType::BF16,
+        };
+        check(!tiered_bf16_head.uses_tiered_target() && !tiered_bf16_head.has_target_screen(),
+              "tiered target must require FP8_E4M3FN_ROW_BF16 output head");
     }
 
     if (failures == 0) {

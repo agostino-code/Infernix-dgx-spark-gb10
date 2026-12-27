@@ -461,15 +461,17 @@ infernix::RequestOptions to_request_options(const GenerationRequest& request,
     if (request.token_constraint.empty()) { options.execution.thinking.content_guard = server.content_guard; }
     options.execution.sampling             = resolve_sampling_overrides(request.sampling, server);
     options.output.raw                     = false;
-    // Qwen's Automatic mode uses a lazy tool grammar even for loose parallel auto calls.
-    // GenerationRequest classifies only request-driven constraints: Inkling's equivalent
-    // mode is genuinely unconstrained. Use the loaded architecture, never the public alias,
-    // so presentation does not ask Qwen's grammar for incompatible special-token output.
+    // Qwen's Automatic mode uses a lazy tool grammar even for loose parallel auto calls, and
+    // NemoChonk parses [TOOL_CALLS]/[ARGS] directly by token ID while filtering unhandled Tekken
+    // special tokens out of visible reasoning/content unless preserve_special_tokens is requested.
+    // GenerationRequest classifies only request-driven constraints: Inkling's equivalent mode is
+    // genuinely unconstrained and relies on preserve_special_tokens for tool markers. Use the loaded
+    // architecture, never the public alias.
     const bool qwen_lazy_tools = !request.tools.empty() &&
         (architecture == "Qwen3_5ForCausalLM" ||
          architecture == "Qwen3_5MoeForCausalLM" || architecture == "Qwen4ExpForCausalLM");
     options.output.preserve_special_tokens = !request.constraint && !request.constrains_tools() &&
-                                             !qwen_lazy_tools &&
+                                             !qwen_lazy_tools && !nemochonk_always_thinks &&
                                              (request.uses_tools() || request.has_tool_history());
     options.output.tool_name_max_length = static_cast<std::uint32_t>(request.tool_name_max_length);
     options.output.tolerant_tool_calls  = server.tolerant_tool_calls;
