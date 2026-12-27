@@ -51,6 +51,17 @@ struct CallPlan {
 [[nodiscard]] CallPlan plan_calls(std::uint32_t frontier, std::uint32_t prompt_tokens, std::uint32_t chunk,
                                   std::span<const runtime::prefix_cache::PlannedTap> taps, const CallCost& cost);
 
+// Minimum shared cached tokens past the resume frontier to justify placing a branch boundary snapshot.
+inline constexpr std::uint32_t kMinimumBranchTokens = 1024;
+
+// Where a prompt of `n` tokens that starts at `frontier` leaves its cached blocks, held up to `cached`,
+// well past that start: a boundary snapshot there lets the next such prompt start at the branch instead
+// of recomputing the shared tokens after the frontier again. 0: none.
+// `one_call`: the widest suffix the CPU split serves in one call (0: no split). Such a suffix is not cut
+// into two calls that stream, as they would walk over every expert.
+[[nodiscard]] std::uint32_t branch_tap(std::uint32_t frontier, std::uint32_t cached, std::uint32_t n,
+                                       std::uint32_t one_call, const CallCost& cost) noexcept;
+
 // Whether a frontier lies strictly inside one of the spans (a Vision item's tokens).
 [[nodiscard]] bool inside_exclusion(std::uint32_t frontier,
                                     std::span<const runtime::prefix_cache::TapExclusion> exclusions) noexcept;

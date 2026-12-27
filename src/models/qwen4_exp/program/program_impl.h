@@ -2077,10 +2077,12 @@ public:
             const std::uint32_t reuse = chosen && chosen->snapshot ? chosen->frontier : 0U;
             // Coalescing only defers a fresh request (an empty list: the Engine asks again).
             if (b.reuse && maximum_frontier == UINT32_MAX && prefix_await_sibling(data, reuse)) { return {}; }
+            // A root start over cached blocks leaves a snapshot where the prompt parts from them (IC-D340).
+            const std::uint32_t root_cached = chosen ? chosen->cached_tokens : 0U;
             if (chosen && chosen->snapshot && chosen->frontier > 0 && chosen->frontier <= maximum_frontier) {
                 out.push_back(make_source(b, data, std::move(chosen)));
             }
-            out.push_back(make_source(b, data, prefix_root(data, b)));
+            out.push_back(make_source(b, data, prefix_root(data, b, root_cached)));
         } else {
             out.push_back(make_source(b, data, std::nullopt));
         }
@@ -2117,7 +2119,7 @@ public:
                     return {}; // the quoted snapshot changed: no shortage, the Engine moves to the root source
                 }
             } else {
-                selection = prefix_root(data, b);
+                selection = prefix_root(data, b, q.prefix ? q.prefix->cached_tokens : 0U);
             }
             prefix_pin(*selection);
         }
@@ -8639,11 +8641,15 @@ private:
     void create_prefix_cache();
     // A lane index meaning "no lane yet" (a quote before the Engine picks the destination).
     static constexpr std::uint32_t kNoLane = 0xFFFFFFFFU;
-    // The root start of a request with a prefix cache: every page reserved, the cold call grid.
-    PrefixSelection prefix_root(const qwen3_5::PreparedPromptData& prompt, const BasePlanImpl& base) {
+    // The root start of a request with a prefix cache: every page reserved, the cold call grid. `cached`:
+    // the prompt prefix held as cached blocks, whose end gets a snapshot as after any other start (branch_tap).
+    PrefixSelection prefix_root(const qwen3_5::PreparedPromptData& prompt, const BasePlanImpl& base,
+                                std::uint32_t cached = 0) {
+        const auto n = static_cast<std::uint32_t>(prompt.token_ids.size());
         PrefixSelection root;
-        root.need = binding_pages(base, static_cast<std::uint32_t>(prompt.token_ids.size()));
-        root.plan = plan_prefill(prompt, 0, {}, base.reuse);
+        root.need          = binding_pages(base, n);
+        root.cached_tokens = cached;
+        root.plan          = plan_prefill(prompt, 0, {}, base.reuse, branch_tap(0, cached, n));
         return root;
     }
     std::optional<PrefixSelection> prefix_select(const qwen3_5::PreparedPromptData& prompt, const BasePlanImpl& base,
@@ -8726,9 +8732,13 @@ private:
     [[nodiscard]] prefix::CallPlan plan_prefill(const qwen3_5::PreparedPromptData& prompt, std::uint32_t frontier,
                                                 std::span<const std::uint32_t> existing, bool taps,
                                                 std::uint32_t branch = 0) const;
-    // A branch tap (prefix_select) needs the prompt to share at least this many cached tokens past
-    // its resume frontier: what a later prompt diverging further along re-prefills without it.
-    static constexpr std::uint32_t kBranchTapMinTokens = 1024;
+    // prefix::branch_tap at this Program's calls.
+    [[nodiscard]] std::uint32_t branch_tap(std::uint32_t frontier, std::uint32_t cached, std::uint32_t n) const {
+        const bool split = expert_stream_ != nullptr && split_policy_ != nullptr && options_.prefill_cpu_split;
+        return prefix::branch_tap(frontier, cached, n,
+                                  split ? static_cast<std::uint32_t>(std::min(chunk_, split_columns())) : 0U,
+                                  call_cost());
+    }
     DeviceBuffer state_backing_, ple_backing_, tails_backing_, kv_backing_, staging_;
     // The vq2/k4v2 exact window (design §19.3.15), every KV layer and lane.
     DeviceBuffer window_backing_;

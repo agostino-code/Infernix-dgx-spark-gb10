@@ -36,6 +36,7 @@
 #include "test_temp_path.h"
 #include "kv_cache_storage.h"
 #include "infernix/engine.h"
+#include "models/qwen4_exp/program/prefix/test_taps.h"
 
 #include <algorithm>
 #include <chrono>
@@ -261,19 +262,33 @@ int run_mode(const char* artifact, const char* ngram, bool mtp) {
 // A's shallowest blocks cached. Each recomputed block must replace its unpinned cached copy: pinning
 // the copy beside B's page fills the pool, and B's first decode page past its admission then has
 // no source (the capacity contract error, formerly fatal for the Engine).
+// Where B leaves A's blocks a call of its prompt ends, for the snapshot there (IC-D340), and off the
+// call grid that changes the last bits. So the run B must equal makes the same cut in its own cache.
 int run_one_context(const char* artifact, const char* ngram) {
     std::printf("== one context of KV (MTP drafter, kv_capacity = max_context)\n");
-    infernix::EngineOptions options = base_options(artifact, ngram);
-    options.kv_capacity               = infernix::KvCapacityPolicy::explicit_capacity(4096);
-    options.speculative.backend       = infernix::SpeculativeBackend::Mtp;
-    options.speculative.draft_tokens  = 3;
-    infernix::Engine engine(std::move(options));
+    const auto start = [&] {
+        infernix::EngineOptions options  = base_options(artifact, ngram);
+        options.kv_capacity              = infernix::KvCapacityPolicy::explicit_capacity(4096);
+        options.speculative.backend      = infernix::SpeculativeBackend::Mtp;
+        options.speculative.draft_tokens = 3;
+        return infernix::Engine(std::move(options));
+    };
     int failures = 0;
     const std::vector<infernix::TokenId> a = synthetic_tokens(3000, 21);
     std::vector<infernix::TokenId> b(a.begin(), a.begin() + 2000);
     const auto suffix = synthetic_tokens(1300, 22);
     b.insert(b.end(), suffix.begin(), suffix.end());
-    const Run cold_b = generate(engine, b, 700, false);
+    Run cold_b;
+    {
+        infernix::Engine cold = start();
+        struct UnforceTap {
+            ~UnforceTap() { infernix::models::qwen4_exp::testing::set_forced_tap(std::nullopt); }
+        } unforce;
+        infernix::models::qwen4_exp::testing::set_forced_tap(2000U / 64U * 64U);
+        cold_b = generate(cold, b, 700, true);
+    }
+    failures += check(cold_b.reused == 0, "B's cold run starts from the root");
+    infernix::Engine engine = start();
     (void)generate(engine, a, 16, true);
     const infernix::RuntimeStats before = engine.runtime_stats();
     Run warm_b;
