@@ -244,14 +244,13 @@ def run_cjk_controls(
     max_tokens: int = 128,
 ) -> list[dict[str, Any]]:
     """Verify Chinese and CJK translation prompts still produce valid Han ideographs."""
-    extra = dict(off_extra) if off_extra else {"chat_template_kwargs": {"enable_thinking": False}}
-    eff_max_tokens = max_tokens if off_extra else max(max_tokens, 1024)
+    extra = dict(off_extra) if off_extra is not None else {"chat_template_kwargs": {"enable_thinking": False}}
     results: list[dict[str, Any]] = []
     for label, prompt in CJK_CONTROL_PROMPTS:
         payload: dict[str, Any] = {
             "model": model_id,
             "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": eff_max_tokens,
+            "max_tokens": max_tokens,
             "temperature": 0.0,
             "stream": False,
             **extra,
@@ -507,13 +506,16 @@ def main(argv: list[str] | None = None) -> int:
     cjk_controls: list[dict[str, Any]] = []
     if not args.no_cjk_controls:
         off_extra = chosen_off[1] if chosen_off is not None else {}
+        cjk_max_tokens = (
+            min(args.max_tokens, 128) if chosen_off is not None else min(args.max_tokens, 1024)
+        )
         cjk_controls = run_cjk_controls(
             args.base_url,
             model_id,
             off_extra=off_extra,
             api_key=args.api_key,
             timeout=args.timeout,
-            max_tokens=min(args.max_tokens, 128),
+            max_tokens=cjk_max_tokens,
         )
         print("Positive CJK controls:", json.dumps(cjk_controls, ensure_ascii=False), flush=True)
 

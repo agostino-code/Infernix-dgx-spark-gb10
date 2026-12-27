@@ -1002,6 +1002,52 @@ int main() {
                                           thinking_budget.allow_prefix_reuse)
                            .execution.thinking.budget,
                       "non-thinking request inherited the server thinking budget");
+    // NemoChonk (Mistral V15) has no disable-thinking switch, so enable_thinking=false still
+    // preserves thinking budget and reasoning-loop guard; unconstrained tool calls and post-tool
+    // turns must NOT set preserve_special_tokens (which would disable the Tekken special filter).
+    {
+        const auto nc_non_thinking = to_request_options(
+            request, thinking_budget, non_thinking, thinking_budget.allow_prefix_reuse,
+            "NemoChonkForCausalLM");
+        failures += check(nc_non_thinking.execution.thinking.budget == 37U &&
+                              nc_non_thinking.execution.thinking.loop ==
+                                  infernix::ReasoningLoopAction::Conclude,
+                          "NemoChonk non-thinking request dropped thinking budget or loop guard");
+        const auto qwen_non_thinking = to_request_options(
+            request, thinking_budget, non_thinking, thinking_budget.allow_prefix_reuse,
+            "Qwen3_5ForCausalLM");
+        failures += check(!qwen_non_thinking.execution.thinking.budget &&
+                              qwen_non_thinking.execution.thinking.loop ==
+                                  infernix::ReasoningLoopAction::Off,
+                          "Qwen non-thinking request inherited thinking budget or loop guard");
+
+        GenerationRequest auto_tool_req;
+        auto_tool_req.max_tokens             = 256;
+        auto_tool_req.tool_choice.constraints = infernix::ToolConstraintMode::Automatic;
+        auto_tool_req.tools.push_back(ToolDefinition{
+            .name = "lookup", .input_schema_json = R"({"type":"object","properties":{}})"});
+        const auto tool_sem = resolve_prompt_semantics(auto_tool_req, defaults);
+        failures += check(
+            !to_request_options(auto_tool_req, defaults, tool_sem, true, "NemoChonkForCausalLM")
+                 .output.preserve_special_tokens,
+            "NemoChonk auto-tool request set preserve_special_tokens=true (disabling Tekken filter)");
+        failures += check(
+            to_request_options(auto_tool_req, defaults, tool_sem, true, "Inkling2LoopForCausalLM")
+                .output.preserve_special_tokens,
+            "Inkling2 auto-tool request lost preserve_special_tokens=true");
+
+        GenerationRequest tool_hist_req;
+        tool_hist_req.max_tokens = 256;
+        ChatTurn tool_turn;
+        tool_turn.role         = infernix::ChatRole::Tool;
+        tool_turn.tool_call_id = "call_1";
+        tool_hist_req.messages.push_back(std::move(tool_turn));
+        const auto hist_sem = resolve_prompt_semantics(tool_hist_req, defaults);
+        failures += check(
+            !to_request_options(tool_hist_req, defaults, hist_sem, true, "NemoChonkForCausalLM")
+                 .output.preserve_special_tokens,
+            "NemoChonk post-tool history request set preserve_special_tokens=true (disabling Tekken filter)");
+    }
     request.enable_thinking.reset();
     request.reasoning_effort   = RequestedReasoningEffort::Low;
     const auto explicit_effort = resolve_prompt_semantics(request, defaults);

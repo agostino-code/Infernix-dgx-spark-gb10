@@ -448,6 +448,238 @@ int main() {
                 check(session.thinking_stats().loop_detected,
                       "reasoning-loop Stop did not record loop_detected");
             }
+            // Off does not fire on looping tokens; tight remaining budget falls back to Stop.
+            {
+                auto settings = settings_for();
+                settings.thinking.loop = ReasoningLoopAction::Off;
+                OutputSession session(std::move(settings));
+                const std::vector<TokenId> toks = make_loop_tokens();
+                const runtime::OutputDecision dec =
+                    session.preview_model(toks, 10000, FinishReason::OutputLimit);
+                check(dec.finish_reason == FinishReason::None &&
+                          dec.continuation == runtime::ContinuationAction::Decode,
+                      "reasoning-loop Off fired on looping tokens");
+                (void)session.commit_preview();
+                check(!session.thinking_stats().loop_detected,
+                      "reasoning-loop Off recorded loop_detected");
+            }
+            {
+                auto settings = settings_for();
+                settings.thinking.loop = ReasoningLoopAction::Conclude;
+                OutputSession session(std::move(settings));
+                const std::vector<TokenId> toks = make_loop_tokens();
+                const runtime::OutputDecision dec = session.preview_model(
+                    toks, static_cast<std::uint32_t>(toks.size() + 1U), FinishReason::OutputLimit);
+                check(dec.finish_reason == FinishReason::OutputLimit &&
+                          dec.continuation == runtime::ContinuationAction::Decode,
+                      "reasoning-loop Conclude without room for control+1 did not stop");
+                (void)session.commit_preview();
+                check(session.thinking_stats().loop_detected && !session.thinking_stats().applied,
+                      "reasoning-loop tight-budget Conclude stats mismatch");
+            }
+            // discard_preview rolls back loop detection and pending control cleanly.
+            {
+                auto settings = settings_for();
+                settings.thinking.loop = ReasoningLoopAction::Conclude;
+                OutputSession session(std::move(settings));
+                const std::vector<TokenId> toks = make_loop_tokens();
+                const runtime::OutputDecision dec =
+                    session.preview_model(toks, 10000, FinishReason::OutputLimit);
+                check(dec.continuation == runtime::ContinuationAction::ApplyTargetControl,
+                      "discard_preview setup did not trigger ApplyTargetControl");
+                session.discard_preview();
+                check(!session.thinking_stats().loop_detected &&
+                          session.pending_control_tokens().empty(),
+                      "discard_preview left loop state or pending control behind");
+                std::vector<TokenId> ok{ids.begin_think};
+                append(ok, encode_text(tokenizer, "fresh normal reasoning "));
+                const runtime::OutputDecision dec2 =
+                    session.preview_model(ok, 10000, FinishReason::OutputLimit);
+                check(dec2.finish_reason == FinishReason::None &&
+                          dec2.continuation == runtime::ContinuationAction::Decode,
+                      "session did not recover after discard_preview");
+                (void)session.commit_preview();
+            }
+            // Varied non-repeating reasoning fed across many rounds must not trigger loop guard.
+            {
+                auto settings = settings_for();
+                settings.thinking.loop = ReasoningLoopAction::Conclude;
+                OutputSession session(std::move(settings));
+                std::string varied;
+                varied.reserve(30000);
+                unsigned rng = 17U;
+                for (int i = 0; i < 420; ++i) {
+                    rng = rng * 1103515245U + 12345U;
+                    varied += "step" + std::to_string(i) + " val" +
+                              std::to_string((rng >> 8) % 9973U) + " lim" +
+                              std::to_string((rng >> 4) % 811U) + " chk" +
+                              std::to_string((rng >> 12) % 4093U) + " end" +
+                              std::to_string((rng >> 16) % 2053U) + " ";
+                }
+                std::vector<TokenId> toks{ids.begin_think};
+                append(toks, encode_text(tokenizer, varied));
+                std::uint32_t budget = 50000U;
+                bool fired           = false;
+                for (std::size_t at = 0; at < toks.size(); at += 64U) {
+                    const std::size_t n = std::min<std::size_t>(64U, toks.size() - at);
+                    const auto dec = session.preview_model(
+                        std::span<const TokenId>(toks.data() + at, n), budget,
+                        FinishReason::OutputLimit);
+                    (void)session.commit_preview();
+                    budget -= dec.accepted_tokens;
+                    if (dec.finish_reason != FinishReason::None ||
+                        dec.continuation == runtime::ContinuationAction::ApplyTargetControl) {
+                        fired = true;
+                        break;
+                    }
+                }
+                check(!fired && !session.thinking_stats().loop_detected,
+                      "reasoning-loop guard falsely fired on varied multi-round reasoning");
+            }
+        }
+        // Finding #1: unhandled Tekken special tokens inside [THINK] must still count toward
+        // reasoning_tokens, model_thinking_tokens, thinking.budget, and loop detection while
+        // remaining hidden from visible output.
+        {
+            auto settings = settings_for();
+            settings.thinking.budget = 2;
+            OutputSession session(std::move(settings));
+            const std::vector<TokenId> toks{ids.begin_think, ids.begin_inst, ids.end_inst};
+            const runtime::OutputDecision dec =
+                session.preview_model(toks, 100, FinishReason::OutputLimit);
+            check(dec.continuation == runtime::ContinuationAction::ApplyTargetControl &&
+                      dec.finish_reason == FinishReason::None,
+                  "special tokens inside [THINK] bypassed thinking.budget control");
+            const PublishedOutput out = session.commit_preview();
+            check(channel_text(out, OutputChannel::Reasoning).empty(),
+                  "special tokens inside [THINK] leaked into visible reasoning");
+            check(session.reasoning_tokens() == 3U &&
+                      session.thinking_stats().model_thinking_tokens == 2U,
+                  "special tokens inside [THINK] were not counted in reasoning/model thinking tokens");
+        }
+        {
+            auto settings = settings_for();
+            settings.thinking.budget = 2;
+            OutputSession session(std::move(settings));
+            const std::vector<TokenId> toks{ids.begin_think, ids.begin_inst, ids.end_inst,
+                                            ids.begin_inst};
+            bool threw = false;
+            try {
+                (void)session.preview_model(toks, 100, FinishReason::OutputLimit);
+            } catch (const std::logic_error&) { threw = true; }
+            check(threw, "special tokens inside [THINK] exceeded thinking.budget without throwing");
+        }
+        {
+            auto settings = settings_for();
+            settings.thinking.loop = ReasoningLoopAction::Stop;
+            OutputSession session(std::move(settings));
+            std::vector<TokenId> toks{ids.begin_think};
+            toks.insert(toks.end(), 350U, ids.begin_inst);
+            const runtime::OutputDecision dec =
+                session.preview_model(toks, 10000, FinishReason::OutputLimit);
+            check(dec.finish_reason == FinishReason::OutputLimit,
+                  "repeated special tokens inside [THINK] bypassed reasoning-loop guard");
+            const PublishedOutput out = session.commit_preview();
+            check(session.thinking_stats().loop_detected &&
+                      channel_text(out, OutputChannel::Reasoning).empty(),
+                  "special-token loop did not record loop_detected or leaked visible bytes");
+        }
+        // Finding #5: null or empty thinking_control must fall back to OutputLimit rather than
+        // requesting ApplyTargetControl with an empty pending control span.
+        for (const bool empty_vec : {false, true}) {
+            const auto ctrl = empty_vec ? std::make_shared<std::vector<TokenId>>()
+                                        : std::shared_ptr<std::vector<TokenId>>{};
+            {
+                auto settings = settings_for();
+                settings.thinking.budget  = 2;
+                settings.thinking_control = ctrl;
+                OutputSession session(std::move(settings));
+                std::vector<TokenId> toks{ids.begin_think};
+                append(toks, encode_text(tokenizer, "a b"));
+                const runtime::OutputDecision dec =
+                    session.preview_model(toks, 100, FinishReason::OutputLimit);
+                check(dec.finish_reason == FinishReason::OutputLimit &&
+                          dec.continuation == runtime::ContinuationAction::Decode,
+                      "budget_hit with null/empty thinking_control did not fall back to OutputLimit");
+                (void)session.commit_preview();
+                check(session.pending_control_tokens().empty(),
+                      "budget_hit with null/empty thinking_control left pending control");
+            }
+            {
+                auto settings = settings_for();
+                settings.thinking.loop    = ReasoningLoopAction::Conclude;
+                settings.thinking_control = ctrl;
+                OutputSession session(std::move(settings));
+                const std::vector<TokenId> rep = encode_text(tokenizer, "looping-forever ");
+                std::vector<TokenId> toks{ids.begin_think};
+                while (toks.size() < 900) { append(toks, rep); }
+                const runtime::OutputDecision dec =
+                    session.preview_model(toks, 10000, FinishReason::OutputLimit);
+                check(dec.finish_reason == FinishReason::OutputLimit &&
+                          dec.continuation == runtime::ContinuationAction::Decode,
+                      "loop Conclude with null/empty thinking_control did not fall back to OutputLimit");
+                (void)session.commit_preview();
+                check(session.thinking_stats().loop_detected &&
+                          !session.thinking_stats().applied &&
+                          session.pending_control_tokens().empty(),
+                      "loop Conclude with null/empty thinking_control stats mismatch");
+            }
+        }
+        // Finding #7 + #8: multi-round repeated_passage_coverage across multiple [THINK]...[/THINK]
+        // blocks where each block ends on a word with no trailing space. Without flushing
+        // loop_partial on [/THINK], the trailing boundary word merges into the first word of the
+        // next block's 8-word passage, dropping coverage from 18% to 0%.
+        {
+            auto settings = settings_for();
+            settings.thinking.loop = ReasoningLoopAction::Conclude;
+            OutputSession session(std::move(settings));
+            auto passage = [](int k) {
+                std::string s;
+                for (int w = 0; w < 8; ++w) {
+                    if (w > 0) { s.push_back(' '); }
+                    s += "p" + std::to_string(k) + "w" + std::to_string(w);
+                }
+                return s;
+            };
+            std::vector<TokenId> stream;
+            stream.push_back(ids.begin_think);
+            std::string block0;
+            for (int copy = 0; copy < 2; ++copy) {
+                for (int k = 0; k < 45; ++k) { block0 += passage(k) + " "; }
+            }
+            for (int f = 0; f < 1550; ++f) { block0 += "fill" + std::to_string(f) + " "; }
+            block0 += "edge0"; // no trailing space before [/THINK]
+            append(stream, encode_text(tokenizer, block0));
+            stream.push_back(ids.end_think);
+            for (int k = 0; k < 45; ++k) {
+                append(stream, encode_text(tokenizer, "c"));
+                stream.push_back(ids.begin_think);
+                std::string blk = passage(k) + " edge" + std::to_string(k + 1);
+                if (k == 44) {
+                    blk += " ";
+                    for (int t = 0; t < 160; ++t) { blk += "tail" + std::to_string(t) + " "; }
+                }
+                append(stream, encode_text(tokenizer, blk));
+                if (k < 44) { stream.push_back(ids.end_think); }
+            }
+            std::uint32_t budget = 100000U;
+            runtime::OutputDecision last{};
+            for (std::size_t at = 0; at < stream.size(); at += 64U) {
+                const std::size_t n = std::min<std::size_t>(64U, stream.size() - at);
+                last = session.preview_model(std::span<const TokenId>(stream.data() + at, n),
+                                             budget, FinishReason::OutputLimit);
+                (void)session.commit_preview();
+                budget -= last.accepted_tokens;
+                if (last.finish_reason != FinishReason::None ||
+                    last.continuation == runtime::ContinuationAction::ApplyTargetControl) {
+                    break;
+                }
+            }
+            const ThinkingBudgetStats stats = session.thinking_stats();
+            check(last.continuation == runtime::ContinuationAction::ApplyTargetControl &&
+                      stats.loop_detected && stats.loop_coverage >= 0.15F &&
+                      stats.loop_coverage < 1.0F,
+                  "multi-block repeated_passage_coverage failed (unflushed loop_partial across [/THINK])");
         }
         std::cout << (failures == 0 ? "nemochonk output session: ok\n" : "nemochonk output session: FAIL\n");
         return failures == 0 ? 0 : 1;

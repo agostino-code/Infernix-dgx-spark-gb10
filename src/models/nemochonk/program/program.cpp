@@ -2035,13 +2035,11 @@ public:
     }
 
     bool has_tiered_target_head() const noexcept {
-        return params.tiered_head_for_target && params.output_head_tiered.has_value() &&
-               params.output_head_tiered->valid() &&
-               params.output_head_tiered->hot_rows > 0;
+        return params.target_head_screen_support().uses_tiered_target();
     }
 
     bool has_target_screen_head() const noexcept {
-        return params.output_head_screen.has_value() || has_tiered_target_head();
+        return params.target_head_screen_support().has_target_screen();
     }
 
     bool is_lane_greedy_screened(const Lane& lane) const {
@@ -3611,9 +3609,8 @@ public:
         if (K_prop == 0U) { return false; }
 
         const std::int32_t B = static_cast<std::int32_t>(rows);
-        const bool use_screened_head = options.fast_paths.screened_lm_head &&
-                                       params.output_head_tiered.has_value() &&
-                                       params.output_head_tiered->valid();
+        const bool use_screened_head =
+            options.fast_paths.screened_lm_head && has_target_screen_head();
 
         // Zero-extra-pass Tree-DFlash2 verification (candidate_selector_tree + GDP SMEM tree scan
         // + DSA tree masking + UniVer/recursive-rejection tree accept). Disabled under

@@ -142,6 +142,23 @@ struct DFlash2Parameters {
     Tensor predecessor_codebook, successor_codebook;
 };
 
+struct TargetHeadScreenSupport {
+    bool has_2bit_screen         = false;
+    bool has_tiered_head         = false;
+    std::int32_t tiered_hot_rows = 0;
+    bool tiered_head_for_target  = false;
+    QType output_head_qtype      = QType::BF16;
+
+    [[nodiscard]] constexpr bool uses_tiered_target() const noexcept {
+        return tiered_head_for_target && has_tiered_head && tiered_hot_rows > 0 &&
+               output_head_qtype == QType::FP8_E4M3FN_ROW_BF16;
+    }
+
+    [[nodiscard]] constexpr bool has_target_screen() const noexcept {
+        return has_2bit_screen || uses_tiered_target();
+    }
+};
+
 struct Parameters {
     Weight token_embedding; // BF16 [hidden, vocab] feature-major view of the [vocab, hidden] table
     LinearParameters output_head;
@@ -166,6 +183,15 @@ struct Parameters {
     Parameters(Parameters&&)                 = delete;
     Parameters& operator=(Parameters&&)      = delete;
     [[nodiscard]] const Config& config() const noexcept { return *config_; }
+    [[nodiscard]] TargetHeadScreenSupport target_head_screen_support() const noexcept {
+        return TargetHeadScreenSupport{
+            .has_2bit_screen        = output_head_screen.has_value(),
+            .has_tiered_head        = output_head_tiered.has_value() && output_head_tiered->valid(),
+            .tiered_hot_rows        = output_head_tiered.has_value() ? output_head_tiered->hot_rows : 0,
+            .tiered_head_for_target = tiered_head_for_target,
+            .output_head_qtype      = output_head.weight.qtype,
+        };
+    }
 
 private:
     const Config* config_ = nullptr;

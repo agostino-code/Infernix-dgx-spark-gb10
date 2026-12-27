@@ -115,13 +115,26 @@ class TestEvaluateGate(unittest.TestCase):
 
 
 class _MockServer:
-    def __init__(self, *, inject_han: bool = False, break_cjk_control: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        inject_han: bool = False,
+        break_cjk_control: bool = False,
+        always_think: bool = False,
+        reject_thinking_kwargs: bool = False,
+        only_effort_none: bool = False,
+    ) -> None:
         self.inject_han = inject_han
         self.break_cjk_control = break_cjk_control
+        self.always_think = always_think
+        self.reject_thinking_kwargs = reject_thinking_kwargs
+        self.only_effort_none = only_effort_none
+        self.recorded_requests: list[dict] = []
+        self._lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
-    def __enter__(self) -> str:
+    def __enter__(self) -> "_MockServer":
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -147,17 +160,35 @@ class _MockServer:
                     return
                 length = int(self.headers.get("Content-Length", "0"))
                 req = json.loads(self.rfile.read(length).decode("utf-8"))
+                with outer._lock:
+                    outer.recorded_requests.append(req)
+                if outer.reject_thinking_kwargs and any(
+                    k in req for k in ("chat_template_kwargs", "reasoning_effort", "enable_thinking")
+                ):
+                    err = json.dumps({"error": {"message": "unsupported thinking parameter"}}).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+
                 prompt = req["messages"][0]["content"]
                 is_cjk_ctrl = any(p == prompt for _, p in gate.CJK_CONTROL_PROMPTS)
-                is_off = (
-                    req.get("chat_template_kwargs", {}).get("enable_thinking") is False
-                    or req.get("reasoning_effort") == "off"
-                    or req.get("enable_thinking") is False
-                )
+                if outer.always_think:
+                    is_off = False
+                elif outer.only_effort_none:
+                    is_off = req.get("reasoning_effort") == "none"
+                else:
+                    is_off = (
+                        req.get("chat_template_kwargs", {}).get("enable_thinking") is False
+                        or req.get("reasoning_effort") in ("none", "off")
+                        or req.get("enable_thinking") is False
+                    )
 
                 if is_cjk_ctrl:
                     text = "Only English text." if outer.break_cjk_control else "数据库复制以同步方式运行。"
-                    resp = _chat_response(content=text)
+                    resp = _chat_response(content=text, reasoning="" if is_off else "cjk think")
                 elif prompt == "Say hello in one sentence.":
                     resp = _chat_response(content="Hello!", reasoning="" if is_off else "thinking")
                 else:
@@ -176,9 +207,10 @@ class _MockServer:
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         port = self._server.server_address[1]
+        self.base_url = f"http://127.0.0.1:{port}/v1"
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
-        return f"http://127.0.0.1:{port}/v1"
+        return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
         if self._server is not None:
@@ -190,12 +222,12 @@ class _MockServer:
 
 class TestEndToEndMockServer(unittest.TestCase):
     def test_main_passes_on_clean_server(self) -> None:
-        with _MockServer() as base_url, tempfile.TemporaryDirectory() as tmp:
+        with _MockServer() as srv, tempfile.TemporaryDirectory() as tmp:
             out_path = Path(tmp) / "report.json"
             rc = gate.main(
                 [
                     "--base-url",
-                    base_url,
+                    srv.base_url,
                     "--languages",
                     "DE,ES",
                     "--conditions",
@@ -214,12 +246,12 @@ class TestEndToEndMockServer(unittest.TestCase):
             self.assertEqual(len(report["cjk_controls"]), 4)
 
     def test_main_fails_on_han_hit(self) -> None:
-        with _MockServer(inject_han=True) as base_url, tempfile.TemporaryDirectory() as tmp:
+        with _MockServer(inject_han=True) as srv, tempfile.TemporaryDirectory() as tmp:
             out_path = Path(tmp) / "report.json"
             rc = gate.main(
                 [
                     "--base-url",
-                    base_url,
+                    srv.base_url,
                     "--languages",
                     "DE",
                     "--conditions",
@@ -236,11 +268,11 @@ class TestEndToEndMockServer(unittest.TestCase):
             self.assertEqual(report["han_contaminated"], 1)
 
     def test_main_fails_when_cjk_control_breaks(self) -> None:
-        with _MockServer(break_cjk_control=True) as base_url:
+        with _MockServer(break_cjk_control=True) as srv:
             rc = gate.main(
                 [
                     "--base-url",
-                    base_url,
+                    srv.base_url,
                     "--languages",
                     "RU",
                     "--conditions",
@@ -248,6 +280,108 @@ class TestEndToEndMockServer(unittest.TestCase):
                 ]
             )
             self.assertEqual(rc, 1)
+
+    def test_run_cjk_controls_preserves_empty_dict_and_explicit_max_tokens(self) -> None:
+        with _MockServer() as srv:
+            # Explicit empty dict must send NO extra thinking kwargs and honor max_tokens verbatim.
+            results = gate.run_cjk_controls(srv.base_url, "mock-qwen4", off_extra={}, max_tokens=64)
+            self.assertEqual(len(results), 4)
+            self.assertTrue(all(r["status"] == 200 and r["han_detected"] for r in results))
+            for req in srv.recorded_requests:
+                self.assertNotIn("chat_template_kwargs", req)
+                self.assertEqual(req["max_tokens"], 64)
+
+            srv.recorded_requests.clear()
+            # off_extra=None retains the default chat_template_kwargs fallback and honors max_tokens.
+            results_default = gate.run_cjk_controls(srv.base_url, "mock-qwen4", off_extra=None, max_tokens=96)
+            self.assertEqual(len(results_default), 4)
+            for req in srv.recorded_requests:
+                self.assertEqual(req.get("chat_template_kwargs"), {"enable_thinking": False})
+                self.assertEqual(req["max_tokens"], 96)
+
+    def test_main_allow_missing_thinking_off_rejecting_kwargs_passes_cjk_controls(self) -> None:
+        with _MockServer(reject_thinking_kwargs=True) as srv, tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "report.json"
+            rc = gate.main(
+                [
+                    "--base-url",
+                    srv.base_url,
+                    "--languages",
+                    "DE",
+                    "--conditions",
+                    "thinking_on_t0.0",
+                    "--allow-missing-thinking-off",
+                    "--max-tokens",
+                    "512",
+                    "--workers",
+                    "2",
+                    "--out",
+                    str(out_path),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            report = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertTrue(report["passed"])
+            self.assertIsNone(report["thinking_off_form"])
+            cjk_prompts = {p for _, p in gate.CJK_CONTROL_PROMPTS}
+            cjk_reqs = [r for r in srv.recorded_requests if r["messages"][0]["content"] in cjk_prompts]
+            self.assertEqual(len(cjk_reqs), 4)
+            for req in cjk_reqs:
+                self.assertNotIn("chat_template_kwargs", req)
+                self.assertEqual(req["max_tokens"], 512)
+
+    def test_main_always_thinking_cjk_cap_respects_cli_max_tokens(self) -> None:
+        cjk_prompts = {p for _, p in gate.CJK_CONTROL_PROMPTS}
+        with _MockServer(always_think=True) as srv:
+            rc = gate.main(
+                [
+                    "--base-url",
+                    srv.base_url,
+                    "--languages",
+                    "DE",
+                    "--conditions",
+                    "thinking_on_t0.0",
+                    "--allow-missing-thinking-off",
+                    "--max-tokens",
+                    "512",
+                    "--workers",
+                    "2",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            cjk_reqs = [r for r in srv.recorded_requests if r["messages"][0]["content"] in cjk_prompts]
+            self.assertEqual(len(cjk_reqs), 4)
+            for req in cjk_reqs:
+                self.assertEqual(req["max_tokens"], 512)
+        with _MockServer(always_think=True) as srv:
+            rc = gate.main(
+                [
+                    "--base-url",
+                    srv.base_url,
+                    "--languages",
+                    "DE",
+                    "--conditions",
+                    "thinking_on_t0.0",
+                    "--allow-missing-thinking-off",
+                    "--max-tokens",
+                    "2048",
+                    "--workers",
+                    "2",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            cjk_reqs = [r for r in srv.recorded_requests if r["messages"][0]["content"] in cjk_prompts]
+            self.assertEqual(len(cjk_reqs), 4)
+            for req in cjk_reqs:
+                self.assertEqual(req["max_tokens"], 1024)
+
+    def test_probe_thinking_off_selects_reasoning_effort_none(self) -> None:
+        with _MockServer(only_effort_none=True) as srv:
+            chosen, _ = gate.probe_thinking_off(srv.base_url, "mock-qwen4")
+            self.assertIsNotNone(chosen)
+            assert chosen is not None
+            self.assertEqual(chosen[0], "reasoning_effort=none")
+            self.assertEqual(chosen[1], {"reasoning_effort": "none"})
 
 
 if __name__ == "__main__":
