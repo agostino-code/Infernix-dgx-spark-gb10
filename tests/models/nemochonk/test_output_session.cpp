@@ -8,6 +8,7 @@
 // Skips (77) without the directory.
 
 #include "models/nemochonk/frontend/output_session.h"
+#include "models/reasoning_loop.h"
 #include "text/unicode.h"
 
 #include <cstdlib>
@@ -574,7 +575,7 @@ int main() {
             settings.thinking.loop = ReasoningLoopAction::Stop;
             OutputSession session(std::move(settings));
             std::vector<TokenId> toks{ids.begin_think};
-            toks.insert(toks.end(), 350U, ids.begin_inst);
+            toks.insert(toks.end(), models::kLoopCheckTokens + 50U, ids.begin_inst);
             const runtime::OutputDecision dec =
                 session.preview_model(toks, 10000, FinishReason::OutputLimit);
             check(dec.finish_reason == FinishReason::OutputLimit,
@@ -628,39 +629,48 @@ int main() {
         // Finding #7 + #8: multi-round repeated_passage_coverage across multiple [THINK]...[/THINK]
         // blocks where each block ends on a word with no trailing space. Without flushing
         // loop_partial on [/THINK], the trailing boundary word merges into the first word of the
-        // next block's 8-word passage, dropping coverage from 18% to 0%.
+        // next block's kLoopPassageWords-word passage, dropping coverage from ~30% to 0%.
         {
             auto settings = settings_for();
             settings.thinking.loop = ReasoningLoopAction::Conclude;
             OutputSession session(std::move(settings));
-            auto passage = [](int k) {
+            // Use letter-only tags so DigitsFolded cannot fire prematurely on numbered words.
+            auto alpha_tag = [](int n) {
+                std::string s(3, 'a');
+                s[0] = static_cast<char>('a' + (n / (26 * 26)) % 26);
+                s[1] = static_cast<char>('a' + (n / 26) % 26);
+                s[2] = static_cast<char>('a' + n % 26);
+                return s;
+            };
+            auto passage = [&](int k) {
                 std::string s;
-                for (int w = 0; w < 8; ++w) {
+                for (std::size_t w = 0; w < models::kLoopPassageWords; ++w) {
                     if (w > 0) { s.push_back(' '); }
-                    s += "p" + std::to_string(k) + "w" + std::to_string(w);
+                    s += "p" + alpha_tag(k) + "w" + static_cast<char>('a' + w);
                 }
                 return s;
             };
+            constexpr int kPassages = 50; // 50 * 12 = 600 words => 30% of 2000-word window
             std::vector<TokenId> stream;
             stream.push_back(ids.begin_think);
             std::string block0;
             for (int copy = 0; copy < 2; ++copy) {
-                for (int k = 0; k < 45; ++k) { block0 += passage(k) + " "; }
+                for (int k = 0; k < kPassages; ++k) { block0 += passage(k) + " "; }
             }
-            for (int f = 0; f < 1550; ++f) { block0 += "fill" + std::to_string(f) + " "; }
-            block0 += "edge0"; // no trailing space before [/THINK]
+            for (int f = 0; f < 1200; ++f) { block0 += "fill" + alpha_tag(f) + " "; }
+            block0 += "edgeaaa"; // no trailing space before [/THINK]
             append(stream, encode_text(tokenizer, block0));
             stream.push_back(ids.end_think);
-            for (int k = 0; k < 45; ++k) {
+            for (int k = 0; k < kPassages; ++k) {
                 append(stream, encode_text(tokenizer, "c"));
                 stream.push_back(ids.begin_think);
-                std::string blk = passage(k) + " edge" + std::to_string(k + 1);
-                if (k == 44) {
+                std::string blk = passage(k) + " edge" + alpha_tag(k + 1);
+                if (k == kPassages - 1) {
                     blk += " ";
-                    for (int t = 0; t < 160; ++t) { blk += "tail" + std::to_string(t) + " "; }
+                    for (int t = 0; t < 600; ++t) { blk += "tail" + alpha_tag(t) + " "; }
                 }
                 append(stream, encode_text(tokenizer, blk));
-                if (k < 44) { stream.push_back(ids.end_think); }
+                if (k < kPassages - 1) { stream.push_back(ids.end_think); }
             }
             std::uint32_t budget = 100000U;
             runtime::OutputDecision last{};
@@ -677,7 +687,7 @@ int main() {
             }
             const ThinkingBudgetStats stats = session.thinking_stats();
             check(last.continuation == runtime::ContinuationAction::ApplyTargetControl &&
-                      stats.loop_detected && stats.loop_coverage >= 0.15F &&
+                      stats.loop_detected && stats.loop_coverage >= models::kLoopCoverage &&
                       stats.loop_coverage < 1.0F,
                   "multi-block repeated_passage_coverage failed (unflushed loop_partial across [/THINK])");
         }

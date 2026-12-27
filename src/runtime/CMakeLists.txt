@@ -19,7 +19,6 @@ add_library(infernix_runtime_support STATIC
   prefix_cache/tap_planner.cpp
   expert_offload/prefix_pressure.cpp
   speculative/ngram.cpp
-  engine/muse_glimmer_link_shim.cpp
 )
 infernix_internal_includes(infernix_runtime_support)
 target_link_libraries(infernix_runtime_support PUBLIC infernix_core PRIVATE infernix::json)
