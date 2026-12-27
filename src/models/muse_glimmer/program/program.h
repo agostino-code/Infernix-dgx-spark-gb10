@@ -357,7 +357,7 @@ private:
 
     // ---- prefix cache --------------------------------------------------------------------------------
     [[nodiscard]] runtime::prefix_cache::MatchResult usable_prefixes(const RequestBasePlan&, const ResumeState*);
-    void plan_prefix(Lane& next, std::uint32_t reused, std::uint32_t target);
+    void plan_prefix(Lane& next, const SourceCandidate& source, std::uint32_t target);
     void restore_prefix(Lane& l, std::uint32_t slot, const SourceCandidate& source, bool resumed);
     // The positions before a call's end a snapshot taken after it can still name.
     [[nodiscard]] std::uint32_t capture_reach() const noexcept;
@@ -365,7 +365,8 @@ private:
     [[nodiscard]] std::uint32_t next_chunk(const Lane& l) const noexcept;
     // After a prompt call: its full blocks enter the cache, and the snapshots it reached are taken.
     void publish_prefix(Lane& l, std::uint32_t slot);
-    void capture(Lane& l, std::uint32_t slot, std::uint32_t frontier, runtime::prefix_cache::SnapshotKind kind);
+    [[nodiscard]] bool capture(Lane& l, std::uint32_t slot, std::uint32_t frontier,
+                               runtime::prefix_cache::SnapshotKind kind);
     void release_prefix(Lane& l) noexcept;
     [[nodiscard]] bool make_room(std::uint32_t pages);
 
