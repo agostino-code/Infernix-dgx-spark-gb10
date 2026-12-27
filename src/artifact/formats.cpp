@@ -7,6 +7,28 @@
 namespace infernix::artifact {
 namespace {
 
+template <typename Enum, std::size_t N, std::size_t M>
+consteval bool has_unique_entries(const std::array<std::pair<Enum, std::string_view>, N>& table,
+                                  const std::array<Enum, M>& non_artifact) {
+    for (std::size_t i = 0; i < N; ++i) {
+        if (table[i].second.empty()) { return false; }
+        for (std::size_t j = i + 1; j < N; ++j) {
+            if (table[i].first == table[j].first || table[i].second == table[j].second) {
+                return false;
+            }
+        }
+        for (std::size_t k = 0; k < M; ++k) {
+            if (table[i].first == non_artifact[k]) { return false; }
+        }
+    }
+    for (std::size_t i = 0; i < M; ++i) {
+        for (std::size_t j = i + 1; j < M; ++j) {
+            if (non_artifact[i] == non_artifact[j]) { return false; }
+        }
+    }
+    return true;
+}
+
 constexpr std::array kFormats = {
     std::pair{QType::BF16, std::string_view{"bf16"}},
     std::pair{QType::FP32, std::string_view{"fp32"}},
@@ -37,6 +59,12 @@ constexpr std::array kFormats = {
     std::pair{QType::MXFP6_E2M3_G32_E8M0, std::string_view{"mxfp6_e2m3_g32_e8m0"}},
     std::pair{QType::MXFP4_E2M1_G32_E8M0, std::string_view{"mxfp4_e2m1_g32_e8m0"}},
 };
+constexpr std::array kNonArtifactFormats = {
+    QType::BF16_P12,
+    QType::GGML_Q8_0,
+};
+static_assert(has_unique_entries(kFormats, kNonArtifactFormats),
+              "kFormats and non-artifact QType values must have unique enum values and names");
 constexpr std::array kLayouts = {
     std::pair{QuantLayout::Contiguous, std::string_view{"contiguous_le_v1"}},
     std::pair{QuantLayout::RowSplit, std::string_view{"row_split_k128_v1"}},
@@ -55,6 +83,11 @@ constexpr std::array kLayouts = {
     std::pair{QuantLayout::Mxfp8ExpertRg16, std::string_view{"mxfp8_expert_rg16_v1"}},
     std::pair{QuantLayout::VqBlob, std::string_view{"vq_blob_v1"}},
 };
+constexpr std::array kNonArtifactLayouts = {
+    QuantLayout::P12Rows,
+};
+static_assert(has_unique_entries(kLayouts, kNonArtifactLayouts),
+              "kLayouts and non-artifact QuantLayout values must have unique enum values and names");
 
 } // namespace
 
