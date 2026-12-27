@@ -152,7 +152,7 @@ int main() {
     check(cudaGetDevice(&dev));
     check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
     check(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
-    if (major != 12 || minor != 0) { return 77; }
+    if (major != 12 || (minor != 0 && minor != 1)) { return 77; }
 
     const Stream stream;
     qualify_shape(4608, 1536, stream.s);

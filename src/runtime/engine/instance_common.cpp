@@ -104,7 +104,6 @@ void report_unused_kept_ssd_files(const EngineOptions& options, const std::files
 void fill_load_stats(LoadSummary& summary, const artifact::MaterializationStats& stats, bool reused,
                      std::chrono::steady_clock::time_point start, const artifact::MaterializationStats* draft) {
     summary.load_seconds         = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    summary.weights_reused       = reused;
     summary.upload_seconds       = reused ? 0.0 : stats.upload_seconds + (draft ? draft->upload_seconds : 0.0);
     summary.artifact_bytes_read  = reused ? 0U : stats.read_bytes + (draft ? draft->read_bytes : 0U);
     summary.host_to_device_bytes = reused ? 0U : stats.h2d_bytes + (draft ? draft->h2d_bytes : 0U);

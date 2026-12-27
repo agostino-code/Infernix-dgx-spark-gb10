@@ -1754,6 +1754,17 @@ private:
         // can be returned, so a request waiting for KV growth need not wait for the whole prompt
         // (GitHub #24: admitted after the first 65,536-token span instead of expiring in the queue).
         if (progress.capacity_released) { request_admission_check(); }
+        if constexpr (requires { progress.ablation_restart; }) {
+            if (progress.ablation_restart) {
+                if constexpr (requires { progress.recut_prompt_tokens; }) {
+                    cumulative_stats_.computed_prefill_tokens += progress.recut_prompt_tokens;
+                }
+                if (!request->lane || !pause_resident(request->lane->value, true)) {
+                    throw std::logic_error("ablation restart could not pause resident lane");
+                }
+                return;
+            }
+        }
         if (!progress.complete) { return; }
         if (!request->lane || grouped == progress.pending.has_value()) {
             throw std::logic_error("completed prefill has no lane or pending token");
@@ -1986,6 +1997,7 @@ private:
             const auto lane = request->lane->value;
             if (!progress.published) {
                 finish_engine_phase(boundary, EngineHostPhase::Boundary);
+                request->ablation_restarting = false;
                 slots_[lane].reset();
                 request->lane.reset();
                 request->sequence.reset();
@@ -1996,16 +2008,20 @@ private:
                 boundary = begin_host_phase();
                 return true;
             }
-            request->suspended      = std::move(progress.paused);
-            request->model_state    = EngineRequestState::Paused;
-            request->recovery_route = GenerationRecoveryRoute::Replay;
-            observe_scheduling(request, GenerationSchedulingTransition::Paused);
+            const bool ablation_restart = std::exchange(request->ablation_restarting, false);
+            request->suspended          = std::move(progress.paused);
+            request->model_state        = EngineRequestState::Paused;
+            request->recovery_route     = GenerationRecoveryRoute::Replay;
+            if (!ablation_restart) {
+                observe_scheduling(request, GenerationSchedulingTransition::Paused);
+            }
             paused_.push_back(request);
             std::sort(paused_.begin(), paused_.end(),
                       [](const auto& a, const auto& b) { return a->id < b->id; });
             // Yielding a borrower may unblock an older suspended request. The newly
-            // paused request itself waits for a later event, avoiding immediate churn.
-            if (paused_.front() != request) { scheduler_.capacity_released(); }
+            // paused request itself waits for a later event, avoiding immediate churn —
+            // except an ablation restart, which drops stock state to rebind cut immediately.
+            if (ablation_restart || paused_.front() != request) { scheduler_.capacity_released(); }
             finish_engine_phase(boundary, EngineHostPhase::Boundary);
             slots_[lane].reset();
             request->lane.reset();
@@ -2044,7 +2060,7 @@ private:
 
     // A paused request keeps its ledger; its resume binding restores from the deepest cached
     // state and replays the rest.
-    bool pause_resident(std::uint32_t lane) {
+    bool pause_resident(std::uint32_t lane, bool ablation_restart = false) {
         if (instance_.program->has_context_transaction()) { return false; }
         flush_deferred_first_output(lane);
         auto request = slots_[lane];
@@ -2055,14 +2071,19 @@ private:
         }
         call.finish(call.failed_timing());
         if (!request->is_replaying()) { request->resume_phase = request->model_state; }
-        request->model_state = EngineRequestState::Pausing;
-        request->paused_at   = pause_started;
-        ++request->preemption_count;
-        ++cumulative_stats_.preemptions;
+        request->model_state         = EngineRequestState::Pausing;
+        request->paused_at           = pause_started;
+        request->ablation_restarting = ablation_restart;
+        if (!ablation_restart) {
+            ++request->preemption_count;
+            ++cumulative_stats_.preemptions;
+        }
         request->recovery_route = GenerationRecoveryRoute::None;
-        observe_scheduling(request, GenerationSchedulingTransition::PauseStarted, pause_started);
+        if (!ablation_restart) {
+            observe_scheduling(request, GenerationSchedulingTransition::PauseStarted, pause_started);
+        }
         context_owner_ = request;
-        scheduler_.preempted();
+        if (!ablation_restart) { scheduler_.preempted(); }
         return true;
     }
 

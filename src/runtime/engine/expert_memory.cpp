@@ -111,6 +111,20 @@ AutoHostTier plan_auto_host_tier(const HostMemorySnapshot& snapshot, expert_offl
     return out;
 }
 
+expert_offload::HostMemoryDemand resident_weights_ram_demand(const EngineOptions& options, std::uint64_t pinned_bytes,
+                                                             bool /*start*/, const VramSnapshot& vram) {
+    return expert_ram_demand(options, {.expert_banks = 0, .other_pinned = pinned_bytes}, 0, vram);
+}
+
+HostTierSize auto_host_tier(const EngineOptions& options, const HostMemorySnapshot& snapshot,
+                            const expert_offload::HostMemoryDemand& demand, bool /*report*/) {
+    const expert_offload::HostMemoryLedger ledger = expert_offload::plan_host_memory(snapshot, demand);
+    HostTierSize out;
+    out.bytes = auto_host_context_bytes(ledger);
+    if (options.ram_resize) { out.ceiling = auto_host_context_ceiling_bytes(snapshot, demand, out.bytes); }
+    return out;
+}
+
 std::string expert_ram_refusal(const EngineOptions& options, const expert_offload::HostMemoryLedger& ledger) {
     if (!ledger.cap_too_large) { return {}; }
     return "--expert-ram-mib " + std::to_string(options.expert_ram_bytes.value_or(0) >> 20) +
