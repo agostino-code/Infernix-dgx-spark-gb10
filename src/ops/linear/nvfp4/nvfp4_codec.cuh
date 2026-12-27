@@ -437,8 +437,24 @@ __device__ __forceinline__ void quantize_nvfp4_terms_k16(const __nv_bfloat16* so
                                                                input_scale_divisor, terms);
 }
 
+// One-Newton-Raphson reciprocal of a nonzero E4M3 scale, and a branch-free quotient whose E2M1
+// code equals __fdiv_rn(x, scale) for every FP32 x up to 4096 in magnitude and every nonzero E4M3
+// scale (matching upstream 194502947 without per-element division branches).
+__device__ __forceinline__ float nvfp4_scale_reciprocal(float scale) {
+    float r;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(scale));
+    return fmaf(r, fmaf(-scale, r, 1.0F), r);
+}
+
+__device__ __forceinline__ float nvfp4_scaled_quotient(float x, float scale, float inverse) {
+    const float q = __fmul_rn(x, inverse);
+    return copysignf(fmaf(fmaf(-scale, q, x), inverse, q), x);
+}
+
 // The A4 residual profile over a group's represented BF16 words (nvfp4_column_terms.cuh): one
 // K16 group as a sum of NVFP4 terms, each term encoding what the earlier ones left.
+// Note: nvfp4_column_terms_kernel scales each column's peak magnitude into [2^10, 2^11) < 4096,
+// where nvfp4_scaled_quotient produces bit-identical E2M1 codes to __fdiv_rn(x, scale).
 template <int Terms>
 __device__ __forceinline__ void quantize_nvfp4_terms_words(const std::uint32_t (&represented)[8],
                                                            float input_scale_divisor,
@@ -463,12 +479,13 @@ __device__ __forceinline__ void quantize_nvfp4_terms_words(const std::uint32_t (
             __nv_cvt_float_to_fp8(__fdiv_rn(max_abs, 6.0F), __NV_SATFINITE, __NV_E4M3);
         terms[term] = quantized;
         if (quantized.scale == 0) { continue; }
-        const float scale = decode_nvfp4_e4m3(quantized.scale);
+        const float scale     = decode_nvfp4_e4m3(quantized.scale);
+        const float inv_scale = nvfp4_scale_reciprocal(scale);
         float2 quotients[8];
 #pragma unroll
         for (int pair = 0; pair < 8; ++pair) {
-            quotients[pair] = make_float2(__fdiv_rn(remainder[pair].x, scale),
-                                          __fdiv_rn(remainder[pair].y, scale));
+            quotients[pair] = make_float2(nvfp4_scaled_quotient(remainder[pair].x, scale, inv_scale),
+                                          nvfp4_scaled_quotient(remainder[pair].y, scale, inv_scale));
         }
         pack_nvfp4_e2m1x16(quotients, terms[term].codes_lo, terms[term].codes_hi);
         if (term + 1 == Terms) { break; }
