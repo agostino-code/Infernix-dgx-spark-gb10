@@ -166,6 +166,18 @@ void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight
                           WorkspaceArena& workspace, cudaStream_t stream);
 
 /**
+ * Op: Screened head rows (a shortlist's rows and their exact logits)
+ *
+ * Lists the rows P_t that the screen selects per column (at least `ranks`, at most `policy.rescored`),
+ * and rescores them with the exact head into compact [policy.rescored, T] buffers (entries past
+ * counts[t] repeat the first row and its logit). With an empty `logits` (no data) the call lists P_t
+ * alone and reads neither head.
+ */
+void screened_head_rows(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,
+                        std::int32_t valid_rows, std::int32_t ranks, const ScreenedHeadPolicy& policy, Tensor& rows,
+                        Tensor& logits, Tensor& counts, WorkspaceArena& workspace, cudaStream_t stream);
+
+/**
  * Op: Screened head compact logits (text / LM head)
  *
  * Math / indexing:

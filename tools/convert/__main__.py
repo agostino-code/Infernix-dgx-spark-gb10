@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from .official_recipes import RECIPES
 from .pipeline import DEFAULT_MAX_BUFFERED_BYTES, convert
 from .proposal import DEFAULT_RANKING, add_official_proposal
+from . import dspine2
 from . import nemochonk
 from . import qwen4_exp
 from .screen import add_screen_heads, describe_screen_heads, reconcile_screen_heads
@@ -214,8 +215,8 @@ def main(argv=None):
         nemochonk_src = nemochonk.is_nemochonk(base.config, base.root)
         companion = "text" not in components
         if companion and (
-            components != ("dflash2",)
-            or not (qwen4 or nemochonk_src)
+            components not in (("dflash2",), ("dspine2",))
+            or (components == ("dflash2",) and not (qwen4 or nemochonk_src))
             or args.gguf
             or args.mmproj
             or args.proposal
@@ -226,8 +227,9 @@ def main(argv=None):
         ):
             raise ValueError(
                 "without text, --components dflash2 writes a Qwen4Exp or NemoChonk DFlash2 "
-                "drafter companion: --model is the target checkpoint and --source dflash2=PATH "
-                "the drafter directory; no GGUF, proposal, n-gram or resource options apply"
+                "drafter companion (--model target, --source dflash2=PATH) and --components dspine2 "
+                "writes a Qwen4Exp DSpine2 drafter (--model drafter); no GGUF, proposal, n-gram or "
+                "resource options apply"
             )
         gguf_store = None
         if args.gguf:
@@ -242,7 +244,11 @@ def main(argv=None):
 
             mmproj = stack.enter_context(GGUFSource(args.mmproj))
         ngram_out = None
-        if companion:
+        if components == ("dspine2",):
+            if not dspine2.is_dspine2(base.config):
+                raise ValueError("--components dspine2 converts a Qwen4DSpine2DraftModel checkpoint (--model)")
+            model = dspine2.build_model(base)
+        elif companion:
             model = (
                 nemochonk.build_dflash2_companion(base, sources["dflash2"])
                 if nemochonk_src
