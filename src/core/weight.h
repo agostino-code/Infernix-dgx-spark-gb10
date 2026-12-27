@@ -14,7 +14,6 @@ enum class QType : std::uint16_t {
     BF16                = 4,
     FP32                = 5,
     INT32               = 6,
-    INT64               = 27,
     NVFP4               = 7,
     FP8_E4M3FN_ROW_BF16 = 8,
     // ModelOpt NVFP4: E2M1 codes, E4M3FN scale per 16, FP32 *multiplier* per matrix.
@@ -58,6 +57,8 @@ enum class QType : std::uint16_t {
     // DQVL v3 routed-expert VQ blobs imported verbatim (vq_blob_v1: one 4 KiB-aligned record per
     // layer; decoded fused in-kernel by ops::vq_ds41_dequant / ops::moe_experts_vq).
     VQ_DS41             = 28,
+    // Signed 64-bit little-endian integers (contiguous_le_v1).
+    INT64               = 29,
 };
 
 // Whether `format` is a row-scaled FP8 format (row_scale_v1: BF16 or FP32 row multipliers).

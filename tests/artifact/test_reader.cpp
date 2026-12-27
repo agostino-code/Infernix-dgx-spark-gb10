@@ -113,6 +113,39 @@ void geometry_and_views() {
                                     std::array<std::uint64_t, 2>{32, 48}); },
         "MXFP4 group layout accepted K that is not a multiple of 32");
 
+    const std::array<std::int64_t, 6> int64_words{1, -2, 3, -4, 5, -6};
+    const WeightParent int64_parent{
+        weight_geometry(QType::INT64, QuantLayout::Contiguous, std::array<std::uint64_t, 2>{2, 3}),
+        reinterpret_cast<const std::byte*>(int64_words.data())};
+    require(int64_parent.geometry.bytes == 48 && int64_parent.geometry.code_bytes == 48 &&
+                int64_parent.geometry.code_bytes_per_row == 24 &&
+                int64_parent.geometry.padded_columns == 3,
+            "INT64 contiguous geometry differs from 8-byte elements");
+    const Tensor int64_tensor =
+        weight_tensor(WeightView{{2, 3}, {{&int64_parent, 0, 6}}}, {2, 3});
+    require(int64_tensor.dtype == DType::I64 && int64_tensor.numel() == 6 &&
+                int64_tensor.bytes() == 48 && int64_tensor.data == int64_words.data(),
+            "INT64 direct tensor binding lost dtype, byte size or storage");
+    require(QType::INT64 != QType::MXFP4_E2M1_G32_E8M0 &&
+                parse_format("int64") == QType::INT64 && format_name(QType::INT64) == "int64" &&
+                is_mxfp4(QType::MXFP4_E2M1_G32_E8M0) && !is_mxfp4(QType::INT64),
+            "INT64 and MXFP4 format identities collided or failed to round trip");
+    rejects<std::invalid_argument>(
+        [&] {
+            (void)weight_geometry(QType::MXFP4_E2M1_G32_E8M0, QuantLayout::Contiguous,
+                                  std::array<std::uint64_t, 2>{32, 64});
+        },
+        "contiguous layout accepted MXFP4");
+    rejects<std::invalid_argument>(
+        [&] {
+            (void)weight_geometry(QType::INT64, QuantLayout::G32ScaleRows16,
+                                  std::array<std::uint64_t, 2>{32, 64});
+        },
+        "MXFP4 group layout accepted INT64");
+    require(format_name(QType::BF16_P12).empty() && format_name(QType::GGML_Q8_0).empty() &&
+                layout_name(QuantLayout::P12Rows).empty(),
+            "load-only format or layout resolved to a stored artifact spelling");
+
     std::vector<std::byte> nvfp4(4612);
     WeightParent nv_parent{weight_geometry(QType::NVFP4, QuantLayout::BlockScaleK16M128x4,
                                            std::array<std::uint64_t, 2>{128, 64}),
