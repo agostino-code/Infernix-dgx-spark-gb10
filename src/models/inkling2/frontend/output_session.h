@@ -77,7 +77,7 @@ public:
     [[nodiscard]] const_iterator end() const noexcept { return values_.end(); }
     [[nodiscard]] OutputDelta& back() noexcept { return values_.back(); }
     [[nodiscard]] const OutputDelta& back() const noexcept { return values_.back(); }
-    // Constrained calls' steps; Inkling's calls arrive whole (OutputSession::take_tool_calls), so this stays empty.
+    // Constrained calls' steps: published while a call is written; free calls arrive whole (OutputSession::take_tool_calls).
     [[nodiscard]] std::vector<ToolCallDelta>& tool_calls() noexcept { return tool_calls_; }
     [[nodiscard]] const std::vector<ToolCallDelta>& tool_calls() const noexcept { return tool_calls_; }
 
@@ -87,6 +87,8 @@ public:
     }
     // Appends `text` to the channel's last delta when it is the last one, else as a new delta.
     void append(OutputChannel channel, std::string_view text);
+    // Joins a step to the last one when it goes on with the same call.
+    void append(ToolCallDelta step);
 
 private:
     std::vector<OutputDelta> values_;
@@ -117,6 +119,10 @@ public:
         // arguments must be its schema's, which only its call block's grammar guarantees).
         std::vector<DeclaredTool> notation_tools;
         bool parallel_calls = true; // ToolChoice::parallel: false, a turn of more than one call keeps such a block text
+        // The turn's grammar writes its call blocks whole and well formed (a tool policy): a call is published while it is
+        // written, its name once its arguments begin, and can no longer become text. One that a limit or a cancellation
+        // cuts is left out of the turn's calls and its text.
+        bool constrained_calls = false;
     };
 
     OutputSession() noexcept;

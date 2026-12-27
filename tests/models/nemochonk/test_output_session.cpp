@@ -747,6 +747,189 @@ int main() {
                       stats.loop_detected && seen < 1200U,
                   "early verbatim multi-paragraph loop did not conclude before 1200 tokens");
         }
+        // Constrained tool-call argument streaming: emits ToolCallDelta incrementally across single
+        // and parallel calls, joining to the exact final arguments_json; a cut call keeps streamed
+        // chunks and stays out of take_tool_calls().
+        {
+            auto settings = settings_for();
+            settings.constrained_calls = true;
+            OutputSession session(std::move(settings));
+            std::vector<TokenId> tokens = encode_text(tokenizer, "Calling ");
+            tokens.push_back(ids.tool_calls);
+            append(tokens, encode_text(tokenizer, "write_file"));
+            tokens.push_back(ids.args);
+            append(tokens, encode_text(tokenizer, "{\"path\":\"a.txt\",\"body\":\"line1\\nline2\"}"));
+            tokens.push_back(ids.tool_calls);
+            append(tokens, encode_text(tokenizer, "ping"));
+            tokens.push_back(ids.args);
+            append(tokens, encode_text(tokenizer, "{}"));
+            tokens.push_back(ids.eos);
+
+            std::vector<ToolCallDelta> deltas;
+            std::string content;
+            for (std::size_t i = 0; i < tokens.size(); ++i) {
+                const auto dec = session.preview_model(std::span(tokens).subspan(i, 1), 1000,
+                                                       FinishReason::OutputLimit);
+                check(dec.accepted_tokens == 1, "constrained stream token rejected");
+                PublishedOutput out = session.commit_preview();
+                content += channel_text(out, OutputChannel::Content);
+                for (auto& d : out.tool_calls()) { deltas.push_back(std::move(d)); }
+            }
+            check(content == "Calling ", "constrained stream content mismatch");
+            std::array<std::string, 2> names;
+            std::array<std::string, 2> args;
+            std::array<bool, 2> done{false, false};
+            std::size_t call0_pieces = 0;
+            for (const auto& d : deltas) {
+                check(d.index < 2, "unexpected call index");
+                if (!d.name.empty()) { names[d.index] = d.name; }
+                if (!d.arguments.empty()) {
+                    args[d.index] += d.arguments;
+                    if (d.index == 0) { ++call0_pieces; }
+                }
+                if (d.complete) { done[d.index] = true; }
+            }
+            check(call0_pieces > 1, "constrained tool call did not stream incrementally");
+            check(names[0] == "write_file" && args[0] == "{\"path\":\"a.txt\",\"body\":\"line1\\nline2\"}" && done[0],
+                  "first streamed call mismatch");
+            check(names[1] == "ping" && args[1] == "{}" && done[1], "second streamed call mismatch");
+            const auto calls = session.take_tool_calls();
+            check(calls.size() == 2 && calls[0].name == "write_file" && calls[0].arguments_json == args[0] &&
+                      calls[1].name == "ping" && calls[1].arguments_json == "{}",
+                  "final constrained calls differ from streamed deltas");
+        }
+        {
+            auto settings = settings_for();
+            settings.constrained_calls = true;
+            OutputSession session(std::move(settings));
+            std::vector<TokenId> tokens{ids.tool_calls};
+            append(tokens, encode_text(tokenizer, "write_file"));
+            tokens.push_back(ids.args);
+            append(tokens, encode_text(tokenizer, "{\"path\":\"half"));
+            const auto dec = session.preview_model(tokens, static_cast<std::uint32_t>(tokens.size()),
+                                                   FinishReason::OutputLimit);
+            check(dec.finish_reason == FinishReason::OutputLimit, "cut constrained call did not hit limit");
+            const PublishedOutput out = session.commit_preview();
+            check(!out.tool_calls().empty() && out.tool_calls().front().name == "write_file" &&
+                      !out.tool_calls().front().complete,
+                  "cut constrained call did not publish partial delta");
+            check(!session.has_tool_calls(), "incomplete cut call must not enter take_tool_calls");
+        }
+        // Constrained tool-call edge cases: multi-token speculative round, second call cut behind a
+        // completed first call, preview_terminal (cancel) mid-call, non-EOS custom stop_token mid-call,
+        // discard_preview rollback, lone-surrogate replacement, and missing args control token rejection.
+        {
+            // Multi-token round with two parallel calls + lone high surrogate replacement.
+            auto settings = settings_for();
+            settings.constrained_calls = true;
+            OutputSession session(std::move(settings));
+            std::vector<TokenId> tokens{ids.tool_calls};
+            append(tokens, encode_text(tokenizer, "alpha"));
+            tokens.push_back(ids.args);
+            append(tokens, encode_text(tokenizer, "{\"s\":\"\\uD83D\"}"));
+            tokens.push_back(ids.tool_calls);
+            append(tokens, encode_text(tokenizer, "beta"));
+            tokens.push_back(ids.args);
+            append(tokens, encode_text(tokenizer, "{\"k\":1}"));
+            tokens.push_back(ids.eos);
+            const auto dec = session.preview_model(tokens, 1000, FinishReason::OutputLimit);
+            check(dec.finish_reason == FinishReason::StopToken && dec.accepted_tokens == tokens.size(),
+                  "multi-token constrained round did not finish at EOS");
+            const PublishedOutput out = session.commit_preview();
+            check(out.tool_calls().size() == 2 && out.tool_calls()[0].index == 0 &&
+                      out.tool_calls()[0].name == "alpha" &&
+                      out.tool_calls()[0].arguments == "{\"s\":\"\\ufffd\"}" && out.tool_calls()[0].complete &&
+                      out.tool_calls()[1].index == 1 && out.tool_calls()[1].name == "beta" &&
+                      out.tool_calls()[1].arguments == "{\"k\":1}" && out.tool_calls()[1].complete,
+                  "multi-token parallel constrained deltas or lone-surrogate replacement mismatch");
+            const auto calls = session.take_tool_calls();
+            check(calls.size() == 2 && calls[0].arguments_json == "{\"s\":\"\\ufffd\"}" &&
+                      calls[1].arguments_json == "{\"k\":1}",
+                  "multi-token final calls differ from streamed deltas");
+        }
+        {
+            // Second call cut behind a completed first call + preview_terminal mid-call.
+            auto settings = settings_for();
+            settings.constrained_calls = true;
+            OutputSession session(std::move(settings));
+            std::vector<TokenId> tokens{ids.tool_calls};
+            append(tokens, encode_text(tokenizer, "ping"));
+            tokens.push_back(ids.args);
+            append(tokens, encode_text(tokenizer, "{}"));
+            tokens.push_back(ids.tool_calls);
+            append(tokens, encode_text(tokenizer, "write_file"));
+            tokens.push_back(ids.args);
+            append(tokens, encode_text(tokenizer, "{\"path\":\"partial"));
+            const auto dec = session.preview_model(tokens, 1000, FinishReason::OutputLimit);
+            check(dec.finish_reason == FinishReason::None, "unterminated second call finished early");
+            const PublishedOutput mid = session.commit_preview();
+            check(mid.tool_calls().size() == 2 && mid.tool_calls()[0].complete && !mid.tool_calls()[1].complete,
+                  "second-call-in-progress deltas mismatch");
+            const auto term = session.preview_terminal(FinishReason::Cancelled);
+            check(term.finish_reason == FinishReason::Cancelled, "preview_terminal mid-call failed");
+            (void)session.commit_preview();
+            const auto calls = session.take_tool_calls();
+            check(calls.size() == 1 && calls[0].name == "ping" && calls[0].arguments_json == "{}",
+                  "completed first call lost or incomplete second call included after cancel");
+        }
+        {
+            // Non-EOS custom stop_token mid-call ends cleanly with StopToken instead of throwing logic_error.
+            auto settings = settings_for();
+            settings.constrained_calls = true;
+            const std::vector<TokenId> stop_ids = encode_text(tokenizer, "HALT");
+            check(!stop_ids.empty(), "failed to encode custom stop token");
+            const TokenId custom_stop = stop_ids.front();
+            settings.policy.token_ids.push_back(custom_stop);
+            OutputSession session(std::move(settings));
+            std::vector<TokenId> tokens{ids.tool_calls};
+            append(tokens, encode_text(tokenizer, "write_file"));
+            tokens.push_back(ids.args);
+            append(tokens, encode_text(tokenizer, "{\"path\":\"a"));
+            tokens.push_back(custom_stop);
+            const auto dec = session.preview_model(tokens, 1000, FinishReason::OutputLimit);
+            check(dec.finish_reason == FinishReason::StopToken, "non-EOS stop_token mid-call did not stop cleanly");
+            const PublishedOutput out = session.commit_preview();
+            check(out.tool_calls().size() == 1 && out.tool_calls()[0].name == "write_file" &&
+                      !out.tool_calls()[0].complete,
+                  "non-EOS stop_token mid-call did not preserve partial delta");
+            check(!session.has_tool_calls(), "non-EOS stop_token cut call must stay out of take_tool_calls");
+        }
+        {
+            // discard_preview rollback during a streamed call leaves committed state intact.
+            auto settings = settings_for();
+            settings.constrained_calls = true;
+            OutputSession session(std::move(settings));
+            std::vector<TokenId> head{ids.tool_calls};
+            append(head, encode_text(tokenizer, "ping"));
+            head.push_back(ids.args);
+            append(head, encode_text(tokenizer, "{\"a\":"));
+            (void)session.preview_model(head, 1000, FinishReason::OutputLimit);
+            (void)session.commit_preview();
+            std::vector<TokenId> bad = encode_text(tokenizer, "999}");
+            bad.push_back(ids.eos);
+            (void)session.preview_model(bad, 1000, FinishReason::OutputLimit);
+            session.discard_preview();
+            std::vector<TokenId> good = encode_text(tokenizer, "1}");
+            good.push_back(ids.eos);
+            const auto dec = session.preview_model(good, 1000, FinishReason::OutputLimit);
+            check(dec.finish_reason == FinishReason::StopToken, "post-discard continuation failed");
+            (void)session.commit_preview();
+            const auto calls = session.take_tool_calls();
+            check(calls.size() == 1 && calls[0].arguments_json == "{\"a\":1}",
+                  "discard_preview polluted committed constrained call state");
+        }
+        {
+            // Missing args control token must be rejected when constrained_calls is enabled.
+            auto settings = settings_for();
+            settings.constrained_calls = true;
+            settings.controls.args     = -1;
+            bool rejected = false;
+            try {
+                OutputSession bad(std::move(settings));
+                (void)bad;
+            } catch (const std::invalid_argument&) { rejected = true; }
+            check(rejected, "constrained_calls with controls.args < 0 was not rejected");
+        }
         std::cout << (failures == 0 ? "nemochonk output session: ok\n" : "nemochonk output session: FAIL\n");
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

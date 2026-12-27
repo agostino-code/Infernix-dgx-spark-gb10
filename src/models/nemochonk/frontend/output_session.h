@@ -64,6 +64,7 @@ public:
         tool_calls_.clear();
     }
     void append(OutputChannel channel, std::string_view text);
+    void append(ToolCallDelta step);
 
 private:
     std::vector<OutputDelta> values_;
@@ -84,8 +85,10 @@ public:
         // the session previews/commits, including injected thinking-control tokens.
         std::shared_ptr<text::GrammarSession> grammar;
         // False when tool_choice == None (suppresses tool-call extraction).
-        bool parse_tool_calls = true;
-        bool parallel_calls   = true;
+        bool parse_tool_calls  = true;
+        bool parallel_calls    = true;
+        // Turn grammar enforces well-formed [TOOL_CALLS]name[ARGS]{...}: stream arguments live.
+        bool constrained_calls = false;
         // The prompt ends with the template's thinking opener (never for the Mistral format): the
         // reply starts in the reasoning channel. Otherwise it starts in the content channel and
         // may open reasoning with [THINK].

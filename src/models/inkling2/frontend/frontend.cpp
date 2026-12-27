@@ -699,8 +699,9 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const 
     settings.thinking_control = impl_->thinking_control;
     // tool_choice none: the turn makes no call (its grammar has none, or, free, a call is text).
     settings.tools         = tool_choice.mode == ToolChoiceMode::None ? nullptr : prompt.data().tools;
-    settings.grammar       = std::move(matcher);
-    settings.answer_opened = prompt.data().answer_opened;
+    settings.grammar           = std::move(matcher);
+    settings.answer_opened     = prompt.data().answer_opened;
+    settings.constrained_calls = tools.has_value() && settings.tools != nullptr;
     // Calls written in the XML notation the model drifts into (candidates JC-01: 18 of 50 calls on Basalt #540's
     // probe): the turn's callable tools (the policy's, or every declared one when the calls are free), strict ones
     // left out.
