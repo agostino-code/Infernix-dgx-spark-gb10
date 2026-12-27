@@ -440,6 +440,34 @@ int main() {
                   "a capped image is downscaled to the whole cells within its long-side cap");
             check(budget.count_tokens(low) == capped.token_ids().size(), "count_tokens counts the capped image");
         }
+        // N-gram copy sources from tool results (JSON-string spelled for Inkling 2 tool arguments).
+        {
+            PromptInput with_tool;
+            with_tool.messages.push_back(
+                {.role = infernix::ChatRole::User, .parts = {{.text = "Read and edit the file."}}});
+            with_tool.messages.push_back(
+                {.role = infernix::ChatRole::Assistant,
+                 .tool_calls = {{.id = "c1", .name = "read_file", .arguments_json = R"({"path":"a.cpp"})"}}});
+            const std::string pad(64, 'x');
+            with_tool.messages.push_back(
+                {.role = infernix::ChatRole::Tool,
+                 .parts = {{.text = "int x;\n\treturn \"a\";" + pad + "\n1: alpha\n2: beta\n3: gamma\n"}},
+                 .tool_call_id = "c1"});
+            const ink::PreparedPrompt disabled = frontend.prepare(with_tool);
+            check(disabled.data().listings.empty(), "listings populated when ngram_sources_enabled is false");
+            const ink::Frontend ngram_frontend(resources, {.max_context = 8192, .ngram_sources_enabled = true});
+            const ink::PreparedPrompt enabled = ngram_frontend.prepare(with_tool);
+            check(enabled.data().listings.size() == 2,
+                  "expected plain JSON-escaped + numbered listing copy sources on Inkling 2");
+            if (enabled.data().listings.size() == 2) {
+                const std::string s0 = ngram_frontend.detokenize(enabled.data().listings[0]);
+                const std::string s1 = ngram_frontend.detokenize(enabled.data().listings[1]);
+                check(s0.find(R"(\n\treturn \"a\";)") != std::string::npos,
+                      "Inkling 2 plain tool output was not JSON-string escaped");
+                check(s1 == R"(alpha\nbeta\ngamma\n)",
+                      "Inkling 2 numbered listing copy source was not stripped and JSON-string escaped");
+            }
+        }
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;
