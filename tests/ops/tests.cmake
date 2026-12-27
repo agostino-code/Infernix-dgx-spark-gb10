@@ -282,6 +282,11 @@ infernix_add_family_op_test(infernix_speculative_tree_test FAMILY sampling
 infernix_add_family_op_test(infernix_gumbel_speculation_test FAMILY sampling
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gumbel_speculation.cpp"
   LIBRARIES infernix_ops)
+
+# The DSpine2 drafter's Ops (Qwen4-35B-A3B's Tencent drafter) against FP64 oracles of their formulas.
+infernix_add_family_op_test(infernix_dspine2_test FAMILY sampling
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dspine2.cpp"
+  LIBRARIES infernix_ops)
 set_tests_properties(infernix_speculative_tree_test PROPERTIES TIMEOUT 600)
 add_test(NAME infernix_speculative_tree_fp32_test COMMAND ${infernix_speculative_tree_test_COMMAND} --fp32-logits)
 set_tests_properties(infernix_speculative_tree_fp32_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)

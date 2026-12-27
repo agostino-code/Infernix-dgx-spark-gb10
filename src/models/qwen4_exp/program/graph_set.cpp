@@ -138,7 +138,7 @@ void ProgramImpl::capture_graph_set() {
             }
             if (mtp_) {
                 take(mtp_catch_graph(batch, 1), [&] { mtp_catch_body(batch, 1); });
-            } else if (dflash2_) {
+            } else if (keeps_context(plan_, batch)) {
                 take(dflash_context_graphs_[static_cast<std::size_t>(batch - 1) * max_width_],
                      [&] { drafter_->materialize(dflash2_context_call(batch, 1)); });
             }
@@ -195,8 +195,8 @@ void ProgramImpl::capture_graph_set() {
             } else if (dflash2_) {
                 if (dflash2_should_capture_proposal(batch, dflash2_rows_, kDFlashPairMaxDrafts,
                                                     kMultiRowMaxDrafts, neural_k())) {
-                    const execution::DFlash2ProposalCall call = dflash2_proposal_call(batch);
-                    take(dflash_propose_graphs_[static_cast<std::size_t>(batch - 1)], [&] { drafter_->propose(call); });
+                    current = &dflash_propose_graphs_[static_cast<std::size_t>(batch - 1)];
+                    run_proposal(batch);
                 }
             }
         }

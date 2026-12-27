@@ -377,7 +377,11 @@ void ProgramImpl::walk_mixer(std::size_t c, std::uint32_t l) {
     execution::ForwardBatch fb = walk_batch(c);
     if (dflash2_ && plan_.dflash2_config->causal && l > 0) {
         const auto& taps = plan_.dflash2_config->target_layer_ids;
-        if (std::find(taps.begin(), taps.end(), l - 1U) != taps.end()) {
+        const bool tap_attn_mix =
+            std::find(taps.begin(), taps.end(), l - 1U) != taps.end();
+        const bool tap_dspine_iq =
+            plan_.dspine2 && c_.layer_types[l] == MixerKind::Attention && l >= 23U;
+        if (tap_attn_mix || tap_dspine_iq) {
             const std::int32_t T    = walk_.offsets.back() + walk_.widths.back();
             const std::int32_t from = T - std::min(T, static_cast<std::int32_t>(plan_.dflash2_config->window));
             const std::int32_t lo   = walk_.offsets[c];
@@ -419,6 +423,16 @@ void ProgramImpl::walk_moe(std::size_t g, std::uint32_t l) {
         const bool logits_here = prompt_end && c + 1 == walk_.widths.size();
         Tensor logits                 = head_logits(1);
         execution::ForwardBatch chunk = walk_batch(c);
+        if (plan_.dspine2 && logits_here) {
+            const std::int32_t T    = walk_.offsets.back() + walk_.widths.back();
+            const std::int32_t from = T - std::min(T, static_cast<std::int32_t>(plan_.dflash2_config->window));
+            const std::int32_t lo   = walk_.offsets[c];
+            const std::int32_t hi   = lo + walk_.widths[c];
+            const std::int32_t a    = std::max(lo, from);
+            if (a < hi) {
+                chunk.draft_features = dflash_feature_columns(plan_.dflash_round_columns + (a - from), hi - a);
+            }
+        }
         Tensor chunk_residual         = walk_residual(c, c + 1);
         forward_->begin_call(chunk, logits_here ? &logits : nullptr);
         forward_->finish(chunk, chunk_residual, logits_here ? &logits : nullptr);
