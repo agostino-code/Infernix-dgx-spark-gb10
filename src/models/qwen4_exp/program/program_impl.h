@@ -3065,10 +3065,9 @@ public:
                                 (batch == 2 ? (mtp_ || dflash2_) : (dflash2_ && batch > 2 && batch <= dflash2_rows_));
         std::int32_t pair_k = 0;
         if (pair_round) {
+            const std::int32_t fixed_w = dspine2_fixed_width(batch);
             const std::int32_t dflash_cap =
-                (plan_.dspine2 && options_.auto_draft_length && kDSpineMultiRowWidth > 0)
-                    ? std::min(kDFlashPairMaxDrafts, kDSpineMultiRowWidth)
-                    : kDFlashPairMaxDrafts;
+                fixed_w > 0 ? std::min(kDFlashPairMaxDrafts, fixed_w) : kDFlashPairMaxDrafts;
             pair_k = dflash2_ ? dflash2_batch_max_drafts(batch, dflash_cap,
                                                          kMultiRowMaxDrafts, neural_k())
                               : choose_pair_draft_length(lanes_[lanes[0]], lanes_[lanes[1]]);
@@ -3360,12 +3359,13 @@ public:
                     // A multi-row DFlash2 round verifies one width across its drafter rows, chosen from
                     // all rows' drafts (dflash2_pair_width); its drafter rows keep at most that many.
                     const auto rows = static_cast<std::size_t>(batch);
-                    if (plan_.dspine2 && kDSpineMultiRowWidth > 0) {
+                    const std::int32_t fixed_w = dspine2_fixed_width(batch);
+                    if (fixed_w > 0) {
                         std::int32_t available = 0;
                         for (std::int32_t b = 0; b < batch; ++b) {
                             if (!from_ngram_[b]) { available = std::max(available, extents[b]); }
                         }
-                        shared_k = std::min(kDSpineMultiRowWidth, available);
+                        shared_k = std::min(fixed_w, available);
                     } else {
                         shared_k = dflash2_pair_width(std::span<const std::uint32_t>(lanes.data(), rows),
                                                       std::span<const std::int32_t>(extents.data(), rows));
@@ -7009,6 +7009,13 @@ private:
             }
         }
         upload_pinned(configs_.p, configs, sizeof(ops::SamplingConfig) * batch, s);
+        bool all_raw_greedy = !compact_accept && !constrained && !any_branch_gate;
+        for (std::int32_t b = 0; b < batch && all_raw_greedy; ++b) {
+            const ops::SamplingConfig& sc = configs[b];
+            all_raw_greedy = !(sc.temperature > 0.0F) && sc.presence_penalty == 0.0F &&
+                             sc.frequency_penalty == 0.0F && !runtime::dry_active(sc) &&
+                             sc.mask.words == nullptr && sc.forbidden_token < 0;
+        }
         Tensor drafts(spec_device(spec_layout_.drafts), DType::I32, {K, batch});
         Tensor extents(spec_device(spec_layout_.extents), DType::I32, {batch});
         if (any_branch_gate) {
@@ -7127,7 +7134,9 @@ private:
                 ops::speculative_accept_sparse_tree(
                     target.view({W, batch}), logits.view({vocab_, W, batch}), drafts, candidates, q, extents,
                     tree_rows_dev, lengths, anchors, licensed, counts, accepted, accepted_path, accepted_branch,
-                    token_domain_, static_cast<const ops::SamplingConfig*>(configs_.p), *work_, s);
+                    token_domain_, static_cast<const ops::SamplingConfig*>(configs_.p), *work_, s,
+                    ops::SpeculativeAcceptExecutionEnvelope{
+                        .all_rows_greedy_without_penalties = all_raw_greedy});
             }
         } else if (dflash_sampled) {
             constexpr std::int32_t C = ops::kSparseSpeculativeCandidates;
@@ -7210,10 +7219,12 @@ private:
                 {.update_token_counts = true});
         } else {
             auto scope = work_->scope();
-            ops::speculative_accept_greedy_drafts(target.view({W, batch}), logits.view({vocab_, W, batch}), drafts,
-                                                  extents, lengths, anchors, licensed, counts, accepted,
-                                                  token_domain_, static_cast<const ops::SamplingConfig*>(configs_.p),
-                                                  *work_, s);
+            ops::speculative_accept_greedy_drafts(
+                target.view({W, batch}), logits.view({vocab_, W, batch}), drafts, extents, lengths,
+                anchors, licensed, counts, accepted, token_domain_,
+                static_cast<const ops::SamplingConfig*>(configs_.p), *work_, s,
+                ops::SpeculativeAcceptExecutionEnvelope{
+                    .all_rows_greedy_without_penalties = all_raw_greedy});
         }
         CUDA_CHECK(cudaMemcpyAsync(spec_host(spec_layout_.licensed), licensed.data,
                                    4ULL * (spec_layout_.commit - spec_layout_.licensed), cudaMemcpyDeviceToHost, s));
@@ -9578,7 +9589,7 @@ private:
         std::array<cudaEvent_t, 2> split_events{};
         cudaStream_t commit_stream = nullptr;        // graphed DFlash2 commit's fold/tails/PLE
         std::array<cudaEvent_t, 2> commit_events{};  // its fork and join
-        std::array<cudaEvent_t, 4> dspine2_events{};
+        std::array<cudaEvent_t, 9> dspine2_events{};
     };
     OverlapResources overlap_;
     std::unique_ptr<WeightsAhead> weights_ahead_;
@@ -9724,11 +9735,14 @@ private:
     static inline const std::int32_t kDFlashPairMaxDrafts =
         std::clamp(static_cast<std::int32_t>(policy_double("INFERNIX_DFLASH_PAIR_MAX_DRAFTS", 8.0)), 0,
                    kPairMaxDraftsCapacity);
-    // DSpine2 multi-row rounds: the D-Cut width policy still carries DFlash2's pair proposal/width
-    // priors. A fixed-width llama-benchy sweep on GB10 (FastQ-RHT16, 2026-12-21) chose 4 drafts a
-    // row at c4/c8, and an interleaved A/B against the D-Cut auto policy measured +5% (c4) and
-    // +11% (c8); c2 was equal. A positive value fixes the shared multi-row width (capped by the
-    // available drafts) and caps the proposal extents to it; 0 restores the D-Cut policy (A/B).
+    // DSpine2 two-row (pair) width: 0 uses adaptive D-Cut (up to 7 drafts/row, matching DFlash2's
+    // pair cap; measured +12%..+16% at c=2 greedy while shrinking automatically on sampled text).
+    // A positive value fixes batch == 2 to that width (A/B override).
+    static inline const std::int32_t kDSpinePairWidth =
+        std::clamp(static_cast<std::int32_t>(policy_double("INFERNIX_DSPINE_PAIR_WIDTH", 0.0)), 0,
+                   kPairMaxDraftsCapacity);
+    // DSpine2 multi-row rounds (batch >= 3): a fixed-width llama-benchy sweep on GB10 chose 4
+    // drafts a row at c4/c8 (+5% c4, +11% c8 over D-Cut); 0 restores D-Cut (A/B).
     static inline const std::int32_t kDSpineMultiRowWidth =
         std::clamp(static_cast<std::int32_t>(policy_double("INFERNIX_DSPINE_MULTIROW_WIDTH", 4.0)), 0,
                    kPairMaxDraftsCapacity);
@@ -9829,12 +9843,17 @@ private:
 
     // The neural drafter's most drafts per round (MTP's or DFlash2's), and whether a lane drafts.
     [[nodiscard]] std::int32_t neural_k() const noexcept { return mtp_ ? mtp_k_ : dflash_k_; }
+    // The fixed draft width for a DSpine2 multi-row round (0 = adaptive D-Cut).
+    [[nodiscard]] std::int32_t dspine2_fixed_width(std::int32_t batch) const noexcept {
+        if (!plan_.dspine2 || !options_.auto_draft_length || batch <= 1) { return 0; }
+        return batch == 2 ? kDSpinePairWidth : kDSpineMultiRowWidth;
+    }
     // The DSpine2 multi-row proposal's drafts: fixed width when enabled (the proposal and its
     // candidates are laid out at this stride), else the full dflash_k_.
     [[nodiscard]] std::int32_t dspine2_propose_k(std::int32_t batch) const noexcept {
-        if (plan_.dspine2 && options_.auto_draft_length && kDSpineMultiRowProposalCap &&
-            kDSpineMultiRowWidth > 0 && batch > 1) {
-            return std::min(dflash_k_, kDSpineMultiRowWidth);
+        const std::int32_t fixed_w = dspine2_fixed_width(batch);
+        if (kDSpineMultiRowProposalCap && fixed_w > 0) {
+            return std::min(dflash_k_, fixed_w);
         }
         return dflash_k_;
     }

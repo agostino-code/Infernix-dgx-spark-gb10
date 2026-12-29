@@ -209,10 +209,17 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     }
     const auto qwen4_load = [&](bool stream_experts) {
         auto load = models::load_options(options, models::Architecture::Qwen4Exp);
-        if (options.purpose == EnginePurpose::Generation && options.fast_paths && !options.lossless) {
-            const auto fp_config = models::qwen4_exp::fast_path_configuration(reader.directory(), load, options.kv_cache);
-            load.lm_head_screen  = models::qwen4_exp::fast_path_applies(FastPath::ScreenedLmHead, fp_config, options) &&
-                                  models::qwen4_exp::fast_path_qualified(FastPath::ScreenedLmHead, fp_config);
+        if (options.purpose == EnginePurpose::Generation && !options.lossless) {
+            bool screened_head_default = false;
+            if (options.fast_paths) {
+                const auto fp_config = models::qwen4_exp::fast_path_configuration(reader.directory(), load, options.kv_cache);
+                screened_head_default = models::qwen4_exp::fast_path_applies(FastPath::ScreenedLmHead, fp_config, options) &&
+                                        models::qwen4_exp::fast_path_qualified(FastPath::ScreenedLmHead, fp_config);
+            }
+            // DSpine2 Pass 1 screens candidates with screen/output_head without altering target verification
+            // (which stays on the exact head unless FastPath::ScreenedLmHead is selected).
+            load.lm_head_screen = screened_head_default ||
+                                  (load.dspine() && options.speculative.proposal_head != ProposalHead::Optimized);
         }
         load.stream_experts = stream_experts;
         load.device_experts = device_experts;
@@ -383,9 +390,17 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         options.speculative.backend == SpeculativeBackend::Mtp &&
         (options.fast_paths || std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(),
                                          FastPath::SampledMtpDrafts) != options.fast_path_candidates.end());
-    // screened-lm-head's graphs and compact buffers: only when the LM head's screen was bound
-    // (--fast-path screened-lm-head; the path is unqualified by default).
-    program_options.screened_lm_head = plan.has_output_head_screen();
+    // screened-lm-head's graphs and compact buffers: only when target verification itself screens the
+    // LM head (--fast-path screened-lm-head or a qualified configuration), not when DSpine2 alone
+    // loads screen/output_head for Pass 1.
+    const auto base_load = qwen4_load(false);
+    program_options.screened_lm_head =
+        plan.has_output_head_screen() &&
+        (base_load.screened_lm_head ||
+         (options.fast_paths &&
+          models::qwen4_exp::fast_path_qualified(
+              FastPath::ScreenedLmHead,
+              models::qwen4_exp::fast_path_configuration(reader.directory(), base_load, options.kv_cache))));
     // fp16-gdn-state / bf16-gdn-state's smaller pool likewise.
     program_options.fp16_gdn_state = std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(),
                                                FastPath::Fp16GdnState) != options.fast_path_candidates.end();

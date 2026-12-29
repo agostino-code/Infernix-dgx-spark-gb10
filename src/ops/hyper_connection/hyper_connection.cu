@@ -1334,10 +1334,17 @@ void hc_mix_from_normalized(const Tensor& normalized, const Weight& down, const 
                             std::int32_t streams, std::int32_t rank, std::int32_t T, std::int32_t hidden,
                             Tensor& x, Tensor* inject, WorkspaceArena& workspace, cudaStream_t stream,
                             LinearRoutes routes = LinearRoutes::Exact) {
-    Tensor z = workspace.alloc(DType::BF16, {down.n, T});
-    linear(normalized, down, z, policy, workspace, stream, routes);
     Tensor m = workspace.alloc(DType::BF16, {rank, T});
-    hyper_connection_gates(z, rank, streams, m, inject, stream);
+    if (!column_invariant(policy) && aligned_16(normalized.data) &&
+        hc_down_from_norm_q8_mma_supported(down, hidden, streams, rank, T)) {
+        // Single-pass Q8 down + fused gates from pre-normalized Rn (T = 9..48): reads down Q8 weights
+        // once across all columns without redundant per-tile RMSNorm or separate gates_kernel.
+        hc_down_from_norm_q8_mma(normalized, down, streams, rank, m, inject, stream);
+    } else {
+        Tensor z = workspace.alloc(DType::BF16, {down.n, T});
+        linear(normalized, down, z, policy, workspace, stream, routes);
+        hyper_connection_gates(z, rank, streams, m, inject, stream);
+    }
     if (hc_up_collapse_supported(up, hidden, streams, T)) {
         // Q8 W_up beyond the fused decode route: u stays in the MMA tile (bit-identical, §19.3.23).
         hc_up_collapse(m, up, normalized, streams, x, stream);

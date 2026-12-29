@@ -1235,11 +1235,14 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
     const bool has_tree    = batch.verify != nullptr && batch.verify->tree_rows.data != nullptr;
     const bool replay_conv = batch.verify != nullptr && !has_tree && batch.width <= ops::kGdnReplayConvMaxWidth &&
                              NK == 16 && (NV == 32 || NV == 48) && DK == 128 && DV == 128;
+    const bool replay_tree_conv =
+        batch.verify != nullptr && has_tree && batch.width <= ops::kGdnReplayTreeConvMaxWidth &&
+        NK == 16 && (NV == 32 || NV == 48) && DK == 128 && DV == 128;
     // Verification and prefill chunks evaluate the gates once for their recurrence; decode evaluates
     // them inside the recurrent update, except a GGUF import's (its third input holds A itself), whose
     // decode takes them from gdn_gating_direct too.
     Tensor gate, beta;
-    if (!replay_conv && (batch.verify != nullptr || batch.width > 1 || g.a_direct)) {
+    if (!replay_conv && !replay_tree_conv && (batch.verify != nullptr || batch.width > 1 || g.a_direct)) {
         gate = work_.alloc(DType::FP32, {NV, T});
         beta = work_.alloc(DType::FP32, {NV, T});
         if (g.a_direct) {
@@ -1249,7 +1252,7 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
         }
     }
 
-    if (!fused_conv && !replay_conv) {
+    if (!fused_conv && !replay_conv && !replay_tree_conv) {
         q = work_.alloc(DType::BF16, {KW, T});
         k = work_.alloc(DType::BF16, {KW, T});
         v = work_.alloc(DType::BF16, {VW, T});
@@ -1265,6 +1268,18 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
                                                 ab.slice(0, NV, NV), p.a_log, p.dt_bias, g.a_direct, scale,
                                                 layer.recurrent, batch.slots, records.key, records.value, records.gate,
                                                 o_rows, s);
+    } else if (replay_tree_conv) {
+        if (batch.verify->valid_columns == nullptr) {
+            throw std::logic_error("Qwen4Exp GDN: tree verification requires valid_columns");
+        }
+        const std::int32_t Wd = batch.width, B = batch.batch;
+        auto layer    = state_.gdn->layer_view(index);
+        Tensor o_rows = o.view({DV, NV, Wd, B});
+        const Tensor valid_cols(const_cast<std::int32_t*>(batch.verify->valid_columns), DType::I32, {B});
+        ops::gated_delta_net_replay_record_conv(qkv.view({C, Wd, B}), p.convolution, layer.conv, ab.slice(0, 0, NV),
+                                                ab.slice(0, NV, NV), p.a_log, p.dt_bias, g.a_direct, scale,
+                                                layer.recurrent, valid_cols, batch.slots, batch.verify->tree_rows,
+                                                records.key, records.value, records.gate, o_rows, s);
     } else if (batch.verify != nullptr) {
         // Speculative verification: the convolution and recurrence run from the live states
         // without changing them, and the recurrence's inputs are recorded for the commit fold.
@@ -1770,15 +1785,20 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
         CUDA_CHECK(cudaEventRecord(experts_.shared_events[3], experts_.shared_stream));
     }
     const bool early_shared = side && !early && source.staging_slots == 0 && !streamed_chunk;
-    if (early_shared) {
-        CUDA_CHECK(cudaEventRecord(experts_.shared_events[0], s));
-        CUDA_CHECK(cudaStreamWaitEvent(experts_.shared_stream, experts_.shared_events[0], 0));
-    }
     const Tensor* rows[] = {&p.router, &p.shared_score};
     if (fast_.router_mma && T >= kRouterMmaMinColumns) {
         ops::projection_fp32_router_mma(x, rows, logits, s);
     } else {
         ops::projection_fp32(x, rows, logits, s);
+    }
+    // Start device-resident shared-expert work immediately after the router finishes rather than
+    // before it: launching 64-CTA shared_swiglu alongside the router fills all 48 GB10 SMs before
+    // route_dispatch becomes eligible and stalls 1-CTA route_dispatch for ~11 us/layer. Forking
+    // here lets higher-priority compute launch route_dispatch immediately on SM 0 while lower-
+    // priority shared_stream fills the remaining 47 idle SMs during route_dispatch and wide::plan.
+    if (early_shared) {
+        CUDA_CHECK(cudaEventRecord(experts_.shared_events[0], s));
+        CUDA_CHECK(cudaStreamWaitEvent(experts_.shared_stream, experts_.shared_events[0], 0));
     }
     if (!route_plans) { ops::moe_route_dispatch(logits, K, routing, dispatch, route_log, s); }
     if (route_tap != nullptr &&

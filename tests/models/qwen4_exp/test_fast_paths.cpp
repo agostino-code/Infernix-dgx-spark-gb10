@@ -627,10 +627,13 @@ int main() {
     // registered on every configuration, and it couples the rows of its rounds.
     infernix::EngineOptions dflash2 = options;
     dflash2.speculative.backend     = infernix::SpeculativeBackend::DFlash2;
+    infernix::EngineOptions dspine  = options;
+    dspine.speculative.backend      = infernix::SpeculativeBackend::DSpine;
     failures += check(q::fast_path_applies(FastPath::DFlash2Pairs, dense8, dflash2) &&
+                          q::fast_path_applies(FastPath::DFlash2Pairs, dense8, dspine) &&
                           !q::fast_path_applies(FastPath::DFlash2Pairs, dense8, mtp) &&
                           !q::fast_path_applies(FastPath::DFlash2Pairs, dense8, options),
-                      "dflash2-pairs applies with the DFlash2 drafter only");
+                      "dflash2-pairs applies with the DFlash2 and DSpine drafters only");
     failures += check(!q::fast_path_applies(FastPath::AdaptiveSpeculation, dense8, dflash2),
                       "adaptive-speculation (MTP pairs) does not apply with the DFlash2 drafter");
     for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
@@ -873,6 +876,13 @@ int main() {
         failures += check(!infernix::models::load_options(df_opt, infernix::models::Architecture::Qwen4Exp).proposal_head_screen,
                           "proposal_head_screen is false for DFlash2");
 
+        infernix::EngineOptions ds_opt = mtp_opt;
+        ds_opt.speculative.backend     = infernix::SpeculativeBackend::DSpine;
+        failures += check(infernix::models::load_options(ds_opt, infernix::models::Architecture::Qwen4Exp).proposal_head_screen,
+                          "proposal_head_screen is true for Qwen4Exp Generation DSpine Optimized");
+        failures += check(q::fast_path_applies(FastPath::UniverTrees, dense8, ds_opt),
+                          "univer-trees applies for Qwen4Exp Generation DSpine");
+
         infernix::EngineOptions mtp_score = mtp_opt;
         mtp_score.purpose                 = infernix::EnginePurpose::CausalScoring;
         failures += check(!infernix::models::load_options(mtp_score, infernix::models::Architecture::Qwen4Exp).proposal_head_screen,
@@ -997,6 +1007,8 @@ int main() {
     {
         infernix::EngineOptions dflash2  = options;
         dflash2.speculative.backend      = infernix::SpeculativeBackend::DFlash2;
+        infernix::EngineOptions dspine   = options;
+        dspine.speculative.backend       = infernix::SpeculativeBackend::DSpine;
         infernix::EngineOptions mtp      = options;
         mtp.speculative.backend          = infernix::SpeculativeBackend::Mtp;
         infernix::EngineOptions none     = options;
@@ -1004,6 +1016,7 @@ int main() {
         const FastPathConfiguration dense{DenseKernels::Q8, false, KvCacheStorage::Int8Group64};
         const FastPathConfiguration w4dense{DenseKernels::Nvfp4, true, KvCacheStorage::Int8Group64};
         failures += check(q::fast_path_applies(FastPath::BlockVerification, dense, dflash2) &&
+                              q::fast_path_applies(FastPath::BlockVerification, dense, dspine) &&
                               q::fast_path_applies(FastPath::BlockVerification, dense, mtp) &&
                               !q::fast_path_applies(FastPath::BlockVerification, dense, none) &&
                               !q::fast_path_qualified(FastPath::BlockVerification, dense) &&

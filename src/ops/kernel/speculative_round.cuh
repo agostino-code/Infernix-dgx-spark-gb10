@@ -189,11 +189,12 @@ __device__ __forceinline__ void speculative_check_targets_warp(const int* row_ta
     if (__ballot_sync(0xffffffffU, !finite) != 0U && lane == 0) { *nonfinite = 1; }
 }
 
-template <class Logit = __nv_bfloat16>
+template <class Logit = __nv_bfloat16, bool UpdateTokenCounts = false>
 __device__ __forceinline__ void speculative_sparse_warp_greedy(
     const int* target_tokens, const int* drafts, int* lengths, int* anchors, int* licensed_tokens,
     int* licensed_counts, int* accepted, int row, int extent, int k, const Logit* row_logits = nullptr,
-    int physical_rows = 0, std::int32_t* nonfinite = nullptr) {
+    int physical_rows = 0, std::int32_t* nonfinite = nullptr,
+    const SamplingConfig* config = nullptr) {
     const int lane = threadIdx.x & 31;
     int a          = extent;
     for (int base = 0; base < k; base += 32) {
@@ -204,10 +205,25 @@ __device__ __forceinline__ void speculative_sparse_warp_greedy(
         if (mask) a = min(a, base + __ffs(mask) - 1);
     }
     const int terminal = target_tokens[row * (k + 1) + a];
-    speculative_sparse_warp_store(drafts, k, row, a, terminal, lengths, anchors, licensed_tokens,
-                                  licensed_counts, accepted);
+    speculative_sparse_warp_store<UpdateTokenCounts>(drafts, k, row, a, terminal, lengths, anchors,
+                                                     licensed_tokens, licensed_counts, accepted,
+                                                     config);
     speculative_check_targets_warp(target_tokens + row * (k + 1), row_logits, physical_rows, a,
                                    nonfinite);
+}
+
+template <class Logit>
+__global__ __launch_bounds__(32) void speculative_accept_greedy_warp_kernel(
+    const int* target_tokens, const Logit* logits, const int* drafts,
+    const int* current_extents, int* lengths, int* anchors, int* licensed_tokens,
+    int* licensed_counts, int* accepted, const SamplingConfig* configs, int physical_rows, int k) {
+    pdl::enter();
+    const int row    = static_cast<int>(blockIdx.x);
+    const int extent = min(k, max(0, current_extents[row]));
+    speculative_sparse_warp_greedy<Logit, true>(
+        target_tokens, drafts, lengths, anchors, licensed_tokens, licensed_counts, accepted, row,
+        extent, k, logits + static_cast<std::int64_t>(row) * (k + 1) * physical_rows,
+        physical_rows, configs[row].nonfinite, &configs[row]);
 }
 
 template <class Logit>
@@ -1381,6 +1397,7 @@ __global__ __launch_bounds__(256) void speculative_accept_tree_warp_greedy_kerne
     int* licensed_counts, int* accepted, int* accepted_path, int* accepted_branch,
     const SpeculativeTreeRow* trees, const SamplingConfig* configs, int physical_rows,
     int columns) {
+    pdl::enter();
     const int row                  = threadIdx.x / 32;
     const SpeculativeTreeRow& tree = trees[row];
     const Logit* row_logits        = logits + static_cast<std::int64_t>(row) * columns * physical_rows;

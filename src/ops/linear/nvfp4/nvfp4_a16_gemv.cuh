@@ -28,20 +28,27 @@ static_assert(sizeof(Nvfp4CodePack<16>) == 8);
 static_assert(sizeof(Nvfp4CodePack<32>) == 16);
 
 template <Nvfp4CodeCache Cache, int Values>
-__device__ __forceinline__ Nvfp4CodePack<Values> load_nvfp4_codes(const std::uint8_t* pointer) {
+__device__ __forceinline__ Nvfp4CodePack<Values>
+load_nvfp4_codes(const std::uint8_t* pointer, std::uint64_t evict_policy = 0) {
     if constexpr (Cache == Nvfp4CodeCache::Default) {
+        (void)evict_policy;
         return load_vec<Nvfp4CodePack<Values>>(pointer);
+    } else if constexpr (Cache == Nvfp4CodeCache::EvictFirst) {
+        return ld_nc_na_evict_first_vec<Nvfp4CodePack<Values>>(pointer, evict_policy);
     } else if constexpr (Values == 8) {
+        (void)evict_policy;
         Nvfp4CodePack<Values> result;
         asm volatile("ld.global.cg.u32 %0, [%1];\n" : "=r"(result.words[0]) : "l"(pointer));
         return result;
     } else if constexpr (Values == 16) {
+        (void)evict_policy;
         Nvfp4CodePack<Values> result;
         asm volatile("ld.global.cg.v2.u32 {%0, %1}, [%2];\n"
                      : "=r"(result.words[0]), "=r"(result.words[1])
                      : "l"(pointer));
         return result;
     } else {
+        (void)evict_policy;
         Nvfp4CodePack<Values> result;
         asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];\n"
                      : "=r"(result.words[0]), "=r"(result.words[1]), "=r"(result.words[2]),
@@ -163,6 +170,10 @@ compute_nvfp4_rows(const __nv_bfloat16* x, const std::uint8_t* __restrict__ code
         Schedule::kValuesPerLane < 16 ? 1 : Schedule::kValuesPerLane / 16;
     static_assert((Geometry::kInputRows % kValuesPerPhase) == 0);
     const auto* activation_pairs = reinterpret_cast<const std::uint32_t*>(x);
+    std::uint64_t evict_policy   = 0;
+    if constexpr (Schedule::kCodeCache == Nvfp4CodeCache::EvictFirst) {
+        evict_policy = l2_evict_first_policy();
+    }
 
 #pragma unroll
     for (int phase = 0; phase < kPhases; ++phase) {
@@ -177,7 +188,7 @@ compute_nvfp4_rows(const __nv_bfloat16* x, const std::uint8_t* __restrict__ code
                 static_cast<std::int64_t>(parent_rows[local_row]) * Geometry::kCodeBytesPerRow +
                 phase * (kValuesPerPhase / 2) + lane * (Schedule::kValuesPerLane / 2);
             row_codes[local_row] = load_nvfp4_codes<Schedule::kCodeCache, Schedule::kValuesPerLane>(
-                codes + code_offset);
+                codes + code_offset, evict_policy);
         }
 
         std::uint32_t rht_words[8];
@@ -257,17 +268,31 @@ nvfp4_stage_a16_scales(const std::uint8_t* scales,
         stage_nvfp4_scales<Geometry, Schedule>(scales, shared, tile,
                                                within * (Schedule::kBlockRows / 4));
     } else if constexpr (Schedule::kScaleAccess == Nvfp4ScaleAccess::StagedRaw) {
-        for (int item = threadIdx.x; item < Schedule::kBlockRows * Geometry::kScaleTilesPerRow;
-             item += Schedule::kThreads) {
-            const int local  = item / Geometry::kScaleTilesPerRow,
-                      group  = (item % Geometry::kScaleTilesPerRow) * 4;
-            const int parent = nvfp4_a16_parent_row<Schedule>(block, local, rows, policy);
-            cp_async<4>(shared.raw_scales + local * Geometry::kGroupsPerRow + group,
-                        scales + nvfp4_scale_offset<Geometry>(parent, group));
+        if constexpr (Schedule::kCodeCache == Nvfp4CodeCache::EvictFirst) {
+            const std::uint64_t evict_policy = l2_evict_first_policy();
+            for (int item = threadIdx.x; item < Schedule::kBlockRows * Geometry::kScaleTilesPerRow;
+                 item += Schedule::kThreads) {
+                const int local  = item / Geometry::kScaleTilesPerRow,
+                          group  = (item % Geometry::kScaleTilesPerRow) * 4;
+                const int parent = nvfp4_a16_parent_row<Schedule>(block, local, rows, policy);
+                *reinterpret_cast<std::uint32_t*>(shared.raw_scales + local * Geometry::kGroupsPerRow + group) =
+                    ld_nc_na_evict_first_vec<std::uint32_t>(
+                        scales + nvfp4_scale_offset<Geometry>(parent, group), evict_policy);
+            }
+            __syncthreads();
+        } else {
+            for (int item = threadIdx.x; item < Schedule::kBlockRows * Geometry::kScaleTilesPerRow;
+                 item += Schedule::kThreads) {
+                const int local  = item / Geometry::kScaleTilesPerRow,
+                          group  = (item % Geometry::kScaleTilesPerRow) * 4;
+                const int parent = nvfp4_a16_parent_row<Schedule>(block, local, rows, policy);
+                cp_async<4>(shared.raw_scales + local * Geometry::kGroupsPerRow + group,
+                            scales + nvfp4_scale_offset<Geometry>(parent, group));
+            }
+            cp_commit();
+            cp_wait<0>();
+            __syncthreads();
         }
-        cp_commit();
-        cp_wait<0>();
-        __syncthreads();
     }
 }
 

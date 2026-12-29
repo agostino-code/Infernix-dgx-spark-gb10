@@ -57,7 +57,8 @@ void launch_recurrent_record(const Tensor& q, const Tensor& k, const Tensor& v, 
 
 // gated_delta_net_replay_record_conv (validated by the caller): the record kernel computing its q, k, v from qkv
 // by the causal convolution and its gates from a, b, A_log and dt_bias.
-inline constexpr std::int32_t kRecordConvMaxWidth = kGdnReplayConvMaxWidth;
+inline constexpr std::int32_t kRecordConvMaxWidth     = kGdnReplayConvMaxWidth;
+inline constexpr std::int32_t kRecordTreeConvMaxWidth = kGdnReplayTreeConvMaxWidth;
 
 struct RecordConvInputs {
     const Tensor& qkv;
@@ -73,6 +74,11 @@ struct RecordConvInputs {
 void launch_recurrent_record_conv(const RecordConvInputs& inputs, std::int32_t qk_heads, float scale,
                                   const Tensor& ssm_states, const Tensor& initial_state_slots, Tensor& key_record,
                                   Tensor& value_record, Tensor& gate_record, Tensor& out, cudaStream_t stream);
+
+void launch_recurrent_tree_record_conv(const RecordConvInputs& inputs, std::int32_t qk_heads, float scale,
+                                       const Tensor& ssm_states, const Tensor& valid_columns,
+                                       const Tensor& initial_state_slots, const Tensor& tree_rows, Tensor& key_record,
+                                       Tensor& value_record, Tensor& gate_record, Tensor& out, cudaStream_t stream);
 
 // Verification-tree replay (see recurrent_tree_walk_kernel; with closed_form,
 // recurrent_tree_closed_form_kernel); valid_columns is required.

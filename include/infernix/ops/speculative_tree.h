@@ -164,7 +164,8 @@ void speculative_accept_sparse_tree(const Tensor& target_tokens, const Tensor& l
                                     Tensor& licensed_counts, Tensor& accepted_drafts,
                                     Tensor& accepted_path, Tensor& accepted_branch,
                                     std::int32_t token_domain, const SamplingConfig* configs,
-                                    WorkspaceArena& workspace, cudaStream_t stream);
+                                    WorkspaceArena& workspace, cudaStream_t stream,
+                                    SpeculativeAcceptExecutionEnvelope envelope = {});
 
 /**
  * Op: speculative_accept_compact_sparse_tree

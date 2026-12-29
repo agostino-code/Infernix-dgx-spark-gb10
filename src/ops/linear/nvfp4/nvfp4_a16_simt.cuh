@@ -62,6 +62,10 @@ compute_nvfp4_simt_rows(const __nv_bfloat16* __restrict__ x, const std::uint8_t*
     constexpr int kGroupsPerLane =
         Schedule::kValuesPerLane < 16 ? 1 : Schedule::kValuesPerLane / 16;
     static_assert((Geometry::kInputRows % kValuesPerPhase) == 0);
+    std::uint64_t evict_policy = 0;
+    if constexpr (Schedule::kCodeCache == Nvfp4CodeCache::EvictFirst) {
+        evict_policy = l2_evict_first_policy();
+    }
 
 #pragma unroll Schedule::kPhaseUnroll
     for (int phase = 0; phase < kPhases; ++phase) {
@@ -100,7 +104,7 @@ compute_nvfp4_simt_rows(const __nv_bfloat16* __restrict__ x, const std::uint8_t*
                 phase * (kValuesPerPhase / 2) + warp_in_row * (kValuesPerWarpPhase / 2) +
                 lane * Schedule::kPairsPerLane;
             row_codes[local_row] = load_nvfp4_codes<Schedule::kCodeCache, Schedule::kValuesPerLane>(
-                codes + code_offset);
+                codes + code_offset, evict_policy);
         }
 
         if constexpr (Schedule::kActivationAccess == Nvfp4SimtActivationAccess::TokenPacked) {

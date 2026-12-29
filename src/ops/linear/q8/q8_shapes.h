@@ -52,6 +52,17 @@ using Q8N248320K5120 = Q8LinearGeometry<248320, 5120>;
 [[nodiscard]] Q8Launch select_q8_n9216_k2048(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n8192_k2048(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n2048_k8192(std::int32_t tokens);
+// Qwen4-35B-A3B DSpine2 drafter Q8 shapes (GB10 cold-L2 retune).
+[[nodiscard]] Q8Launch select_q8_n256_k2048(std::int32_t tokens);
+[[nodiscard]] Q8Launch select_q8_n512_k2048(std::int32_t tokens);
+[[nodiscard]] Q8Launch select_q8_n768_k2048(std::int32_t tokens);
+[[nodiscard]] Q8Launch select_q8_n384_k2560(std::int32_t tokens);
+[[nodiscard]] Q8Launch select_q8_n512_k10240(std::int32_t tokens);
+[[nodiscard]] Q8Launch select_q8_n2048_k1024(std::int32_t tokens);
+[[nodiscard]] Q8Launch select_q8_n2048_k512(std::int32_t tokens);
+[[nodiscard]] Q8Launch select_q8_n2048_k384(std::int32_t tokens);
+[[nodiscard]] Q8Launch select_q8_n2048_k256(std::int32_t tokens);
+[[nodiscard]] Q8Launch select_q8_n2048_k128(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n10240_k2560(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n10240_k5120(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n12288_k2048(std::int32_t tokens);

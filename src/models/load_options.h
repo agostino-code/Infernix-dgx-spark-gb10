@@ -163,7 +163,7 @@ struct LoadOptions {
             .proposal_head_screen     = architecture == Architecture::Qwen4Exp &&
                                     options.purpose == EnginePurpose::Generation &&
                                     (options.speculative.backend == SpeculativeBackend::Mtp ||
-                                     !options.speculative.draft_model.empty()) &&
+                                     options.speculative.backend == SpeculativeBackend::DSpine) &&
                                     options.speculative.proposal_head == ProposalHead::Optimized,
             .lm_head_screen           = false,
             .screened_lm_head         = architecture == Architecture::Qwen4Exp && !options.lossless &&

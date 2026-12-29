@@ -384,6 +384,38 @@ void gated_delta_net_replay_record_conv(const Tensor& qkv, const Tensor& conv_we
                                                           out, stream);
 }
 
+void gated_delta_net_replay_record_conv(const Tensor& qkv, const Tensor& conv_weight, const Tensor& conv_states,
+                                        const Tensor& a, const Tensor& b, const Tensor& A_log, const Tensor& dt_bias,
+                                        bool a_direct, float scale, const Tensor& ssm_states,
+                                        const Tensor& valid_columns, const Tensor& initial_state_slots,
+                                        const Tensor& tree_rows, Tensor& key_record, Tensor& value_record,
+                                        Tensor& gate_record, Tensor& out, cudaStream_t stream) {
+    constexpr const char* kOp = "gated_delta_net_replay_record_conv";
+    if (key_record.ne[2] > detail::gated_delta_net::kRecordTreeConvMaxWidth) {
+        throw std::invalid_argument(std::string(kOp) + ": unsupported geometry");
+    }
+    validate_replay_record_conv(qkv, conv_weight, conv_states, a, b, A_log, dt_bias, scale, ssm_states,
+                                initial_state_slots, key_record, value_record, gate_record, out);
+    const std::int32_t rows = key_record.ne[3];
+    require_tensor(valid_columns, DType::I32, {rows}, 4, kOp, "valid columns");
+    validate_speculative_tree_rows(tree_rows, rows, kOp);
+    const std::array<MemoryRange, 4> outputs{tensor_range(key_record, kOp), tensor_range(value_record, kOp),
+                                             tensor_range(gate_record, kOp), tensor_range(out, kOp)};
+    const std::array<MemoryRange, 2> extra_inputs{tensor_range(valid_columns, kOp), tensor_range(tree_rows, kOp)};
+    for (const MemoryRange output : outputs) {
+        for (const MemoryRange input : extra_inputs) {
+            if (overlaps(output, input)) {
+                throw std::invalid_argument("gated_delta_net_replay_record_conv: outputs must not overlap inputs");
+            }
+        }
+    }
+    const detail::gated_delta_net::RecordConvInputs inputs{qkv, conv_weight, conv_states, a, b, A_log, dt_bias,
+                                                           a_direct};
+    detail::gated_delta_net::launch_recurrent_tree_record_conv(inputs, key_record.ne[1], scale, ssm_states,
+                                                               valid_columns, initial_state_slots, tree_rows,
+                                                               key_record, value_record, gate_record, out, stream);
+}
+
 void gated_delta_net_replay_record(const Tensor& q, const Tensor& k, const Tensor& v,
                                    const Tensor& g, const Tensor& beta, float scale,
                                    const Tensor& ssm_states, const Tensor& valid_columns,

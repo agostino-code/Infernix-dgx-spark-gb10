@@ -78,13 +78,4 @@ void launch_graph_gate(const float* value, double threshold, const std::int32_t*
     CUDA_CHECK(cudaGetLastError());
 }
 
-__global__ void graph_gate_draft_length_kernel(float* __restrict__ confidence, std::int32_t done,
-                                               std::int32_t most,
-                                               const GraphGateDraftLength* __restrict__ gate,
-                                               cudaGraphConditionalHandle handle) {
-    const bool keep = graph_gate_draft_length(confidence, done, most, *gate);
-    if (!keep && done < most) { confidence[done] = __int_as_float(0x7fc00000); }
-    cudaGraphSetConditional(handle, keep ? 1U : 0U);
-}
-
 } // namespace infernix
