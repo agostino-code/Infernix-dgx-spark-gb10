@@ -22,5 +22,11 @@ void projection_fp32_bf16_mma(const Tensor& x, const void* weight, int rows, Ten
 [[nodiscard]] bool projection_fp32_bf16_wide_mma_supported(int rows, int k) noexcept;
 void projection_fp32_bf16_wide_mma(const Tensor& x, const void* weight, int rows, int out_rows, float* out,
                                    cudaStream_t stream);
+// Fused router-mma + single trailing SIMT row (e.g. Qwen4Exp's shared_score row) for T < 64:
+// computes rows 0..rows-1 via sliced-K BF16 MMA and row `rows` via the exact SIMT lane-chunk
+// butterfly in one launch, preserving bit-exactness with projection_fp32 on the trailing row.
+void projection_fp32_bf16_wide_mma_with_tail(const Tensor& x, const void* weight, int rows,
+                                             const void* tail_weight, int out_rows, float* out,
+                                             cudaStream_t stream);
 
 } // namespace infernix::ops::detail

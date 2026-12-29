@@ -33,8 +33,8 @@ void speculative_accept_greedy_drafts_launch(const Tensor& target_tokens, const 
                                              Tensor& lengths, Tensor& anchors,
                                              Tensor& licensed_tokens, Tensor& licensed_counts,
                                              Tensor& accepted, std::int32_t token_domain,
-                                             const SamplingConfig* configs, DeviceSpan workspace,
-                                             cudaStream_t stream);
+                                             const SamplingConfig* configs, bool raw_greedy,
+                                             DeviceSpan workspace, cudaStream_t stream);
 
 void speculative_accept_sparse_drafts_launch(
     const Tensor& target_tokens, const Tensor& logits, const Tensor& drafts,

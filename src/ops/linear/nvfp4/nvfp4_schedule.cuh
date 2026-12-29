@@ -13,6 +13,7 @@ enum class Nvfp4ScaleAccess : std::uint8_t {
 enum class Nvfp4CodeCache : std::uint8_t {
     Default,
     Streaming,
+    EvictFirst,
 };
 
 enum class Nvfp4SimtActivationAccess : std::uint8_t {

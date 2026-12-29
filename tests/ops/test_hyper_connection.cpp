@@ -538,7 +538,7 @@ void split_inject(cudaStream_t stream) {
         p.down_w, rows_w, p.up_w, policy, policy, kS, kRank, 129);
     infernix::WorkspaceArena ws(capacity);
     const std::vector<double> norm = p.norm_values(false);
-    for (const int T : {1, 5, 16, 17, 97, 129}) {
+    for (const int T : {1, 5, 16, 17, 48, 49, 97, 129}) {
         const auto r = residual(T, 5000U + static_cast<std::uint32_t>(T));
         Device rd(r.size() * 2), xd(static_cast<std::size_t>(kH) * T * 2), id(static_cast<std::size_t>(kS) * T * 4);
         t::cuda_check(cudaMemcpy(rd.p, r.data(), r.size() * 2, cudaMemcpyHostToDevice), "residual");
@@ -558,9 +558,11 @@ void split_inject(cudaStream_t stream) {
         compare(got, oracle(r, norm, down, kRank + kS, p.up_values, T), false, true, tag);
         check(ws.peak_used() <= capacity, tag + ": the workspace capacity covers it");
         // Without injects the caller runs hyper_connection_mix over down alone, within the same workspace; past the
-        // fused route's 16 columns it takes the same composed steps, so the same x.
+        // fused Q8 route's column cap it takes the same composed steps, so the same x.
         const Result plain = run(p, r, T, false, ws, stream);
-        if (T > 16) { check(plain.x == got.x, tag + ": x equals the composed mix over down alone"); }
+        if (T > infernix::ops::detail::kHcDownFromNormMaxColumnsQ8) {
+            check(plain.x == got.x, tag + ": x equals the composed mix over down alone");
+        }
         check(ws.peak_used() <= capacity, tag + ": the workspace capacity covers the mix over down alone");
     }
 }
@@ -827,7 +829,7 @@ INFERNIX_OP_TEST(hyper_connection) {
                 std::string(codec == Codec::Q8 ? "q8 " : (codec == Codec::Q4 ? "q4 " : "bf16 ")) +
                 (fp32_norm ? "fp32-norm " : "") + (inject ? "inject" : "no inject");
             const std::vector<double> norm = p.norm_values(fp32_norm);
-            for (const int T : {1, 4, 5, 8, 9, 16, 17, 64, 96, 97, 129, 193}) {
+            for (const int T : {1, 4, 5, 8, 9, 16, 17, 20, 24, 32, 40, 48, 49, 64, 96, 97, 129, 193}) {
                 const auto r     = residual(T, 1000U + static_cast<std::uint32_t>(T));
                 const Result got = run(p, r, T, inject, ws, stream, false, fp32_norm);
                 compare(got, oracle(r, norm, p.down_values, p.down_rows, p.up_values, T),
@@ -865,14 +867,30 @@ INFERNIX_OP_TEST(hyper_connection) {
                 check(same9, tag + ": a 9-column call equals the first nine of the 16-column call");
             }
             if (codec == Codec::Q4 || codec == Codec::Q8) {
+                const int cmp_t = codec == Codec::Q4 ? 16 : 8;
+                const std::vector<std::uint16_t> r_cmp(r16.begin(), r16.begin() + cmp_t * kW);
+                const Result ref_cmp = codec == Codec::Q4 ? all : run(p, r_cmp, cmp_t, inject, ws, stream, false, fp32_norm);
                 const std::vector<std::uint16_t> r5(r16.begin(), r16.begin() + 5 * kW);
                 const Result five = run(p, r5, 5, inject, ws, stream, false, fp32_norm);
-                const bool same5 = std::equal(five.x.begin(), five.x.end(), all.x.begin()) &&
-                                   (!inject || std::equal(five.inject.begin(), five.inject.end(), all.inject.begin()));
-                check(same5, tag + ": a 5-column MMA call equals the first five of the 16-column call");
+                const bool same5 = std::equal(five.x.begin(), five.x.end(), ref_cmp.x.begin()) &&
+                                   (!inject || std::equal(five.inject.begin(), five.inject.end(), ref_cmp.inject.begin()));
+                check(same5, tag + ": a 5-column MMA call equals the first five of the " + std::to_string(cmp_t) + "-column call");
                 const Result captured5 = run(p, r5, 5, inject, ws, stream, true, fp32_norm);
                 check(captured5.x == five.x && captured5.inject == five.inject,
                       tag + ": a graph-captured 5-column call equals the eager call");
+                if (codec == Codec::Q8) {
+                    const auto r48    = residual(48, 4242U);
+                    const Result all48 = run(p, r48, 48, inject, ws, stream, false, fp32_norm);
+                    const std::vector<std::uint16_t> r20(r48.begin(), r48.begin() + 20 * kW);
+                    const Result twenty = run(p, r20, 20, inject, ws, stream, false, fp32_norm);
+                    const bool same20 =
+                        std::equal(twenty.x.begin(), twenty.x.end(), all48.x.begin()) &&
+                        (!inject || std::equal(twenty.inject.begin(), twenty.inject.end(), all48.inject.begin()));
+                    check(same20, tag + ": a 20-column Q8 MMA call equals the first 20 of the 48-column call");
+                    const Result captured20 = run(p, r20, 20, inject, ws, stream, true, fp32_norm);
+                    check(captured20.x == twenty.x && captured20.inject == twenty.inject,
+                          tag + ": a graph-captured 20-column Q8 MMA call equals the eager call");
+                }
             }
             const Result captured = run(p, r9, 9, inject, ws, stream, true, fp32_norm);
             check(captured.x == nine.x && captured.inject == nine.inject, tag + ": a graph-captured call equals the eager call");

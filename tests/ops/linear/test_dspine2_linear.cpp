@@ -148,6 +148,7 @@ INFERNIX_OP_TEST(dspine2_linear) {
         {"q8 adapt_down", make_q8_g32_fp16_weight, 256, 2048, Kind::Silu, 1, rows},
         {"q8 adapt_up", make_q8_g32_fp16_weight, 2048, 256, Kind::Add, 1, rows},
         {"q8 clsm_gate_up", make_q8_g32_fp16_weight, 2048, 128, Kind::Clsm, 1, rows},
+        {"q8 read_gate_down", make_q8_g32_fp16_weight, 768, 2048, Kind::SwiGlu, 1, senders},
         {"q8 read_up", make_q8_g32_fp16_weight, 2048, 384, Kind::Add, 1, senders},
         {"q8 innov_down", make_q8_g32_fp16_weight, 384, 2560, Kind::Silu, 1, lanes},
         {"nvfp4 slot_down", make_nvfp4_weight, 3072, 4096, Kind::Silu, 6, lanes},

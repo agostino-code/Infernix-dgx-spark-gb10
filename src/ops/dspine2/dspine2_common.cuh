@@ -59,30 +59,44 @@ __device__ __forceinline__ float block_max(float x, float* shared) {
     return m;
 }
 
-// Values 8 c .. 8 c + 7 of a table row (DSpine2TableRows) in FP32: one 16-byte BF16 load, one 8-byte Q8 word and its
-// group's scale, or one bf16_p12 chunk decoded to its BF16 words.
-__device__ __forceinline__ void table_chunk(const DSpine2TableRows& t, int row, int c, float (&v)[8]) {
+// Values 8 c .. 8 c + 7 of a table row (DSpine2TableRows) in FP32, specialized on Fmt so BF16/Q8 kernels
+// never emit dynamic format branches or P12 escape-table ABI calls.
+template <DSpine2RowFormat Fmt>
+__device__ __forceinline__ void table_chunk_fmt(const DSpine2TableRows& t, int row, int c, float (&v)[8]) {
     const std::int64_t r = row;
-    if (t.format == DSpine2RowFormat::Q8) {
+    if constexpr (Fmt == DSpine2RowFormat::Q8) {
         const uint2 codes = reinterpret_cast<const uint2*>(static_cast<const std::int8_t*>(t.values) + r * t.row_pad)[c];
         const float scale = __half2float(static_cast<const __half*>(t.scales)[r * (t.row_pad / 32) + c / 4]);
         const auto* q     = reinterpret_cast<const std::int8_t*>(&codes);
 #pragma unroll
         for (int k = 0; k < 8; ++k) v[k] = static_cast<float>(q[k]) * scale;
-        return;
-    }
-    uint4 w;
-    if (t.format == DSpine2RowFormat::P12) {
-        const std::int64_t at = r * (t.row_pad / 8) + c;
+    } else if constexpr (Fmt == DSpine2RowFormat::P12) {
+        const std::int64_t at      = r * (t.row_pad / 8) + c;
         const detail::P12Row state = detail::p12_row(static_cast<const unsigned*>(t.scales), r);
-        w = detail::p12_decode_chunk(static_cast<const uint2*>(t.values)[at], static_cast<const unsigned*>(t.nibbles)[at],
-                                     state, c, static_cast<const unsigned*>(t.escapes));
-    } else {
-        w = reinterpret_cast<const uint4*>(static_cast<const bf16*>(t.values) + r * t.row_pad)[c];
-    }
-    const auto* e = reinterpret_cast<const bf16*>(&w);
+        const uint4 w              = detail::p12_decode_chunk(static_cast<const uint2*>(t.values)[at],
+                                                              static_cast<const unsigned*>(t.nibbles)[at], state, c,
+                                                              static_cast<const unsigned*>(t.escapes));
+        const auto* e              = reinterpret_cast<const bf16*>(&w);
 #pragma unroll
-    for (int k = 0; k < 8; ++k) v[k] = __bfloat162float(e[k]);
+        for (int k = 0; k < 8; ++k) v[k] = __bfloat162float(e[k]);
+    } else {
+        const uint4 w = reinterpret_cast<const uint4*>(static_cast<const bf16*>(t.values) + r * t.row_pad)[c];
+        const auto* e = reinterpret_cast<const bf16*>(&w);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) v[k] = __bfloat162float(e[k]);
+    }
+}
+
+// Values 8 c .. 8 c + 7 of a table row (DSpine2TableRows) in FP32: one 16-byte BF16 load, one 8-byte Q8 word and its
+// group's scale, or one bf16_p12 chunk decoded to its BF16 words.
+__device__ __forceinline__ void table_chunk(const DSpine2TableRows& t, int row, int c, float (&v)[8]) {
+    if (t.format == DSpine2RowFormat::Q8) {
+        table_chunk_fmt<DSpine2RowFormat::Q8>(t, row, c, v);
+    } else if (t.format == DSpine2RowFormat::P12) {
+        table_chunk_fmt<DSpine2RowFormat::P12>(t, row, c, v);
+    } else {
+        table_chunk_fmt<DSpine2RowFormat::Bf16>(t, row, c, v);
+    }
 }
 
 // Eight BF16 values from a 16-byte aligned address, in FP32.

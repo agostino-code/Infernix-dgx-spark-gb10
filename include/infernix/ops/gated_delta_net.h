@@ -132,8 +132,9 @@ void gated_delta_net_replay_record(const Tensor& q, const Tensor& k, const Tenso
                                    Tensor& value_record, Tensor& gate_record, Tensor& out,
                                    cudaStream_t stream);
 
-// The widest call gated_delta_net_replay_record_conv takes.
-inline constexpr std::int32_t kGdnReplayConvMaxWidth = 32;
+// The widest call gated_delta_net_replay_record_conv takes (chain / verification-tree).
+inline constexpr std::int32_t kGdnReplayConvMaxWidth     = 32;
+inline constexpr std::int32_t kGdnReplayTreeConvMaxWidth = 16;
 
 /**
  * gated_delta_net_replay_record with its inputs' causal convolution and gates evaluated inside the same kernel:
@@ -151,6 +152,19 @@ void gated_delta_net_replay_record_conv(const Tensor& qkv, const Tensor& conv_we
                                         const Tensor& a, const Tensor& b, const Tensor& A_log, const Tensor& dt_bias,
                                         bool a_direct, float scale, const Tensor& ssm_states,
                                         const Tensor& initial_state_slots, Tensor& key_record, Tensor& value_record,
+                                        Tensor& gate_record, Tensor& out, cudaStream_t stream);
+
+/**
+ * Verification-tree form of gated_delta_net_replay_record_conv: bit for bit the composition
+ * causal_conv1d_silu_from_states_split(..., &tree_rows), gdn_gating (gdn_gating_direct when a_direct),
+ * and gated_delta_net_replay_record(..., valid_columns, initial_state_slots, tree_rows, ..., Walk)
+ * for T in [2, kGdnReplayTreeConvMaxWidth], without materializing q, k, v, g or beta.
+ */
+void gated_delta_net_replay_record_conv(const Tensor& qkv, const Tensor& conv_weight, const Tensor& conv_states,
+                                        const Tensor& a, const Tensor& b, const Tensor& A_log, const Tensor& dt_bias,
+                                        bool a_direct, float scale, const Tensor& ssm_states,
+                                        const Tensor& valid_columns, const Tensor& initial_state_slots,
+                                        const Tensor& tree_rows, Tensor& key_record, Tensor& value_record,
                                         Tensor& gate_record, Tensor& out, cudaStream_t stream);
 
 // How the tree form of gated_delta_net_replay_record computes its outputs.

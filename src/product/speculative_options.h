@@ -210,9 +210,11 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
     if (options.draft_tokens_auto && !speculation_requested(options)) {
         throw std::invalid_argument("--draft-tokens auto requires --spec mtp, dflash, dflash2 or auto");
     }
-    // With --spec auto it makes Qwen3.8-Flash-Next draft with DFlash2.
-    if (!options.draft_model.empty() && options.backend != SpeculativeBackend::DFlash2 && !options.backend_auto) {
-        throw std::invalid_argument("--draft-model is a DFlash2 drafter: it requires --spec dflash2 or auto");
+    // With --spec auto it makes Qwen3.8-Flash-Next draft with DFlash2 or DSpine2.
+    if (!options.draft_model.empty() && options.backend != SpeculativeBackend::DFlash2 &&
+        options.backend != SpeculativeBackend::DSpine && !options.backend_auto) {
+        throw std::invalid_argument(
+            "--draft-model is a DFlash2 or DSpine2 drafter: it requires --spec dflash2, dspine or auto");
     }
     if (options.draft_tree_paths < 2 || options.draft_tree_paths > 8) {
         throw std::invalid_argument("--draft-tree-paths must be in [2,8]");

@@ -33,9 +33,11 @@ constexpr int kLanePartials   = kIndexDim / 32; // products each lane accumulate
 
 // Scoring: a warp step reads kScoreStepBlocks pooled keys and, per column, reduce-scatters the
 // kScoreStepBlocks x kScoreHeadSlots = 32 lane partials of its dots.
-constexpr int kScoreThreads     = 256;
+// 4 warps/CTA (128 threads) with 3 CTAs/SM (~48 KiB static SMEM/SM) balances CTA occupancy at
+// short/mid context against per-CTA qs reload overhead.
+constexpr int kScoreThreads     = 128;
 constexpr int kScoreWarps       = kScoreThreads / 32;
-constexpr int kScoreCtasPerSm   = 2;
+constexpr int kScoreCtasPerSm   = 3;
 constexpr int kScoreStepBlocks  = 8;
 constexpr int kScoreHeadSlots   = 4;  // index heads (1..4; unused slots hold zero queries)
 constexpr int kScoreTileColumns = 16; // columns of one row scored from one key read

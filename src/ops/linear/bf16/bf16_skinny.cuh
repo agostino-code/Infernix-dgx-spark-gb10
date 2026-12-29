@@ -199,7 +199,7 @@ __global__ void __launch_bounds__(Warps * 32)
             const std::int32_t chunk = lane + 32 * i;
             if (chunk < chunks) {
 #pragma unroll
-                for (int r = 0; r < RowsPerWarp; ++r) { loaded[i][r] = __ldcs(rows[r] + chunk); }
+                for (int r = 0; r < RowsPerWarp; ++r) { loaded[i][r] = __ldg(rows[r] + chunk); }
             }
         }
         pdl::enter();
@@ -214,7 +214,7 @@ __global__ void __launch_bounds__(Warps * 32)
         uint4 w0[RowsPerWarp]{};
         if (lane < chunks) {
 #pragma unroll
-            for (int r = 0; r < RowsPerWarp; ++r) { w0[r] = __ldcs(rows[r] + lane); }
+            for (int r = 0; r < RowsPerWarp; ++r) { w0[r] = __ldg(rows[r] + lane); }
         }
         pdl::enter();
         const auto* __restrict__ x_tile =
@@ -223,7 +223,7 @@ __global__ void __launch_bounds__(Warps * 32)
         for (std::int32_t chunk = lane + 32; chunk < chunks; chunk += 32) {
             uint4 w[RowsPerWarp];
 #pragma unroll
-            for (int r = 0; r < RowsPerWarp; ++r) { w[r] = __ldcs(rows[r] + chunk); }
+            for (int r = 0; r < RowsPerWarp; ++r) { w[r] = __ldg(rows[r] + chunk); }
             accum_tile(x_tile, chunk, w);
         }
     }

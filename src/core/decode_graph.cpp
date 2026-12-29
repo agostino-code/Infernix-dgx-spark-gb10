@@ -94,66 +94,77 @@ void DecodeGraphDefinition::capture_gated_chain(
 
     cudaGraph_t chain = nullptr;
     CUDA_CHECK(cudaGraphCreate(&chain, 0));
-    // Body j is captured into `target`: the chain itself for j = 0, else the IF body that the gate
-    // after body j - 1 controls (owned by its conditional node, so by the chain).
-    cudaGraph_t target = chain;
-    // The chain graph's first IF node (steps > 1): the tail follows it.
-    cudaGraphNode_t first_conditional = nullptr;
     try {
-        for (std::int32_t j = 0; j < steps; ++j) {
-            CUDA_CHECK(cudaStreamBeginCaptureToGraph(stream, target, nullptr, nullptr, 0,
-                                                     cudaStreamCaptureModeThreadLocal));
-            cudaGraph_t next = nullptr;
-            try {
-                body(j);
-                // One step: the tail continues the same capture.
-                if (steps == 1 && tail) { tail(); }
-                if (j + 1 < steps) {
-                    cudaGraphConditionalHandle handle{};
-                    CUDA_CHECK(cudaGraphConditionalHandleCreate(&handle, target, 0, cudaGraphCondAssignDefault));
-                    gate(j, handle);
-                    cudaStreamCaptureStatus status   = cudaStreamCaptureStatusNone;
-                    cudaGraph_t captured             = nullptr;
-                    const cudaGraphNode_t* leaves    = nullptr;
-                    const cudaGraphEdgeData* edges   = nullptr;
-                    std::size_t count                = 0;
-                    CUDA_CHECK(cudaStreamGetCaptureInfo(stream, &status, nullptr, &captured, &leaves, &edges, &count));
+        // Create all conditional handles in the top-level `chain` graph with default value 0
+        // (cudaGraphCondAssignDefault) and attach every IF node as a flat sequential sibling in
+        // `chain` (piece0 -> IF_0 -> IF_1 -> ... -> tail). When gate j - 1 sets handle[j - 1] = 0,
+        // IF_{j-1} is skipped, so gate j never runs and handle[j] stays 0, skipping all subsequent
+        // IF nodes without incurring CUDA's nested-conditional double launch penalty.
+        std::vector<cudaGraphConditionalHandle> handles(static_cast<std::size_t>(steps - 1));
+        std::vector<cudaGraph_t> bodies(static_cast<std::size_t>(steps - 1), nullptr);
+        for (std::int32_t j = 0; j + 1 < steps; ++j) {
+            CUDA_CHECK(cudaGraphConditionalHandleCreate(&handles[static_cast<std::size_t>(j)], chain, 0,
+                                                        cudaGraphCondAssignDefault));
+        }
+
+        // Capture step 0, attach all flat sibling IF nodes in `chain`, and follow with `tail`.
+        CUDA_CHECK(cudaStreamBeginCaptureToGraph(stream, chain, nullptr, nullptr, 0,
+                                                 cudaStreamCaptureModeThreadLocal));
+        try {
+            body(0);
+            if (steps == 1) {
+                if (tail) { tail(); }
+            } else {
+                gate(0, handles[0]);
+                cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+                cudaGraph_t captured           = nullptr;
+                const cudaGraphNode_t* leaves  = nullptr;
+                const cudaGraphEdgeData* edges = nullptr;
+                std::size_t count              = 0;
+                CUDA_CHECK(cudaStreamGetCaptureInfo(stream, &status, nullptr, &captured, &leaves, &edges, &count));
+                cudaGraphNode_t prev = nullptr;
+                for (std::int32_t j = 0; j + 1 < steps; ++j) {
                     cudaGraphNodeParams params{};
                     params.type               = cudaGraphNodeTypeConditional;
-                    params.conditional.handle = handle;
+                    params.conditional.handle = handles[static_cast<std::size_t>(j)];
                     params.conditional.type   = cudaGraphCondTypeIf;
                     params.conditional.size   = 1;
                     cudaGraphNode_t node      = nullptr;
-                    CUDA_CHECK(cudaGraphAddNode(&node, captured, leaves, edges, count, &params));
-                    CUDA_CHECK(cudaStreamUpdateCaptureDependencies(stream, &node, nullptr, 1,
-                                                                   cudaStreamSetCaptureDependencies));
-                    next = params.conditional.phGraph_out[0];
-                    if (j == 0) { first_conditional = node; }
+                    if (j == 0) {
+                        CUDA_CHECK(cudaGraphAddNode(&node, captured, leaves, edges, count, &params));
+                    } else {
+                        CUDA_CHECK(cudaGraphAddNode(&node, captured, &prev, nullptr, 1, &params));
+                    }
+                    bodies[static_cast<std::size_t>(j)] = params.conditional.phGraph_out[0];
+                    prev                                = node;
                 }
-            } catch (...) {
-                // The capture's graph is `target`, which the chain owns: end it without destroying it.
-                cudaGraph_t ended = nullptr;
-                log_cuda_error("cudaStreamEndCapture(discard)", cudaStreamEndCapture(stream, &ended));
-                throw;
+                CUDA_CHECK(cudaStreamUpdateCaptureDependencies(stream, &prev, nullptr, 1,
+                                                               cudaStreamSetCaptureDependencies));
+                if (tail) { tail(); }
             }
-            cudaGraph_t captured = nullptr;
-            CUDA_CHECK(cudaStreamEndCapture(stream, &captured));
-            target = next;
+        } catch (...) {
+            cudaGraph_t ended = nullptr;
+            log_cuda_error("cudaStreamEndCapture(discard)", cudaStreamEndCapture(stream, &ended));
+            throw;
         }
-        if (steps > 1 && tail) {
-            // Back into the chain's graph behind its first IF node, which completes with every
-            // nested body.
-            CUDA_CHECK(cudaStreamBeginCaptureToGraph(stream, chain, &first_conditional, nullptr, 1,
+        cudaGraph_t captured_chain = nullptr;
+        CUDA_CHECK(cudaStreamEndCapture(stream, &captured_chain));
+
+        // Capture each conditional IF body j (runs body(j) and, if j + 1 < steps, sets top-level handles[j]).
+        for (std::int32_t j = 1; j < steps; ++j) {
+            cudaGraph_t target = bodies[static_cast<std::size_t>(j - 1)];
+            CUDA_CHECK(cudaStreamBeginCaptureToGraph(stream, target, nullptr, nullptr, 0,
                                                      cudaStreamCaptureModeThreadLocal));
             try {
-                tail();
+                body(j);
+                if (j + 1 < steps) { gate(j, handles[static_cast<std::size_t>(j)]); }
             } catch (...) {
                 cudaGraph_t ended = nullptr;
                 log_cuda_error("cudaStreamEndCapture(discard)", cudaStreamEndCapture(stream, &ended));
                 throw;
             }
-            cudaGraph_t captured = nullptr;
-            CUDA_CHECK(cudaStreamEndCapture(stream, &captured));
+            cudaGraph_t captured_body = nullptr;
+            CUDA_CHECK(cudaStreamEndCapture(stream, &captured_body));
         }
     } catch (...) {
         destroy_graph(chain);

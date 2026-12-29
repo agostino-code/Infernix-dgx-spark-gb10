@@ -43,6 +43,12 @@ constexpr std::array kShapes{
     shape<Q8N5120K25600>(select_q8_n5120_k25600),   shape<Q8N6144K5120>(select_q8_n6144_k5120),
     shape<Q8N9216K2048>(select_q8_n9216_k2048),     shape<Q8N12288K2048>(select_q8_n12288_k2048),
     shape<Q8N8192K2048>(select_q8_n8192_k2048),     shape<Q8N2048K8192>(select_q8_n2048_k8192),
+    // Qwen4-35B-A3B DSpine2 drafter Q8 shapes (GB10 cold-L2 retune).
+    ShapeEntry{256, 2048, select_q8_n256_k2048},    ShapeEntry{512, 2048, select_q8_n512_k2048},
+    ShapeEntry{768, 2048, select_q8_n768_k2048},    ShapeEntry{384, 2560, select_q8_n384_k2560},
+    ShapeEntry{512, 10240, select_q8_n512_k10240},  ShapeEntry{2048, 1024, select_q8_n2048_k1024},
+    ShapeEntry{2048, 512, select_q8_n2048_k512},    ShapeEntry{2048, 384, select_q8_n2048_k384},
+    ShapeEntry{2048, 256, select_q8_n2048_k256},    ShapeEntry{2048, 128, select_q8_n2048_k128},
     ShapeEntry{9856, 2048, select_q8_n9856_k2048, select_q8_n9856_k2048_fast},
     shape<Q8N14336K5120>(select_q8_n14336_k5120),   shape<Q8N17408K5120>(select_q8_n17408_k5120),
     shape<Q8N34816K5120>(select_q8_n34816_k5120),   shape<Q8N248320K5120>(select_q8_n248320_k5120, select_q8_n248320_k5120_invariant),

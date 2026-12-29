@@ -9,8 +9,9 @@
 #include "ops/linear/q8/q8_instances.cuh"
 #include "ops/linear/q8/q8_mma_launch.cuh"
 #include "ops/linear/q8/q8_simt_launch.cuh"
-#include "ops/linear/q8/q8_stream_launch.cuh"
+#include "ops/linear/q8/q8_sliced_k_launch.cuh"
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_epilogue.cuh"
+#include "ops/linear_swiglu/q8/q8_linear_swiglu_output.cuh"
 
 #include <algorithm>
 #include <array>
@@ -65,7 +66,16 @@ struct SwiGluFinish {
     }
 };
 
-// ---- Q8: the runtime-shape schedules, and [2048, 512]'s register-streamed ones -------------------------------------------
+struct Q8SwiGluFinish {
+    template <class Output>
+    __device__ __forceinline__ void store_fragment(const Output& output, int row, int col, float4 projected,
+                                                   int /*rows*/, int columns) const {
+        if (col < columns) output.store(row, col, dspine2_detail::silu(bfr(projected.x)) * bfr(projected.z));
+        if (col + 1 < columns) output.store(row, col + 1, dspine2_detail::silu(bfr(projected.y)) * bfr(projected.w));
+    }
+};
+
+// ---- Q8: matched 1:1 with shapes/dspine2_q8.cu so fused ops stay bit-identical to ops::linear + elementwise ----
 
 struct Shape {
     std::int32_t n, k;
@@ -74,27 +84,71 @@ struct Shape {
 constexpr std::array kQ8Shapes{Shape{512, 10240}, Shape{256, 2048}, Shape{2048, 256}, Shape{2048, 128},
                                Shape{2048, 384},  Shape{384, 2560}, Shape{2048, 512}};
 
-template <int MaxCols>
-using Stream512 = detail::Q8A16StreamSchedule<512, 4, 1, 4, MaxCols, MaxCols, detail::Q8StreamX::Shared, 2>;
-
 template <class Output>
 void q8_launch(const Tensor& x, const Weight& w, Output output, cudaStream_t stream) {
-    const auto p = detail::q8_linear_operands(x, w);
-    const detail::LinearIdentityEpilogue identity{};
+    using namespace detail;
+    using namespace detail::q8_instances;
+    const auto p = q8_linear_operands(x, w);
+    const LinearIdentityEpilogue identity{};
+    if (w.n == 256 && w.k == 2048) {
+        if (p.tokens <= 16) launch_q8_a16_sliced_k_mma<SlicedR16T16W16S1M2>(p, output, identity, stream);
+        else launch_q8_a16_sliced_k_mma<SlicedR16T16W8S2>(p, output, identity, stream);
+        return;
+    }
+    if (w.n == 384 && w.k == 2560) {
+        if (p.tokens <= 16) launch_q8_a16_sliced_k_mma<SlicedR16T16W8S2M1>(p, output, identity, stream);
+        else launch_q8_a16_sliced_k_mma<SlicedR16T16W8S2>(p, output, identity, stream);
+        return;
+    }
+    if (w.n == 512 && w.k == 10240) {
+        if (p.tokens == 1) launch_q8_a16_simt<SimtR8T4>(p, output, identity, stream);
+        else if (p.tokens <= 16) launch_q8_a16_sliced_k_mma<SlicedR16T16W8S2M1>(p, output, identity, stream);
+        else launch_q8_a16_sliced_k_mma<SlicedR16T16W8S2>(p, output, identity, stream);
+        return;
+    }
     if (w.n == 2048 && w.k == 512) {
-        if (p.tokens <= 4) {
-            detail::launch_q8_a16_stream<Stream512<4>>(p, output, identity, stream);
-        } else {
-            detail::launch_q8_a16_stream<Stream512<8>>(p, output, identity, stream);
-        }
+        if (p.tokens <= 16) launch_q8_a16_sliced_k_mma<SlicedR16T16W4S2>(p, output, identity, stream);
+        else if (p.tokens <= 32) launch_q8_a16_sliced_k_mma<SlicedR16T32W4S1>(p, output, identity, stream);
+        else launch_q8_a16_mma<MmaR16T32K128A1>(p, output, identity, stream);
+        return;
+    }
+    if (w.n == 2048 && w.k == 384) {
+        if (p.tokens <= 16) launch_q8_a16_sliced_k_mma<SlicedR16T16W4S1>(p, output, identity, stream);
+        else if (p.tokens <= 32) launch_q8_a16_sliced_k_mma<SlicedR16T32W8S1M2>(p, output, identity, stream);
+        else launch_q8_a16_mma<MmaR32T32K128A1>(p, output, identity, stream);
+        return;
+    }
+    if (w.n == 2048 && w.k == 256) {
+        if (p.tokens <= 16) launch_q8_a16_sliced_k_mma<SlicedR16T16W4S1>(p, output, identity, stream);
+        else if (p.tokens <= 32) launch_q8_a16_sliced_k_mma<SlicedR16T32W4S1>(p, output, identity, stream);
+        else launch_q8_a16_mma<MmaR32T64K128A1>(p, output, identity, stream);
+        return;
+    }
+    if (w.n == 2048 && w.k == 128) {
+        if (p.tokens <= 7) launch_q8_a16_sliced_k_mma<SlicedR16T16W4S1>(p, output, identity, stream);
+        else launch_q8_a16_mma<MmaR32T32K128A1>(p, output, identity, stream);
         return;
     }
     if (p.tokens <= 4) {
-        detail::launch_q8_a16_simt<detail::q8_instances::SimtR8T4>(p, output, identity, stream);
+        launch_q8_a16_simt<SimtR8T4>(p, output, identity, stream);
     } else if (p.tokens <= 8) {
-        detail::launch_q8_a16_simt<detail::q8_instances::SimtR8T8>(p, output, identity, stream);
+        launch_q8_a16_simt<SimtR8T8>(p, output, identity, stream);
     } else {
-        detail::launch_q8_a16_mma<detail::q8_instances::MmaR32T64>(p, output, identity, stream);
+        launch_q8_a16_mma<MmaR32T64>(p, output, identity, stream);
+    }
+}
+
+void q8_swiglu_launch(const Tensor& x, const Weight& w, bf16* out, cudaStream_t stream) {
+    using namespace detail;
+    using namespace detail::q8_instances;
+    const auto p = q8_linear_operands(x, w);
+    const LinearBf16Output product{out, 384};
+    const Q8SwiGluPairedRows<384> paired{};
+    const Q8SwiGluFinish epilogue{};
+    if (p.tokens <= 32) {
+        launch_q8_a16_sliced_k_mma<SlicedR16T16W8S2>(p, product, epilogue, stream, paired);
+    } else {
+        launch_q8_a16_sliced_k_mma<SlicedR16T16W4S2>(p, product, epilogue, stream, paired);
     }
 }
 
@@ -102,6 +156,10 @@ void q8_launch(const Tensor& x, const Weight& w, Output output, cudaStream_t str
 
 using Gemv = detail::Nvfp4A16GemvSchedule<8, 2, 16, 4, detail::Nvfp4ScaleAccess::StagedRaw,
                                           detail::Nvfp4CodeCache::Default, 2>;
+using GemvR4Direct = detail::Nvfp4A16GemvSchedule<4, 1, 16, 4, detail::Nvfp4ScaleAccess::Direct,
+                                                  detail::Nvfp4CodeCache::Default, 4>;
+using GemvEvictFirst = detail::Nvfp4A16GemvSchedule<8, 2, 16, 4, detail::Nvfp4ScaleAccess::StagedRaw,
+                                                    detail::Nvfp4CodeCache::EvictFirst, 2>;
 using Simt2 = detail::Nvfp4A16SimtSchedule<4, 1, 2, 16, 2, 1, detail::Nvfp4SimtActivationAccess::TokenPacked,
                                            detail::Nvfp4ScaleAccess::Direct, detail::Nvfp4CodeCache::Default, 1,
                                            detail::Nvfp4SimtBlockOrder::RowsContiguous, 1>;
@@ -118,7 +176,19 @@ void nvfp4_launch(const Tensor& x, const Weight& w, Output output, Epilogue epil
         launch_nvfp4_a16_sliced_k_mma<Schedule>(p, output, epilogue, stream, tile_rows);
     };
     if (p.tokens == 1) {
-        launch_nvfp4_a16_gemv<Nvfp4ScheduleInstance<Gemv, K>>(p, output, epilogue, stream, simt_rows);
+        // tail_gate_up (4096x6144 = 14.16 MB): evict-first keeps the other 13.68 MB of tail weights
+        // L2-resident across Steps 1..6 on GB10's 24 MiB L2 (identical FP32/BF16 arithmetic).
+        if constexpr (K == 6144 && TileRows::kPaired) {
+            launch_nvfp4_a16_gemv<Nvfp4ScheduleInstance<GemvEvictFirst, K>>(p, output, epilogue, stream, simt_rows);
+        } else if constexpr (K == 2048 && !TileRows::kPaired) {
+            // tail_output (2048x2048): 4-warp Direct schedule fills GB10's 48 SMs (-13.5% vs 8-warp StagedRaw).
+            launch_nvfp4_a16_gemv<Nvfp4ScheduleInstance<GemvR4Direct, K>>(p, output, epilogue, stream, simt_rows);
+        } else {
+            launch_nvfp4_a16_gemv<Nvfp4ScheduleInstance<Gemv, K>>(p, output, epilogue, stream, simt_rows);
+        }
+    } else if constexpr (K == 6144 && TileRows::kPaired) {
+        // tail_gate_up T=2..8: Sliced<8,16,2> is both faster than Simt2/Sliced<8,8,2> and L2 evict-first.
+        sliced.template operator()<Nvfp4SlicedInstance<8, 16, 2>>();
     } else if (p.tokens == 2) {
         launch_nvfp4_a16_simt<Nvfp4ScheduleInstance<Simt2, K, 2, true>>(p, output, epilogue, stream, simt_rows);
     } else if (p.tokens <= 8) {
@@ -161,7 +231,8 @@ bool nvfp4_fused(const Weight& w, std::int32_t columns, Kind kind) {
 bool dspine2_linear_fused(const Weight& w, std::int32_t columns, DSpine2Finish::Kind kind) noexcept {
     if (columns < 1) return false;
     if (w.qtype == QType::NVFP4) return nvfp4_fused(w, columns, kind);
-    if (w.qtype != QType::Q8_G32_FP16 || w.layout != QuantLayout::RowSplit || kind == Kind::SwiGlu) return false;
+    if (w.qtype != QType::Q8_G32_FP16 || w.layout != QuantLayout::RowSplit) return false;
+    if (kind == Kind::SwiGlu) return w.n == 768 && w.k == 2048 && columns <= 64;
     const bool shape = std::any_of(kQ8Shapes.begin(), kQ8Shapes.end(),
                                    [&](const Shape& s) { return s.n == w.n && s.k == w.k; });
     return shape && columns <= (w.k == 512 ? 8 : 64);
@@ -192,6 +263,7 @@ void dspine2_linear(const Tensor& x, const Weight& w, const DSpine2Finish& finis
         switch (finish.kind) {
         case Kind::Silu: q8_launch(x, w, silu_out, stream); return;
         case Kind::Add: q8_launch(x, w, add_out, stream); return;
+        case Kind::SwiGlu: q8_swiglu_launch(x, w, o, stream); return;
         default:
             q8_launch(x, w, ClsmOutput{o, a, static_cast<const float*>(finish.base_scale->data), rows}, stream);
             return;

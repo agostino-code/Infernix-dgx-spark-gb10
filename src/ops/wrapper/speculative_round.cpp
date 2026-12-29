@@ -225,7 +225,8 @@ void speculative_accept_greedy_drafts(const Tensor& target_tokens, const Tensor&
                                       Tensor& lengths, Tensor& anchors, Tensor& licensed_tokens,
                                       Tensor& licensed_counts, Tensor& accepted,
                                       std::int32_t token_domain, const SamplingConfig* configs,
-                                      WorkspaceArena& workspace, cudaStream_t stream) {
+                                      WorkspaceArena& workspace, cudaStream_t stream,
+                                      SpeculativeAcceptExecutionEnvelope envelope) {
     constexpr const char* op = "speculative_accept_greedy_drafts";
     const std::int32_t k     = drafts.ne[0];
     const std::int32_t batch = drafts.ne[1];
@@ -253,13 +254,16 @@ void speculative_accept_greedy_drafts(const Tensor& target_tokens, const Tensor&
     if (configs == nullptr) {
         throw std::invalid_argument("speculative_accept_greedy_drafts: configs must be non-null");
     }
-    auto scratch_scope = workspace.scope();
+    auto scratch_scope      = workspace.scope();
+    const bool raw_greedy   = envelope.all_rows_greedy_without_penalties;
     const std::size_t bytes =
-        speculative_accept_greedy_drafts_workspace_capacity_bytes(token_domain, k, k, batch, batch);
+        raw_greedy ? 0
+                   : speculative_accept_greedy_drafts_workspace_capacity_bytes(token_domain, k, k,
+                                                                               batch, batch);
     const DeviceSpan scratch = bytes == 0 ? DeviceSpan{} : workspace.alloc_bytes(bytes);
     detail::speculative_accept_greedy_drafts_launch(
         target_tokens, logits, drafts, current_extents, lengths, anchors, licensed_tokens,
-        licensed_counts, accepted, token_domain, configs, scratch, stream);
+        licensed_counts, accepted, token_domain, configs, raw_greedy, scratch, stream);
 }
 
 void speculative_accept_sparse_drafts(
@@ -352,7 +356,8 @@ void speculative_accept_sparse_tree(const Tensor& target_tokens, const Tensor& l
                                     Tensor& licensed_counts, Tensor& accepted_drafts,
                                     Tensor& accepted_path, Tensor& accepted_branch,
                                     std::int32_t token_domain, const SamplingConfig* configs,
-                                    WorkspaceArena& workspace, cudaStream_t stream) {
+                                    WorkspaceArena& workspace, cudaStream_t stream,
+                                    SpeculativeAcceptExecutionEnvelope envelope) {
     constexpr const char* op = "speculative_accept_sparse_tree";
     if (token_domain != kSparseTokenDomain) {
         throw std::invalid_argument("speculative_accept_sparse_tree: token_domain must be 248077");
@@ -384,13 +389,16 @@ void speculative_accept_sparse_tree(const Tensor& target_tokens, const Tensor& l
         throw std::invalid_argument("speculative_accept_sparse_tree: configs must be non-null");
     }
     auto scratch_scope      = workspace.scope();
-    const std::size_t bytes = speculative_accept_sparse_tree_workspace_capacity_bytes(
-        token_domain, columns, batch, batch);
-    const DeviceSpan scratch = workspace.alloc_bytes(bytes);
+    const bool raw_greedy   = envelope.all_rows_greedy_without_penalties;
+    const std::size_t bytes =
+        raw_greedy ? 0
+                   : speculative_accept_sparse_tree_workspace_capacity_bytes(token_domain, columns,
+                                                                             batch, batch);
+    const DeviceSpan scratch = bytes == 0 ? DeviceSpan{} : workspace.alloc_bytes(bytes);
     detail::speculative_accept_sparse_tree_launch(
         target_tokens, logits, drafts, candidate_ids, proposal_q, current_extents, tree_rows,
         round_lengths, round_anchors, licensed_tokens, licensed_counts, accepted_drafts,
-        accepted_path, accepted_branch, token_domain, configs, false, scratch, stream);
+        accepted_path, accepted_branch, token_domain, configs, raw_greedy, scratch, stream);
 }
 
 void speculative_accept_compact_sparse_tree(

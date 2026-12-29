@@ -564,22 +564,14 @@ void Parameters::derive_dspine2_tables() {
     const cudaStream_t s      = nullptr;
     const Tensor ids          = d.core_ids;
     {
-        DeviceBuffer gathered(8192ULL * H * 2);
         if (d.head_rows.format == ops::DSpine2RowFormat::Q8) {
-            std::vector<std::int32_t> host(8192);
-            CUDA_CHECK(cudaMemcpy(host.data(), ids.data, 4ULL * 8192, cudaMemcpyDeviceToHost));
-            const std::size_t scale_bytes = static_cast<std::size_t>(d.head_rows.row_pad) / 16;
-            for (std::int32_t i = 0; i < 8192; ++i) {
-                const std::size_t row = static_cast<std::size_t>(host[static_cast<std::size_t>(i)]);
-                CUDA_CHECK(cudaMemcpyAsync(head_codes + static_cast<std::size_t>(i) * padded,
-                                           static_cast<const std::byte*>(d.head_rows.values) + row * d.head_rows.row_pad,
-                                           static_cast<std::size_t>(padded), cudaMemcpyDeviceToDevice, s));
-                CUDA_CHECK(cudaMemcpyAsync(head_scales + static_cast<std::size_t>(i) * scale_bytes,
-                                           static_cast<const std::byte*>(d.head_rows.scales) + row * scale_bytes,
-                                           scale_bytes, cudaMemcpyDeviceToDevice, s));
+            if (d.head_rows.row_pad != padded) {
+                throw std::invalid_argument("the Q8 head's rows are not padded to 128");
             }
-            if (d.head_rows.row_pad != padded) { throw std::invalid_argument("the Q8 head's rows are not padded to 128"); }
-        } else {
+            ops::dspine2_gather_q8_rows(d.head_rows, ids, head_codes, head_scales, s);
+        }
+        DeviceBuffer gathered(8192ULL * H * 2);
+        if (d.head_rows.format != ops::DSpine2RowFormat::Q8) {
             Tensor rows(gathered.p, DType::BF16, {H, 8192});
             if (d.head_gather) {
                 dspine2_gather_head(d, ids, rows, s);

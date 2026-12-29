@@ -1455,6 +1455,344 @@ int test_pick(int B, bool sampled, int K = 64) {
            check("dspine2_pick confidence" + l, fgot, fref, kFp32Loose);
 }
 
+int test_causal_truncation_and_helpers() {
+    int failures = 0;
+    // 1. dspine2_gather_context optional h_prev (exact bit match against tap 7 at a - 1).
+    {
+        constexpr int capacity = 32, lanes = 2, W = 3, B = 2;
+        const std::vector<float> features = uniform(static_cast<std::size_t>(F) * W * B, 301, -2.0F, 2.0F);
+        const std::vector<int> positions{10, 11, 12, 0, 1, 2}, counts{3, 3}, slots{1, 0}, frontiers{13, 3};
+        DeviceBuffer df = to_device_bf16(features), dp = device_i32(positions), dc = device_i32(counts),
+                     ds = device_i32(slots), dfr = device_i32(frontiers);
+        DeviceBuffer dk(static_cast<std::size_t>(lanes) * capacity * (F / 2) * 2),
+            dv(static_cast<std::size_t>(lanes) * capacity * (F / 2) * 2);
+        dk.fill(0);
+        dv.fill(0);
+        const ops::DSpine2Ring ring{.k = dk.p, .v = dv.p, .capacity = capacity, .padded_capacity = capacity};
+        ops::dspine2_store_context(Tensor(df.p, DType::BF16, {F, W, B}), Tensor(dp.p, DType::I32, {W, B}),
+                                   Tensor(dc.p, DType::I32, {B}), Tensor(ds.p, DType::I32, {B}), ring, nullptr);
+        DeviceBuffer dt(6ULL * H * B * 2), db(static_cast<std::size_t>(H) * 6 * B * 2), dval(3ULL * B * 4),
+            diq(512ULL * B * 5 * 2), dprev(4ULL * B), dhp(static_cast<std::size_t>(H) * B * 2);
+        Tensor taps(dt.p, DType::BF16, {6 * H, B}), boundary(db.p, DType::BF16, {H, 3, B, 2}),
+            valid(dval.p, DType::I32, {3, B}), iq(diq.p, DType::BF16, {512, B, 5}), prev(dprev.p, DType::I32, {B}),
+            hp(dhp.p, DType::BF16, {H, B});
+        ops::dspine2_gather_context(ring, Tensor(dfr.p, DType::I32, {B}), Tensor(ds.p, DType::I32, {B}), taps,
+                                    boundary, valid, iq, prev, nullptr, &hp);
+        cuda_synchronize();
+        std::vector<float> hp_ref(static_cast<std::size_t>(H) * B);
+        for (int b = 0; b < B; ++b) {
+            const float* col = features.data() + (static_cast<std::size_t>(b) * W + 2) * F;
+            std::copy(col + 7 * H, col + 8 * H, hp_ref.begin() + static_cast<std::ptrdiff_t>(b) * H);
+        }
+        failures += check_bits("dspine2_gather_context h_prev", dhp, hp_ref);
+    }
+
+    // 2. dspine2_qsa_prepare at large RoPE positions (131072+) and active_rows = 4.
+    {
+        constexpr int B = 2, Ract = 4, N = Ract * B, QR = 8192;
+        const auto query = uniform(static_cast<std::size_t>(QR) * N, 302, -2.0F, 2.0F);
+        const auto kvin  = uniform(1024ULL * N, 303, -2.0F, 2.0F);
+        const auto qn = uniform(256, 304, -0.5F, 0.5F), kn = uniform(256, 305, -0.5F, 0.5F),
+                   qs = uniform(16ULL * 256, 306, -0.5F, 0.5F);
+        const std::vector<int> frontiers{131072, 262140};
+        DeviceBuffer dq = to_device_bf16(query), dkv = to_device_bf16(kvin), dqn = to_device_bf16(qn),
+                     dkn = to_device_bf16(kn), dqs = to_device_bf16(qs), dfr = device_i32(frontiers),
+                     dqo(4096ULL * N * 2), dko(512ULL * N * 2);
+        Tensor qo(dqo.p, DType::BF16, {256, 16, N}), ko(dko.p, DType::BF16, {256, 2, N});
+        const double eps = 1e-6;
+        ops::dspine2_qsa_prepare(Tensor(dq.p, DType::BF16, {QR, N}), Tensor(dkv.p, DType::BF16, {1024, N}),
+                                 Tensor(dfr.p, DType::I32, {B}), Tensor(dqn.p, DType::BF16, {256}),
+                                 Tensor(dkn.p, DType::BF16, {256}), Tensor(dqs.p, DType::BF16, {256, 16}),
+                                 static_cast<float>(eps), qo, ko, nullptr);
+        cuda_synchronize();
+        const auto prepare = [&](const float* src, const float* w, int position, const float* scale) {
+            double sq = 0;
+            for (int d = 0; d < 256; ++d) sq += double(src[d]) * src[d];
+            const double inv = 1.0 / std::sqrt(sq / 256 + eps);
+            std::vector<double> n(256), r(256);
+            for (int d = 0; d < 256; ++d) n[static_cast<std::size_t>(d)] = bfr(src[d] * inv * (1.0 + w[d]));
+            r = n;
+            for (int i = 0; i < 32; ++i) {
+                const double freq  = 1.0 / std::pow(1.0e7, 2.0 * i / 64.0), angle = position * freq;
+                const double c = std::cos(angle), s = std::sin(angle);
+                r[static_cast<std::size_t>(i)]      = bfr(n[static_cast<std::size_t>(i)] * c - n[static_cast<std::size_t>(i + 32)] * s);
+                r[static_cast<std::size_t>(i + 32)] = bfr(n[static_cast<std::size_t>(i + 32)] * c + n[static_cast<std::size_t>(i)] * s);
+            }
+            if (scale != nullptr)
+                for (int d = 0; d < 256; ++d) r[static_cast<std::size_t>(d)] = bfr(r[static_cast<std::size_t>(d)] * bfr(1.0 + scale[d]));
+            return r;
+        };
+        std::vector<double> qref, kref;
+        for (int col = 0; col < N; ++col) {
+            const int position = frontiers[static_cast<std::size_t>(col / Ract)] + col % Ract;
+            for (int h = 0; h < 16; ++h)
+                for (double v : prepare(query.data() + static_cast<std::size_t>(col) * QR + h * 512, qn.data(), position, qs.data() + h * 256))
+                    qref.push_back(v);
+            for (int g = 0; g < 2; ++g)
+                for (double v : prepare(kvin.data() + static_cast<std::size_t>(col) * 1024 + g * 256, kn.data(), position, nullptr))
+                    kref.push_back(v);
+        }
+        failures += check("dspine2_qsa_prepare large_pos R=4 q", from_device_bf16(dqo, qref.size()), qref, kBf16Chain) +
+                    check("dspine2_qsa_prepare large_pos R=4 k", from_device_bf16(dko, kref.size()), kref, kBf16Chain);
+    }
+
+    // 3. dspine2_conv_prepare with block_rows = 4 + fused boundary_src copy, and conv_finish with block_rows = 4.
+    {
+        constexpr int B = 2, Ract = 4, N = Ract * B, bcols = 3 * B;
+        const auto x = uniform(static_cast<std::size_t>(H) * N, 307, -2.0F, 2.0F);
+        const auto coef = uniform(512ULL * N, 308, -0.5F, 0.5F), base = uniform(4ULL * H, 309, -1.0F, 1.0F);
+        const auto steer = uniform(static_cast<std::size_t>(H) * N, 310, -1.0F, 1.0F);
+        const auto bsrc  = uniform(static_cast<std::size_t>(H) * bcols, 311, -1.5F, 1.5F);
+        const auto resid = uniform(static_cast<std::size_t>(H) * N, 312, -2.0F, 2.0F);
+        DeviceBuffer dx = to_device_bf16(x), dc = to_device_bf16(coef), db = to_device_bf16(base),
+                     dst = to_device_bf16(steer), dbs = to_device_bf16(bsrc), dr = to_device_bf16(resid),
+                     dout(static_cast<std::size_t>(H) * (N + bcols) * 2),
+                     dq(static_cast<std::size_t>(H) * (N + bcols) * 2), dkv(static_cast<std::size_t>(H) * N * 2);
+        Tensor tx(dx.p, DType::BF16, {H, N}), tc(dc.p, DType::BF16, {512, N}), tb(db.p, DType::BF16, {H, 2, 2}),
+            ts(dst.p, DType::BF16, {H, N}), out(dout.p, DType::BF16, {H, N + bcols}),
+            q(dq.p, DType::BF16, {H, N + bcols}), kv(dkv.p, DType::BF16, {H, N}), res(dr.p, DType::BF16, {H, N});
+        ops::dspine2_conv_prepare(tx, tc, tb, &ts, out, &q, &kv, nullptr, Ract, dbs.p, bcols);
+        ops::dspine2_conv_finish(tx, tc, tb, res, nullptr, 1e-6F, nullptr, nullptr, Ract);
+        cuda_synchronize();
+        const auto y = [&](int which, int col, int d) {
+            const int s = col % Ract, g = d / 16;
+            const double c0 = coef[static_cast<std::size_t>(col) * 512 + which * 256 + g];
+            const double c1 = coef[static_cast<std::size_t>(col) * 512 + which * 256 + 128 + g];
+            double v = (base[static_cast<std::size_t>(which * 2) * H + d] + c0) * x[static_cast<std::size_t>(col) * H + d];
+            if (s > 0) v += (base[static_cast<std::size_t>(which * 2 + 1) * H + d] + c1) * x[static_cast<std::size_t>(col - 1) * H + d];
+            return v;
+        };
+        std::vector<double> oref, qref, rref;
+        for (int col = 0; col < N; ++col) {
+            for (int d = 0; d < H; ++d) {
+                const double o = bfr(y(0, col, d)), st = steer[static_cast<std::size_t>(col) * H + d];
+                oref.push_back(o);
+                qref.push_back(bfr(o + st));
+                rref.push_back(bfr(resid[static_cast<std::size_t>(col) * H + d] + bfr(y(1, col, d))));
+            }
+        }
+        for (float v : bsrc) {
+            oref.push_back(v);
+            qref.push_back(v);
+        }
+        failures += check("dspine2_conv_prepare R=4+boundary out", from_device_bf16(dout, oref.size()), oref, kBf16) +
+                    check("dspine2_conv_prepare R=4+boundary q", from_device_bf16(dq, qref.size()), qref, kBf16Chain) +
+                    check("dspine2_conv_finish R=4 residual", from_device_bf16(dr, rref.size()), rref, kBf16Chain);
+    }
+
+    // 4. dspine2_qsa_attention with active_rows = 4 (Int8 & Nvfp4) and active_rows = 1 (BFloat16).
+    for (const auto [storage, Ract] : std::array<std::pair<KvCacheStorage, int>, 3>{
+             {{KvCacheStorage::Int8Group64, 4}, {KvCacheStorage::Nvfp4Group16, 4}, {KvCacheStorage::BFloat16, 1}}}) {
+        constexpr int B = 2, kPositions = 640;
+        const int N = Ract * B;
+        const std::vector<int> lengths_host{200, 500};
+        TargetKV kv = make_kv(storage, kPositions, 320 + static_cast<std::uint32_t>(storage) + Ract);
+        std::mt19937 rng(321 + Ract);
+        std::vector<int> positions(2048ULL * B, -1), tables(static_cast<std::size_t>(kv.pages) * B);
+        for (int b = 0; b < B; ++b) {
+            std::vector<int> all(kPositions);
+            std::iota(all.begin(), all.end(), 0);
+            std::shuffle(all.begin(), all.end(), rng);
+            std::copy(all.begin(), all.begin() + lengths_host[static_cast<std::size_t>(b)],
+                      positions.begin() + static_cast<std::ptrdiff_t>(b) * 2048);
+            for (int i = 0; i < kv.pages; ++i) tables[static_cast<std::size_t>(b) * kv.pages + i] = (i + 3 * b) % kv.pages;
+        }
+        const auto q = uniform(4096ULL * N, 322, -1.0F, 1.0F), bk = uniform(512ULL * N, 323, -1.0F, 1.0F);
+        const auto kvin = uniform(1024ULL * N, 324, -1.0F, 1.0F), query = uniform(8192ULL * N, 325, -3.0F, 3.0F);
+        const auto sink = uniform_f32(16, 326, -2.0F, 2.0F);
+        const std::vector<int> rows{0, 1};
+        DeviceBuffer dq = to_device_bf16(q), dbk = to_device_bf16(bk), dkvin = to_device_bf16(kvin),
+                     dquery = to_device_bf16(query), dsink = to_device_f32(sink), dpos = device_i32(positions),
+                     dlen = device_i32(lengths_host), dtab = device_i32(tables), drows = device_i32(rows),
+                     dscratch(ops::dspine2_qsa_attention_scratch_bytes(B)), dao(4096ULL * N * 2), dstats(32ULL * N * 4);
+        ops::DSpine2TargetKV target;
+        const bool bf16     = storage == KvCacheStorage::BFloat16;
+        const bool nv_key   = storage == KvCacheStorage::Nvfp4Group16;
+        const bool nv_value = nv_key;
+        const DType code    = bf16 ? DType::BF16 : storage == KvCacheStorage::Int8Group64 ? DType::I8 : DType::U8;
+        target.kv.k_pages   = Tensor(kv.k.p, code, {nv_key ? 128 : 256, 64, 2, kv.pages});
+        target.kv.v_pages   = Tensor(kv.v.p, bf16 ? DType::FP16 : code, {nv_value ? 128 : 256, 64, 2, kv.pages});
+        if (!bf16) {
+            target.kv.k_scale_pages =
+                Tensor(kv.ks.p, storage == KvCacheStorage::Int8Group64 ? DType::FP16 : DType::U8,
+                       {storage == KvCacheStorage::Int8Group64 ? 4 : 16, 64, 2, kv.pages});
+            target.kv.v_scale_pages = Tensor(kv.vs.p, DType::U8, {1, 64, 2, kv.pages});
+        }
+        target.kv.head_dim = 256, target.kv.num_kv_heads = 2, target.kv.storage = storage;
+        target.block_tables = Tensor(dtab.p, DType::I32, {kv.pages, B});
+        target.table_rows   = Tensor(drows.p, DType::I32, {B});
+        Tensor ao(dao.p, DType::BF16, {4096, N}), stats(dstats.p, DType::FP32, {32, N});
+        ops::dspine2_qsa_attention(Tensor(dq.p, DType::BF16, {256, 16, N}), Tensor(dbk.p, DType::BF16, {256, 2, N}),
+                                   Tensor(dkvin.p, DType::BF16, {1024, N}), Tensor(dquery.p, DType::BF16, {8192, N}),
+                                   target, Tensor(dpos.p, DType::I32, {2048, B}), Tensor(dlen.p, DType::I32, {B}),
+                                   Tensor(dsink.p, DType::FP32, {16}), dscratch.p, ao, stats, nullptr);
+        cuda_synchronize();
+        std::vector<double> aref(4096ULL * N), sref(32ULL * N);
+        for (int col = 0; col < N; ++col) {
+            const int b = col / Ract, s = col % Ract;
+            for (int h = 0; h < 16; ++h) {
+                const int g = h / 8;
+                const float* qh = q.data() + (static_cast<std::size_t>(col) * 16 + h) * 256;
+                std::vector<double> logits;
+                std::vector<const double*> vrows;
+                std::vector<std::vector<double>> block_v;
+                for (int i = 0; i < lengths_host[static_cast<std::size_t>(b)]; ++i) {
+                    const int logical  = positions[static_cast<std::size_t>(b) * 2048 + i];
+                    const int physical = tables[static_cast<std::size_t>(b) * kv.pages + logical / 64] * 64 + logical % 64;
+                    const double* key  = kv.keys.data() + (static_cast<std::size_t>(physical) * 2 + g) * 256;
+                    double dot = 0;
+                    for (int d = 0; d < 256; ++d) dot += double(qh[d]) * key[d];
+                    logits.push_back(dot / 16.0);
+                    vrows.push_back(kv.values.data() + (static_cast<std::size_t>(physical) * 2 + g) * 256);
+                }
+                const std::size_t target_count = logits.size();
+                for (int j = 0; j <= s; ++j) {
+                    const std::size_t c2 = static_cast<std::size_t>(b) * Ract + j;
+                    double dot = 0;
+                    for (int d = 0; d < 256; ++d) dot += double(qh[d]) * bk[(c2 * 2 + g) * 256 + d];
+                    logits.push_back(dot / 16.0);
+                    std::vector<double> v(256);
+                    for (int d = 0; d < 256; ++d) v[static_cast<std::size_t>(d)] = kvin[c2 * 1024 + 512 + g * 256 + d];
+                    block_v.push_back(v);
+                }
+                double m = -1e300;
+                for (double l : logits) m = std::max(m, l);
+                double sum = 0;
+                for (double l : logits) sum += std::exp(l - m);
+                const double lse_kv = m + std::log(sum), sk = sink[static_cast<std::size_t>(h)];
+                const double top = std::max(lse_kv, sk), lse = top + std::log(std::exp(lse_kv - top) + std::exp(sk - top));
+                for (int d = 0; d < 256; ++d) {
+                    double o = 0;
+                    for (std::size_t i = 0; i < logits.size(); ++i) {
+                        const double v = i < target_count ? vrows[i][d] : block_v[i - target_count][static_cast<std::size_t>(d)];
+                        o += std::exp(logits[i] - lse) * v;
+                    }
+                    const double gd = sigmoid(query[static_cast<std::size_t>(col) * 8192 + h * 512 + 256 + d]);
+                    aref[(static_cast<std::size_t>(col) * 16 + h) * 256 + d] = bfr(o * gd);
+                }
+                sref[static_cast<std::size_t>(col) * 32 + h]      = sigmoid(sk - lse_kv);
+                sref[static_cast<std::size_t>(col) * 32 + 16 + h] = 2.0 * sigmoid(0.2 * lse_kv) - 1.0;
+            }
+        }
+        const std::string l = " R=" + std::to_string(Ract) + " st=" + std::to_string(static_cast<int>(storage));
+        failures += check("dspine2_qsa_attention trunc ao" + l, from_device_bf16(dao, aref.size()), aref, kBf16) +
+                    check("dspine2_qsa_attention trunc stats" + l, from_device_f32(dstats, sref.size()), sref, kFp32Loose);
+    }
+
+    // 5. dspine2_gdn_read with active_rows = 4 (wy=true & wy=false) and active_rows = 1 (wy=true).
+    for (const auto [Ract, wy] : std::array<std::pair<int, bool>, 3>{{{4, false}, {4, true}, {1, true}}}) {
+        constexpr int B = 2, P = 4096 + 64;
+        const int N = Ract * B, z_row = 0, a_row = wy ? 4096 : -1, b_row = wy ? 4096 + 32 : -1;
+        const auto q = uniform_f32(2048ULL * N, 330 + Ract, -0.1F, 0.1F), k = uniform_f32(2048ULL * N, 331 + Ract, -0.1F, 0.1F);
+        const auto v = uniform_f32(4096ULL * N, 332 + Ract, -1.0F, 1.0F), gates = uniform(static_cast<std::size_t>(P) * N, 333 + Ract, -2.0F, 2.0F);
+        const auto a_log = uniform_f32(32, 334, -2.0F, 0.5F), dt_bias = uniform_f32(32, 335, -1.0F, 1.0F), norm = uniform(128, 336, 0.5F, 1.5F);
+        const std::int64_t stride = 128LL * 128 * 32;
+        const std::vector<float> states = uniform_f32(static_cast<std::size_t>(stride) * B, 337, -1.0F, 1.0F);
+        const std::vector<int> slots{1, 0};
+        DeviceBuffer dq = to_device_f32(q), dk = to_device_f32(k), dv = to_device_f32(v), dg = to_device_bf16(gates),
+                     dal = to_device_f32(a_log), ddt = to_device_f32(dt_bias), dn = to_device_bf16(norm),
+                     dsl = device_i32(slots), dst = to_device_f32(states), dout(4096ULL * N * 2);
+        Tensor tq(dq.p, DType::FP32, {2048, N}), tk(dk.p, DType::FP32, {2048, N}), tv(dv.p, DType::FP32, {4096, N}),
+            tal(dal.p, DType::FP32, {32}), tdt(ddt.p, DType::FP32, {32}), out(dout.p, DType::BF16, {4096, N});
+        ops::DSpine2TargetState state{.base = dst.p, .fp16 = false, .slot_stride = stride, .slots = Tensor(dsl.p, DType::I32, {B})};
+        ops::dspine2_gdn_read(tq, wy ? &tk : nullptr, wy ? &tv : nullptr, Tensor(dg.p, DType::BF16, {P, N}), z_row, a_row, b_row,
+                              wy ? &tal : nullptr, wy ? &tdt : nullptr, state, Tensor(dn.p, DType::BF16, {128}), out, nullptr);
+        cuda_synchronize();
+        const double scale = 1.0 / std::sqrt(128.0);
+        std::vector<double> ref(4096ULL * N);
+        for (int b = 0; b < B; ++b) {
+            const float* base = states.data() + static_cast<std::size_t>(slots[static_cast<std::size_t>(b)]) * stride;
+            for (int h = 0; h < 32; ++h) {
+                const int kh = h / 2;
+                const auto Sm = [&](int vd, int kc) { return bfr(base[(static_cast<std::size_t>(h) * 128 + vd) * 128 + kc]); };
+                const auto Q  = [&](int s, int e) { return double(q[(static_cast<std::size_t>(b) * Ract + s) * 2048 + kh * 128 + e]); };
+                const auto K  = [&](int s, int e) { return double(k[(static_cast<std::size_t>(b) * Ract + s) * 2048 + kh * 128 + e]); };
+                std::vector<std::array<double, 128>> o(static_cast<std::size_t>(Ract));
+                double G[S] = {}, beta[S] = {};
+                if (wy) {
+                    double run = 0;
+                    for (int s = 0; s < Ract; ++s) {
+                        const std::size_t col = static_cast<std::size_t>(b) * Ract + s;
+                        const double x = gates[col * P + a_row + h] + dt_bias[static_cast<std::size_t>(h)];
+                        const double sp = x > 20.0 ? x : std::log1p(std::exp(x));
+                        run += -std::exp(a_log[static_cast<std::size_t>(h)]) * sp;
+                        G[s]    = run;
+                        beta[s] = sigmoid(gates[col * P + b_row + h]);
+                    }
+                }
+                for (int vd = 0; vd < 128; ++vd) {
+                    double rq[S] = {}, rk[S] = {}, delta[S] = {};
+                    for (int s = 0; s < Ract; ++s) {
+                        for (int kc = 0; kc < 128; ++kc) {
+                            rq[s] += bfr(Q(s, kc)) * Sm(vd, kc);
+                            if (wy) rk[s] += bfr(K(s, kc)) * Sm(vd, kc);
+                        }
+                        if (!wy) { o[static_cast<std::size_t>(s)][static_cast<std::size_t>(vd)] = rq[s] * scale; continue; }
+                        double rhs = (v[(static_cast<std::size_t>(b) * Ract + s) * 4096 + h * 128 + vd] - rk[s] * std::exp(G[s])) * beta[s];
+                        for (int j = 0; j < s; ++j) {
+                            double kk = 0;
+                            for (int kc = 0; kc < 128; ++kc) kk += K(s, kc) * K(j, kc);
+                            rhs -= kk * beta[s] * std::exp(G[s] - G[j]) * delta[j];
+                        }
+                        delta[s] = rhs;
+                    }
+                    if (!wy) continue;
+                    for (int i = 0; i < Ract; ++i) {
+                        double x = rq[i] * scale * std::exp(G[i]);
+                        for (int j = 0; j <= i; ++j) {
+                            double qk = 0;
+                            for (int kc = 0; kc < 128; ++kc) qk += Q(i, kc) * K(j, kc);
+                            x += qk * scale * std::exp(G[i] - G[j]) * delta[j];
+                        }
+                        o[static_cast<std::size_t>(i)][static_cast<std::size_t>(vd)] = x;
+                    }
+                }
+                for (int s = 0; s < Ract; ++s) {
+                    const std::size_t col = static_cast<std::size_t>(b) * Ract + s;
+                    double sq = 0;
+                    for (int vd = 0; vd < 128; ++vd) sq += o[static_cast<std::size_t>(s)][static_cast<std::size_t>(vd)] * o[static_cast<std::size_t>(s)][static_cast<std::size_t>(vd)];
+                    const double inv = 1.0 / std::sqrt(sq / 128 + 1e-6);
+                    for (int vd = 0; vd < 128; ++vd) {
+                        const double z = gates[col * P + z_row + h * 128 + vd];
+                        ref[col * 4096 + h * 128 + vd] = bfr(o[static_cast<std::size_t>(s)][static_cast<std::size_t>(vd)] * inv * norm[static_cast<std::size_t>(vd)] * sigmoid(z));
+                    }
+                }
+            }
+        }
+        failures += check("dspine2_gdn_read trunc R=" + std::to_string(Ract) + (wy ? " wy" : " ro"),
+                          from_device_bf16(dout, ref.size()), ref, kBf16);
+    }
+
+    // 6. dspine2_gather_q8_rows: byte-exact gather of Q8_G32_FP16 RowSplit rows.
+    {
+        constexpr int V = 512, N = 17;
+        Table table = make_table(V, Format::Q8, 340);
+        const std::vector<int> ids{511, 0, 17, 256, 256, 13, 99, 500, 1, 2, 3, 400, 127, 128, 333, 42, 7};
+        DeviceBuffer dids = device_i32(ids), dcodes(static_cast<std::size_t>(N) * H),
+                     dscales(static_cast<std::size_t>(N) * (H / 32) * 2);
+        ops::dspine2_gather_q8_rows(table.rows, Tensor(dids.p, DType::I32, {N}), dcodes.p, dscales.p, nullptr);
+        cuda_synchronize();
+        const auto src_codes  = from_device<std::uint8_t>(table.values, static_cast<std::size_t>(V) * H);
+        const auto src_scales = from_device<std::uint16_t>(table.scales, static_cast<std::size_t>(V) * (H / 32));
+        const auto got_codes  = from_device<std::uint8_t>(dcodes, static_cast<std::size_t>(N) * H);
+        const auto got_scales = from_device<std::uint16_t>(dscales, static_cast<std::size_t>(N) * (H / 32));
+        int bad = 0;
+        for (int n = 0; n < N; ++n) {
+            const int id = ids[static_cast<std::size_t>(n)];
+            for (int d = 0; d < H; ++d)
+                bad += got_codes[static_cast<std::size_t>(n) * H + d] != src_codes[static_cast<std::size_t>(id) * H + d];
+            for (int g = 0; g < H / 32; ++g)
+                bad += got_scales[static_cast<std::size_t>(n) * (H / 32) + g] !=
+                       src_scales[static_cast<std::size_t>(id) * (H / 32) + g];
+        }
+        if (bad != 0) {
+            std::cerr << "dspine2_gather_q8_rows: " << bad << " byte/scale mismatches\n";
+            ++failures;
+        }
+    }
+    return failures;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(dspine2) {
@@ -1496,6 +1834,7 @@ INFERNIX_OP_TEST(dspine2) {
         failures += test_tail_attention(2);
         failures += test_pick(4, false) + test_pick(4, true) + test_pick(2, true, 128) + test_pick(3, false, 128) +
                     test_pick(2, false, 256) + test_pick(3, true, 256);
+        failures += test_causal_truncation_and_helpers();
     } catch (const std::exception& error) {
         std::cerr << "dspine2 threw: " << error.what() << '\n';
         return 1;

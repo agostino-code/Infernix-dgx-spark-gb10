@@ -75,11 +75,24 @@ template <class Logit>
 void accept_greedy_drafts(const Tensor& target_tokens, const Tensor& logits, const Tensor& drafts,
                           const Tensor& current_extents, Tensor& lengths, Tensor& anchors,
                           Tensor& licensed_tokens, Tensor& licensed_counts, Tensor& accepted,
-                          std::int32_t token_domain, const SamplingConfig* configs, DeviceSpan workspace,
-                          cudaStream_t stream) {
+                          std::int32_t token_domain, const SamplingConfig* configs, bool raw_greedy,
+                          DeviceSpan workspace, cudaStream_t stream) {
     const std::int32_t physical_rows = logits.ne[0];
     const std::int32_t cols          = drafts.ne[0] + 1;
     const std::int32_t batch         = drafts.ne[1];
+    if (raw_greedy) {
+        CUDA_CHECK(pdl::launch_consumer(
+            {dim3(static_cast<unsigned int>(batch)), dim3(32), 0, stream},
+            speculative_accept_greedy_warp_kernel<Logit>,
+            static_cast<const int*>(target_tokens.data), static_cast<const Logit*>(logits.data),
+            static_cast<const int*>(drafts.data), static_cast<const int*>(current_extents.data),
+            static_cast<int*>(lengths.data), static_cast<int*>(anchors.data),
+            static_cast<int*>(licensed_tokens.data), static_cast<int*>(licensed_counts.data),
+            static_cast<int*>(accepted.data), configs, static_cast<int>(physical_rows),
+            static_cast<int>(drafts.ne[0])));
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const SamplingWorkspaceLayout layout =
         make_sampling_workspace_layout(token_domain, cols, kSpeculativeSamplerMaxColumns);
     if (!layout.multiblock) {
@@ -191,16 +204,16 @@ void speculative_accept_greedy_drafts_launch(const Tensor& target_tokens, const 
                                              Tensor& lengths, Tensor& anchors,
                                              Tensor& licensed_tokens, Tensor& licensed_counts,
                                              Tensor& accepted, std::int32_t token_domain,
-                                             const SamplingConfig* configs, DeviceSpan workspace,
-                                             cudaStream_t stream) {
+                                             const SamplingConfig* configs, bool raw_greedy,
+                                             DeviceSpan workspace, cudaStream_t stream) {
     if (logits.dtype == DType::FP32) {
         accept_greedy_drafts<float>(target_tokens, logits, drafts, current_extents, lengths, anchors,
-                                    licensed_tokens, licensed_counts, accepted, token_domain, configs, workspace,
-                                    stream);
+                                    licensed_tokens, licensed_counts, accepted, token_domain, configs,
+                                    raw_greedy, workspace, stream);
     } else {
         accept_greedy_drafts<__nv_bfloat16>(target_tokens, logits, drafts, current_extents, lengths, anchors,
                                             licensed_tokens, licensed_counts, accepted, token_domain, configs,
-                                            workspace, stream);
+                                            raw_greedy, workspace, stream);
     }
 }
 
@@ -303,14 +316,16 @@ void accept_sparse_tree(const Tensor& target_tokens, const Tensor& logits, const
     const std::int32_t cols  = drafts.ne[0] + 1;
     const auto* trees        = static_cast<const SpeculativeTreeRow*>(tree_rows.data);
     if (raw_greedy) {
-        speculative_accept_tree_warp_greedy_kernel<Logit><<<1, 32 * batch, 0, stream>>>(
+        CUDA_CHECK(pdl::launch_consumer(
+            {dim3(1), dim3(static_cast<unsigned int>(32 * batch)), 0, stream},
+            speculative_accept_tree_warp_greedy_kernel<Logit>,
             static_cast<const int*>(target_tokens.data), static_cast<const Logit*>(logits.data),
             static_cast<const int*>(drafts.data), static_cast<const int*>(current_extents.data),
             static_cast<int*>(round_lengths.data), static_cast<int*>(round_anchors.data),
             static_cast<int*>(licensed_tokens.data), static_cast<int*>(licensed_counts.data),
             static_cast<int*>(accepted_drafts.data), static_cast<int*>(accepted_path.data),
             static_cast<int*>(accepted_branch.data), trees, configs, static_cast<int>(logits.ne[0]),
-            static_cast<int>(cols));
+            static_cast<int>(cols)));
         CUDA_CHECK(cudaGetLastError());
         return;
     }
