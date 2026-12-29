@@ -19,6 +19,8 @@ namespace infernix::ops::detail {
 // (28.5 us vs 36.7), and the 64x32 t96 K128 tile holds 257..512 (42.8 us vs 47.0 at 512).
 Q8Launch select_q8_n1024_k2048(std::int32_t tokens) {
     if (tokens <= 16) return launch_q8_a16_sliced_r16_t16_w8_s2;
+    if (tokens <= 32) return launch_q8_a16_sliced_r16_t16_w4_s2;
+    if (tokens <= 48) return launch_q8_a16_sliced_r32_t16_w4_s2;
     if (tokens <= 64) return launch_q8_a16_sliced_r16_t32_w4_s1;
     if (tokens <= 128) return launch_q8_a16_sliced_r32_t48_w4_s1;
     if (tokens <= 192) return launch_q8_a16_mma_r32_t64_k128_a1;

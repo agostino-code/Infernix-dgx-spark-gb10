@@ -313,21 +313,103 @@ void launch_recurrent_record_conv(const RecordConvInputs& inputs, std::int32_t q
             static_cast<const float*>(inputs.dt_bias.data),
             inputs.qkv.ne[0],
         };
-        const auto dispatch = [&]<int MaxWidth>() {
+        const auto dispatch_wide = [&]<int MaxWidth>() {
+            const dim3 wide_grid(static_cast<unsigned>(value_heads * kRecordWideTiles),
+                                 static_cast<unsigned>(rows), 1);
+            const dim3 wide_block(kWarpSize, kRecordWideWarps, 1);
+            if (inputs.a_direct) {
+                CUDA_CHECK(pdl::launch_consumer(
+                    {wide_grid, wide_block, 0, stream},
+                    recurrent_record_conv_wide_kernel<true, State, MaxWidth>, access));
+            } else {
+                CUDA_CHECK(pdl::launch_consumer(
+                    {wide_grid, wide_block, 0, stream},
+                    recurrent_record_conv_wide_kernel<false, State, MaxWidth>, access));
+            }
+        };
+        if (width <= 8) {
+            dispatch_wide.template operator()<8>();
+        } else if (width <= 16) {
+            dispatch_wide.template operator()<16>();
+        } else {
             if (inputs.a_direct) {
                 CUDA_CHECK(pdl::launch_consumer(
                     {grid, block, 0, stream},
-                    recurrent_record_conv_kernel<true, State, MaxWidth>, access));
+                    recurrent_record_conv_kernel<true, State, 32>, access));
             } else {
                 CUDA_CHECK(pdl::launch_consumer(
                     {grid, block, 0, stream},
-                    recurrent_record_conv_kernel<false, State, MaxWidth>, access));
+                    recurrent_record_conv_kernel<false, State, 32>, access));
+            }
+        }
+    });
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_recurrent_tree_record_conv(const RecordConvInputs& inputs, std::int32_t qk_heads, float scale,
+                                       const Tensor& ssm_states, const Tensor& valid_columns,
+                                       const Tensor& initial_state_slots, const Tensor& tree_rows, Tensor& key_record,
+                                       Tensor& value_record, Tensor& gate_record, Tensor& out, cudaStream_t stream) {
+    const std::int32_t value_heads = value_record.ne[1];
+    const std::int32_t width       = value_record.ne[2];
+    const std::int32_t rows        = value_record.ne[3];
+    const auto heads               = head_map::of(qk_heads, value_heads);
+    const dim3 wide_grid(static_cast<unsigned>(value_heads * kRecordWideTiles), static_cast<unsigned>(rows), 1);
+    const dim3 wide_block(kWarpSize, kRecordWideWarps, 1);
+    const std::int64_t state_slot_stride =
+        static_cast<std::int64_t>(kStateDim) * kStateDim * ssm_states.ne[2];
+    const auto column_stride = [](const Tensor& t) -> std::int64_t {
+        return t.ne[1] > 1 ? t.nb[1] / 2 : t.ne[0];
+    };
+    const auto* trees = static_cast<const SpeculativeTreeRow*>(tree_rows.data);
+    with_state_type(ssm_states, [&]<class State>() {
+        const RecordConvAccess<State> access{
+            RecordAccess<false, State>{
+                nullptr,
+                nullptr,
+                nullptr,
+                nullptr,
+                nullptr,
+                static_cast<const State*>(ssm_states.data),
+                static_cast<const std::int32_t*>(valid_columns.data),
+                static_cast<const std::int32_t*>(initial_state_slots.data),
+                static_cast<__nv_bfloat16*>(key_record.data),
+                static_cast<__nv_bfloat16*>(value_record.data),
+                reinterpret_cast<uint2*>(gate_record.data),
+                static_cast<__nv_bfloat16*>(out.data),
+                heads,
+                width,
+                state_slot_stride,
+                scale,
+            },
+            static_cast<const __nv_bfloat16*>(inputs.qkv.data),
+            static_cast<const __nv_bfloat16*>(inputs.conv_weight.data),
+            static_cast<const __nv_bfloat16*>(inputs.conv_states.data),
+            static_cast<const __nv_bfloat16*>(inputs.a.data),
+            static_cast<const __nv_bfloat16*>(inputs.b.data),
+            column_stride(inputs.a),
+            column_stride(inputs.b),
+            static_cast<const float*>(inputs.a_log.data),
+            static_cast<const float*>(inputs.dt_bias.data),
+            inputs.qkv.ne[0],
+        };
+        const auto dispatch = [&]<int MaxWidth, int MinBlocksPerSm>() {
+            if (inputs.a_direct) {
+                CUDA_CHECK(pdl::launch_consumer(
+                    {wide_grid, wide_block, 0, stream},
+                    recurrent_tree_walk_conv_wide_kernel<true, State, MaxWidth, 1, MinBlocksPerSm>, access, trees));
+            } else {
+                CUDA_CHECK(pdl::launch_consumer(
+                    {wide_grid, wide_block, 0, stream},
+                    recurrent_tree_walk_conv_wide_kernel<false, State, MaxWidth, 1, MinBlocksPerSm>, access, trees));
             }
         };
-        if (width <= 16) {
-            dispatch.template operator()<16>();
+        if (width <= 8) {
+            dispatch.template operator()<8, 3>();
+        } else if (width <= 12) {
+            dispatch.template operator()<12, 3>();
         } else {
-            dispatch.template operator()<32>();
+            dispatch.template operator()<16, 2>();
         }
     });
     CUDA_CHECK(cudaGetLastError());

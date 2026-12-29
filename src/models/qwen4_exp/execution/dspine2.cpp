@@ -174,7 +174,7 @@ void DSpine2::pass_one_listed(const Tensor& hidden, std::int32_t ranks, Tensor& 
     const Weight& head   = parameters_.output_head_q8 ? parameters_.output_head_q8->weight : none;
     const Tensor bf16    = parameters_.output_head_q8 ? Tensor{} : parameters_.output_head;
     const std::int32_t N = hidden.ne[1];
-    const ops::ScreenedHeadPolicy policy{.margin = 5.0F, .rescored = static_cast<unsigned long long>(ranks)};
+    const ops::ScreenedHeadPolicy policy{.margin = 5.0F, .rescored = static_cast<std::int32_t>(ranks)};
     for (std::int32_t c0 = 0; c0 < N; c0 += ops::kScreenedHeadMaxColumns) {
         const std::int32_t n = std::min(ops::kScreenedHeadMaxColumns, N - c0);
         Tensor r = rows.slice(1, c0, n), l = logits.slice(1, c0, n);
@@ -264,7 +264,7 @@ static std::function<void(std::int32_t)>
 propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, const ProposeIo* io, std::int32_t B,
               std::int32_t drafts_out, std::int32_t K, std::int32_t vocab, std::int32_t valid_rows,
               std::uint32_t max_context, const ops::QsaGeometry& geometry, float eps, cudaStream_t s,
-              const std::function<void(Tensor&, Tensor&, Tensor&, Tensor&, Tensor&)>* gather,
+              const std::function<void(Tensor&, Tensor&, Tensor&, Tensor&, Tensor&, Tensor&)>* gather,
               const std::function<void(const Tensor&, Tensor&)>* embed,
               const std::function<void(std::int32_t, const Tensor&, const Tensor&, void*, std::size_t,
                                        Tensor&, Tensor&, Tensor&, Tensor&, cudaStream_t)>* select,
@@ -280,8 +280,10 @@ propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, const ProposeIo
               const DSpine2SideStream* side) {
     (void)self;
     Proposal<A> P{arena, p, s, eps};
-    constexpr bool run = kRuns<A>;
-    const std::int32_t N = R * B, S6 = 6 * B;
+    constexpr bool run       = kRuns<A>;
+    const std::int32_t R_act = run ? drafts_out : R; // workspace planning sizes for full R = 7
+    const std::int32_t N     = R_act * B;
+    const std::int32_t S_send = (R_act - 1) * B;
     const ops::ScreenedHeadPolicy screen_policy{.margin = 5.0F,
                                                 .rescored = static_cast<unsigned long long>(K)};
     const auto L = [&](const Tensor& x, const Weight* w, std::int32_t n, Tensor& out) { P.linear(x, w, n, out); };
@@ -308,10 +310,8 @@ propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, const ProposeIo
     Tensor e        = P.alloc(DType::BF16, {H, B});
     Tensor h_prev   = P.alloc(DType::BF16, {H, B});
     if constexpr (run) {
-        (*gather)(taps6, boundary, valid, index_q, previous);
+        (*gather)(taps6, boundary, valid, index_q, previous, h_prev);
         (*embed)(io->anchors, e);
-        CUDA_CHECK(cudaMemcpy2DAsync(h_prev.data, H * 2ULL, static_cast<std::byte*>(taps6.data) + 5ULL * H * 2,
-                                     6ULL * H * 2, H * 2ULL, static_cast<std::size_t>(B), cudaMemcpyDeviceToDevice, s));
     }
     // The target's selection at a - 1 and the positions each reader attends.
     std::array<Tensor, 5> positions, lengths;
@@ -333,15 +333,15 @@ propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, const ProposeIo
             }
             for (std::int32_t l = 0; l < 5; ++l) {
                 (*select)(l, index_q, previous, scratch.data, sbytes, selected, counts, positions[l], lengths[l], t);
+                if (side != nullptr) { CUDA_CHECK(cudaEventRecord(side->events[4 + l], t)); }
             }
-            if (side != nullptr) { CUDA_CHECK(cudaEventRecord(side->events[3], t)); }
         }
     }
 
     // 2. The entry: the fused hidden state, the block's first rows and the five layers' contexts.
     Tensor ctx_delta = P.alloc(DType::BF16, {H, B, 5});
-    Tensor h         = P.alloc(DType::BF16, {H, R, B});
-    Tensor hn        = P.alloc(DType::BF16, {H, R, B});
+    Tensor h         = P.alloc(DType::BF16, {H, R_act, B});
+    Tensor hn        = P.alloc(DType::BF16, {H, R_act, B});
     {
         auto scope        = arena.scope();
         Tensor aux_cat    = P.alloc(DType::BF16, {5 * H, B});
@@ -377,11 +377,13 @@ propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, const ProposeIo
             ops::dspine2_norms(g, o, 4, B, eps, s);
         }
         L(in_m, &p->mtp_eh, H, mtp_delta);
-        L_silu(in_s, &p->slot_down, 6 * 512, si, si_lat, 6);
-        for (std::int32_t g = 0; g < 6; ++g) {
-            Tensor lat = si_lat.slice(2, g, 1).view({512, B});
-            Tensor out = tail_delta.slice(2, g, 1).view({H, B});
-            L(lat, &p->slot_up[g], H, out);
+        if (R_act > 1) {
+            L_silu(in_s, &p->slot_down, 6 * 512, si, si_lat, 6);
+            for (std::int32_t g = 0; g < R_act - 1; ++g) {
+                Tensor lat = si_lat.slice(2, g, 1).view({512, B});
+                Tensor out = tail_delta.slice(2, g, 1).view({H, B});
+                L(lat, &p->slot_up[g], H, out);
+            }
         }
         L(taps6, &p->context_proj, H, base_ctx);
         if constexpr (run) { ops::dspine2_context(taps6, base_ctx, p->fusion, p->context_norm, eps, ctx, s); }
@@ -398,16 +400,15 @@ propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, const ProposeIo
         }
     }
 
-    // 3. The five layers and the bridge's four hops (the first reads the selection).
-    if constexpr (run) {
-        if (side != nullptr) { CUDA_CHECK(cudaStreamWaitEvent(s, side->events[3], 0)); }
-    }
-    Tensor hf      = h.view({H, N});
-    Tensor hnf     = hn.view({H, N});
-    Tensor steer   = P.alloc(DType::BF16, {H, N});
-    Tensor u       = P.alloc(DType::FP32, {512, N});
-    Tensor e_in    = P.alloc(DType::BF16, {H, R, B});
-    bool steered   = false;
+    // 3. The five layers and the bridge's four hops (each layer waits only on its own qsa_select event).
+    Tensor hf                  = h.view({H, N});
+    Tensor hnf                 = hn.view({H, N});
+    Tensor steer               = P.alloc(DType::BF16, {H, N});
+    Tensor st_in               = P.alloc(DType::BF16, {1024, N});
+    const DeviceSpan steer_span = arena.alloc_bytes(std::max<std::size_t>(linear_pad(H, 1024, N), 1));
+    Tensor u                   = P.alloc(DType::FP32, {512, N});
+    Tensor e_in                = P.alloc(DType::BF16, {H, R_act, B});
+    bool steered               = false;
     for (std::int32_t li = 0; li < 5; ++li) {
         const DSpine2LayerOperands* lp = &p->layers[li];
         const bool gdn = li >= 2, wy = li >= 3;
@@ -419,20 +420,18 @@ propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, const ProposeIo
         Tensor hkv     = steered ? P.alloc(DType::BF16, {H, N}) : hc.slice(1, 0, N);
         L(hnf, &lp->attn_kernel, 512, ak);
         if constexpr (run) {
-            Tensor hc_block = hc.slice(1, 0, N), hq_block = hq.slice(1, 0, N);
-            ops::dspine2_conv_prepare(hnf, ak, lp->attn_base, steered ? &steer : nullptr, hc_block,
-                                      steered ? &hq_block : nullptr, steered ? &hkv : nullptr, s);
+            if (steered && side != nullptr) { CUDA_CHECK(cudaStreamWaitEvent(s, side->events[3], 0)); }
+            // Fused boundary copy: eliminates 6 D2D cudaMemcpyAsync graph nodes across layers 2..4.
+            const void* boundary_src = nullptr;
+            std::int32_t boundary_cols = 0;
             if (gdn) {
-                // The boundary rows of target layer 34 (layers 2, 3) or 38 (layer 4), raw, after the block.
                 const std::size_t plane = li == 4 ? 1 : 0, bytes = 3ULL * B * H * 2;
-                const auto* from = static_cast<const std::byte*>(boundary.data) + plane * bytes;
-                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(hc.data) + static_cast<std::size_t>(N) * H * 2, from,
-                                           bytes, cudaMemcpyDeviceToDevice, s));
-                if (steered) {
-                    CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(hq.data) + static_cast<std::size_t>(N) * H * 2,
-                                               from, bytes, cudaMemcpyDeviceToDevice, s));
-                }
+                boundary_src  = static_cast<const std::byte*>(boundary.data) + plane * bytes;
+                boundary_cols = 3 * B;
             }
+            ops::dspine2_conv_prepare(hnf, ak, lp->attn_base, steered ? &steer : nullptr, hc,
+                                      steered ? &hq : nullptr, steered ? &hkv : nullptr, s, R_act, boundary_src,
+                                      boundary_cols);
         }
         const std::int32_t qrows = gdn ? 16 * 512 + H : 16 * 512;
         Tensor qproj = P.alloc(DType::BF16, {qrows, cols});
@@ -493,6 +492,7 @@ propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, const ProposeIo
                 const Tensor qblock = qproj.slice(1, 0, N);
                 ops::dspine2_qsa_prepare(qblock, kvp, io->frontiers, lp->q_norm, lp->k_norm, lp->q_scale, eps, q_out,
                                          k_out, s);
+                if (side != nullptr) { CUDA_CHECK(cudaStreamWaitEvent(s, side->events[4 + li], 0)); }
                 (*attend)(li, q_out, k_out, kvp, qblock, positions[li], lengths[li], sc.data, heads, stats);
             }
         }
@@ -524,7 +524,7 @@ propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, const ProposeIo
                      [&] { ops::dspine2_clsm_apply(gp, dyn, lp->clsm_base, ao2, s); });
         }
         if constexpr (run) {
-            ops::dspine2_conv_finish(ao2, ak, lp->attn_base, hf, &lp->post_norm, eps, &hnf, s);
+            ops::dspine2_conv_finish(ao2, ak, lp->attn_base, hf, &lp->post_norm, eps, &hnf, s, R_act);
         }
         // The MLP sublayer.
         {
@@ -535,38 +535,26 @@ propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, const ProposeIo
             Tensor act = P.alloc(DType::BF16, {6144, N});
             Tensor mo  = P.alloc(DType::BF16, {H, N});
             L(hnf, &lp->mlp_kernel, 512, mk);
-            if constexpr (run) { ops::dspine2_conv_prepare(hnf, mk, lp->mlp_base, nullptr, hm, nullptr, nullptr, s); }
+            if constexpr (run) {
+                ops::dspine2_conv_prepare(hnf, mk, lp->mlp_base, nullptr, hm, nullptr, nullptr, s, R_act);
+            }
             L_swiglu(hm, &lp->gate_up, 2 * 6144, gu, act);
             L(act, &lp->down, H, mo);
             if constexpr (run) {
                 ops::dspine2_conv_finish(mo, mk, lp->mlp_base, hf, li == 4 ? &p->norm : nullptr, eps,
-                                         li == 4 ? &hnf : nullptr, s);
+                                         li == 4 ? &hnf : nullptr, s, R_act);
             }
         }
         if (li == 4) { break; }
-        // The bridge hop li -> li + 1.
+        // The bridge hop li -> li + 1 (causally truncated to S_send = (R_act - 1) * B senders).
         const DSpine2HopOperands* hp = &p->hops[li];
-        Tensor hqn  = P.alloc(DType::BF16, {H, S6});
-        Tensor gd   = P.alloc(DType::BF16, {768, S6});
-        Tensor va   = P.alloc(DType::BF16, {384, S6});
-        Tensor ru   = P.alloc(DType::BF16, {H, S6});
-        Tensor hq6  = P.alloc(DType::BF16, {H, S6});
-        Tensor core = P.alloc(DType::BF16, {8192, S6});
-        Tensor rl   = P.alloc(DType::BF16, {1024, S6});
-        Tensor ids  = P.alloc(DType::I32, {512, S6});
-        Tensor dl   = P.alloc(DType::FP32, {512, S6});
-        Tensor pc   = P.alloc(DType::BF16, {8192, S6});
-        Tensor pd   = P.alloc(DType::BF16, {512, S6});
-        Tensor ce   = P.alloc(DType::BF16, {H, S6});
         Tensor hn7    = P.alloc(DType::BF16, {H, N});
         Tensor hn_all = P.alloc(DType::BF16, {1536, N});
-        // With a side stream two branches run there: the state norm and projection (they read h alone, which
-        // bridge_write updates last) beside the senders' read, then the dynamic candidates' router, clusters and
-        // logits beside the core head (in place for a head read through a gather). Their linears take the span below.
         const DeviceSpan side_span = arena.alloc_bytes(
-            std::max<std::size_t>({linear_pad(1536, H, N), linear_pad(1024, H, S6), std::size_t{1}}));
+            std::max<std::size_t>({linear_pad(1536, H, N), S_send > 0 ? linear_pad(1024, H, S_send) : std::size_t{0},
+                                   std::size_t{1}}));
         const bool forked  = run && side != nullptr;
-        const bool dynamic = forked && !p->head_gather;
+        const bool dynamic = forked && S_send > 0 && !p->head_gather;
         if constexpr (run) {
             if (forked) {
                 const cudaStream_t t = side->stream;
@@ -588,58 +576,80 @@ propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, const ProposeIo
             }
             L(hn7, &hp->state_proj, 1536, hn_all);
         }
-        if constexpr (run) { ops::dspine2_norm_senders(hf, hp->read_norm, eps, hqn, s); }
-        L_swiglu(hqn, &hp->read_gate_down, 768, gd, va);
-        L_add(va, &hp->read_up, H, ru, hqn, hq6);
-        if constexpr (run) {
-            if (dynamic) {
-                const cudaStream_t t = side->stream;
-                WorkspaceArena side_arena(side_span);
-                CUDA_CHECK(cudaEventRecord(side->events[1], s));
-                CUDA_CHECK(cudaStreamWaitEvent(t, side->events[1], 0));
-                ops::linear(hq6, hp->router, rl, ops::LinearPolicy::A16Only, side_arena, t);
-                ops::dspine2_bridge_clusters(rl, p->cluster_ids, p->cluster_novel, ids, t);
-                head_dots(side_arena, p, ids, 512, 512, S6, hq6, dl, 512, t);
-                CUDA_CHECK(cudaEventRecord(side->events[2], t));
+        if (S_send > 0) {
+            Tensor hqn  = P.alloc(DType::BF16, {H, S_send});
+            Tensor gd   = P.alloc(DType::BF16, {768, S_send});
+            Tensor va   = P.alloc(DType::BF16, {384, S_send});
+            Tensor ru   = P.alloc(DType::BF16, {H, S_send});
+            Tensor hq6  = P.alloc(DType::BF16, {H, S_send});
+            Tensor core = P.alloc(DType::BF16, {8192, S_send});
+            Tensor rl   = P.alloc(DType::BF16, {1024, S_send});
+            Tensor ids  = P.alloc(DType::I32, {512, S_send});
+            Tensor dl   = P.alloc(DType::FP32, {512, S_send});
+            Tensor pc   = P.alloc(DType::BF16, {8192, S_send});
+            Tensor pd   = P.alloc(DType::BF16, {512, S_send});
+            Tensor ce   = P.alloc(DType::BF16, {H, S_send});
+            if constexpr (run) { ops::dspine2_norm_senders(hf, hp->read_norm, eps, hqn, s, R_act); }
+            L_swiglu(hqn, &hp->read_gate_down, 768, gd, va);
+            L_add(va, &hp->read_up, H, ru, hqn, hq6);
+            if constexpr (run) {
+                if (dynamic) {
+                    const cudaStream_t t = side->stream;
+                    WorkspaceArena side_arena(side_span);
+                    CUDA_CHECK(cudaEventRecord(side->events[1], s));
+                    CUDA_CHECK(cudaStreamWaitEvent(t, side->events[1], 0));
+                    ops::linear(hq6, hp->router, rl, ops::LinearPolicy::A16Only, side_arena, t);
+                    ops::dspine2_bridge_clusters(rl, p->cluster_ids, p->cluster_novel, ids, t);
+                    head_dots(side_arena, p, ids, 512, 512, S_send, hq6, dl, 512, t);
+                    CUDA_CHECK(cudaEventRecord(side->events[2], t));
+                }
             }
-        }
-        L(hq6, &p->core_head, 8192, core);
-        if (!dynamic) {
-            L(hq6, &hp->router, 1024, rl);
-            if constexpr (run) { ops::dspine2_bridge_clusters(rl, p->cluster_ids, p->cluster_novel, ids, s); }
-            head_dots(arena, p, ids, 512, 512, S6, hq6, dl, 512, s);
-        }
-        if constexpr (run) {
-            if (dynamic) { CUDA_CHECK(cudaStreamWaitEvent(s, side->events[2], 0)); }
-            ops::dspine2_bridge_softmax(core, dl, p->raw_inv_temp, li, pc, pd, s);
-        }
-        L(pc, &p->core_embed, H, ce);
-        {
-            auto inner          = arena.scope();
-            const DeviceSpan sc = arena.alloc_bytes(std::max<std::size_t>(ops::dspine2_bridge_embed_scratch_bytes(B), 1));
-            if constexpr (run) { ops::dspine2_bridge_embed(e, ce, pd, ids, p->embed_rows, sc.data, e_in, s); }
+            L(hq6, &p->core_head, 8192, core);
+            if (!dynamic) {
+                L(hq6, &hp->router, 1024, rl);
+                if constexpr (run) { ops::dspine2_bridge_clusters(rl, p->cluster_ids, p->cluster_novel, ids, s); }
+                head_dots(arena, p, ids, 512, 512, S_send, hq6, dl, 512, s);
+            }
+            if constexpr (run) {
+                if (dynamic) { CUDA_CHECK(cudaStreamWaitEvent(s, side->events[2], 0)); }
+                ops::dspine2_bridge_softmax(core, dl, p->raw_inv_temp, li, pc, pd, s);
+            }
+            L(pc, &p->core_embed, H, ce);
+            {
+                auto inner          = arena.scope();
+                const DeviceSpan sc = arena.alloc_bytes(std::max<std::size_t>(ops::dspine2_bridge_embed_scratch_bytes(B), 1));
+                if constexpr (run) { ops::dspine2_bridge_embed(e, ce, pd, ids, p->embed_rows, sc.data, e_in, s); }
+            }
         }
         Tensor en     = P.alloc(DType::BF16, {H, N});
         Tensor en_all = P.alloc(DType::BF16, {2560, N});
         Tensor u_mod  = P.alloc(DType::BF16, {512, N});
-        Tensor st_in  = P.alloc(DType::BF16, {1024, N});
         Tensor wproj  = P.alloc(DType::BF16, {H, N});
         if constexpr (run) {
-            const ops::DSpine2NormSegment g[] = {{e_in.data, H, hp->emb_norm.data, H}};
+            const void* emb_src = S_send > 0 ? e_in.data : e.data;
+            const ops::DSpine2NormSegment g[] = {{emb_src, H, hp->emb_norm.data, H}};
             const ops::DSpine2NormOutput o[]  = {{en.data, H}};
             ops::dspine2_norms(g, o, 1, N, eps, s);
         }
         L(en, &hp->emb_proj, 2560, en_all);
         if constexpr (run) {
             if (forked) { CUDA_CHECK(cudaStreamWaitEvent(s, side->events[3], 0)); }
-            ops::dspine2_spine(en_all, hn_all, p->gate_biases, p->rec_gate_biases, li, u, u_mod, st_in, s);
+            ops::dspine2_spine(en_all, hn_all, p->gate_biases, p->rec_gate_biases, li, u, u_mod, st_in, s, R_act);
+            if (forked) {
+                WorkspaceArena steer_arena(steer_span);
+                CUDA_CHECK(cudaEventRecord(side->events[0], s));
+                CUDA_CHECK(cudaStreamWaitEvent(side->stream, side->events[0], 0));
+                ops::linear(st_in, hp->steer_out, steer, ops::LinearPolicy::A16Only, steer_arena, side->stream);
+                CUDA_CHECK(cudaEventRecord(side->events[3], side->stream));
+            }
         }
         L(u_mod, &hp->write, H, wproj);
         if constexpr (run) {
             const Tensor ctx = ctx_delta.slice(2, li + 1, 1).view({H, B});
-            ops::dspine2_bridge_write(wproj, p->write_scales, li, ctx, H, p->layers[li + 1].input_norm, eps, hf, hnf, s);
+            ops::dspine2_bridge_write(wproj, p->write_scales, li, ctx, H, p->layers[li + 1].input_norm, eps, hf, hnf, s,
+                                      R_act);
         }
-        L(st_in, &hp->steer_out, H, steer);
+        if (!forked) { L(st_in, &hp->steer_out, H, steer); }
         steered = true;
     }
 
@@ -708,10 +718,7 @@ propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, const ProposeIo
     Tensor pfx     = P.alloc(DType::BF16, {H, B});
     Tensor x       = P.alloc(DType::BF16, {H, B});
     Tensor scores  = P.alloc(DType::FP32, {K, B});
-    if constexpr (run) {
-        CUDA_CHECK(cudaMemcpyAsync(current.data, io->anchors.data, 4ULL * B, cudaMemcpyDeviceToDevice, s));
-    }
-    // The step's token rows: the embedding's and the head's read in place by tail_input (a GGUF table's gathered first).
+    // The step's token rows: step 0 reads anchors directly (no cudaMemcpyAsync graph node), later steps read current.
     ops::DSpine2TailRows tail_rows;
     if constexpr (run) {
         const auto lane_rows = [&](const Tensor& t) {
@@ -725,15 +732,17 @@ propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, const ProposeIo
         tail_rows.head          = tail_rows.head_by_lane ? lane_rows(wt) : p->head_rows;
     }
     // The step keeps what it reads by value: the block's tensors stay in the arena, this call's locals do not.
-    const auto embed_row = run ? *embed : std::function<void(const Tensor&, Tensor&)>{};
+    const auto embed_row           = run ? *embed : std::function<void(const Tensor&, Tensor&)>{};
     const ProposeIo tail_io        = run ? *io : ProposeIo{};
     const cudaEvent_t listed_ready = pass_fork ? side->events[3] : nullptr;
+    const Tensor e_in_tail         = S_send > 0 ? e_in.view({H, N}) : e.view({H, N});
     return [=, &arena](std::int32_t step) mutable {
         Proposal<A> T{arena, p, s, eps};
         if constexpr (run) {
-            if (tail_rows.embed_by_lane) { embed_row(current, et); }
-            if (tail_rows.head_by_lane) { dspine2_gather_head(*p, current, wt, s); }
-            ops::dspine2_tail_input(tail_rows, current, e_in.view({H, N}), u, step, p->innov_norm, p->spine_norm,
+            const Tensor& step_tok = step == 0 ? tail_io.anchors : current;
+            if (tail_rows.embed_by_lane) { embed_row(step_tok, et); }
+            if (tail_rows.head_by_lane) { dspine2_gather_head(*p, step_tok, wt, s); }
+            ops::dspine2_tail_input(tail_rows, step_tok, e_in_tail, u, step, p->innov_norm, p->spine_norm,
                                     p->tail_embed_norm, p->tail_lm_norm, eps, innov, gu_in, s);
         }
         T.linear(innov, &p->innov_down, 384, idn, {.kind = Finish::Kind::Silu}, ids_,
@@ -755,7 +764,7 @@ propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, const ProposeIo
             const Tensor step_ids = run ? Tensor(static_cast<std::int32_t*>(cand.data) + static_cast<std::size_t>(step) * K,
                                                  DType::I32, {K, B})
                                         : Tensor{};
-            head_dots(arena, p, step_ids, K, static_cast<std::int64_t>(R) * K, B, x, scores, K, s);
+            head_dots(arena, p, step_ids, K, static_cast<std::int64_t>(R_act) * K, B, x, scores, K, s);
         }
         if constexpr (run) {
             Tensor drafts = tail_io.drafts, candidates = tail_io.candidates, q = tail_io.q;
@@ -778,7 +787,8 @@ void DSpine2::propose_block(const DFlash2ProposalCall& call) {
         call.configs == nullptr) {
         throw std::invalid_argument("Qwen4Exp DSpine2: proposal geometry is invalid");
     }
-    const nvtx::ScopedRange range(nvtx::Name::DFlashProposal, nvtx::Category::DFlash, static_cast<std::uint64_t>(B * R));
+    const nvtx::ScopedRange range(nvtx::Name::DFlashProposal, nvtx::Category::DFlash,
+                                  static_cast<std::uint64_t>(B * drafts_out));
     const TextConfig& c = parameters_.model.config().text;
     const ops::QsaGeometry geometry = qsa_geometry(c);
     work_.reset();
@@ -790,9 +800,10 @@ void DSpine2::propose_block(const DFlash2ProposalCall& call) {
                        .candidates = call.candidates,
                        .q          = call.proposal_q,
                        .confidence = call.confidence};
-    const std::function<void(Tensor&, Tensor&, Tensor&, Tensor&, Tensor&)> gather =
-        [&](Tensor& taps6, Tensor& boundary, Tensor& valid, Tensor& index_q, Tensor& previous) {
-            ops::dspine2_gather_context(ring_, call.frontiers, call.slots, taps6, boundary, valid, index_q, previous, s);
+    const std::function<void(Tensor&, Tensor&, Tensor&, Tensor&, Tensor&, Tensor&)> gather =
+        [&](Tensor& taps6, Tensor& boundary, Tensor& valid, Tensor& index_q, Tensor& previous, Tensor& h_prev) {
+            ops::dspine2_gather_context(ring_, call.frontiers, call.slots, taps6, boundary, valid, index_q, previous, s,
+                                        &h_prev);
         };
     // Kept by the tail's steps past this call: no reference to its locals.
     const std::function<void(const Tensor&, Tensor&)> embed = [this, s](const Tensor& ids, Tensor& out) {
@@ -840,9 +851,9 @@ void DSpine2::propose_block(const DFlash2ProposalCall& call) {
     const std::function<void(const Tensor&, Tensor&)> head = [&](const Tensor& hidden, Tensor& logits) {
         pass_one(hidden, logits);
     };
-    const std::function<void(const Tensor&, std::int32_t, Tensor&, Tensor&, Tensor&, WorkspaceArena&, cudaStream_t)> listed =
-        [&](const Tensor& hidden, std::int32_t ranks, Tensor& rows, Tensor& logits, Tensor& counts, WorkspaceArena& wa,
-            cudaStream_t t) { pass_one_listed(hidden, ranks, rows, logits, counts, wa, t); };
+    const std::function<void(const Tensor&, std::int32_t, Tensor&, Tensor&, Tensor&, WorkspaceArena&, cudaStream_t)>
+        listed = [&](const Tensor& hidden, std::int32_t ranks, Tensor& rows, Tensor& logits, Tensor& counts,
+                     WorkspaceArena& wa, cudaStream_t t) { pass_one_listed(hidden, ranks, rows, logits, counts, wa, t); };
     const bool shortlist = parameters_.draft_head.token_ids.data != nullptr;
     const bool screened  = shortlist ? parameters_.draft_head.screen.has_value() : parameters_.output_head_screen.has_value();
     // Pass 1 over the proposal head's rows (--lm-head-draft) or the text head's public tokens.

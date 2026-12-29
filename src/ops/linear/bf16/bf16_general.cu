@@ -20,10 +20,10 @@ constexpr std::int32_t kSkinnySmallNPreload = 16; // chunks per lane: K <= 4096
 
 template <int Tokens>
 void bf16_skinny_gemv(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
-    // <=96 rows with K<=2048 (e.g. Qwen4-35B GDN control [64, 2048]): 4 warps/CTA gives <=24 CTAs on GB10
-    // so pdl::enter() triggers recurrent_batch_update_kernel immediately, with exact Preload=8 (no wasted regs).
+    // <=96 rows with K<=2048 (e.g. Qwen4-35B GDN control [64, 2048]): 1 warp/CTA spreads across all
+    // 48 GB10 SMs in 1 wave (64 CTAs) instead of starving on 16 CTAs, with exact Preload=8.
     if (weight.n <= 96 && weight.k <= 8 * 32 * 8) {
-        launch_bf16_skinny_gemv<Tokens, 4, 1, 8>(x, weight, out, stream);
+        launch_bf16_skinny_gemv<Tokens, 1, 1, 8>(x, weight, out, stream);
     } else if (weight.n <= kSkinnySmallNRows && weight.k <= 8 * 32 * 12) {
         launch_bf16_skinny_gemv<Tokens, 2, 1, 12>(x, weight, out, stream);
     } else if (weight.n <= kSkinnySmallNRows && weight.k <= 8 * 32 * kSkinnySmallNPreload) {
@@ -53,15 +53,18 @@ void bf16_general_gemm(const Tensor& x, const Weight& weight, Tensor& out, cudaS
     const std::int32_t N = weight.n;
     const std::int32_t K = weight.k;
     const std::int32_t T = x.ne[1];
-    // Fast multi-chunk skinny GEMV for small-N unaligned projections (e.g., NemoChonk GDP control
-    // [24, 3072], [72, 3072] and indexer [16, 3072] at T = 9..64) that cannot hit N%32==0 MMA and
-    // would otherwise stall on 1-3 CTAs of bf16_general_tc_gemm_kernel.
-    if (N > 0 && N <= kSkinnySmallNRows && T <= 64 && K > 0 && (K % 8) == 0 &&
-        ((N % 32) != 0 || (K % 128) != 0) &&
+    // Fast multi-chunk skinny GEMV for small-N projections at T = 9..64:
+    // - aligned very-small-N shapes (N <= 96, K <= 2048, e.g. Qwen4-35B GDN control [64, 2048])
+    //   would otherwise launch only 2 CTAs of Bf16A16MmaR32T32K128S3 (96% SMs idle on GB10);
+    // - unaligned small-N shapes (e.g. [24, 3072], [72, 3072], [16, 3072]) cannot hit N%32==0 MMA.
+    // Shares the same FP32 accumulation order for both BF16 and FP32 outputs (bit-exact parity).
+    if (N > 0 && T <= 64 && K > 0 && (K % 8) == 0 &&
         reinterpret_cast<std::uintptr_t>(weight.qdata) % 16 == 0 &&
-        reinterpret_cast<std::uintptr_t>(x.data) % 16 == 0) {
+        reinterpret_cast<std::uintptr_t>(x.data) % 16 == 0 &&
+        ((N <= 96 && K <= 8 * 32 * 8) ||
+         (N <= kSkinnySmallNRows && ((N % 32) != 0 || (K % 128) != 0)))) {
         if (N <= 96 && K <= 8 * 32 * 8) {
-            launch_bf16_skinny_gemv_tiled<4, 1, 8>(x, weight, out, stream);
+            launch_bf16_skinny_gemv_tiled<2, 1, 8>(x, weight, out, stream);
         } else if (K <= 8 * 32 * 12) {
             launch_bf16_skinny_gemv_tiled<2, 1, 12>(x, weight, out, stream);
         } else {

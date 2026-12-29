@@ -32,11 +32,12 @@ namespace infernix::models::qwen4_exp::execution {
 
 struct ForwardKV;
 
-// A Program stream idle while the drafter proposes, and four events of the drafter's own: each bridge hop forks two
-// branches onto it (fork, fork, join, join). Null stream: the hop runs in order.
+// A Program stream idle while the drafter proposes, and nine events of the drafter's own: events[0..3]
+// handle branch forks/joins (GDN, bridge hops, steer_out, Pass 1); events[4..8] signal per-layer qsa_select
+// completion so Layer li waits only on its own index selection. Null stream: runs in order.
 struct DSpine2SideStream {
     cudaStream_t stream = nullptr;
-    std::array<cudaEvent_t, 4> events{};
+    std::array<cudaEvent_t, 9> events{};
 };
 
 class DSpine2 {

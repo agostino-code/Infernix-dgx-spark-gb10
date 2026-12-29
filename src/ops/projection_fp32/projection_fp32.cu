@@ -899,26 +899,35 @@ void projection_fp32_router_mma(const Tensor& x, std::span<const Tensor* const> 
     const int first_rows = weights[0]->ne[1];
     require(detail::projection_fp32_bf16_wide_mma_supported(first_rows, k) && first_rows % kWideRows == 0,
             "router-mma: the first weight's rows and K must be multiples of 64");
-    detail::projection_fp32_bf16_wide_mma(x, segments.data[0], first_rows, rows, static_cast<float*>(out.data), stream);
-    if (rows > first_rows) {
-        if (rows - first_rows == 1 && weights.size() == 2) {
-            // Single trailing row (Qwen4Exp's shared_score row 512): stage the 1 weight row into 5 KiB SMEM
-            // and compute 8 token columns per CTA without staging 31 dummy weight rows across 32 KiB SMEM.
-            const std::size_t w_bytes = static_cast<std::size_t>(k) * sizeof(bf16);
-            projection_tail_row_kernel<<<(columns + kTailRowWarps - 1) / kTailRowWarps, kTailRowThreads, w_bytes, stream>>>(
-                static_cast<const bf16*>(x.data), k, columns, segments.data[1],
-                static_cast<float*>(out.data) + first_rows, rows);
-        } else {
-            // The other weights' rows: the wide SIMT kernel's own bits, from the row block after the first weight.
-            static const bool configured = [] {
-                return cudaFuncSetAttribute(projection_wide_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            kWideSharedBytes) == cudaSuccess;
-            }();
-            require(configured, "the wide kernel's shared memory could not be configured");
-            const int offset = first_rows / kWideRows;
-            projection_wide_kernel<<<dim3((rows + kWideRows - 1) / kWideRows - offset, (columns + kWideColumns - 1) / kWideColumns),
-                                     kWideThreads, kWideSharedBytes, stream>>>(
-                static_cast<const bf16*>(x.data), k, columns, rows, segments, static_cast<float*>(out.data), offset);
+    if (rows - first_rows == 1 && weights.size() == 2 && columns < 64) {
+        detail::projection_fp32_bf16_wide_mma_with_tail(x, segments.data[0], first_rows, segments.data[1], rows,
+                                                        static_cast<float*>(out.data), stream);
+    } else {
+        detail::projection_fp32_bf16_wide_mma(x, segments.data[0], first_rows, rows, static_cast<float*>(out.data),
+                                              stream);
+        if (rows > first_rows) {
+            if (rows - first_rows == 1 && weights.size() == 2) {
+                // Single trailing row (Qwen4Exp's shared_score row 512): stage the 1 weight row into 5 KiB SMEM
+                // and compute 8 token columns per CTA without staging 31 dummy weight rows across 32 KiB SMEM.
+                const std::size_t w_bytes = static_cast<std::size_t>(k) * sizeof(bf16);
+                projection_tail_row_kernel<<<(columns + kTailRowWarps - 1) / kTailRowWarps, kTailRowThreads, w_bytes,
+                                             stream>>>(
+                    static_cast<const bf16*>(x.data), k, columns, segments.data[1],
+                    static_cast<float*>(out.data) + first_rows, rows);
+            } else {
+                // The other weights' rows: the wide SIMT kernel's own bits, from the row block after the first weight.
+                static const bool configured = [] {
+                    return cudaFuncSetAttribute(projection_wide_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                kWideSharedBytes) == cudaSuccess;
+                }();
+                require(configured, "the wide kernel's shared memory could not be configured");
+                const int offset = first_rows / kWideRows;
+                projection_wide_kernel<<<dim3((rows + kWideRows - 1) / kWideRows - offset,
+                                              (columns + kWideColumns - 1) / kWideColumns),
+                                         kWideThreads, kWideSharedBytes, stream>>>(
+                    static_cast<const bf16*>(x.data), k, columns, rows, segments, static_cast<float*>(out.data),
+                    offset);
+            }
         }
     }
     const cudaError_t error = cudaGetLastError();

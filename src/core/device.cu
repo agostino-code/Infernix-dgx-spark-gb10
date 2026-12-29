@@ -123,10 +123,21 @@ DeviceContext::DeviceContext(int device_id) : device(device_id) {
 
     cudaStream_t compute = nullptr;
     cudaStream_t load    = nullptr;
-    err                  = cudaStreamCreateWithFlags(&compute, cudaStreamNonBlocking);
+    // Give the primary compute stream one priority step above least_priority when the device
+    // exposes multiple levels (e.g., GB10: least=0, greatest=-5 -> compute=-1). That keeps
+    // highest-priority side streams (staging, split, commit, offloaded shared) strictly above
+    // compute while letting device-resident shared-expert work at least_priority soak up idle SMs
+    // without starving critical-path 1-CTA kernels (route_dispatch, wide::plan) on compute.
+    int least_priority = 0, greatest_priority = 0;
+    const cudaError_t prio_err = cudaDeviceGetStreamPriorityRange(&least_priority, &greatest_priority);
+    const int compute_priority =
+        (prio_err == cudaSuccess && greatest_priority < least_priority)
+            ? std::max(greatest_priority, least_priority - 1)
+            : 0;
+    err = cudaStreamCreateWithPriority(&compute, cudaStreamNonBlocking, compute_priority);
     if (err != cudaSuccess) {
         throw std::runtime_error(
-            cuda_error_message("cudaStreamCreateWithFlags(stream) failed", err));
+            cuda_error_message("cudaStreamCreateWithPriority(stream) failed", err));
     }
 
     err = cudaStreamCreateWithFlags(&load, cudaStreamNonBlocking);

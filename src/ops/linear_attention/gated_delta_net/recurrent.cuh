@@ -1085,6 +1085,228 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, MaxWidth <= 16 ? 6 : 4)
     run_recurrent_sequence<true, RecordEffects>(state, inputs, coord, width);
 }
 
+// 256-thread, 16-lane subgroup fused conv + recurrence + record for widths <= 16: halves CTAs
+// (4 tiles/head of Dv=32), evaluates q and k conv1d in parallel across the 256 threads, normalizes
+// q and k + computes expf(g) once in SMEM across all 16 state-row subgroups, and preserves the exact
+// 32-lane warp FP32 reduction tree ((lo4) + (hi4) then xor 8,4,2,1) bit for bit.
+inline constexpr int kRecordWideWarps = 8;
+inline constexpr int kRecordWideDv    = 32;
+inline constexpr int kRecordWideTiles = kStateDim / kRecordWideDv;
+inline constexpr int kRecordWideLanes = 16;
+inline constexpr int kRecordWideRows  = 2;
+inline constexpr int kRecordWideCols  = 8;
+
+template <int MaxWidth>
+struct alignas(16) RecordConvWideShared {
+    float query[MaxWidth][kStateDim];
+    float key[MaxWidth][kStateDim];
+    __nv_bfloat16 value[MaxWidth][kRecordWideDv];
+    float alpha[MaxWidth];
+    float beta[MaxWidth];
+};
+
+template <bool ADirect, class State, int MaxWidth>
+__global__ void __launch_bounds__(kWarpSize* kRecordWideWarps, 4)
+    recurrent_record_conv_wide_kernel(const __grid_constant__ RecordConvAccess<State> access) {
+    static_assert(MaxWidth <= 16);
+    __shared__ __align__(16) RecordConvWideShared<MaxWidth> sm;
+    const RecordAccess<false, State>& record = access.record;
+    const std::int32_t width                 = record.width;
+    const int tid                            = static_cast<int>(threadIdx.y) * kWarpSize + static_cast<int>(threadIdx.x);
+    const int tile                           = static_cast<int>(blockIdx.x) % kRecordWideTiles;
+    const std::uint32_t head                 = static_cast<std::uint32_t>(blockIdx.x) / kRecordWideTiles;
+    const std::int32_t batch                 = static_cast<std::int32_t>(blockIdx.y);
+    const std::uint32_t qk_head              = static_cast<std::uint32_t>(record.heads.qk_head(static_cast<int>(head)));
+
+    // 1. Load state tile (before PDL wait) along with immutable conv weights and previous conv history.
+    __align__(16) float state[kRecordWideRows][kRecordWideCols];
+    {
+        const int lane              = static_cast<int>(threadIdx.x) & (kRecordWideLanes - 1);
+        const int group             = static_cast<int>(threadIdx.x) / kRecordWideLanes;
+        const std::uint32_t dv_base = static_cast<std::uint32_t>(
+            tile * kRecordWideDv + static_cast<int>(threadIdx.y) * 4 + group * kRecordWideRows);
+        const State* state_base =
+            record.states + static_cast<std::int64_t>(record.initial_slots[batch]) * record.state_slot_stride +
+            static_cast<std::int64_t>(head) * kStateDim * kStateDim;
+#pragma unroll
+        for (int r = 0; r < kRecordWideRows; ++r) {
+#pragma unroll
+            for (int p = 0; p < kRecordWideCols / 4; ++p) {
+                const std::uint32_t col = static_cast<std::uint32_t>(lane * 4 + p * kRecordWideLanes * 4);
+                float chunk[4];
+                load_qk_lane(chunk, state_base + static_cast<std::int64_t>(dv_base + r) * kStateDim, col);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) { state[r][p * 4 + j] = chunk[j]; }
+            }
+        }
+    }
+
+    const std::int64_t C            = access.conv_channels;
+    const std::int64_t key_channels = static_cast<std::int64_t>(record.heads.H_qk) * kStateDim;
+    const bool is_k_thread          = tid >= kStateDim;
+    const int qk_d                  = is_k_thread ? (tid - kStateDim) : tid;
+    const std::int64_t qk_c =
+        (is_k_thread ? key_channels : 0) + static_cast<std::int64_t>(qk_head) * kStateDim + qk_d;
+    const ConvChannel qkch = [&]() {
+        const __nv_bfloat16* history =
+            access.conv_states + static_cast<std::int64_t>(record.initial_slots[batch]) * 3 * C;
+        return load_conv_channel(access.conv_weight, history, C, qk_c);
+    }();
+
+    pdl::enter_streaming();
+
+    // 2. Evaluate q & k conv1d in parallel across the 256 threads, v conv1d across 8x32 threads,
+    //    and gates across threads [0, width); publish raw records in the same pass.
+    {
+        const __nv_bfloat16* x = access.qkv + static_cast<std::int64_t>(batch) * width * C;
+        const bool write_k =
+            is_k_thread && tile == 0 && (static_cast<int>(head) % record.heads.group_size()) == 0;
+        __nv_bfloat16 s0 = qkch.s0, s1 = qkch.s1, s2 = qkch.s2;
+        for (std::int32_t t = 0; t < width; ++t) {
+            const __nv_bfloat16 xin = x[t * C + qk_c];
+            const __nv_bfloat16 out = conv_column(qkch, s0, s1, s2, xin);
+            if (is_k_thread) {
+                sm.key[t][qk_d] = __bfloat162float(out);
+                if (write_k) {
+                    const std::int64_t col = static_cast<std::int64_t>(batch) * width + t;
+                    record.key_record[(col * record.heads.H_qk + qk_head) * kStateDim + qk_d] = out;
+                }
+            } else {
+                sm.query[t][qk_d] = __bfloat162float(out);
+            }
+            s0 = s1;
+            s1 = s2;
+            s2 = xin;
+        }
+    }
+
+    {
+        const __nv_bfloat16* x = access.qkv + static_cast<std::int64_t>(batch) * width * C;
+        const __nv_bfloat16* history =
+            access.conv_states + static_cast<std::int64_t>(record.initial_slots[batch]) * 3 * C;
+        const int v_local     = tid & (kRecordWideDv - 1);
+        const std::int64_t vc =
+            2 * key_channels + static_cast<std::int64_t>(head) * kStateDim + tile * kRecordWideDv + v_local;
+        const ConvChannel vch = load_conv_channel(access.conv_weight, history, C, vc);
+        for (std::int32_t t = tid >> 5; t < width; t += kRecordWideWarps) {
+            __nv_bfloat16 in[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const std::int32_t source = t - 3 + j;
+                in[j] = source >= 0    ? x[source * C + vc]
+                        : source == -3 ? vch.s0
+                        : source == -2 ? vch.s1
+                                       : vch.s2;
+            }
+            const __nv_bfloat16 vv = conv_column(vch, in[0], in[1], in[2], in[3]);
+            sm.value[t][v_local]   = vv;
+            const std::int64_t col = static_cast<std::int64_t>(batch) * width + t;
+            record.value_record[(col * record.heads.H_v + head) * kStateDim + tile * kRecordWideDv + v_local] = vv;
+        }
+    }
+
+    if (tid < width) {
+        const std::int64_t col = static_cast<std::int64_t>(batch) * width + tid;
+        const int h            = static_cast<int>(head);
+        float g_val = 0.0f, beta_val = 0.0f;
+        gdn_gate_values<ADirect>(access.gate_a[col * access.gate_a_ld + h],
+                                 access.gate_b[col * access.gate_b_ld + h], access.a_log[h], access.dt_bias[h],
+                                 g_val, beta_val);
+        sm.alpha[tid] = expf(g_val);
+        sm.beta[tid]  = beta_val;
+        if (tile == 0) {
+            record.gate_record[col * record.heads.H_v + head] =
+                make_uint2(__float_as_uint(g_val), __float_as_uint(beta_val));
+        }
+    }
+    __syncthreads();
+
+    // 3. Pre-normalize key and query in SMEM once per token (exact 32-lane butterfly equivalence).
+    const int lane          = static_cast<int>(threadIdx.x) & (kRecordWideLanes - 1);
+    const int group         = static_cast<int>(threadIdx.x) / kRecordWideLanes;
+    const unsigned sub_mask = 0xFFFFU << (group * kRecordWideLanes);
+    const int norm_tok      = static_cast<int>(threadIdx.y) * 2 + group;
+    if (norm_tok < width) {
+        const auto norm_row = [&](float (&row)[kStateDim]) {
+            __align__(16) float v[kRecordWideCols];
+#pragma unroll
+            for (int p = 0; p < kRecordWideCols / 4; ++p) {
+                store_vec(v + p * 4, load_vec<float4>(&row[lane * 4 + p * kRecordWideLanes * 4]));
+            }
+            float sum0 = 0.0f, sum1 = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                sum0 += v[j] * v[j];
+                sum1 += v[j + 4] * v[j + 4];
+            }
+            const float sum = warp_sum<kRecordWideLanes>(sum0 + sum1, sub_mask);
+            const float inv = rsqrtf(sum + kQkL2NormEps);
+#pragma unroll
+            for (int j = 0; j < kRecordWideCols; ++j) { v[j] *= inv; }
+#pragma unroll
+            for (int p = 0; p < kRecordWideCols / 4; ++p) {
+                store_vec(&row[lane * 4 + p * kRecordWideLanes * 4], load_vec<float4>(v + p * 4));
+            }
+        };
+        norm_row(sm.key[norm_tok]);
+        norm_row(sm.query[norm_tok]);
+    }
+    __syncthreads();
+
+    // 4. Recurrence + readout across width tokens (16-lane subgroup, exact 32-lane reduction tree).
+    //    Reuse one 8-float register vector sequentially for key then query to stay <= 64 regs/thread (4 blk/SM).
+    //    Keep v_sub_base local to step 4 so ptxas does not CSE dv_base from step 1 across steps 2-3 (which
+    //    otherwise spills 1 register to local stack on State=float under __launch_bounds__(256, 4)).
+    int v_sub_base = static_cast<int>(threadIdx.y) * 4 + group * kRecordWideRows;
+    asm("" : "+r"(v_sub_base));
+    const std::uint32_t dv_base = static_cast<std::uint32_t>(tile * kRecordWideDv + v_sub_base);
+    for (std::int32_t t = 0; t < width; ++t) {
+        __align__(16) float vec[kRecordWideCols];
+#pragma unroll
+        for (int p = 0; p < kRecordWideCols / 4; ++p) {
+            const int col = lane * 4 + p * kRecordWideLanes * 4;
+            store_vec(vec + p * 4, load_vec<float4>(&sm.key[t][col]));
+        }
+        const float alpha = sm.alpha[t];
+        const float beta  = sm.beta[t];
+#pragma unroll
+        for (int r = 0; r < kRecordWideRows; ++r) {
+            const float value = __bfloat162float(sm.value[t][v_sub_base + r]);
+            float d0 = 0.0f, d1 = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                d0 += state[r][j] * vec[j];
+                d1 += state[r][j + 4] * vec[j + 4];
+            }
+            const float dot   = warp_sum<kRecordWideLanes>(d0 + d1, sub_mask);
+            const float delta = beta * (value - alpha * dot);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                state[r][j]     = alpha * state[r][j] + delta * vec[j];
+                state[r][j + 4] = alpha * state[r][j + 4] + delta * vec[j + 4];
+            }
+        }
+#pragma unroll
+        for (int p = 0; p < kRecordWideCols / 4; ++p) {
+            const int col = lane * 4 + p * kRecordWideLanes * 4;
+            store_vec(vec + p * 4, load_vec<float4>(&sm.query[t][col]));
+        }
+        const std::int64_t col = static_cast<std::int64_t>(batch) * width + t;
+        __nv_bfloat16* out_row = record.out + (col * record.heads.H_v + head) * kStateDim;
+#pragma unroll
+        for (int r = 0; r < kRecordWideRows; ++r) {
+            float q0 = 0.0f, q1 = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                q0 += state[r][j] * vec[j];
+                q1 += state[r][j + 4] * vec[j + 4];
+            }
+            const float attn = warp_sum<kRecordWideLanes>(q0 + q1, sub_mask);
+            if (lane == 0) { out_row[dv_base + r] = __float2bfloat16(attn * record.scale); }
+        }
+    }
+}
+
 // One step of a verification-tree walk: the column it computes, where its starting state comes
 // from (the state the previous step left, a shared-memory slot, or the state after its parent
 // rebuilt from the initial state) and the slot that keeps its state for later children.
@@ -1285,6 +1507,320 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 4)
     }
     const std::int32_t live = row.tree != 0 ? row.nodes : count;
     zero_output_suffix(access, coord, live, access.width);
+}
+
+template <int MaxWidth, int Slots>
+struct alignas(16) TreeWalkConvWideShared {
+    float query[MaxWidth][kStateDim];
+    float key[MaxWidth][kStateDim];
+    __nv_bfloat16 value[MaxWidth][kRecordWideDv];
+    float alpha[MaxWidth];
+    float beta[MaxWidth];
+    TreeWalkStep steps[MaxWidth];
+    std::int8_t conv_src[MaxWidth][3];
+    int count;
+    int live;
+    // pending is used only by thread 0 before step 2; saved is used only during the walk in step 4.
+    union {
+        TreeWalkPending pending[kSpeculativeTreeMaxPaths];
+        float saved[Slots][kRecordWideRows][kRecordWideCols][kWarpSize * kRecordWideWarps];
+    };
+};
+
+// Wide fused verification-tree conv1d + gating + tree-walk recurrence (256 threads, 16-lane
+// subgroups, 4 tiles/head of Dv=32). Bit-identical to causal_conv1d_silu_from_states_split +
+// gdn_gating + recurrent_tree_walk_kernel. Fits 3 blk/SM (1 wave for all 128 CTAs at c=1) up to
+// MaxWidth=12 with Slots=1, and 2 blk/SM at MaxWidth=16.
+template <bool ADirect, class State, int MaxWidth, int Slots, int MinBlocksPerSm>
+__global__ void __launch_bounds__(kWarpSize* kRecordWideWarps, MinBlocksPerSm)
+    recurrent_tree_walk_conv_wide_kernel(const __grid_constant__ RecordConvAccess<State> access,
+                                         const SpeculativeTreeRow* __restrict__ trees) {
+    static_assert(MaxWidth <= 16);
+    __shared__ __align__(16) TreeWalkConvWideShared<MaxWidth, Slots> sm;
+    const RecordAccess<false, State>& record = access.record;
+    const std::int32_t width                 = record.width;
+    const int lane                           = static_cast<int>(threadIdx.x) & (kRecordWideLanes - 1);
+    const int group                          = static_cast<int>(threadIdx.x) / kRecordWideLanes;
+    const unsigned sub_mask                  = 0xFFFFU << (group * kRecordWideLanes);
+    const int tid                            = static_cast<int>(threadIdx.y) * kWarpSize + static_cast<int>(threadIdx.x);
+    const int tile                           = static_cast<int>(blockIdx.x) % kRecordWideTiles;
+    const std::uint32_t head                 = static_cast<std::uint32_t>(blockIdx.x) / kRecordWideTiles;
+    const std::int32_t batch                 = static_cast<std::int32_t>(blockIdx.y);
+    const std::uint32_t qk_head              = static_cast<std::uint32_t>(record.heads.qk_head(static_cast<int>(head)));
+    const std::uint32_t dv_base =
+        static_cast<std::uint32_t>(tile * kRecordWideDv + static_cast<int>(threadIdx.y) * 4 + group * kRecordWideRows);
+    const SpeculativeTreeRow& row = trees[batch];
+
+    // 1. Plan tree walk + parent conv taps (independent of qkv producer), while loading initial
+    //    state tile and q/k conv channel history before the PDL wait.
+    if (tid == 0) {
+        if (row.tree != 0) {
+            const int cnt = build_tree_walk<Slots>(row, sm.steps, sm.pending);
+            sm.count      = cnt;
+            sm.live       = row.nodes;
+            for (int c = 0; c < cnt; ++c) {
+                const int p1 = c == 0 ? -1 : static_cast<int>(row.parent[c]);
+                if (p1 < 0) {
+                    sm.conv_src[c][0] = -3;
+                    sm.conv_src[c][1] = -2;
+                    sm.conv_src[c][2] = -1;
+                } else {
+                    sm.conv_src[c][2] = static_cast<std::int8_t>(p1);
+                    const int p2      = p1 == 0 ? -1 : static_cast<int>(row.parent[p1]);
+                    if (p2 < 0) {
+                        sm.conv_src[c][0] = -2;
+                        sm.conv_src[c][1] = -1;
+                    } else {
+                        sm.conv_src[c][1] = static_cast<std::int8_t>(p2);
+                        const int p3      = p2 == 0 ? -1 : static_cast<int>(row.parent[p2]);
+                        sm.conv_src[c][0] = p3 >= 0 ? static_cast<std::int8_t>(p3) : -1;
+                    }
+                }
+            }
+        } else {
+            const std::int32_t valid = record.valid_columns[batch];
+            const int cnt            = valid < 0 ? 0 : (valid < width ? valid : width);
+            for (int c = 0; c < cnt; ++c) {
+                sm.steps[c]       = {static_cast<std::int8_t>(c), kTreeWalkContinue, kTreeWalkNoSlot, 0};
+                sm.conv_src[c][0] = static_cast<std::int8_t>(c - 3);
+                sm.conv_src[c][1] = static_cast<std::int8_t>(c - 2);
+                sm.conv_src[c][2] = static_cast<std::int8_t>(c - 1);
+            }
+            sm.count = cnt;
+            sm.live  = cnt;
+        }
+    }
+
+    const State* state_base =
+        record.states + static_cast<std::int64_t>(record.initial_slots[batch]) * record.state_slot_stride +
+        static_cast<std::int64_t>(head) * kStateDim * kStateDim;
+    __align__(16) float state[kRecordWideRows][kRecordWideCols];
+#pragma unroll
+    for (int r = 0; r < kRecordWideRows; ++r) {
+#pragma unroll
+        for (int p = 0; p < kRecordWideCols / 4; ++p) {
+            const std::uint32_t col = static_cast<std::uint32_t>(lane * 4 + p * kRecordWideLanes * 4);
+            float chunk[4];
+            load_qk_lane(chunk, state_base + static_cast<std::int64_t>(dv_base + r) * kStateDim, col);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) { state[r][p * 4 + j] = chunk[j]; }
+        }
+    }
+
+    const std::int64_t C            = access.conv_channels;
+    const std::int64_t key_channels = static_cast<std::int64_t>(record.heads.H_qk) * kStateDim;
+    const __nv_bfloat16* history =
+        access.conv_states + static_cast<std::int64_t>(record.initial_slots[batch]) * 3 * C;
+    const bool is_k_thread = tid >= kStateDim;
+    const int qk_d         = is_k_thread ? (tid - kStateDim) : tid;
+    const std::int64_t qk_c =
+        (is_k_thread ? key_channels : 0) + static_cast<std::int64_t>(qk_head) * kStateDim + qk_d;
+    const ConvChannel qkch = load_conv_channel(access.conv_weight, history, C, qk_c);
+    __syncthreads();
+
+    pdl::enter_streaming();
+
+    const int count = sm.count;
+    const int live  = sm.live;
+
+    // 2. Tree-aware q/k/v conv1d + gates + raw record writes over live columns [0, count).
+    if (count > 0) {
+        const __nv_bfloat16* x = access.qkv + static_cast<std::int64_t>(batch) * width * C;
+        const bool write_k     = is_k_thread && tile == 0 && (static_cast<int>(head) % record.heads.group_size()) == 0;
+        const auto qk_tap      = [&](std::int8_t src) -> __nv_bfloat16 {
+            return src >= 0    ? x[static_cast<std::int64_t>(src) * C + qk_c]
+                   : src == -3 ? qkch.s0
+                   : src == -2 ? qkch.s1
+                               : qkch.s2;
+        };
+        for (int t = 0; t < count; ++t) {
+            const __nv_bfloat16 out =
+                conv_column(qkch, qk_tap(sm.conv_src[t][0]), qk_tap(sm.conv_src[t][1]), qk_tap(sm.conv_src[t][2]),
+                            x[static_cast<std::int64_t>(t) * C + qk_c]);
+            if (is_k_thread) {
+                sm.key[t][qk_d] = __bfloat162float(out);
+                if (write_k) {
+                    const std::int64_t col = static_cast<std::int64_t>(batch) * width + t;
+                    record.key_record[(col * record.heads.H_qk + qk_head) * kStateDim + qk_d] = out;
+                }
+            } else {
+                sm.query[t][qk_d] = __bfloat162float(out);
+            }
+        }
+
+        const int v_local     = tid & (kRecordWideDv - 1);
+        const std::int64_t vc =
+            2 * key_channels + static_cast<std::int64_t>(head) * kStateDim + tile * kRecordWideDv + v_local;
+        const ConvChannel vch = load_conv_channel(access.conv_weight, history, C, vc);
+        const auto v_tap      = [&](std::int8_t src) -> __nv_bfloat16 {
+            return src >= 0    ? x[static_cast<std::int64_t>(src) * C + vc]
+                   : src == -3 ? vch.s0
+                   : src == -2 ? vch.s1
+                               : vch.s2;
+        };
+        for (int t = tid >> 5; t < count; t += kRecordWideWarps) {
+            const __nv_bfloat16 vv =
+                conv_column(vch, v_tap(sm.conv_src[t][0]), v_tap(sm.conv_src[t][1]), v_tap(sm.conv_src[t][2]),
+                            x[static_cast<std::int64_t>(t) * C + vc]);
+            sm.value[t][v_local]   = vv;
+            const std::int64_t col = static_cast<std::int64_t>(batch) * width + t;
+            record.value_record[(col * record.heads.H_v + head) * kStateDim + tile * kRecordWideDv + v_local] = vv;
+        }
+
+        if (tid < count) {
+            const std::int64_t col = static_cast<std::int64_t>(batch) * width + tid;
+            const int h            = static_cast<int>(head);
+            float g_val = 0.0f, beta_val = 0.0f;
+            gdn_gate_values<ADirect>(access.gate_a[col * access.gate_a_ld + h],
+                                     access.gate_b[col * access.gate_b_ld + h], access.a_log[h], access.dt_bias[h],
+                                     g_val, beta_val);
+            sm.alpha[tid] = expf(g_val);
+            sm.beta[tid]  = beta_val;
+            if (tile == 0) {
+                record.gate_record[col * record.heads.H_v + head] =
+                    make_uint2(__float_as_uint(g_val), __float_as_uint(beta_val));
+            }
+        }
+        __syncthreads();
+
+        // 3. Pre-normalize key and query in SMEM once per live token (exact 32-lane butterfly equivalence).
+        const int norm_tok = static_cast<int>(threadIdx.y) * 2 + group;
+        if (norm_tok < count) {
+            const auto norm_row = [&](float (&arr)[kStateDim]) {
+                __align__(16) float v[kRecordWideCols];
+#pragma unroll
+                for (int p = 0; p < kRecordWideCols / 4; ++p) {
+                    store_vec(v + p * 4, load_vec<float4>(&arr[lane * 4 + p * kRecordWideLanes * 4]));
+                }
+                float sum0 = 0.0f, sum1 = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    sum0 += v[j] * v[j];
+                    sum1 += v[j + 4] * v[j + 4];
+                }
+                const float sum = warp_sum<kRecordWideLanes>(sum0 + sum1, sub_mask);
+                const float inv = rsqrtf(sum + kQkL2NormEps);
+#pragma unroll
+                for (int j = 0; j < kRecordWideCols; ++j) { v[j] *= inv; }
+#pragma unroll
+                for (int p = 0; p < kRecordWideCols / 4; ++p) {
+                    store_vec(&arr[lane * 4 + p * kRecordWideLanes * 4], load_vec<float4>(v + p * 4));
+                }
+            };
+            norm_row(sm.key[norm_tok]);
+            norm_row(sm.query[norm_tok]);
+        }
+        __syncthreads();
+
+        // 4. Depth-first tree walk with SMEM state checkpointing and root-path replay fallback.
+        const int v_sub_base = static_cast<int>(threadIdx.y) * 4 + group * kRecordWideRows;
+        const auto apply_step = [&](int t) {
+            __align__(16) float vec[kRecordWideCols];
+#pragma unroll
+            for (int p = 0; p < kRecordWideCols / 4; ++p) {
+                const int col = lane * 4 + p * kRecordWideLanes * 4;
+                store_vec(vec + p * 4, load_vec<float4>(&sm.key[t][col]));
+            }
+            const float alpha = sm.alpha[t];
+            const float beta  = sm.beta[t];
+#pragma unroll
+            for (int r = 0; r < kRecordWideRows; ++r) {
+                const float value = __bfloat162float(sm.value[t][v_sub_base + r]);
+                float d0 = 0.0f, d1 = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    d0 += state[r][j] * vec[j];
+                    d1 += state[r][j + 4] * vec[j + 4];
+                }
+                const float dot   = warp_sum<kRecordWideLanes>(d0 + d1, sub_mask);
+                const float delta = beta * (value - alpha * dot);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    state[r][j]     = alpha * state[r][j] + delta * vec[j];
+                    state[r][j + 4] = alpha * state[r][j + 4] + delta * vec[j + 4];
+                }
+            }
+        };
+
+        for (int i = 0; i < count; ++i) {
+            const TreeWalkStep step = sm.steps[i];
+            const int t             = step.column;
+            if (step.restore >= 0) {
+#pragma unroll
+                for (int r = 0; r < kRecordWideRows; ++r) {
+#pragma unroll
+                    for (int c = 0; c < kRecordWideCols; ++c) { state[r][c] = sm.saved[step.restore][r][c][tid]; }
+                }
+            } else if (step.restore == kTreeWalkReplay) {
+                std::uint64_t path_lo = 0;
+                std::uint64_t path_hi = 0;
+                int length            = 0;
+                for (int at = row.parent[t]; at >= 0; at = row.parent[at]) {
+                    const std::uint64_t byte = static_cast<std::uint64_t>(static_cast<std::uint8_t>(at));
+                    if (length < 8) {
+                        path_lo |= byte << (length * 8);
+                    } else {
+                        path_hi |= byte << ((length - 8) * 8);
+                    }
+                    ++length;
+                }
+#pragma unroll
+                for (int r = 0; r < kRecordWideRows; ++r) {
+#pragma unroll
+                    for (int p = 0; p < kRecordWideCols / 4; ++p) {
+                        const std::uint32_t col = static_cast<std::uint32_t>(lane * 4 + p * kRecordWideLanes * 4);
+                        float chunk[4];
+                        load_qk_lane(chunk, state_base + static_cast<std::int64_t>(dv_base + r) * kStateDim, col);
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) { state[r][p * 4 + j] = chunk[j]; }
+                    }
+                }
+                for (int k = length - 1; k >= 0; --k) {
+                    const int s_step =
+                        static_cast<int>(((k < 8 ? path_lo >> (k * 8) : path_hi >> ((k - 8) * 8))) & 0xFFU);
+                    apply_step(s_step);
+                }
+            }
+            apply_step(t);
+            if (step.save >= 0) {
+#pragma unroll
+                for (int r = 0; r < kRecordWideRows; ++r) {
+#pragma unroll
+                    for (int c = 0; c < kRecordWideCols; ++c) { sm.saved[step.save][r][c][tid] = state[r][c]; }
+                }
+            }
+            __align__(16) float vec[kRecordWideCols];
+#pragma unroll
+            for (int p = 0; p < kRecordWideCols / 4; ++p) {
+                const int col = lane * 4 + p * kRecordWideLanes * 4;
+                store_vec(vec + p * 4, load_vec<float4>(&sm.query[t][col]));
+            }
+            const std::int64_t col = static_cast<std::int64_t>(batch) * width + t;
+            __nv_bfloat16* out_row = record.out + (col * record.heads.H_v + head) * kStateDim;
+#pragma unroll
+            for (int r = 0; r < kRecordWideRows; ++r) {
+                float q0 = 0.0f, q1 = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    q0 += state[r][j] * vec[j];
+                    q1 += state[r][j + 4] * vec[j + 4];
+                }
+                const float attn = warp_sum<kRecordWideLanes>(q0 + q1, sub_mask);
+                if (lane == 0) { out_row[dv_base + r] = __float2bfloat16(attn * record.scale); }
+            }
+        }
+    }
+
+    // 5. Zero output suffix past live columns [live, width).
+    if (lane == 0) {
+        const __nv_bfloat16 zero = __float2bfloat16(0.0f);
+        for (int t = live; t < width; ++t) {
+            const std::int64_t col = static_cast<std::int64_t>(batch) * width + t;
+            __nv_bfloat16* out_row = record.out + (col * record.heads.H_v + head) * kStateDim;
+#pragma unroll
+            for (int r = 0; r < kRecordWideRows; ++r) { out_row[dv_base + r] = zero; }
+        }
+    }
 }
 
 inline constexpr int kFoldWarps  = 8;

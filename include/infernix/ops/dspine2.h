@@ -76,7 +76,8 @@ void dspine2_store_context(const Tensor& features, const Tensor& positions, cons
 ///   index_q BF16 [512, B, 5]: the five index queries at a - 1 (layer l's [512, B] contiguous, as qsa_select reads it);
 ///   previous I32 [B]: a - 1.
 void dspine2_gather_context(const DSpine2Ring& ring, const Tensor& frontiers, const Tensor& slots, Tensor& taps6,
-                            Tensor& boundary, Tensor& valid, Tensor& index_q, Tensor& previous, cudaStream_t stream);
+                            Tensor& boundary, Tensor& valid, Tensor& index_q, Tensor& previous, cudaStream_t stream,
+                            Tensor* h_prev = nullptr);
 
 /// One norm a segment: out rows [off_i, off_i + D_i) of column j = bf16(rms(x_i[:, j]) * w_i) (rms with eps, no unit
 /// offset), x_i read at column stride `stride` elements. Up to 6 segments; D_i a multiple of 8.
@@ -121,9 +122,10 @@ void dspine2_init_block(const Tensor& embedded, const Tensor& mtp_delta, const T
 /// prepare: out = bf16(y); with steer (BF16 [H, 7B]) also q = bf16(out + steer) and kv = bf16(out + 0.5 steer).
 /// finish: residual = bf16(residual + bf16(y)) in place, and with norm, out = bf16(rms(residual) * norm).
 void dspine2_conv_prepare(const Tensor& x, const Tensor& coef, const Tensor& base, const Tensor* steer, Tensor& out,
-                          Tensor* q, Tensor* kv, cudaStream_t stream);
+                          Tensor* q, Tensor* kv, cudaStream_t stream, std::int32_t block_rows = kDSpine2Rows,
+                          const void* boundary_src = nullptr, std::int32_t boundary_cols = 0);
 void dspine2_conv_finish(const Tensor& x, const Tensor& coef, const Tensor& base, Tensor& residual, const Tensor* norm,
-                         float eps, Tensor* out, cudaStream_t stream);
+                         float eps, Tensor* out, cudaStream_t stream, std::int32_t block_rows = kDSpine2Rows);
 
 /// The QSA reader's query/key preparation at positions a_b + s: q = query rows [h 512, h 512 + 256) of `query`
 /// (BF16 [>= 8192, 7B]), qn = bf16(rms(q) (1 + q_norm)), partial RoPE (theta 1e7, the first 64 dims, pairs (i, i + 32)),
@@ -201,7 +203,8 @@ void dspine2_clsm_apply(const Tensor& go, const Tensor& dyn, const Tensor& base_
 void dspine2_silu_mul_halves(const Tensor& x, Tensor& out, cudaStream_t stream);
 
 /// out = bf16(rms(x[:, map(j)]) * w) for the block rows s < 6: column j = b * 6 + s reads x column b * 7 + s.
-void dspine2_norm_senders(const Tensor& x, const Tensor& weight, float eps, Tensor& out, cudaStream_t stream);
+void dspine2_norm_senders(const Tensor& x, const Tensor& weight, float eps, Tensor& out, cudaStream_t stream,
+                          std::int32_t block_rows = kDSpine2Rows);
 
 /// The bridge's dynamic candidates: per sender column, the two highest router logits (lower cluster first on a tie),
 /// their 2 x 256 cluster token ids where novel (else -1). logits BF16 [1024, N], ids/novel I32 [1024, 256],
@@ -234,13 +237,14 @@ void dspine2_bridge_embed(const Tensor& embedded, const Tensor& core, const Tens
 ///   u = (hop > 0 ? sigmoid(rec_bias[hop - 1]) u : 0) + msg (FP32 [512, 7B], updated in place),
 ///   u_mod = bf16(u (1 + tanh(ctx))) (BF16 [512, 7B]), steer_in = [steer_e ; bf16(u)] (BF16 [1024, 7B]).
 void dspine2_spine(const Tensor& en_all, const Tensor& hn_all, const Tensor& gate_biases, const Tensor& rec_biases,
-                   std::int32_t hop, Tensor& u, Tensor& u_mod, Tensor& steer_in, cudaStream_t stream);
+                   std::int32_t hop, Tensor& u, Tensor& u_mod, Tensor& steer_in, cudaStream_t stream,
+                   std::int32_t block_rows = kDSpine2Rows);
 
 /// The bridge's write: h = bf16(h + sqrt(max(mean(h^2), 1e-30)) write_scales[hop] wproj), h = bf16(h + ctx[:, b]),
-/// hn = bf16(rms(h) norm). h in place BF16 [H, 7B]; wproj BF16 [H, 7B]; ctx BF16 [H, B] at column stride `ctx_stride`.
+/// hn = bf16(rms(h) norm). h in place BF16 [H, R_act B]; wproj BF16 [H, R_act B]; ctx BF16 [H, B] at column stride `ctx_stride`.
 void dspine2_bridge_write(const Tensor& wproj, const Tensor& write_scales, std::int32_t hop, const Tensor& ctx,
                           std::int64_t ctx_stride, const Tensor& norm, float eps, Tensor& h, Tensor& hn,
-                          cudaStream_t stream);
+                          cudaStream_t stream, std::int32_t block_rows = kDSpine2Rows);
 
 /// The `k` highest of `valid` FP32 logits a column ([>= valid, N]), descending, equal values by lower row: ids I32
 /// [k, N]. k is 64 or 128; `scratch` is dspine2_topk_scratch_bytes(valid, N, k).
@@ -262,6 +266,10 @@ void dspine2_gather_ids(const Tensor& ids, std::int32_t m, std::int64_t ids_stri
 
 /// Rows of a table by token id: out[:, n] = bf16(rows[ids[n]]) (BF16 [H, N]).
 void dspine2_gather_rows(const DSpine2TableRows& rows, const Tensor& ids, Tensor& out, cudaStream_t stream);
+
+/// Copies Q8_G32_FP16 RowSplit rows (`ids` I32 [N]) in one GPU launch into contiguous `codes_out` / `scales_out`.
+void dspine2_gather_q8_rows(const DSpine2TableRows& rows, const Tensor& ids, void* codes_out, void* scales_out,
+                            cudaStream_t stream);
 
 /// The tail corrector's step-s inputs of each lane: innov = [bf16(rms(bf16(e - e_in[:, b 7 + s])) innov_norm) ;
 /// bf16(rms(bf16(u[:, b 7 + s])) spine_norm)] (BF16 [2560, B]) and gu_in rows [H, 3 H) = [bf16(rms(e) embed_norm) ;

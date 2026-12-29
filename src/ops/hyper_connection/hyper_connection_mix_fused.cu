@@ -1906,7 +1906,7 @@ __global__ __launch_bounds__(kUpMmaThreads, 4) void hc_up_collapse_q4_mma_kernel
             store_vec(dst, make_uint4(0U, 0U, 0U, 0U));
         }
     }
-    if (tid < kStreams * columns) { inv_smem[tid] = inv_r[tid]; }
+    for (int idx = tid; idx < kStreams * columns; idx += kUpMmaThreads) { inv_smem[idx] = inv_r[idx]; }
     cp_commit();
     cp_wait<0>();
     __syncthreads();
@@ -2086,16 +2086,16 @@ struct DownMmaQ8Shared {
     alignas(16) float inv[TCap];
 };
 
-// K1a (HMMA.16816 + Cluster DSMEM) for Q8_G32_FP16: stages BF16 Rn once into swizzled SMEM,
-// multiplies against Q8_G32_FP16 down weights via mma_bf16 across 4 K-warps (scaling FP32 per
-// 32-K group), reduces across the 4 streams in DSMEM on cluster rank 0, and writes BF16
+// K1a (HMMA.16816 + Cluster DSMEM) for Q8_G32_FP16 (T = 5..8): stages BF16 Rn once into swizzled
+// SMEM, multiplies against Q8_G32_FP16 down weights via mma_bf16 across 4 K-warps (scaling FP32
+// per 32-K group), reduces across the 4 streams in DSMEM on cluster rank 0, and writes BF16
 // m = SiLU(z / 4) and FP32 inject.
 template <int kHidden, class Norm, bool Pending, int TCap>
-__global__ __launch_bounds__(kDownMmaThreads, TCap == 8 ? 2 : 1) void hc_down_partials_q8_mma_kernel(
+__global__ __launch_bounds__(kDownMmaThreads, 2) void hc_down_partials_q8_mma_kernel(
     const bf16* residual, const Norm* __restrict__ norm_weight, Q8Codec::Params down, int rows, int rank,
     int columns, float eps, bf16* __restrict__ m_out, float* __restrict__ inject, float* __restrict__ inv_out,
     const bf16* pending_y, const float* pending_inject) {
-    static_assert(TCap == 8 || TCap == 16);
+    static_assert(TCap == 8);
     constexpr int kGroups    = kDownMmaGroups<kHidden>;
     constexpr int kTiles     = kDownMmaTiles<kHidden>;
     static_assert(kGroups * 64 == kHidden && kTiles * 4 == kGroups);
@@ -2253,7 +2253,7 @@ __global__ __launch_bounds__(kDownMmaThreads, TCap == 8 ? 2 : 1) void hc_down_pa
     stage_weights(1, 1);
     cp_commit();
 
-    // 3. Double-buffered K-loop over all 40 64-element groups (80 Q8 groups of 32, 10 tiles x 4 K-warps).
+    // 3. Double-buffered K-loop over all 64-element groups (kTiles tiles x 4 K-warps).
     float acc[kNT][4];
 #pragma unroll
     for (int ni = 0; ni < kNT; ++ni) { acc[ni][0] = acc[ni][1] = acc[ni][2] = acc[ni][3] = 0.0F; }
@@ -2373,7 +2373,7 @@ __global__ __launch_bounds__(kUpMmaThreads, 4) void hc_up_collapse_q8_mma_kernel
     const bf16* m_in, const float* inv_in, bf16* residual,
     const Norm* __restrict__ norm_weight, Q8Codec::Params up, int rank, int columns, bf16* __restrict__ x,
     const bf16* pending_y, const float* pending_inject) {
-    static_assert(TCap == 8 || TCap == 16);
+    static_assert(TCap == 8);
     constexpr int kMaxGroups32 = kMaxRank / 32;
     constexpr int kNT          = TCap / 8;
     constexpr int width        = kStreams * kHidden;
@@ -2449,7 +2449,7 @@ __global__ __launch_bounds__(kUpMmaThreads, 4) void hc_up_collapse_q8_mma_kernel
             store_vec(dst, make_uint4(0U, 0U, 0U, 0U));
         }
     }
-    if (tid < kStreams * columns) { inv_smem[tid] = inv_r[tid]; }
+    for (int idx = tid; idx < kStreams * columns; idx += kUpMmaThreads) { inv_smem[idx] = inv_r[idx]; }
     cp_commit();
     cp_wait<0>();
     __syncthreads();
@@ -2564,8 +2564,11 @@ void launch_q8_mma_slice(const bf16* residual_ptr, const Norm* norm_ptr, Q8Codec
         const cudaError_t e_down = cudaFuncSetAttribute(
             hc_down_partials_q8_mma_kernel<kHidden, Norm, Fold, TCap>, cudaFuncAttributeMaxDynamicSharedMemorySize,
             static_cast<int>(sizeof(DownMmaQ8Shared<kHidden, TCap>)));
+        constexpr std::size_t kUpCodesCap = 64U * static_cast<std::size_t>(kMaxRank);
+        constexpr std::size_t kUpUCap =
+            static_cast<std::size_t>(TCap) * (kStreams * kUpMmaFeatures) * sizeof(float);
         constexpr int kUpQ8MaxSmem =
-            static_cast<int>(64U * static_cast<std::size_t>(kMaxRank) +
+            static_cast<int>((kUpCodesCap > kUpUCap ? kUpCodesCap : kUpUCap) +
                              static_cast<std::size_t>(kMaxRank) * static_cast<std::size_t>(TCap) * sizeof(bf16));
         const cudaError_t e_up = cudaFuncSetAttribute(
             hc_up_collapse_q8_mma_kernel<kHidden, Norm, Fold, TCap>, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -2650,15 +2653,9 @@ void launch(const Tensor& residual, const Tensor& norm_weight, typename Codec::P
             const auto* res_ptr  = static_cast<const bf16*>(residual.data);
             auto* x_ptr          = static_cast<bf16*>(x.data);
             float* inject_ptr    = inject != nullptr ? static_cast<float*>(inject->data) : nullptr;
-            if (columns <= 8) {
-                launch_q8_mma_slice<kHidden, Norm, Fold, 8>(res_ptr, norm_ptr, down, up, down_rows, rank, streams, eps,
-                                                            columns, x_ptr, inject_ptr, partials, pending.y,
-                                                            pending.inject, stream);
-            } else {
-                launch_q8_mma_slice<kHidden, Norm, Fold, 16>(res_ptr, norm_ptr, down, up, down_rows, rank, streams, eps,
-                                                             columns, x_ptr, inject_ptr, partials, pending.y,
-                                                             pending.inject, stream);
-            }
+            launch_q8_mma_slice<kHidden, Norm, Fold, 8>(res_ptr, norm_ptr, down, up, down_rows, rank, streams, eps,
+                                                        columns, x_ptr, inject_ptr, partials, pending.y,
+                                                        pending.inject, stream);
             return;
         }
     }
@@ -2857,7 +2854,330 @@ void mix_fused(const Tensor& residual, const Tensor& norm_weight, const Weight& 
     }
 }
 
+// Single-pass Q8 down + fused gates from pre-normalized BF16 Rn [S*H, T] (T = 9..48):
+// stages 256-element K-tiles of weights AND pre-normalized Rn via async cp.async (double-buffered
+// for TCap <= 32, single-buffered Rn + double-buffered weights for TCap = 40..48), runs HMMA.16816
+// across 4 K-warps, reduces the 4 streams in DSMEM on cluster rank 0, and writes BF16 m = SiLU(z/4)
+// and FP32 inject = 2*sigmoid(z/4). Eliminates the 17x redundant RMSNorm of hc_down_partials_q8_mma
+// and the 2x weight reads + separate gates_kernel of the composed route.
+template <int TCap>
+struct DownFromNormQ8Shared {
+    static constexpr int kNT       = TCap / 8;
+    static constexpr bool kDoubleRn = TCap <= 32;
+    static constexpr int kRnSlots  = kDoubleRn ? 2 : 1;
+    alignas(16) bf16 rn[kRnSlots][4][TCap][64];
+    union {
+        struct {
+            alignas(16) std::uint8_t codes[2][kDownMmaRows][4][64];
+            alignas(16) std::uint16_t scales[2][kDownMmaRows][8];
+        } w;
+        struct {
+            alignas(16) float warp_partial[4][kNT][32][4];
+            alignas(16) float cta_partial[kDownMmaRows][TCap];
+        } post;
+    } u;
+};
+
+template <int kHidden, int TCap>
+__global__ __launch_bounds__(kDownMmaThreads, 2) void hc_down_from_norm_q8_mma_kernel(
+    const bf16* normalized, Q8Codec::Params down, int rows, int rank, int columns,
+    bf16* __restrict__ m_out, float* __restrict__ inject) {
+    static_assert(TCap == 16 || TCap == 24 || TCap == 32 || TCap == 40 || TCap == 48);
+    constexpr int kGroups    = kDownMmaGroups<kHidden>;
+    constexpr int kTiles     = kDownMmaTiles<kHidden>;
+    static_assert(kGroups * 64 == kHidden && kTiles * 4 == kGroups);
+    constexpr int kNT        = TCap / 8;
+    constexpr bool kDoubleRn = DownFromNormQ8Shared<TCap>::kDoubleRn;
+    constexpr int width      = kStreams * kHidden;
+
+    extern __shared__ __align__(16) unsigned char mma_down_smem[];
+    auto* shared = reinterpret_cast<DownFromNormQ8Shared<TCap>*>(mma_down_smem);
+
+    const int tid                     = static_cast<int>(threadIdx.x);
+    const int warp                    = tid >> 5;
+    const int lane                    = tid & 31;
+    const int gid                     = lane >> 2;
+    const int lid                     = lane & 3;
+    const int s                       = static_cast<int>(blockIdx.y);
+    const int row0                    = static_cast<int>(blockIdx.x) * kDownMmaRows;
+    const int row_groups32            = down.padded_k >> 5;
+    const std::uint64_t weight_policy = l2_evict_first_policy();
+
+    const auto stage_weights = [&](int slot, int tile) {
+        const int first_k            = s * kHidden + tile * 256;
+        const int first_group32      = (s * kHidden >> 5) + tile * 8;
+        const int local_row          = tid >> 3;
+        const int chunk0             = tid & 7;
+        const int g_row              = row0 + local_row;
+        const std::int64_t base_code = static_cast<std::int64_t>(g_row) * down.padded_k + first_k;
+        void* cdst0                  = &shared->u.w.codes[slot][local_row][chunk0 >> 2][(chunk0 & 3) * 16];
+        void* cdst1                  = &shared->u.w.codes[slot][local_row][(chunk0 >> 2) + 2][(chunk0 & 3) * 16];
+        if (g_row < rows) {
+            cp_async_hinted<16, Cache::cg_evict_first>(cdst0, down.codes + base_code + chunk0 * 16, weight_policy);
+            cp_async_hinted<16, Cache::cg_evict_first>(cdst1, down.codes + base_code + (chunk0 + 8) * 16,
+                                                       weight_policy);
+        } else {
+            store_vec(cdst0, make_uint4(0U, 0U, 0U, 0U));
+            store_vec(cdst1, make_uint4(0U, 0U, 0U, 0U));
+        }
+        if (tid < 64) {
+            const int srow   = tid >> 2;
+            const int pair   = tid & 3;
+            const int sg_row = row0 + srow;
+            void* sdst       = &shared->u.w.scales[slot][srow][pair * 2];
+            if (sg_row < rows) {
+                cp_async<4>(
+                    sdst,
+                    down.scales + (static_cast<std::int64_t>(sg_row) * row_groups32 + first_group32 + pair * 2) * 2);
+            } else {
+                *reinterpret_cast<std::uint32_t*>(sdst) = 0U;
+            }
+        }
+    };
+
+    // Preload immutable tile-0 weights before waiting for norm_vec8 / inject_norm_vec8.
+    stage_weights(0, 0);
+    cp_commit();
+    pdl::wait_for_dependencies();
+    const auto* __restrict__ normalized_r = pdl::after_wait_restrict(normalized);
+
+    const int rn_k_chunk = tid & 31;
+    const int rn_grp     = rn_k_chunk >> 3;
+    const int rn_off     = (rn_k_chunk & 7) * 8;
+    const int rn_c_lane  = tid >> 5;
+    const auto stage_rn  = [&](int rslot, int tile) {
+        const int k_off = tile * 256 + rn_k_chunk * 8;
+#pragma unroll
+        for (int c = rn_c_lane; c < TCap; c += 4) {
+            bf16* dst = &shared->rn[rslot][rn_grp][c][hc_mma_swizzle64(c, rn_off)];
+            if (c < columns) {
+                const bf16* src = normalized_r + static_cast<std::int64_t>(c) * width +
+                                  static_cast<std::int64_t>(s) * kHidden + k_off;
+                cp_async<16, Cache::ca>(dst, src);
+            } else {
+                store_vec(dst, make_uint4(0U, 0U, 0U, 0U));
+            }
+        }
+    };
+
+    stage_rn(0, 0);
+    cp_commit();
+    if constexpr (kDoubleRn) {
+        stage_weights(1, 1);
+        stage_rn(1, 1);
+        cp_commit();
+    } else {
+        stage_weights(1, 1);
+        cp_commit();
+    }
+
+    float acc[kNT][4];
+#pragma unroll
+    for (int ni = 0; ni < kNT; ++ni) { acc[ni][0] = acc[ni][1] = acc[ni][2] = acc[ni][3] = 0.0F; }
+    for (int tile = 0; tile < kTiles; ++tile) {
+        const int slot  = tile & 1;
+        const int rslot = kDoubleRn ? slot : 0;
+        cp_wait<1>();
+        __syncthreads();
+        const std::uint8_t* top_code = &shared->u.w.codes[slot][gid][warp][0];
+        const std::uint8_t* bot_code = &shared->u.w.codes[slot][gid + 8][warp][0];
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            float group_acc[kNT][4] = {};
+#pragma unroll
+            for (int ks_sub = 0; ks_sub < 2; ++ks_sub) {
+                const int ks    = sub * 2 + ks_sub;
+                const int byte0 = ks * 16 + 2 * lid;
+                const unsigned a0 =
+                    hc_q8_pair_to_bf16x2(*reinterpret_cast<const std::uint16_t*>(top_code + byte0));
+                const unsigned a2 =
+                    hc_q8_pair_to_bf16x2(*reinterpret_cast<const std::uint16_t*>(top_code + byte0 + 8));
+                const unsigned a1 =
+                    hc_q8_pair_to_bf16x2(*reinterpret_cast<const std::uint16_t*>(bot_code + byte0));
+                const unsigned a3 =
+                    hc_q8_pair_to_bf16x2(*reinterpret_cast<const std::uint16_t*>(bot_code + byte0 + 8));
+                const int bk = ks * 16 + (((lane >> 3) & 1) * 8);
+#pragma unroll
+                for (int ni = 0; ni < kNT; ++ni) {
+                    const int br = ni * 8 + (lane & 7);
+                    unsigned b0, b1;
+                    ldmatrix_x2(b0, b1, smem_addr(&shared->rn[rslot][warp][br][hc_mma_swizzle64(br, bk)]));
+                    mma_bf16(group_acc[ni][0], group_acc[ni][1], group_acc[ni][2], group_acc[ni][3], a0, a1, a2, a3,
+                             b0, b1);
+                }
+            }
+            const float top = __half2float(__ushort_as_half(shared->u.w.scales[slot][gid][warp * 2 + sub]));
+            const float bot = __half2float(__ushort_as_half(shared->u.w.scales[slot][gid + 8][warp * 2 + sub]));
+#pragma unroll
+            for (int ni = 0; ni < kNT; ++ni) {
+                acc[ni][0] = fmaf(group_acc[ni][0], top, acc[ni][0]);
+                acc[ni][1] = fmaf(group_acc[ni][1], top, acc[ni][1]);
+                acc[ni][2] = fmaf(group_acc[ni][2], bot, acc[ni][2]);
+                acc[ni][3] = fmaf(group_acc[ni][3], bot, acc[ni][3]);
+            }
+        }
+        if constexpr (kDoubleRn) {
+            if (tile + 2 < kTiles) {
+                __syncthreads();
+                stage_weights(slot, tile + 2);
+                stage_rn(slot, tile + 2);
+                cp_commit();
+            } else {
+                cp_commit();
+            }
+        } else {
+            if (tile + 1 < kTiles) {
+                __syncthreads();
+                stage_rn(0, tile + 1);
+                cp_commit();
+                if (tile + 2 < kTiles) {
+                    stage_weights(slot, tile + 2);
+                    cp_commit();
+                } else {
+                    cp_commit();
+                }
+            } else {
+                cp_commit();
+            }
+        }
+    }
+
+    pdl::trigger_dependents();
+    cp_wait<0>();
+    __syncthreads();
+    if (warp != 0) {
+#pragma unroll
+        for (int ni = 0; ni < kNT; ++ni) {
+            store_vec(shared->u.post.warp_partial[warp][ni][lane],
+                      make_float4(acc[ni][0], acc[ni][1], acc[ni][2], acc[ni][3]));
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll
+        for (int ni = 0; ni < kNT; ++ni) {
+            float4 sum = make_float4(acc[ni][0], acc[ni][1], acc[ni][2], acc[ni][3]);
+#pragma unroll
+            for (int part = 1; part < 4; ++part) {
+                const float4 p = load_vec<float4>(shared->u.post.warp_partial[part][ni][lane]);
+                sum.x += p.x;
+                sum.y += p.y;
+                sum.z += p.z;
+                sum.w += p.w;
+            }
+            const int c0                                = ni * 8 + 2 * lid;
+            shared->u.post.cta_partial[gid][c0]         = sum.x;
+            shared->u.post.cta_partial[gid][c0 + 1]     = sum.y;
+            shared->u.post.cta_partial[gid + 8][c0]     = sum.z;
+            shared->u.post.cta_partial[gid + 8][c0 + 1] = sum.w;
+        }
+    }
+    auto cluster = cooperative_groups::this_cluster();
+    cluster.sync();
+    if (cluster.block_rank() == 0) {
+        for (int item = tid; item < kDownMmaRows * TCap; item += kDownMmaThreads) {
+            const int local_row = item / TCap;
+            const int t         = item - local_row * TCap;
+            const int row       = row0 + local_row;
+            if (row < rows && t < columns) {
+                float z = shared->u.post.cta_partial[local_row][t];
+#pragma unroll
+                for (int src = 1; src < kStreams; ++src) {
+                    const auto* remote = cluster.map_shared_rank(shared, src);
+                    z += remote->u.post.cta_partial[local_row][t];
+                }
+                const float v = z * 0.25F;
+                if (row < rank) {
+                    m_out[static_cast<std::int64_t>(t) * rank + row] = __float2bfloat16_rn(v * sigmoidf(v));
+                } else if (inject != nullptr) {
+                    inject[static_cast<std::int64_t>(t) * kStreams + (row - rank)] = 2.0F * sigmoidf(v);
+                }
+            }
+        }
+    }
+    cluster.sync();
+}
+
+template <int kHidden, int TCap>
+void launch_down_from_norm_q8_mma(const bf16* normalized_ptr, Q8Codec::Params down, int down_rows, int rank,
+                                  int streams, int columns, bf16* m_ptr, float* inject_ptr, cudaStream_t stream) {
+    static const bool configured = [] {
+        const cudaError_t error = cudaFuncSetAttribute(
+            hc_down_from_norm_q8_mma_kernel<kHidden, TCap>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(sizeof(DownFromNormQ8Shared<TCap>)));
+        if (error != cudaSuccess) {
+            throw std::runtime_error(std::string("hyper_connection_mix: q8 down-from-norm mma shared memory: ") +
+                                     cudaGetErrorString(error));
+        }
+        return true;
+    }();
+    (void)configured;
+    cudaLaunchAttribute attributes[2]{};
+    attributes[0].id               = cudaLaunchAttributeClusterDimension;
+    attributes[0].val.clusterDim.x = 1;
+    attributes[0].val.clusterDim.y = static_cast<unsigned>(streams);
+    attributes[0].val.clusterDim.z = 1;
+    unsigned attr_count            = 1;
+    if (pdl::graph_dependent(stream)) {
+        attributes[1].id                                         = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attributes[1].val.programmaticStreamSerializationAllowed = 1;
+        attr_count                                               = 2;
+    }
+    cudaLaunchConfig_t config{};
+    config.gridDim          = dim3((down_rows + kDownMmaRows - 1) / kDownMmaRows, streams);
+    config.blockDim         = dim3(kDownMmaThreads);
+    config.dynamicSmemBytes = sizeof(DownFromNormQ8Shared<TCap>);
+    config.stream           = stream;
+    config.attrs            = attributes;
+    config.numAttrs         = attr_count;
+    check_launch(cudaLaunchKernelEx(&config, hc_down_from_norm_q8_mma_kernel<kHidden, TCap>, normalized_ptr, down,
+                                    down_rows, rank, columns, m_ptr, inject_ptr),
+                 "down from norm q8 mma");
+}
+
 } // namespace
+
+bool hc_down_from_norm_q8_mma_supported(const Weight& down, std::int32_t hidden, std::int32_t streams,
+                                        std::int32_t rank, std::int32_t columns) noexcept {
+    return q8_rowsplit(down) && columns >= 9 && columns <= kHcDownFromNormMaxColumnsQ8 && supported_hidden(hidden) &&
+           streams == kStreams && rank > 0 && (rank % 64 == 0) && rank <= kMaxRank && down.k == kStreams * hidden &&
+           (down.n == rank || down.n == rank + kStreams) &&
+           (reinterpret_cast<std::uintptr_t>(down.qdata) & 15U) == 0U &&
+           (reinterpret_cast<std::uintptr_t>(down.scales) & 3U) == 0U;
+}
+
+void hc_down_from_norm_q8_mma(const Tensor& normalized, const Weight& down, std::int32_t streams, std::int32_t rank,
+                              Tensor& m, Tensor* inject, cudaStream_t stream) {
+    const std::int32_t columns = normalized.ne[1];
+    const std::int32_t hidden  = normalized.ne[0] / streams;
+    const auto* norm_ptr       = static_cast<const bf16*>(normalized.data);
+    auto* m_ptr                = static_cast<bf16*>(m.data);
+    float* inject_ptr          = inject != nullptr ? static_cast<float*>(inject->data) : nullptr;
+    const Q8Codec::Params down_p = q8_params(down);
+    const auto dispatch = [&]<int kHidden>() {
+        if (columns <= 16) {
+            launch_down_from_norm_q8_mma<kHidden, 16>(norm_ptr, down_p, down.n, rank, streams, columns, m_ptr,
+                                                      inject_ptr, stream);
+        } else if (columns <= 24) {
+            launch_down_from_norm_q8_mma<kHidden, 24>(norm_ptr, down_p, down.n, rank, streams, columns, m_ptr,
+                                                      inject_ptr, stream);
+        } else if (columns <= 32) {
+            launch_down_from_norm_q8_mma<kHidden, 32>(norm_ptr, down_p, down.n, rank, streams, columns, m_ptr,
+                                                      inject_ptr, stream);
+        } else if (columns <= 40) {
+            launch_down_from_norm_q8_mma<kHidden, 40>(norm_ptr, down_p, down.n, rank, streams, columns, m_ptr,
+                                                      inject_ptr, stream);
+        } else {
+            launch_down_from_norm_q8_mma<kHidden, 48>(norm_ptr, down_p, down.n, rank, streams, columns, m_ptr,
+                                                      inject_ptr, stream);
+        }
+    };
+    if (hidden == 2560) {
+        dispatch.template operator()<2560>();
+    } else {
+        dispatch.template operator()<2048>();
+    }
+}
 
 bool hc_mix_fused_supported(const Weight& down, const Weight& up, std::int32_t hidden, std::int32_t streams,
                             std::int32_t rank, std::int32_t columns) noexcept {

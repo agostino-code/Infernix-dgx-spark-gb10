@@ -41,17 +41,18 @@ __global__ void __launch_bounds__(kPlanThreads)
                 std::int32_t* __restrict__ pass_tiles, std::int32_t* __restrict__ narrow_jobs,
                 std::int32_t* __restrict__ pass_narrow, std::int32_t* __restrict__ entry_map, int entry_map_ints,
                 bool absorb_narrow_tail = false) {
-    __shared__ int scan[kPlanThreads];
-    __shared__ int base;
-    __shared__ int narrow_base;
+    static_assert(kPlanThreads == 1024);
+    constexpr int kPlanWarps = kPlanThreads / 32;
+    __shared__ int warp_n[kPlanWarps];
+    __shared__ int warp_nn[kPlanWarps];
+    pdl::enter();
     const int tid          = static_cast<int>(threadIdx.x);
+    const int warp         = tid >> 5;
+    const int lane         = tid & 31;
     const int jobs         = min(*dispatch.job_count, max_jobs);
     const bool resolve_rec = source.staging_slots == 0 && source.fetch.request == nullptr && job_records != nullptr;
-    if (tid == 0) {
-        base        = 0;
-        narrow_base = 0;
-    }
-    __syncthreads();
+    int base               = 0;
+    int narrow_base        = 0;
     for (int chunk = 0; chunk < passes * pass_jobs; chunk += kPlanThreads) {
         const int job = chunk + tid;
         int n         = 0;
@@ -104,36 +105,52 @@ __global__ void __launch_bounds__(kPlanThreads)
             }
             if (resolve_rec && on_gpu) { job_records[job] = resolve_unstaged_record(source, expert); }
         }
-        scan[tid] = n;
-        __syncthreads();
-        for (int step = 1; step < kPlanThreads; step <<= 1) {
-            const int add = tid >= step ? scan[tid - step] : 0;
-            __syncthreads();
-            scan[tid] += add;
-            __syncthreads();
+        int val_n  = n;
+        int val_nn = nn;
+#pragma unroll
+        for (int step = 1; step < 32; step <<= 1) {
+            const int add_n  = __shfl_up_sync(0xFFFFFFFFU, val_n, step);
+            const int add_nn = __shfl_up_sync(0xFFFFFFFFU, val_nn, step);
+            if (lane >= step) {
+                val_n += add_n;
+                val_nn += add_nn;
+            }
         }
-        const int first = base + scan[tid] - n;
+        if (lane == 31) {
+            warp_n[warp]  = val_n;
+            warp_nn[warp] = val_nn;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            int wn  = warp_n[lane];
+            int wnn = warp_nn[lane];
+#pragma unroll
+            for (int step = 1; step < 32; step <<= 1) {
+                const int add_n  = __shfl_up_sync(0xFFFFFFFFU, wn, step);
+                const int add_nn = __shfl_up_sync(0xFFFFFFFFU, wnn, step);
+                if (lane >= step) {
+                    wn += add_n;
+                    wnn += add_nn;
+                }
+            }
+            warp_n[lane]  = wn;
+            warp_nn[lane] = wnn;
+        }
+        __syncthreads();
+        const int first   = base + (warp > 0 ? warp_n[warp - 1] : 0) + val_n - n;
+        const int first_n = narrow_base + (warp > 0 ? warp_nn[warp - 1] : 0) + val_nn - nn;
         for (int i = 0; i < n; ++i) {
             tiles[2 * (first + i)]     = job | (n << 16);
             tiles[2 * (first + i) + 1] = i * kTileColumns;
         }
-        if (job % pass_jobs == 0 && job / pass_jobs < passes) { pass_tiles[job / pass_jobs] = first; }
-        __syncthreads();
-        if (tid == kPlanThreads - 1) { base = first + n; }
-        scan[tid] = nn;
-        __syncthreads();
-        for (int step = 1; step < kPlanThreads; step <<= 1) {
-            const int add = tid >= step ? scan[tid - step] : 0;
-            __syncthreads();
-            scan[tid] += add;
-            __syncthreads();
-        }
-        const int first_n = narrow_base + scan[tid] - nn;
         if (nn != 0) { narrow_jobs[first_n] = job; }
-        if (job % pass_jobs == 0 && job / pass_jobs < passes) { pass_narrow[job / pass_jobs] = first_n; }
-        __syncthreads();
-        if (tid == kPlanThreads - 1) { narrow_base = first_n + nn; }
-        __syncthreads();
+        if (job % pass_jobs == 0 && job / pass_jobs < passes) {
+            pass_tiles[job / pass_jobs]  = first;
+            pass_narrow[job / pass_jobs] = first_n;
+        }
+        base += warp_n[kPlanWarps - 1];
+        narrow_base += warp_nn[kPlanWarps - 1];
+        if (chunk + kPlanThreads < passes * pass_jobs) { __syncthreads(); }
     }
     if (tid == 0) {
         pass_tiles[passes]  = base;
@@ -818,6 +835,7 @@ template <class G, int Terms>
 __global__ void __launch_bounds__(G::kHidden / 16)
     x_row_scale_kernel(const std::uint16_t* __restrict__ x, const std::int32_t* __restrict__ pass_tiles, int passes,
                        float* __restrict__ row_scale, std::uint8_t* __restrict__ token_terms) {
+    pdl::enter();
     if (pass_tiles[passes] == 0) { return; }
     using P                = A4Planes<G>;
     constexpr int kThreads = G::kHidden / 16;
@@ -858,6 +876,9 @@ __global__ void __launch_bounds__(kQuantizeThreads)
     quantize_x_terms_kernel(const std::uint8_t* __restrict__ token_terms, int top_k, MoeDispatch dispatch,
                        const std::int32_t* __restrict__ tiles, const std::int32_t* __restrict__ pass_tiles, int passes,
                        std::uint8_t* __restrict__ plane) {
+    pdl::enter();
+    const int total      = pass_tiles[passes];
+    if (total == 0) { return; }
     using P              = A4Planes<G>;
     constexpr int kRowB  = P::x_terms_row_bytes(Terms);
     static_assert(kRowB % sizeof(uint4) == 0);
@@ -865,7 +886,6 @@ __global__ void __launch_bounds__(kQuantizeThreads)
     constexpr int kWarps = kQuantizeThreads / 32;
     const int lane       = static_cast<int>(threadIdx.x) & 31;
     const int warp       = static_cast<int>(threadIdx.x) >> 5;
-    const int total      = pass_tiles[passes];
     for (int tile = static_cast<int>(blockIdx.x); tile < total; tile += static_cast<int>(gridDim.x)) {
         const int job = tiles[2 * tile] & 0xFFFF, column = tiles[2 * tile + 1];
         const int expert = dispatch.jobs[job];
@@ -890,13 +910,15 @@ __global__ void __launch_bounds__(kEncodeWarps * 32)
     quantize_h_terms_kernel(MoeDispatch dispatch, const std::int32_t* __restrict__ tiles,
                        const std::int32_t* __restrict__ pass_tiles, int pass, const std::uint8_t* __restrict__ h_rows,
                        std::uint8_t* __restrict__ plane, float* __restrict__ row_scale) {
+    pdl::enter();
+    const int first_tile = pass_tiles[pass], tile_count = pass_tiles[pass + 1] - first_tile;
+    if (tile_count <= 0) { return; }
     using P               = A4Planes<G>;
     constexpr int kBlocks = G::kIntermediate / 16; // 32, 40 or 64: lane l holds blocks l and l + 32
     static_assert(kBlocks >= 32 && kBlocks <= 64);
     const int lane  = static_cast<int>(threadIdx.x) % 32;
     const int warp  = static_cast<int>(blockIdx.x) * kEncodeWarps + static_cast<int>(threadIdx.x) / 32;
     const int warps = static_cast<int>(gridDim.x) * kEncodeWarps;
-    const int first_tile = pass_tiles[pass], tile_count = pass_tiles[pass + 1] - first_tile;
     for (int task = warp; task < tile_count * kTileColumns; task += warps) {
         const int tile = first_tile + task / kTileColumns, c = task % kTileColumns;
         const int job = tiles[2 * tile] & 0xFFFF, column = tiles[2 * tile + 1];
@@ -1067,12 +1089,13 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
     const bool absorb_narrow_tail = false;
     const bool map_tokens = source.activation == ExpertActivation::kA4 && source.wide_a16 != WideA16::kLossless &&
                             entries == static_cast<int>(x.ne[1]) * top_k && workspace.entry_map != nullptr;
-    plan_kernel<<<1, kPlanThreads, 0, stream>>>(dispatch, source, top_k, max_jobs, pass_jobs, call.passes,
-                                                cpu ? workspace.cpu_flags : nullptr,
-                                                resident_tail_skip ? workspace.cpu_flags : nullptr, workspace.job_records,
-                                                workspace.tiles, workspace.pass_tiles, workspace.narrow_jobs,
-                                                workspace.pass_narrow, map_tokens ? workspace.entry_map : nullptr,
-                                                map_tokens ? entries * 2 : 0, absorb_narrow_tail);
+    CUDA_CHECK(pdl::launch_consumer({dim3(1), dim3(kPlanThreads), 0, stream}, plan_kernel, dispatch, source,
+                                    static_cast<int>(top_k), static_cast<int>(max_jobs), static_cast<int>(pass_jobs),
+                                    call.passes, cpu ? static_cast<const std::int32_t*>(workspace.cpu_flags) : nullptr,
+                                    resident_tail_skip ? workspace.cpu_flags : nullptr, workspace.job_records,
+                                    workspace.tiles, workspace.pass_tiles, workspace.narrow_jobs, workspace.pass_narrow,
+                                    map_tokens ? workspace.entry_map : nullptr, map_tokens ? entries * 2 : 0,
+                                    absorb_narrow_tail));
     check_launch("plan");
     if (source.activation == ExpertActivation::kA16 && source.wide_a16 == WideA16::kA8) {
         // W4A16 on 8-bit activations: every token's codes are already in the x region (moe_experts encodes them
@@ -1096,14 +1119,25 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
         call.h_terms_plane = workspace.h_terms_plane;
         call.h_row_scale   = workspace.h_row_scale;
         with_expert_geometry(source.shape, [&]<class G>() {
+            // Every wide expert holds at least kMaxColumns + 1 entries and contributes 1 + floor((c - 1) / kTileColumns)
+            // tiles, bounding total wide tiles across all experts by min(max_jobs, entries / (kMaxColumns + 1)) +
+            // entries / kTileColumns.
+            const int max_wide_tiles = std::max(
+                1, std::min<int>(max_jobs, entries / (kMaxColumns + 1)) + entries / kTileColumns);
+            const int quant_x_blocks = std::min<int>(persistent_ctas() * 2,
+                                                     absorb_narrow_tail ? max_tiles(max_jobs, entries) : max_wide_tiles);
             const auto quantize_x = [&]<int Terms>() {
-                x_row_scale_kernel<G, Terms><<<x.ne[1], G::kHidden / 16, 0, stream>>>(
-                    static_cast<const std::uint16_t*>(x.data), workspace.pass_tiles, call.passes, workspace.x_row_scale,
-                    workspace.h_rows);
+                CUDA_CHECK(pdl::launch_consumer(
+                    {dim3(static_cast<unsigned>(x.ne[1])), dim3(G::kHidden / 16), 0, stream},
+                    x_row_scale_kernel<G, Terms>, static_cast<const std::uint16_t*>(x.data),
+                    static_cast<const std::int32_t*>(workspace.pass_tiles), call.passes, workspace.x_row_scale,
+                    workspace.h_rows));
                 check_launch("x row scale");
-                quantize_x_terms_kernel<G, Terms><<<persistent_ctas() * 2, kQuantizeThreads, 0, stream>>>(
-                    workspace.h_rows, top_k, dispatch, workspace.tiles, workspace.pass_tiles, call.passes,
-                    workspace.x_terms_plane);
+                CUDA_CHECK(pdl::launch_consumer(
+                    {dim3(static_cast<unsigned>(quant_x_blocks)), dim3(kQuantizeThreads), 0, stream},
+                    quantize_x_terms_kernel<G, Terms>, static_cast<const std::uint8_t*>(workspace.h_rows),
+                    static_cast<int>(top_k), dispatch, static_cast<const std::int32_t*>(workspace.tiles),
+                    static_cast<const std::int32_t*>(workspace.pass_tiles), call.passes, workspace.x_terms_plane));
             };
             if (terms.x == 1) {
                 quantize_x.template operator()<1>();
@@ -1269,8 +1303,11 @@ void run_pass(const Call& call, std::int32_t pass, cudaStream_t stream) {
                 }
             };
             const auto down = [&]<int Terms>() {
-                quantize_h_terms_kernel<G, Terms><<<persistent_ctas(), kEncodeWarps * 32, 0, stream>>>(
-                    call.dispatch, call.tiles, call.pass_tiles, pass, call.h_rows, call.h_terms_plane, call.h_row_scale);
+                CUDA_CHECK(pdl::launch_consumer(
+                    {dim3(static_cast<unsigned>(persistent_ctas())), dim3(kEncodeWarps * 32), 0, stream},
+                    quantize_h_terms_kernel<G, Terms>, call.dispatch, static_cast<const std::int32_t*>(call.tiles),
+                    static_cast<const std::int32_t*>(call.pass_tiles), static_cast<int>(pass),
+                    static_cast<const std::uint8_t*>(call.h_rows), call.h_terms_plane, call.h_row_scale));
                 check_launch("quantize A4 residual h");
                 const bool fused_accum = call.fused_combine_bf16 != nullptr && call.routing_weights != nullptr;
                 if (fused_accum) {
