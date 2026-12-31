@@ -1514,6 +1514,22 @@ void build_dsa_desc_table(const Config& c, std::int32_t lanes, std::int32_t toke
             desc.n[b]             = pos + tokens_per_lane;
             desc.n_coarse[b]      = pos / kCoarseGroup;
         }
+        if (lanes == 1 && tokens_per_lane > 8) {
+            const std::int32_t sub_blocks =
+                std::min<std::int32_t>(ops::DsaGraphLayerDesc::kMaxLanes, (tokens_per_lane + 7) / 8);
+            for (std::int32_t s = 1; s < sub_blocks; ++s) {
+                desc.k_ptr[s]         = desc.k_ptr[0];
+                desc.v_ptr[s]         = desc.v_ptr[0];
+                desc.ik_ptr[s]        = desc.ik_ptr[0];
+                desc.ik_coarse_ptr[s] = desc.ik_coarse_ptr[0];
+                desc.ks_ptr[s]        = desc.ks_ptr[0];
+                desc.vs_ptr[s]        = desc.vs_ptr[0];
+                desc.iks_ptr[s]       = desc.iks_ptr[0];
+                desc.start_pos[s]     = desc.start_pos[0];
+                desc.n[s]             = desc.n[0];
+                desc.n_coarse[s]      = desc.n_coarse[0];
+            }
+        }
     }
     if (cudaMemcpyAsync(d_descs, h_pinned,
                         static_cast<std::size_t>(dsa_layers) * sizeof(ops::DsaGraphLayerDesc),
@@ -1524,7 +1540,8 @@ void build_dsa_desc_table(const Config& c, std::int32_t lanes, std::int32_t toke
 
 void ensure_batch_graph_scratch(BatchDecodeGraph& g, const Config& c, std::int32_t capacity,
                                 std::int32_t lanes, std::int32_t tokens_per_lane,
-                                std::int32_t gdp_layers, std::int32_t dsa_layers) {
+                                std::int32_t gdp_layers, std::int32_t dsa_layers,
+                                std::int32_t score_cols_override = 0) {
     auto& graph_arena   = g.shared != nullptr ? g.shared->graph_arena : g.graph_arena;
     auto& dsa_arena     = g.shared != nullptr ? g.shared->dsa_arena   : g.dsa_arena;
     auto& h_gdp_ptrs    = g.shared != nullptr ? g.shared->h_gdp_ptrs  : g.h_gdp_ptrs;
@@ -1542,7 +1559,7 @@ void ensure_batch_graph_scratch(BatchDecodeGraph& g, const Config& c, std::int32
     auto& scratch_epoch = g.shared != nullptr ? g.shared->scratch_epoch : g.scratch_epoch;
 
     bool reallocated = false;
-    if (!graph_arena) { graph_arena = std::make_unique<DeviceArena>(48ULL << 20); }
+    if (!graph_arena) { graph_arena = std::make_unique<DeviceArena>(64ULL << 20); }
     if (!dsa_arena) { dsa_arena = std::make_unique<DeviceArena>(8ULL << 20); }
     if (d_gdp_ptrs == nullptr || g_gdp_l < gdp_layers) {
         if (d_gdp_ptrs != nullptr) { cudaFree(d_gdp_ptrs); d_gdp_ptrs = nullptr; }
@@ -1573,9 +1590,10 @@ void ensure_batch_graph_scratch(BatchDecodeGraph& g, const Config& c, std::int32
         reallocated = true;
     }
     const std::int32_t total_toks  = std::max<std::int32_t>(lanes * tokens_per_lane, 1);
+    const std::int32_t score_cols  = (score_cols_override > 0) ? score_cols_override : total_toks;
     const std::size_t need_scores =
         static_cast<std::size_t>(std::max<std::int32_t>(capacity, 1)) *
-        static_cast<std::size_t>(total_toks);
+        static_cast<std::size_t>(score_cols);
     if (d_scores == nullptr || scores_cap < need_scores) {
         if (d_scores != nullptr) { cudaFree(d_scores); d_scores = nullptr; }
         if (cudaMalloc(&d_scores, need_scores * sizeof(float)) != cudaSuccess) {
@@ -1668,10 +1686,11 @@ BatchDsaGraphPlan plan_batch_dsa_graph_mode(const Config& c, std::int32_t lanes,
                                             const ForwardFastPaths& fast,
                                             bool has_tree_masks) noexcept {
     const auto& t = c.text;
+    const std::int32_t max_tpl = has_tree_masks ? 16 : 64;
     if (!fast.qsa_prepare_fused || lanes <= 0 || lanes > ops::DsaGraphLayerDesc::kMaxLanes ||
-        tokens_per_lane <= 0 || tokens_per_lane > 16 || t.attention.head_dim != 256 ||
-        t.attention.heads != 16 || t.indexer.head_dim != 128 || t.indexer.heads > 4 ||
-        dsa_decode_index_reuse_window(false) > 0) {
+        tokens_per_lane <= 0 || tokens_per_lane > max_tpl || lanes * tokens_per_lane > 64 ||
+        t.attention.head_dim != 256 || t.attention.heads != 16 || t.indexer.head_dim != 128 ||
+        t.indexer.heads > 4 || dsa_decode_index_reuse_window(false) > 0) {
         return {};
     }
     const std::int32_t top_k = static_cast<std::int32_t>(t.indexer.top_k);
@@ -1714,9 +1733,12 @@ BatchDsaGraphPlan plan_batch_dsa_graph_mode(const Config& c, std::int32_t lanes,
                                               ((static_cast<std::int64_t>(max_n) + 65535) / 65536) *
                                               65536))))));
 
+    const bool can_subblock_pool  = (lanes == 1 && tokens_per_lane > 8 && tokens_per_lane <= 64);
+    const std::int32_t local_tail = can_subblock_pool ? tokens_per_lane : 8;
+
     // Mode 2: Hierarchical QsaHier64_16
-    if (!has_tree_masks && fast.qsa_hier64_16 && tokens_per_lane <= 8 && top_k > 16 &&
-        (tokens_per_lane == 1 || fast.qsa_blk8_pool)) {
+    if (!has_tree_masks && fast.qsa_hier64_16 && (tokens_per_lane <= 8 || can_subblock_pool) &&
+        top_k > local_tail && (tokens_per_lane == 1 || fast.qsa_blk8_pool)) {
         constexpr std::int32_t kCoarseGroup = 8;
         const std::int32_t kHierMinN        = dsa_decode_hier_min_n();
         const std::int32_t kCoarseTopK      = dsa_decode_hier_topk();
@@ -1732,7 +1754,7 @@ BatchDsaGraphPlan plan_batch_dsa_graph_mode(const Config& c, std::int32_t lanes,
         for (std::int32_t b = 0; b < lanes && hier_ok; ++b) {
             const std::int32_t pos = states[b]->position;
             const std::int32_t n   = pos + tokens_per_lane;
-            if (n < kHierMinN || pos < kCoarseTopK * kCoarseGroup ||
+            if (n < kHierMinN || pos < kCoarseTopK * kCoarseGroup || pos < top_k - local_tail ||
                 states[b]->layers[static_cast<std::size_t>(first_dsa)].ik_coarse.data == nullptr) {
                 hier_ok = false;
             } else {
@@ -1746,14 +1768,16 @@ BatchDsaGraphPlan plan_batch_dsa_graph_mode(const Config& c, std::int32_t lanes,
         }
     }
 
-    // Mode 3: Pooled QsaBlk8Pool (tokens_per_lane in [2, 8]) or batched unpooled T == 1 (lanes > 1)
+    // Mode 3: Pooled QsaBlk8Pool (tokens_per_lane in [2, 8] or single-lane 8-token sub-blocks up
+    // to 64) or batched unpooled T == 1 (lanes > 1)
     if (!has_tree_masks &&
         ((lanes > 1 && tokens_per_lane == 1) ||
-         (fast.qsa_blk8_pool && tokens_per_lane >= 2 && tokens_per_lane <= 8 && top_k > 16))) {
+         (fast.qsa_blk8_pool && tokens_per_lane >= 2 &&
+          (tokens_per_lane <= 8 || can_subblock_pool) && top_k > local_tail))) {
         bool pool_ok = true;
         if (tokens_per_lane >= 2) {
             for (std::int32_t b = 0; b < lanes; ++b) {
-                if (states[b]->position < top_k - 8) {
+                if (states[b]->position < top_k - local_tail) {
                     pool_ok = false;
                     break;
                 }
@@ -1803,9 +1827,11 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
 
     std::array<std::int32_t, BatchDecodeGraph::kMaxLanes> positions{};
     std::int32_t max_cap = 0;
+    std::int32_t max_n   = 0;
     for (std::int32_t b = 0; b < lanes; ++b) {
         positions[b] = states[b]->position;
         max_cap      = std::max(max_cap, states[b]->capacity);
+        max_n        = std::max(max_n, states[b]->position + tokens_per_lane);
         if (states[b]->position < 0 || states[b]->position + tokens_per_lane > states[b]->capacity) {
             throw std::invalid_argument("nemochonk batch_trunk_forward: position exceeds capacity");
         }
@@ -1838,11 +1864,27 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
     const bool has_tree_masks = (tree_masks != nullptr && tree_masks->data != nullptr);
     const BatchDsaGraphPlan dsa_plan =
         plan_batch_dsa_graph_mode(c, lanes, tokens_per_lane, states, fast, has_tree_masks);
-    const std::int32_t scratch_cap =
-        (dsa_plan.mode == 3 || dsa_plan.mode == 4) ? std::max(max_cap, dsa_plan.param) : max_cap;
+    const bool subblock_pool     = (lanes == 1 && tokens_per_lane > 8);
+    const std::int32_t q_blocks  = subblock_pool ? ((tokens_per_lane + 7) / 8) : lanes;
+    // Modes 1 and 2 never touch d_scores.
+    const std::int32_t score_cols =
+        (dsa_plan.mode == 1 || dsa_plan.mode == 2) ? 1
+                                                   : ((dsa_plan.mode == 3) ? q_blocks : tokens);
+    const std::int32_t scratch_cap = [&]() -> std::int32_t {
+        if (dsa_plan.mode == 1 || dsa_plan.mode == 2) { return 1; }
+        if (dsa_plan.mode == 3 || (dsa_plan.mode == 4 && tokens <= 16)) {
+            return std::max(max_cap, dsa_plan.param);
+        }
+        if (dsa_plan.mode == 4) { return dsa_plan.param; }
+        // Mode 0 (segmented fallback / --reproducible): scale in 16K chunks instead of jumping
+        // straight to max_cap * 64 (~128 MiB at 512K context).
+        const std::int32_t chunked = ((std::max<std::int32_t>(max_n, 1) + 16383) / 16384) * 16384;
+        return std::min(max_cap, chunked);
+    }();
 
     const auto replay_graph = [&](BatchDecodeGraph& g) {
-        ensure_batch_graph_scratch(g, c, scratch_cap, lanes, tokens_per_lane, gdp_layers, dsa_layers);
+        ensure_batch_graph_scratch(g, c, scratch_cap, lanes, tokens_per_lane, gdp_layers, dsa_layers,
+                                   score_cols);
         auto* h_gdp    = g.shared != nullptr ? g.shared->h_gdp_ptrs : g.h_gdp_ptrs;
         auto* g_gdp    = g.shared != nullptr ? g.shared->d_gdp_ptrs : g.d_gdp_ptrs;
         auto* h_dsa    = g.shared != nullptr ? g.shared->h_dsa_descs : g.h_dsa_descs;
@@ -1885,7 +1927,7 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
 
     if (graph != nullptr) {
         ensure_batch_graph_scratch(*graph, c, scratch_cap, lanes, tokens_per_lane, gdp_layers,
-                                   dsa_layers);
+                                   dsa_layers, score_cols);
         const std::uint64_t cur_epoch =
             graph->shared != nullptr ? graph->shared->scratch_epoch : graph->scratch_epoch;
         void* logits_ptr         = logits != nullptr ? logits->data : nullptr;
@@ -2070,6 +2112,7 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
                                 attn_scale, fp8_kv, fast.batch_split_attention, dsa_plan.param, ga,
                                 stream, tm_dev);
                         } else {
+                            auto dscope = ga.scope();
                             const std::int32_t max_k_splits =
                                 std::max<std::int32_t>(1, (top_k_cfg + 63) / 64);
                             const std::int32_t wave_splits =
@@ -2078,37 +2121,38 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
                             const std::int32_t sparse_splits =
                                 std::min<std::int32_t>({cap_splits, max_k_splits, wave_splits});
                             Tensor iq_all = iq.view({id, ih, tokens});
+                            const std::int32_t local_tail = subblock_pool ? tokens_per_lane : 8;
                             if (dsa_plan.mode == 2) {
                                 constexpr std::int32_t kCoarseGroup = 8;
-                                constexpr std::int32_t kCoarseTopK  = 1024;
+                                const std::int32_t kCoarseTopK      = dsa_decode_hier_topk();
                                 const std::int32_t bucket_coarse    = dsa_plan.param;
                                 const std::int32_t k_pool =
-                                    (tokens_per_lane == 1) ? (top_k_cfg - 1) : (top_k_cfg - 8);
+                                    (tokens_per_lane == 1) ? (top_k_cfg - 1) : (top_k_cfg - local_tail);
                                 const std::int32_t n_cand =
                                     kCoarseTopK * kCoarseGroup + kCoarseGroup;
-                                Tensor iq_blk_all  = ga.alloc(DType::BF16, {id, ih, lanes});
-                                Tensor iw_blk_all  = ga.alloc(DType::BF16, {ih, lanes});
-                                Tensor len_blk_all(g_lens, DType::I32, {lanes});
-                                Tensor coarse_lens = ga.alloc(DType::I32, {lanes});
-                                Tensor fine_lens   = ga.alloc(DType::I32, {lanes});
+                                Tensor iq_blk_all  = ga.alloc(DType::BF16, {id, ih, q_blocks});
+                                Tensor iw_blk_all  = ga.alloc(DType::BF16, {ih, q_blocks});
+                                Tensor len_blk_all(g_lens, DType::I32, {q_blocks});
+                                Tensor coarse_lens = ga.alloc(DType::I32, {q_blocks});
+                                Tensor fine_lens   = ga.alloc(DType::I32, {q_blocks});
                                 ops::indexer_pool_q_blk8_batch_device(
                                     lanes, tokens_per_lane, iq_all, iw, iq_blk_all, iw_blk_all,
                                     len_blk_all, d_layer_desc, stream, &coarse_lens, kCoarseGroup,
                                     &fine_lens, n_cand);
                                 Tensor coarse_scores =
-                                    ga.alloc(DType::FP32, {bucket_coarse, lanes});
+                                    ga.alloc(DType::FP32, {bucket_coarse, q_blocks});
                                 ops::indexer_scores_batch_device(
-                                    lanes, iq_blk_all, d_layer_desc, /*use_coarse=*/true,
+                                    q_blocks, iq_blk_all, d_layer_desc, /*use_coarse=*/true,
                                     iw_blk_all, coarse_scores, ih, id, wts_scale, /*fp8_k=*/false,
                                     bucket_coarse, stream);
-                                Tensor coarse_idx = ga.alloc(DType::I32, {kCoarseTopK, lanes});
+                                Tensor coarse_idx = ga.alloc(DType::I32, {kCoarseTopK, q_blocks});
                                 ops::indexer_topk(coarse_scores, coarse_lens, nullptr, coarse_idx,
                                                   kCoarseTopK, 0, stream, &ga);
-                                Tensor fine_scores = ga.alloc(DType::FP32, {n_cand, lanes});
+                                Tensor fine_scores = ga.alloc(DType::FP32, {n_cand, q_blocks});
                                 ops::indexer_scores_gathered_batch_device(
-                                    lanes, iq_blk_all, d_layer_desc, iw_blk_all, coarse_idx,
+                                    q_blocks, iq_blk_all, d_layer_desc, iw_blk_all, coarse_idx,
                                     kCoarseGroup, fine_scores, ih, id, wts_scale, fp8_ik, stream);
-                                Tensor idx_blk_all = ga.alloc(DType::I32, {k_pool, lanes});
+                                Tensor idx_blk_all = ga.alloc(DType::I32, {k_pool, q_blocks});
                                 ops::indexer_topk(fine_scores, fine_lens, nullptr, idx_blk_all,
                                                   k_pool, 0, stream, &ga);
                                 Tensor idx_all(g_idx, DType::I32, {top_k_cfg, tokens});
@@ -2122,21 +2166,22 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
                             } else if (dsa_plan.mode == 3) {
                                 const std::int32_t bucket_n = dsa_plan.param;
                                 const bool blk8_pool        = (tokens_per_lane >= 2);
-                                const std::int32_t k_sel    = blk8_pool ? (top_k_cfg - 8) : top_k_cfg;
-                                Tensor iq_blk_all  = ga.alloc(DType::BF16, {id, ih, lanes});
-                                Tensor iw_blk_all  = ga.alloc(DType::BF16, {ih, lanes});
-                                Tensor lens_all(g_lens, DType::I32, {lanes});
+                                const std::int32_t k_sel =
+                                    blk8_pool ? (top_k_cfg - local_tail) : top_k_cfg;
+                                Tensor iq_blk_all  = ga.alloc(DType::BF16, {id, ih, q_blocks});
+                                Tensor iw_blk_all  = ga.alloc(DType::BF16, {ih, q_blocks});
+                                Tensor lens_all(g_lens, DType::I32, {q_blocks});
                                 ops::indexer_pool_q_blk8_batch_device(
                                     lanes, tokens_per_lane, iq_all, iw, iq_blk_all, iw_blk_all,
                                     lens_all, d_layer_desc, stream);
-                                Tensor scores_all(g_scores, DType::FP32, {bucket_n, lanes});
+                                Tensor scores_all(g_scores, DType::FP32, {bucket_n, q_blocks});
                                 ops::indexer_scores_batch_device(
-                                    lanes, iq_blk_all, d_layer_desc, /*use_coarse=*/false,
+                                    q_blocks, iq_blk_all, d_layer_desc, /*use_coarse=*/false,
                                     iw_blk_all, scores_all, ih, id, wts_scale, fp8_ik, bucket_n,
                                     stream);
                                 Tensor idx_blk_all =
-                                    blk8_pool ? ga.alloc(DType::I32, {k_sel, lanes})
-                                              : Tensor(g_idx, DType::I32, {k_sel, lanes});
+                                    blk8_pool ? ga.alloc(DType::I32, {k_sel, q_blocks})
+                                              : Tensor(g_idx, DType::I32, {k_sel, q_blocks});
                                 ops::indexer_topk(scores_all, lens_all, nullptr, idx_blk_all, k_sel,
                                                   0, stream, &ga);
                                 if (blk8_pool) {
@@ -2283,7 +2328,7 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
         arena.alloc(DType::I64, {std::max<std::int32_t>(1, 11 * gdp_layers * BatchDecodeGraph::kMaxLanes)});
     auto* d_gdp_ptrs = static_cast<std::uint64_t*>(gdp_ptrs_t.data);
     build_gdp_ptr_table(c, lanes, states, replays, gdp_layers, d_gdp_ptrs, stream);
-    Tensor d_scores_t = arena.alloc(DType::FP32, {max_cap, tokens});
+    Tensor d_scores_t = arena.alloc(DType::FP32, {std::max<std::int32_t>(max_n, 1), tokens});
     Tensor d_lens_t   = arena.alloc(DType::I32, {tokens});
     Tensor d_idx_t    = arena.alloc(DType::I32, {static_cast<std::int32_t>(t.indexer.top_k), tokens});
 
