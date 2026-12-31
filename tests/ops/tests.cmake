@@ -74,6 +74,8 @@ endforeach()
 infernix_add_family_op_test(infernix_offloaded_moe_ggml_test FAMILY offloaded_moe
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_ggml.cu"
   LIBRARIES infernix_ops)
+# Pinned host bank plus device frames/staging peak at ~9.0-9.5 GiB UMA.
+set_tests_properties(infernix_offloaded_moe_ggml_test PROPERTIES PROCESSORS ${INFERNIX_OPS_HEAVY_TEST_PROCESSORS})
 # GGUF expert banks on the 8-bit activation route (--a8-activations) through the layer route, against the
 # CPU route's scalar 8-bit expert, bit for bit; calls past the route against the exact host expert.
 infernix_add_family_op_test(infernix_offloaded_moe_ggml_a8_test FAMILY offloaded_moe
@@ -156,7 +158,7 @@ infernix_add_family_op_test(infernix_lossless_linear_test FAMILY lossless
 infernix_add_family_op_test(infernix_lossless_cr_math_test FAMILY lossless NO_TEST
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lossless_cr_math.cu"
   LIBRARIES infernix_ops)
-add_test(NAME infernix_lossless_cr_math_test
+infernix_add_family_op_variant(infernix_lossless_cr_math_test
   COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_LIST_DIR}/lossless_cr_oracle.py
           $<TARGET_FILE:infernix_ops_lossless_test> lossless_cr_math ${CMAKE_CURRENT_BINARY_DIR}/oracle-cache)
 # Its elementwise and row operations (norms, gates, the GDN convolution) against an exact oracle that
@@ -164,7 +166,7 @@ add_test(NAME infernix_lossless_cr_math_test
 infernix_add_family_op_test(infernix_lossless_ops_test FAMILY lossless NO_TEST
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lossless_ops.cu"
   LIBRARIES infernix_ops)
-add_test(NAME infernix_lossless_ops_test
+infernix_add_family_op_variant(infernix_lossless_ops_test
   COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_LIST_DIR}/lossless_ops_oracle.py
           $<TARGET_FILE:infernix_ops_lossless_test> lossless_ops ${CMAKE_CURRENT_BINARY_DIR}/oracle-cache)
 # Inkling 2's operations (norms, mixes, message gates, clips, convolutions, eager attention probabilities, the router,
@@ -172,7 +174,7 @@ add_test(NAME infernix_lossless_ops_test
 infernix_add_family_op_test(infernix_lossless_inkling2_test FAMILY lossless NO_TEST
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lossless_inkling2.cu"
   LIBRARIES infernix_ops)
-add_test(NAME infernix_lossless_inkling2_test
+infernix_add_family_op_variant(infernix_lossless_inkling2_test
   COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_LIST_DIR}/lossless_inkling2_oracle.py
           $<TARGET_FILE:infernix_ops_lossless_test> lossless_inkling2 ${CMAKE_CURRENT_BINARY_DIR}/oracle-cache)
 # The design reference's KV storage: the production append's planes and window rows, byte for byte.
@@ -189,7 +191,9 @@ infernix_add_family_op_test(infernix_linear_topk_test FAMILY sampling
 infernix_add_family_op_test(infernix_screened_head_test FAMILY sampling
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_screened_head.cpp"
   LIBRARIES infernix_linear_test_support)
-set_tests_properties(infernix_screened_head_test PROPERTIES TIMEOUT 1800)
+# Full [248320, 2560] BF16/Q8 heads plus 20-thread host oracle peak at ~11.8 GiB UMA.
+set_tests_properties(infernix_screened_head_test PROPERTIES
+  TIMEOUT 1800 PROCESSORS ${INFERNIX_OPS_HEAVY_TEST_PROCESSORS})
 
 infernix_add_family_op_test(infernix_candidate_selector_test FAMILY sampling
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_candidate_selector.cpp"
@@ -206,15 +210,14 @@ infernix_add_family_op_test(infernix_softmax_attention_test FAMILY attention
 # --kv-dtype, and `ctest -j` runs them beside the other tests, one attention entry at a time
 # (infernix_attention_oracle below).
 foreach(kv_dtype bf16 int8 fp8 nvfp4 k8v4)
-  add_test(NAME infernix_softmax_attention_${kv_dtype}_test
+  # Causal attention entries peak at 10.6-15.6 GiB UMA and run their host oracle across all cores.
+  infernix_add_family_op_variant(infernix_softmax_attention_${kv_dtype}_test HEAVY
     COMMAND ${infernix_softmax_attention_test_COMMAND} --kv-dtype ${kv_dtype})
-  set_tests_properties(infernix_softmax_attention_${kv_dtype}_test PROPERTIES SKIP_RETURN_CODE 77)
 endforeach()
 
-# Beyond the native 262,144 visible keys that --rope-yarn-factor opens (up to 1,048,576).
-add_test(NAME infernix_softmax_attention_extended_test
+# Beyond the native 262,144 visible keys that --rope-yarn-factor opens (up to 1,048,576; ~11.6 GiB UMA).
+infernix_add_family_op_variant(infernix_softmax_attention_extended_test HEAVY
   COMMAND ${infernix_softmax_attention_test_COMMAND} --extended)
-set_tests_properties(infernix_softmax_attention_extended_test PROPERTIES SKIP_RETURN_CODE 77)
 
 infernix_add_family_op_test(infernix_sliding_window_attention_test FAMILY attention
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sliding_window_attention.cpp"
@@ -244,16 +247,11 @@ infernix_add_family_op_test(infernix_context_kv_materialize_test FAMILY attentio
 # GPU-heavy tests (2026-10-28, -j 8), whose kernels each synchronization waits behind.
 set_tests_properties(infernix_context_kv_materialize_test PROPERTIES RUN_SERIAL TRUE)
 
-add_test(NAME infernix_kv_cache_append_nvfp4_test
+infernix_add_family_op_variant(infernix_kv_cache_append_nvfp4_test
   COMMAND ${infernix_kv_cache_append_test_COMMAND} --nvfp4-only)
 
-add_test(NAME infernix_kv_cache_append_k8v4_test
+infernix_add_family_op_variant(infernix_kv_cache_append_k8v4_test
   COMMAND ${infernix_kv_cache_append_test_COMMAND} --k8v4-only)
-
-set_tests_properties(
-  infernix_kv_cache_append_nvfp4_test
-  infernix_kv_cache_append_k8v4_test
-  PROPERTIES SKIP_RETURN_CODE 77)
 
 infernix_add_family_op_test(infernix_prepare_masked_block_test FAMILY elementwise
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prepare_masked_block.cpp"
@@ -288,8 +286,9 @@ infernix_add_family_op_test(infernix_dspine2_test FAMILY sampling
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dspine2.cpp"
   LIBRARIES infernix_ops)
 set_tests_properties(infernix_speculative_tree_test PROPERTIES TIMEOUT 600)
-add_test(NAME infernix_speculative_tree_fp32_test COMMAND ${infernix_speculative_tree_test_COMMAND} --fp32-logits)
-set_tests_properties(infernix_speculative_tree_fp32_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+infernix_add_family_op_variant(infernix_speculative_tree_fp32_test
+  COMMAND ${infernix_speculative_tree_test_COMMAND} --fp32-logits)
+set_tests_properties(infernix_speculative_tree_fp32_test PROPERTIES TIMEOUT 600)
 
 infernix_add_family_op_test(infernix_attn_input_proj_test FAMILY projection
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_attn_input_proj.cpp"
@@ -350,10 +349,15 @@ include("${CMAKE_CURRENT_LIST_DIR}/linear_pair/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/linear_swiglu/tests.cmake")
 
 foreach(kv_dtype bf16 int8 fp8 nvfp4 k8v4)
-  add_test(NAME infernix_softmax_attention_wide_${kv_dtype}_test
-    COMMAND ${infernix_softmax_attention_test_COMMAND} --wide-only --kv-dtype ${kv_dtype})
-  set_tests_properties(infernix_softmax_attention_wide_${kv_dtype}_test
-    PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
+  if(kv_dtype STREQUAL "bf16" OR kv_dtype STREQUAL "int8")
+    # wide_int8 (~9.6 GiB) and wide_bf16 (~9.0 GiB) also run their host oracle across all cores.
+    infernix_add_family_op_variant(infernix_softmax_attention_wide_${kv_dtype}_test HEAVY
+      COMMAND ${infernix_softmax_attention_test_COMMAND} --wide-only --kv-dtype ${kv_dtype})
+  else()
+    infernix_add_family_op_variant(infernix_softmax_attention_wide_${kv_dtype}_test
+      COMMAND ${infernix_softmax_attention_test_COMMAND} --wide-only --kv-dtype ${kv_dtype})
+  endif()
+  set_tests_properties(infernix_softmax_attention_wide_${kv_dtype}_test PROPERTIES TIMEOUT 1800)
 endforeach()
 
 # Every softmax attention entry's oracle runs on all host threads (ops/host_parallel.h) and its
@@ -378,10 +382,9 @@ set_tests_properties(infernix_sparse_moe_wide_test
 
 foreach(mode IN ITEMS ngram-only onehot-distribution mtp-onehot mtp-distribution ngram-negative-penalties wide-accept wide-distribution)
   string(REPLACE "-" "_" test_suffix "${mode}")
-  add_test(NAME infernix_speculative_${test_suffix}_test
+  infernix_add_family_op_variant(infernix_speculative_${test_suffix}_test
     COMMAND ${infernix_speculative_round_test_COMMAND} --${mode})
-  set_tests_properties(infernix_speculative_${test_suffix}_test
-    PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240)
+  set_tests_properties(infernix_speculative_${test_suffix}_test PROPERTIES TIMEOUT 240)
 endforeach()
 set_tests_properties(infernix_speculative_wide_accept_test PROPERTIES TIMEOUT 600)
 # The acceptance suites on FP32 verification logits (every vocabulary head writes FP32).
@@ -391,10 +394,9 @@ add_test(NAME infernix_speculative_round_fp32_test COMMAND ${infernix_speculativ
 set_tests_properties(infernix_speculative_round_fp32_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600 RUN_SERIAL TRUE)
 foreach(mode IN ITEMS ngram-only mtp-onehot onehot-distribution mtp-distribution)
   string(REPLACE "-" "_" test_suffix "${mode}")
-  add_test(NAME infernix_speculative_${test_suffix}_fp32_test
+  infernix_add_family_op_variant(infernix_speculative_${test_suffix}_fp32_test
     COMMAND ${infernix_speculative_round_test_COMMAND} --fp32-logits --${mode})
-  set_tests_properties(infernix_speculative_${test_suffix}_fp32_test
-    PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240)
+  set_tests_properties(infernix_speculative_${test_suffix}_fp32_test PROPERTIES TIMEOUT 240)
 endforeach()
 set_tests_properties(infernix_speculative_wide_distribution_test PROPERTIES TIMEOUT 900 RUN_SERIAL TRUE)
 
@@ -494,8 +496,8 @@ infernix_add_family_op_test(infernix_qsa_test FAMILY attention NO_TEST
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa.cpp"
   LIBRARIES infernix_ops)
 foreach(part index bf16 int8 fp8 nvfp4 k8v4 vq2 k4v2)
-  add_test(NAME infernix_qsa_${part}_test COMMAND ${infernix_qsa_test_COMMAND} --part ${part})
-  set_tests_properties(infernix_qsa_${part}_test PROPERTIES SKIP_RETURN_CODE 77)
+  infernix_add_family_op_variant(infernix_qsa_${part}_test
+    COMMAND ${infernix_qsa_test_COMMAND} --part ${part})
 endforeach()
 
 # QSA block selection against the kernel it replaced (bit for bit), the exact top-k of its own
@@ -508,6 +510,8 @@ infernix_add_family_op_test(infernix_offloaded_moe_layer_test FAMILY offloaded_m
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_layer.cu"
   LIBRARIES infernix_ops
   ARGS --no-idle)
+# Host+device expert banks and SSD copy rings peak at ~12.6 GiB UMA.
+set_tests_properties(infernix_offloaded_moe_layer_test PROPERTIES PROCESSORS ${INFERNIX_OPS_HEAVY_TEST_PROCESSORS})
 
 
 # The fused route's CPU plan at Qwen3.5-122B-A10B's and
@@ -602,13 +606,11 @@ infernix_add_family_op_test(infernix_gdp_scan_test FAMILY recurrent
 infernix_add_family_op_test(infernix_mxfp4_moe_test FAMILY offloaded_moe
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mxfp4_moe.cpp"
   LIBRARIES infernix_ops)
-add_test(NAME infernix_mxfp4_moe_a4_test COMMAND ${infernix_mxfp4_moe_test_COMMAND})
+infernix_add_family_op_variant(infernix_mxfp4_moe_a4_test COMMAND ${infernix_mxfp4_moe_test_COMMAND})
 set_tests_properties(infernix_mxfp4_moe_a4_test PROPERTIES
-  SKIP_RETURN_CODE 77
   ENVIRONMENT "INFERNIX_PREFILL_MOE_A4=1;INFERNIX_DRAFT_EXPERT_PRUNE=0.15")
-add_test(NAME infernix_mxfp4_moe_budget_test COMMAND ${infernix_mxfp4_moe_test_COMMAND})
+infernix_add_family_op_variant(infernix_mxfp4_moe_budget_test COMMAND ${infernix_mxfp4_moe_test_COMMAND})
 set_tests_properties(infernix_mxfp4_moe_budget_test PROPERTIES
-  SKIP_RETURN_CODE 77
   ENVIRONMENT "INFERNIX_DRAFT_EXPERT_BUDGET=2")
 infernix_add_family_op_test(infernix_sigmoid_router_test FAMILY projection
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sigmoid_router.cpp"
