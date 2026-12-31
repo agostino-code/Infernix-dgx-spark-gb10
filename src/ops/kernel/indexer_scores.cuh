@@ -1028,27 +1028,29 @@ static __global__ void __launch_bounds__(128)
                                             const DsaGraphLayerDesc* __restrict__ d_desc,
                                             std::int32_t head_dim, std::int32_t heads,
                                             std::int32_t tokens_per_lane, std::int32_t lanes) {
-    const std::int32_t b = static_cast<std::int32_t>(blockIdx.x);
-    if (b >= lanes) return;
-    const std::int32_t t0  = b * tokens_per_lane;
-    const std::int32_t t1  = t0 + tokens_per_lane;
-    const float inv_cnt    = 1.0F / static_cast<float>(tokens_per_lane);
+    const bool subblock_mode = (lanes == 1 && tokens_per_lane > 8);
+    const std::int32_t num_blks = subblock_mode ? ((tokens_per_lane + 7) >> 3) : lanes;
+    const std::int32_t blk      = static_cast<std::int32_t>(blockIdx.x);
+    if (blk >= num_blks) return;
+    const std::int32_t t0  = subblock_mode ? (blk * 8) : (blk * tokens_per_lane);
+    const std::int32_t t1  = subblock_mode ? min(tokens_per_lane, t0 + 8) : (t0 + tokens_per_lane);
+    const float inv_cnt    = 1.0F / static_cast<float>(t1 - t0);
     const std::int32_t tid = static_cast<std::int32_t>(threadIdx.x);
-    const std::int32_t pos = d_desc->start_pos[b];
+    const std::int32_t pos = d_desc->start_pos[subblock_mode ? 0 : blk];
 
     if (tid == 0) {
-        len_blk[b] = (tokens_per_lane == 1) ? (pos + 1) : pos;
+        len_blk[blk] = (tokens_per_lane == 1) ? (pos + 1) : pos;
         if (coarse_len_blk != nullptr && coarse_group > 0) {
-            coarse_len_blk[b] = pos / coarse_group;
+            coarse_len_blk[blk] = pos / coarse_group;
         }
-        if (fine_len_blk != nullptr && fine_cand > 0) { fine_len_blk[b] = fine_cand; }
+        if (fine_len_blk != nullptr && fine_cand > 0) { fine_len_blk[blk] = fine_cand; }
     }
     if (tid < heads) {
         float wsum = 0.0F;
         for (std::int32_t t = t0; t < t1; ++t) {
             wsum += __bfloat162float(wts[tid + static_cast<std::int64_t>(heads) * t]);
         }
-        wts_blk[tid + static_cast<std::int64_t>(heads) * b] = __float2bfloat16_rn(wsum * inv_cnt);
+        wts_blk[tid + static_cast<std::int64_t>(heads) * blk] = __float2bfloat16_rn(wsum * inv_cnt);
     }
     for (std::int32_t i = tid; i < head_dim; i += static_cast<std::int32_t>(blockDim.x)) {
         for (std::int32_t h = 0; h < heads; ++h) {
@@ -1059,7 +1061,7 @@ static __global__ void __launch_bounds__(128)
                               (h + static_cast<std::int64_t>(heads) * t)]);
             }
             q_blk[i + static_cast<std::int64_t>(head_dim) *
-                          (h + static_cast<std::int64_t>(heads) * b)] =
+                          (h + static_cast<std::int64_t>(heads) * blk)] =
                 __float2bfloat16_rn(acc * inv_cnt);
         }
     }
@@ -1361,8 +1363,9 @@ __global__ void __launch_bounds__(256)
         return;
     }
 
-    const std::int32_t* src   = idx_blk + static_cast<std::int64_t>(k_pool) * b;
-    const std::int32_t* c_col = kRemap ? (coarse_idx + static_cast<std::int64_t>(k_coarse) * b) : nullptr;
+    const std::int32_t blk_idx = (lanes == 1 && tokens_per_lane > 8) ? (r >> 3) : b;
+    const std::int32_t* src   = idx_blk + static_cast<std::int64_t>(k_pool) * blk_idx;
+    const std::int32_t* c_col = kRemap ? (coarse_idx + static_cast<std::int64_t>(k_coarse) * blk_idx) : nullptr;
     const std::int32_t gmask  = kRemap ? (coarse_group - 1) : 0;
     const std::int32_t gshift = kRemap ? (__ffs(coarse_group) - 1) : 0;
     const std::int32_t main_c = kRemap ? (k_coarse * coarse_group) : 0;

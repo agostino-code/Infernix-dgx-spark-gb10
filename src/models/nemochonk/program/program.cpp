@@ -31,6 +31,7 @@
 #include "runtime/prefix_cache/tap_planner.h"
 #include "runtime/contract/sampling.h"
 #include "runtime/speculative/draft_length.h"
+#include "runtime/speculative/ngram_listings.h"
 #include "text/tokenizer.h"
 
 #include <algorithm>
@@ -391,7 +392,7 @@ public:
                 ? std::min<std::uint32_t>(options.dflash2_draft_tokens,
                                           std::min<std::uint32_t>(15U, config.dflash2->block_size - 1U))
                 : 0U;
-        ngram_draft_tokens = std::min<std::uint32_t>(options.ngram_draft_tokens, 15U);
+        ngram_draft_tokens = std::min<std::uint32_t>(options.ngram_draft_tokens, 63U);
         ngram_min_match    = std::clamp<std::uint32_t>(options.ngram_min_match, 4U, 64U);
         const bool allocate_mtp = (mtp_draft_tokens > 0U && params.mtp.has_value());
         const bool use_dflash2_kv = (dflash2_draft_tokens > 0U && config.dflash2.has_value());
@@ -406,8 +407,6 @@ public:
                                                       /*allocate_kv=*/false, allocate_mtp);
         lanes.resize(concurrency);
         h_configs.resize(concurrency);
-        dflash_pooled_greedy_cal.reset();
-        dflash_pooled_sampled_cal.reset_sampled();
 
         check_cuda(cudaMalloc(&state_base, state_bytes * concurrency), "the fixed state allocation");
         states.reserve(concurrency);
@@ -420,7 +419,8 @@ public:
             device.device, text, config.dflash2, concurrency, max_context, requested_kv_tokens,
             fp8_kv, fp8_ik, allocate_mtp, use_dflash2_kv);
         vmm_kv_pool->attach_sequence_states(states);
-        const std::uint32_t workspace_columns = std::min(max_context, prefill_chunk);
+        const std::uint32_t workspace_columns =
+            std::min(max_context, std::max<std::uint32_t>(prefill_chunk, ngram_draft_tokens > 15U ? 64U : 1U));
         std::uint64_t forward_bytes =
             forward_workspace_bytes(config, workspace_columns, max_context);
         if (options.lossless) {
@@ -444,15 +444,23 @@ public:
                 forward_bytes,
                 execution::vision_workspace_bytes(config, static_cast<std::int32_t>(max_p)));
         }
-        const std::uint32_t spec_max_k = std::min<std::uint32_t>(
-            15U, std::max<std::uint32_t>(
-                     7U, std::max({options.mtp_draft_tokens, options.ngram_draft_tokens,
-                                   options.dflash2_draft_tokens})));
-        const std::uint64_t sample_bytes = std::max<std::uint64_t>(
-            ops::sampling_workspace_capacity_bytes(vocab, 1, static_cast<std::int32_t>(concurrency)),
+        const std::uint32_t batch_spec_max_k = std::min<std::uint32_t>(
+            15U, std::max<std::uint32_t>(7U, std::max(options.mtp_draft_tokens,
+                                                      options.dflash2_draft_tokens)));
+        const std::uint32_t ngram_spec_max_k = std::min<std::uint32_t>(63U, options.ngram_draft_tokens);
+        const std::uint64_t spec_batch_bytes =
             ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
                 vocab, ops::SpeculativeAcceptExecutionEnvelope{.block_verification = true}, 1,
-                static_cast<std::int32_t>(spec_max_k), 1, static_cast<std::int32_t>(concurrency)));
+                static_cast<std::int32_t>(batch_spec_max_k), 1, static_cast<std::int32_t>(concurrency));
+        const std::uint64_t spec_ngram_bytes =
+            ngram_spec_max_k > 0U
+                ? ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
+                      vocab, ops::SpeculativeAcceptExecutionEnvelope{.block_verification = true}, 1,
+                      static_cast<std::int32_t>(ngram_spec_max_k), 1, 1)
+                : 0ULL;
+        const std::uint64_t sample_bytes = std::max({
+            ops::sampling_workspace_capacity_bytes(vocab, 1, static_cast<std::int32_t>(concurrency)),
+            spec_batch_bytes, spec_ngram_bytes});
         plan.state = state_bytes * concurrency;
         plan.kv_pool = vmm_kv_pool->pool_bytes();
         plan.kv_tokens = vmm_kv_pool->pool_tokens();
@@ -572,6 +580,9 @@ public:
         if (mtp_draft_tokens > 0 || ngram_draft_tokens > 0 || dflash2_draft_tokens > 0) {
             gdp_replay_records.resize(concurrency);
             init_gdp_replay_records();
+            if (ngram_draft_tokens > 15U) {
+                plan.state += gdp_replay_record_bytes(text, 64);
+            }
             check_cuda(cudaMalloc(&last_hiddens, static_cast<std::size_t>(concurrency) * H * 2),
                        "the last_hidden allocation");
             check_cuda(cudaMalloc(&mtp_hiddens, static_cast<std::size_t>(concurrency) * H * 2),
@@ -816,6 +827,26 @@ public:
         arena.reset();
     }
 
+    static std::uint64_t gdp_replay_record_bytes(const TextConfig& text,
+                                                 std::int32_t window_stride) noexcept {
+        std::uint64_t gl = 0;
+        for (std::uint32_t l = 0; l < text.num_hidden_layers; ++l) {
+            if (text.layer_types[l] == MixerKind::Gdp) { ++gl; }
+        }
+        if (gl == 0 || window_stride <= 0) { return 0; }
+        const auto& gc         = text.gdp;
+        const std::uint64_t lt = gl * static_cast<std::uint64_t>(window_stride);
+        const std::uint64_t heads = gc.key_heads;
+        const std::uint64_t kd    = gc.key_head_dim;
+        const std::uint64_t vd    = gc.value_head_dim;
+        const std::uint64_t hh    = gc.householder;
+        const std::uint64_t qw    = heads * kd;
+        const std::uint64_t kw    = heads * hh * kd;
+        const std::uint64_t vw    = static_cast<std::uint64_t>(gc.value_heads) * hh * vd;
+        return lt * (qw * 2U + kw * 2U + vw * 2U + heads * hh * kd * 4U + vw * 2U +
+                     heads * 4U + heads * hh * 4U);
+    }
+
     void init_gdp_replay_records() {
         std::vector<std::uint32_t> gdp_layer_ids;
         for (std::uint32_t l = 0; l < text.num_hidden_layers; ++l) {
@@ -890,6 +921,34 @@ public:
             check_cuda(cudaMemcpy(lp.d_vc, h_vc.data(), gl * 8, cudaMemcpyHostToDevice),
                        "gdp vc_ptrs upload");
         }
+        if (ngram_draft_tokens > 15U) {
+            const std::int32_t ngram_ws = 64;
+            auto& rec                   = ngram_gdp_replay;
+            rec.gdp_layers              = gl;
+            rec.window_stride           = ngram_ws;
+            rec.q_width                 = qw;
+            rec.k_width                 = kw;
+            rec.v_width                 = vw;
+            rec.heads                   = heads;
+            rec.householder             = hh;
+            rec.key_dim                 = kd;
+            rec.value_dim               = vd;
+            rec.ssm_dtype               = options.fast_paths.fp16_gdn_state
+                                              ? DType::FP16
+                                              : (options.fast_paths.bf16_gdn_state ? DType::BF16 : DType::FP32);
+            const std::size_t lt = static_cast<std::size_t>(gl) * ngram_ws;
+            rec.q_in_rec         = static_cast<std::uint16_t*>(alloc_dev(lt * qw * 2, "ngram gdp q_in_rec"));
+            rec.k_in_rec         = static_cast<std::uint16_t*>(alloc_dev(lt * kw * 2, "ngram gdp k_in_rec"));
+            rec.v_in_rec         = static_cast<std::uint16_t*>(alloc_dev(lt * vw * 2, "ngram gdp v_in_rec"));
+            rec.k_norm_rec       = static_cast<float*>(alloc_dev(lt * heads * hh * kd * 4, "ngram gdp k_norm_rec"));
+            rec.v_out_rec        = static_cast<std::uint16_t*>(alloc_dev(lt * vw * 2, "ngram gdp v_out_rec"));
+            rec.decay_rec        = static_cast<float*>(alloc_dev(lt * heads * 4, "ngram gdp decay_rec"));
+            rec.beta_rec         = static_cast<float*>(alloc_dev(lt * heads * hh * 4, "ngram gdp beta_rec"));
+            rec.d_ssm_ptrs       = gdp_lane_ptrs[0].d_ssm;
+            rec.d_qc_ptrs        = gdp_lane_ptrs[0].d_qc;
+            rec.d_kc_ptrs        = gdp_lane_ptrs[0].d_kc;
+            rec.d_vc_ptrs        = gdp_lane_ptrs[0].d_vc;
+        }
     }
 
     execution::GdpReplayRecord* bind_gdp_replay_row(std::size_t row, std::uint32_t lane_idx) {
@@ -900,6 +959,15 @@ public:
         rec.d_kc_ptrs  = lp.d_kc;
         rec.d_vc_ptrs  = lp.d_vc;
         return &rec;
+    }
+
+    execution::GdpReplayRecord* bind_ngram_gdp_replay(std::uint32_t lane_idx) {
+        const auto& lp             = gdp_lane_ptrs[lane_idx];
+        ngram_gdp_replay.d_ssm_ptrs = lp.d_ssm;
+        ngram_gdp_replay.d_qc_ptrs  = lp.d_qc;
+        ngram_gdp_replay.d_kc_ptrs  = lp.d_kc;
+        ngram_gdp_replay.d_vc_ptrs  = lp.d_vc;
+        return &ngram_gdp_replay;
     }
 
     void zero_gdp_state(std::uint32_t lane_index) {
@@ -1746,6 +1814,72 @@ public:
         std::uint64_t ngram_accepted = 0;
         std::unique_ptr<models::qwen3_5::detail::NgramProposer> ngram;
         bool ngram_ingested = false;
+        bool in_thinking    = false;
+        std::size_t think_start_index = 0;
+        struct NgramAdaptiveState {
+            std::uint32_t current_k          = 15U;
+            std::uint32_t low_accept_streak  = 0U;
+            std::uint32_t rounds_since_ngram = 0U;
+
+            void reset(std::uint32_t max_k) noexcept {
+                current_k          = std::min<std::uint32_t>(max_k, 15U);
+                low_accept_streak  = 0U;
+                rounds_since_ngram = 0U;
+            }
+            void on_section_boundary(std::uint32_t max_k) noexcept {
+                current_k          = std::min<std::uint32_t>(max_k, 15U);
+                low_accept_streak  = 0U;
+                rounds_since_ngram = 0U;
+            }
+            void on_non_ngram_round(std::uint32_t max_k) noexcept {
+                ++rounds_since_ngram;
+                if (rounds_since_ngram >= 4U) {
+                    current_k = std::min<std::uint32_t>(current_k, std::min<std::uint32_t>(max_k, 15U));
+                }
+                if (rounds_since_ngram >= 256U && (rounds_since_ngram % 256U) == 0U &&
+                    low_accept_streak > 0U) {
+                    --low_accept_streak;
+                }
+            }
+            [[nodiscard]] std::uint32_t effective_min_match(std::uint32_t base_min) const noexcept {
+                if (low_accept_streak < 2U) { return base_min; }
+                return std::min<std::uint32_t>(64U, base_min + 8U * (low_accept_streak - 1U));
+            }
+            [[nodiscard]] std::uint32_t round_k_limit(std::uint32_t max_k,
+                                                      std::uint32_t matched) const noexcept {
+                std::uint32_t lim = std::min(max_k, current_k);
+                if (low_accept_streak == 0U && matched >= 32U) {
+                    lim = std::min(max_k, std::max<std::uint32_t>(lim, 31U));
+                }
+                return std::max<std::uint32_t>(1U, lim);
+            }
+            void observe(std::uint32_t drafted, std::uint32_t accepted_drafts,
+                         std::uint32_t neural_drafts, std::uint32_t max_k) noexcept {
+                rounds_since_ngram = 0U;
+                if (accepted_drafts <= neural_drafts) {
+                    low_accept_streak = std::min<std::uint32_t>(low_accept_streak + 1U, 6U);
+                    current_k         = std::min<std::uint32_t>(max_k, 15U);
+                    return;
+                }
+                low_accept_streak = 0U;
+                const bool high_accept =
+                    (drafted > 0U) &&
+                    (accepted_drafts + 1U >= drafted || accepted_drafts * 4U >= drafted * 3U);
+                if (high_accept) {
+                    if (current_k < 15U) {
+                        current_k = std::min<std::uint32_t>(max_k, 15U);
+                    } else if (current_k < 31U) {
+                        current_k = std::min<std::uint32_t>(max_k, 31U);
+                    } else {
+                        current_k = std::min<std::uint32_t>(max_k, 63U);
+                    }
+                } else {
+                    current_k = std::min<std::uint32_t>(
+                        max_k, std::max<std::uint32_t>(15U, std::min(current_k, 31U)));
+                }
+            }
+        };
+        NgramAdaptiveState ngram_adaptive;
         std::array<std::uint64_t, 15> speculative_accepted_at{};
         std::array<std::uint64_t, 15> speculative_full_rounds_by_length{};
         struct MtpCondAccept {
@@ -1888,10 +2022,8 @@ public:
         std::uint64_t* d_kc  = nullptr;
         std::uint64_t* d_vc  = nullptr;
     };
-    runtime::speculative::DraftCalibration dflash_pooled_greedy_cal;
-    runtime::speculative::DraftCalibration dflash_pooled_sampled_cal;
-    decltype(Lane::mtp_accept) dflash_global_accept;
     std::vector<execution::GdpReplayRecord> gdp_replay_records;
+    execution::GdpReplayRecord ngram_gdp_replay;
     std::vector<GdpLanePtrs> gdp_lane_ptrs;
     std::vector<void*> gdp_replay_allocs;
     std::vector<PrefixKvBlock> kv_blocks;
@@ -2039,6 +2171,114 @@ public:
     std::function<void()> waker;
     cudaStream_t stream = nullptr;
     DeviceExecutionView execution;
+
+    void release_lane_ngram(Lane& lane) noexcept {
+        lane.ngram.reset();
+        lane.ngram_ingested    = false;
+        lane.in_thinking       = false;
+        lane.think_start_index = 0;
+    }
+
+    std::unique_ptr<models::qwen3_5::detail::NgramProposer> make_ngram_proposer() const {
+        // Pure deterministic function of max_context (never regresses below 256K or depends on
+        // concurrent lane count); SuffixAutomaton grows lazily and release_lane_ngram() frees
+        // each lane's automaton immediately on finish/abort/cancel/fail/pause.
+        const std::size_t cap = std::clamp<std::size_t>(
+            std::bit_ceil(std::max<std::size_t>(std::size_t{max_context}, std::size_t{1U})),
+            std::size_t{1U << 18}, std::size_t{1U << 20});
+        return std::make_unique<models::qwen3_5::detail::NgramProposer>(cap, cap >> 1);
+    }
+
+    void ingest_reasoning_span_sources(Lane& lane, std::span<const TokenId> span) const {
+        if (!lane.ngram || !options.tokenizer || span.empty()) { return; }
+        const std::string text = options.tokenizer->decode(span, {.skip_special_tokens = true});
+        if (text.empty()) { return; }
+        const std::vector<std::string> sources =
+            runtime::speculative::ngram_reasoning_list_sources(text);
+        std::size_t remaining = max_context;
+        for (const std::string& src : sources) {
+            if (remaining == 0U) { break; }
+            std::vector<TokenId> tokens = options.tokenizer->encode(
+                src, {.parse_added_tokens = false, .max_tokens = remaining});
+            if (tokens.empty()) { continue; }
+            remaining -= std::min(remaining, tokens.size());
+            lane.ngram->ingest(tokens);
+        }
+    }
+
+    void on_committed_token_for_ngram(Lane& lane, TokenId tok) const {
+        if (!lane.ngram) { return; }
+        lane.ngram->append(tok);
+        const TokenId begin_think = options.controls.begin_think;
+        const TokenId end_think   = options.controls.end_think;
+        if (begin_think >= 0 && tok == begin_think) {
+            lane.in_thinking       = true;
+            lane.think_start_index = lane.history_tokens.size();
+            return;
+        }
+        if (end_think >= 0 && tok == end_think) {
+            std::size_t start_idx = lane.think_start_index;
+            bool found            = lane.in_thinking && start_idx < lane.history_tokens.size();
+            if (!found && begin_think >= 0 && lane.history_tokens.size() >= 2U) {
+                // Bound fallback backward scan to the model output plus only the template's
+                // prompt-closing `[THINK]` token (never an unclosed literal `[THINK]` inside
+                // earlier user text).
+                const std::size_t prompt_len = lane.prompt.size();
+                const std::size_t floor_k    = (prompt_len > 0U) ? (prompt_len - 1U) : 0U;
+                for (std::size_t k = lane.history_tokens.size() - 1U; k > floor_k; --k) {
+                    if (lane.history_tokens[k - 1U] == begin_think) {
+                        start_idx = k;
+                        found     = true;
+                        break;
+                    }
+                    if (lane.history_tokens[k - 1U] == end_think) { break; }
+                }
+            }
+            if (found && lane.history_tokens.size() > start_idx + 1U) {
+                const std::span<const TokenId> span(
+                    lane.history_tokens.data() + start_idx,
+                    lane.history_tokens.size() - 1U - start_idx);
+                ingest_reasoning_span_sources(lane, span);
+            }
+            lane.in_thinking = false;
+            lane.ngram_adaptive.on_section_boundary(ngram_draft_tokens);
+        }
+    }
+
+    void init_lane_ngram(Lane& lane, std::span<const TokenId> initial_tokens,
+                         std::size_t prompt_len = SIZE_MAX) const {
+        if (ngram_draft_tokens == 0U) { return; }
+        lane.ngram = make_ngram_proposer();
+        lane.ngram->ingest(initial_tokens);
+        for (const auto& source : lane.listings) { lane.ngram->ingest(source); }
+        lane.ngram_adaptive.reset(ngram_draft_tokens);
+        lane.in_thinking       = false;
+        lane.think_start_index = 0;
+        const TokenId begin_think = options.controls.begin_think;
+        const TokenId end_think   = options.controls.end_think;
+        if (begin_think >= 0 && end_think >= 0) {
+            const std::size_t scan_from = std::min(prompt_len, initial_tokens.size());
+            // Chat templates with thinking enabled end the prompt with `begin_think`; seed
+            // `open` from that boundary token for both fresh and resumed lanes.
+            bool open         = (scan_from > 0U && initial_tokens[scan_from - 1U] == begin_think);
+            std::size_t start = open ? scan_from : 0U;
+            for (std::size_t k = scan_from; k < initial_tokens.size(); ++k) {
+                if (initial_tokens[k] == begin_think) {
+                    open  = true;
+                    start = k + 1U;
+                } else if (initial_tokens[k] == end_think && open) {
+                    if (k > start) {
+                        ingest_reasoning_span_sources(
+                            lane, initial_tokens.subspan(start, k - start));
+                    }
+                    open = false;
+                }
+            }
+            lane.in_thinking       = open;
+            lane.think_start_index = start;
+        }
+        lane.ngram_ingested = true;
+    }
 
     // ---- helpers ----
     Lane& lane_for(SequenceHandle h) {
@@ -3115,14 +3355,15 @@ public:
                 }
             }
             if (rs->was_decode_ready) {
+                // `rs->tokens` holds the KV-consumed prefix `[0 .. frontier)`; re-attach the
+                // pending decode-input token `rs->last` so history_tokens, token counts, DRY,
+                // and n-gram reasoning-span scanning match the pre-pause state.
+                if (rs->last >= 0) { lane.history_tokens.push_back(rs->last); }
                 for (std::uint32_t k = rs->prompt_len; k < lane.history_tokens.size(); ++k) {
                     increment_counts(lane_id.value, lane.history_tokens[k]);
                 }
                 if (ngram_draft_tokens > 0) {
-                    lane.ngram = std::make_unique<models::qwen3_5::detail::NgramProposer>(
-                        1U << 18, 1U << 17);
-                    lane.ngram->ingest(lane.history_tokens);
-                    lane.ngram_ingested = true;
+                    init_lane_ngram(lane, lane.history_tokens, rs->prompt_len);
                 }
             }
         } else {
@@ -3179,6 +3420,7 @@ public:
                 save_prefix_snapshot(pausing_lane, rs->tokens, h_ptr, false);
             }
             free_lane_vision(lane);
+            release_lane_ngram(lane);
             release_lane_kv(pausing_lane);
             lane.bound        = false;
             lane.decode_ready = false;
@@ -3580,10 +3822,7 @@ public:
                     dead = (dead_bits & 1ULL) != 0ULL;
                 }
                 if (ngram_draft_tokens > 0 && !lane.ngram_ingested) {
-                    lane.ngram = std::make_unique<models::qwen3_5::detail::NgramProposer>(
-                        1U << 18, 1U << 17);
-                    lane.ngram->ingest(lane.prompt);
-                    lane.ngram_ingested = true;
+                    init_lane_ngram(lane, lane.prompt);
                 }
                 mtp_io_host->scalar_tok = 0;
                 check_cuda(cudaMemcpyAsync(&mtp_io_host->scalar_tok, d_batch_argmax, sizeof(TokenId),
@@ -3604,10 +3843,7 @@ public:
                 bool dead = false;
                 const ops::SamplingMask mask = fill_row_mask(masks, 0, idx, dead);
                 if (ngram_draft_tokens > 0 && !lane.ngram_ingested) {
-                    lane.ngram = std::make_unique<models::qwen3_5::detail::NgramProposer>(
-                        1U << 18, 1U << 17);
-                    lane.ngram->ingest(lane.prompt);
-                    lane.ngram_ingested = true;
+                    init_lane_ngram(lane, lane.prompt);
                 }
                 prefill_failure = sample_lane(idx, masks, 0, &mask, dead);
             }
@@ -3801,10 +4037,7 @@ public:
                     dead = (dead_bits & 1ULL) != 0ULL;
                 }
                 if (ngram_draft_tokens > 0 && !lane.ngram_ingested) {
-                    lane.ngram = std::make_unique<models::qwen3_5::detail::NgramProposer>(
-                        1U << 18, 1U << 17);
-                    lane.ngram->ingest(lane.prompt);
-                    lane.ngram_ingested = true;
+                    init_lane_ngram(lane, lane.prompt);
                 }
                 mtp_io_host->scalar_tok = 0;
                 check_cuda(cudaMemcpyAsync(&mtp_io_host->scalar_tok, d_batch_argmax, sizeof(TokenId),
@@ -3826,10 +4059,7 @@ public:
                 bool dead = false;
                 const ops::SamplingMask mask = fill_row_mask(masks, 0, idx, dead);
                 if (ngram_draft_tokens > 0 && !lane.ngram_ingested) {
-                    lane.ngram = std::make_unique<models::qwen3_5::detail::NgramProposer>(
-                        1U << 18, 1U << 17);
-                    lane.ngram->ingest(lane.prompt);
-                    lane.ngram_ingested = true;
+                    init_lane_ngram(lane, lane.prompt);
                 }
                 prefill_failure = sample_lane(idx, masks, 0, &mask, dead);
             }
@@ -3912,11 +4142,7 @@ public:
                 double min_p = 1.0;
                 for (std::size_t b = 0; b < 2U; ++b) {
                     const auto& lt = lane_for(sequences[b]).mtp_accept;
-                    const double lp = (lt.rounds >= 2U)
-                                          ? lt.pooled()
-                                          : ((dflash_global_accept.rounds >= 2U)
-                                                 ? dflash_global_accept.pooled()
-                                                 : 0.56);
+                    const double lp = (lt.rounds >= 2U) ? lt.pooled() : 0.56;
                     min_p = std::min(min_p, lp);
                 }
                 K_prop = std::min<std::uint32_t>(K_prop, (min_p >= 0.62) ? 4U : 3U);
@@ -4037,11 +4263,7 @@ public:
                     }();
                     if (B == 1) {
                         const auto& lt = lanes[lane_ids[0]].mtp_accept;
-                        const double p = (lt.rounds >= 2U)
-                                             ? lt.pooled()
-                                             : ((dflash_global_accept.rounds >= 2U)
-                                                    ? dflash_global_accept.pooled()
-                                                    : 0.56);
+                        const double p = (lt.rounds >= 2U) ? lt.pooled() : 0.56;
                         if (p < 0.48) {
                             tree_shape.nodes      = 5;
                             tree_shape.main_depth = 3;
@@ -4125,9 +4347,11 @@ public:
                             const std::size_t h_len = std::min<std::size_t>(hist.size(), 64U);
                             const auto tail = std::span<const TokenId>(
                                 hist.data() + hist.size() - h_len, h_len);
+                            const std::uint32_t min_hint_match =
+                                lanes[idx].ngram_adaptive.effective_min_match(5U);
                             const auto m = lanes[idx].ngram->propose(
-                                tail, static_cast<std::uint32_t>(D_main), /*minimum_match=*/5U);
-                            if (m.matched >= 5U && !m.tokens.empty()) {
+                                tail, static_cast<std::uint32_t>(D_main), min_hint_match);
+                            if (m.matched >= min_hint_match && !m.tokens.empty()) {
                                 h_mlens[b] = static_cast<std::int32_t>(m.matched);
                                 const std::size_t n_tok =
                                     std::min<std::size_t>(m.tokens.size(), static_cast<std::size_t>(D_main));
@@ -4424,8 +4648,6 @@ public:
 
                         const std::uint32_t accepted_drafts = static_cast<std::uint32_t>(kept - 1);
                         lane.mtp_accept.observe(static_cast<std::uint32_t>(D_main), accepted_drafts);
-                        dflash_global_accept.observe(static_cast<std::uint32_t>(D_main),
-                                                     accepted_drafts);
                         lane.speculative_rounds += 1;
                         lane.speculative_drafted += static_cast<std::uint64_t>(D_main);
                         lane.speculative_accepted += accepted_drafts;
@@ -4553,9 +4775,11 @@ public:
                     const std::size_t h_len = std::min<std::size_t>(hist.size(), 64U);
                     const auto tail =
                         std::span<const TokenId>(hist.data() + hist.size() - h_len, h_len);
+                    const std::uint32_t min_hint_match =
+                        lanes[idx].ngram_adaptive.effective_min_match(5U);
                     const auto m = lanes[idx].ngram->propose(
-                        tail, K_prop, /*minimum_match=*/5U);
-                    if (m.matched >= 5U && !m.tokens.empty()) {
+                        tail, K_prop, min_hint_match);
+                    if (m.matched >= min_hint_match && !m.tokens.empty()) {
                         h_mlens[b] = static_cast<std::int32_t>(m.matched);
                         const std::size_t n_tok =
                             std::min<std::size_t>(m.tokens.size(), static_cast<std::size_t>(K_prop));
@@ -4720,8 +4944,11 @@ public:
             for (std::int32_t b = 0; b < B; ++b) {
                 Lane& lane = lanes[lane_ids[b]];
                 if (!lane.dflash_cal_inited) {
-                    const bool greedy = lane.options->sampling.temperature == 0.0F;
-                    lane.dflash_cal   = greedy ? dflash_pooled_greedy_cal : dflash_pooled_sampled_cal;
+                    if (lane.options->sampling.temperature == 0.0F) {
+                        lane.dflash_cal.reset();
+                    } else {
+                        lane.dflash_cal.reset_sampled();
+                    }
                     lane.dflash_cal_inited = true;
                 }
             }
@@ -5195,13 +5422,9 @@ public:
             const std::uint32_t accepted_drafts = accepted - 1U;
             if (eff_k > 0U) {
                 lane.mtp_accept.observe(eff_k, accepted_drafts);
-                dflash_global_accept.observe(eff_k, accepted_drafts);
                 if (need_host_conf) {
                     const std::span<const float> probs(h_prop_conf + b * K_prop, K_prop);
                     lane.dflash_cal.observe(probs, eff_k, accepted_drafts, 0.1);
-                    const bool greedy = lane.options->sampling.temperature == 0.0F;
-                    (greedy ? dflash_pooled_greedy_cal : dflash_pooled_sampled_cal)
-                        .observe(probs, eff_k, accepted_drafts, 0.1);
                 }
             }
             lane.speculative_rounds += 1;
@@ -6403,7 +6626,6 @@ public:
             const std::uint32_t accepted_drafts = accepted - 1U;
             if (eff_k > 0U) {
                 lane.mtp_accept.observe(eff_k, accepted_drafts);
-                dflash_global_accept.observe(eff_k, accepted_drafts);
             }
             lane.speculative_rounds += 1;
             lane.speculative_drafted += eff_k;
@@ -6449,10 +6671,10 @@ public:
         return true;
     }
 
-    // Single-lane SuffixAutomaton copy-drafting round (K up to 15 -> T_grid in {4, 8, 16}):
-    // Zero MTP draft steps, unpruned exact verification, supports greedy (screened head),
-    // lossless sampled, and xgrammar-constrained / reasoning-banned verification via
-    // `speculative_accept_sparse_drafts`, keeping MTP KV history synchronized.
+    // Single-lane SuffixAutomaton copy-drafting round (K up to 63 -> T_grid in {4, 8, 16, 32, 64}):
+    // Zero neural draft steps, unpruned exact verification, adaptive K ramp-up / misfire backoff,
+    // supports greedy (screened head), lossless sampled, and xgrammar-constrained / reasoning-banned
+    // verification via `speculative_accept_sparse_drafts`, keeping MTP / DFlash2 KV synchronized.
     bool run_ngram_round(std::span<const SequenceHandle> sequences,
                          runtime::TokenMaskProvider* masks = nullptr) {
         if (sequences.size() != 1U || ngram_draft_tokens == 0U) { return false; }
@@ -6491,16 +6713,31 @@ public:
             dflash2_draft_tokens > 0U
                 ? std::min<std::uint32_t>(dflash2_draft_tokens, 5U)
                 : (mtp_draft_tokens > 0U ? std::min<std::uint32_t>(mtp_draft_tokens, 3U) : 0U);
+        const std::uint32_t min_match_eff =
+            lane.ngram_adaptive.effective_min_match(ngram_min_match);
         auto match =
-            lane.ngram->propose_for_round(history_tail, K_cap, neural_drafts, ngram_min_match);
+            lane.ngram->propose_for_round(history_tail, K_cap, neural_drafts, min_match_eff);
         if (match.tokens.empty()) { return false; }
 
+        const std::uint32_t K_lim = lane.ngram_adaptive.round_k_limit(K_cap, match.matched);
         const std::uint32_t K_eff =
-            static_cast<std::uint32_t>(std::min<std::size_t>(match.tokens.size(), K_cap));
-        std::int32_t T_grid = (K_eff <= 3U) ? 4 : ((K_eff <= 7U) ? 8 : 16);
+            static_cast<std::uint32_t>(std::min<std::size_t>(match.tokens.size(), K_lim));
+        if (K_eff == 0U || (K_eff < K_cap && K_eff <= neural_drafts)) { return false; }
+
+        std::int32_t T_grid = (K_eff <= 3U) ? 4
+                            : ((K_eff <= 7U) ? 8
+                               : ((K_eff <= 15U) ? 16
+                                  : ((K_eff <= 31U) ? 32 : 64)));
         if (start_pos + T_grid > static_cast<std::int32_t>(max_context)) {
             T_grid = static_cast<std::int32_t>(K_eff + 1U);
         }
+        if (T_grid > 16 && ngram_gdp_replay.window_stride < T_grid) {
+            T_grid = 16;
+        }
+        const std::uint32_t K_run =
+            std::min<std::uint32_t>(K_eff, static_cast<std::uint32_t>(T_grid - 1));
+        const std::uint64_t base_mask =
+            (T_grid >= 64) ? ~0ULL : ((1ULL << static_cast<unsigned>(T_grid)) - 1ULL);
 
         const bool row_constrained = masks != nullptr && masks->constrained(0);
         const bool row_banned      = masks != nullptr && masks->reasoning_ban(0).active();
@@ -6511,10 +6748,10 @@ public:
         const bool use_screened =
             options.fast_paths.screened_lm_head && has_target_screen_head();
 
-        std::array<TokenId, 16> h_ids{};
+        std::array<TokenId, 64> h_ids{};
         h_ids[0] = lane.last;
-        for (std::uint32_t d = 0; d < K_eff; ++d) { h_ids[1 + d] = match.tokens[d]; }
-        for (std::int32_t j = static_cast<std::int32_t>(1 + K_eff); j < T_grid; ++j) {
+        for (std::uint32_t d = 0; d < K_run; ++d) { h_ids[1 + d] = match.tokens[d]; }
+        for (std::int32_t j = static_cast<std::int32_t>(1 + K_run); j < T_grid; ++j) {
             h_ids[j] = lane.last;
         }
         check_cuda(cudaMemcpyAsync(d_batch_ids, h_ids.data(),
@@ -6525,41 +6762,41 @@ public:
         std::array<execution::SequenceState*, kMaximumConcurrency> st_ptrs{};
         std::array<execution::GdpReplayRecord*, kMaximumConcurrency> rep_ptrs{};
         st_ptrs[0]  = &st;
-        rep_ptrs[0] = bind_gdp_replay_row(0, idx);
+        rep_ptrs[0] = (T_grid > 16) ? bind_ngram_gdp_replay(idx) : bind_gdp_replay_row(0, idx);
 
         Tensor ids_t(d_batch_ids, DType::I32, {T_grid});
         Tensor hid_t(d_batch_hidden, DType::BF16, {H, T_grid});
-        std::array<TokenId, 16> h_licensed{};
+        std::array<TokenId, 64> h_licensed{};
         std::uint32_t accepted  = 1U;
-        std::int32_t dry_extent = static_cast<std::int32_t>(K_eff);
+        std::int32_t dry_extent = static_cast<std::int32_t>(K_run);
 
         if (greedy_plain) {
             Tensor argmax_t(d_batch_argmax, DType::I32, {T_grid});
             if (use_screened) {
                 execution::BatchDecodeGraph* bg =
                     options.use_cuda_graph
-                        ? select_batch_graph(1, T_grid, true, false, 0xFFFFU, ids_t.data,
+                        ? select_batch_graph(1, T_grid, true, false, base_mask, ids_t.data,
                                              hid_t.data, nullptr, argmax_t.data, st_ptrs, rep_ptrs,
                                              dflash_features)
                         : nullptr;
                 execution::batch_trunk_forward(params, config, 1, T_grid, ids_t, hid_t, nullptr,
                                                &argmax_t, *arena, execution, st_ptrs.data(),
                                                rep_ptrs.data(), /*allow_draft_prune=*/false,
-                                               0xFFFFU, &moe_side, bg, options.fast_paths,
+                                               base_mask, &moe_side, bg, options.fast_paths,
                                                dflash_sink_ptr(), nullptr, nullptr, nullptr, 0ULL,
                                                expert_cache.get());
             } else {
                 Tensor lg_t(d_verify_logits, logit_dtype(), {vocab, T_grid});
                 execution::BatchDecodeGraph* bg =
                     options.use_cuda_graph
-                        ? select_batch_graph(1, T_grid, true, false, 0xFFFFU, ids_t.data,
+                        ? select_batch_graph(1, T_grid, true, false, base_mask, ids_t.data,
                                              hid_t.data, lg_t.data, nullptr, st_ptrs, rep_ptrs,
                                              dflash_features)
                         : nullptr;
                 execution::batch_trunk_forward(params, config, 1, T_grid, ids_t, hid_t, &lg_t,
                                                nullptr, *arena, execution, st_ptrs.data(),
                                                rep_ptrs.data(), /*allow_draft_prune=*/false,
-                                               0xFFFFU, &moe_side, bg, options.fast_paths,
+                                               base_mask, &moe_side, bg, options.fast_paths,
                                                dflash_sink_ptr(), nullptr, nullptr, nullptr, 0ULL,
                                                expert_cache.get());
                 ops::argmax(lg_t, argmax_t, vocab, stream);
@@ -6570,7 +6807,7 @@ public:
                                        cudaMemcpyDeviceToHost, stream),
                        "the ngram verify targets D2H");
             sync_stream("the ngram verify sync");
-            for (std::uint32_t d = 0; d < K_eff; ++d) {
+            for (std::uint32_t d = 0; d < K_run; ++d) {
                 if (h_targets[d] == h_ids[1 + d]) {
                     accepted += 1U;
                 } else {
@@ -6590,7 +6827,7 @@ public:
             cfg.seed              = ro.sampling.seed;
             cfg.token_counts      = counts + static_cast<std::size_t>(idx) * vocab;
             const DrySpec dry     = pack_lane_dry_list(
-                idx, std::span<const TokenId>(h_ids.data() + 1U, K_eff), &dry_extent);
+                idx, std::span<const TokenId>(h_ids.data() + 1U, K_run), &dry_extent);
             cfg.dry               = dry.ptr;
             cfg.dry_multi_column  = dry.multi_column;
             cfg.nonfinite         = nullptr;
@@ -6620,7 +6857,7 @@ public:
                 compact_out.counts = Tensor(d_compact_counts, DType::I32, {T_grid});
                 execution::BatchDecodeGraph* bg =
                     options.use_cuda_graph
-                        ? select_batch_graph(1, T_grid, true, false, 0xFFFFULL, ids_t.data,
+                        ? select_batch_graph(1, T_grid, true, false, base_mask, ids_t.data,
                                              hid_t.data, nullptr, nullptr, st_ptrs, rep_ptrs,
                                              dflash_features, compact_out.ids.data,
                                              compact_out.logits.data, compact_out.counts.data)
@@ -6628,28 +6865,28 @@ public:
                 execution::batch_trunk_forward(params, config, 1, T_grid, ids_t, hid_t, nullptr,
                                                nullptr, *arena, execution, st_ptrs.data(),
                                                rep_ptrs.data(), /*allow_draft_prune=*/false,
-                                               0xFFFFULL, &moe_side, bg, options.fast_paths,
+                                               base_mask, &moe_side, bg, options.fast_paths,
                                                dflash_sink_ptr(), &compact_out, nullptr, nullptr,
                                                0ULL, expert_cache.get());
             } else {
                 lg_t = Tensor(d_verify_logits, logit_dtype(), {vocab, T_grid});
                 execution::BatchDecodeGraph* bg =
                     options.use_cuda_graph
-                        ? select_batch_graph(1, T_grid, true, false, 0xFFFFULL, ids_t.data,
+                        ? select_batch_graph(1, T_grid, true, false, base_mask, ids_t.data,
                                              hid_t.data, lg_t.data, nullptr, st_ptrs, rep_ptrs,
                                              dflash_features)
                         : nullptr;
                 execution::batch_trunk_forward(params, config, 1, T_grid, ids_t, hid_t, &lg_t,
                                                nullptr, *arena, execution, st_ptrs.data(),
                                                rep_ptrs.data(), /*allow_draft_prune=*/false,
-                                               0xFFFFULL, &moe_side, bg, options.fast_paths,
+                                               base_mask, &moe_side, bg, options.fast_paths,
                                                dflash_sink_ptr(), nullptr, nullptr, nullptr, 0ULL,
                                                expert_cache.get());
             }
             std::uint64_t dead_bits = 0ULL;
             if (row_constrained) {
-                const std::size_t words_n = static_cast<std::size_t>(K_eff + 1U) * mask_words;
-                dead_bits = masks->fill(0, std::span<const TokenId>(h_ids.data() + 1U, K_eff),
+                const std::size_t words_n = static_cast<std::size_t>(K_run + 1U) * mask_words;
+                dead_bits = masks->fill(0, std::span<const TokenId>(h_ids.data() + 1U, K_run),
                                         std::span<std::uint32_t>(h_masks, words_n));
                 const std::size_t bytes = words_n * sizeof(std::uint32_t);
                 check_cuda(cudaMemcpyAsync(d_masks, h_masks, bytes, cudaMemcpyHostToDevice, stream),
@@ -6658,9 +6895,11 @@ public:
             }
 
             constexpr std::int32_t C = ops::kSparseSpeculativeCandidates; // 16
+            static_assert(kMaximumConcurrency * 16U >= 64U,
+                          "d_drafts_kb/d_cand_step/d_q_step must hold single-lane K<=63");
             const std::int32_t K_grid = T_grid - 1;
-            std::array<std::int32_t, 16 * 15> h_cand{};
-            std::array<float, 16 * 15> h_q{};
+            std::array<std::int32_t, 16 * 63> h_cand{};
+            std::array<float, 16 * 63> h_q{};
             h_cand.fill(-1);
             for (std::int32_t d = 0; d < K_grid; ++d) {
                 h_cand[d * C] = h_ids[1 + d];
@@ -6750,7 +6989,7 @@ public:
             const std::int32_t refresh_n = static_cast<std::int32_t>(accepted);
             Tensor refresh_ids           = arena->alloc(DType::I32, {refresh_n});
             Tensor refresh_h             = arena->alloc(DType::BF16, {H, refresh_n});
-            std::array<TokenId, 16> h_ref_ids{};
+            std::array<TokenId, 64> h_ref_ids{};
             h_ref_ids[0] = lane.last;
             for (std::uint32_t j = 0; j + 1U < accepted; ++j) { h_ref_ids[1 + j] = h_licensed[j]; }
             check_cuda(cudaMemcpyAsync(refresh_ids.data, h_ref_ids.data(),
@@ -6791,6 +7030,7 @@ public:
 
         const std::uint32_t eff_k           = static_cast<std::uint32_t>(dry_extent);
         const std::uint32_t accepted_drafts = accepted - 1U;
+        lane.ngram_adaptive.observe(eff_k, accepted_drafts, neural_drafts, ngram_draft_tokens);
         lane.ngram_rounds += 1;
         lane.ngram_drafted += eff_k;
         lane.ngram_accepted += accepted_drafts;
@@ -7210,14 +7450,21 @@ public:
                 throw std::runtime_error("nemochonk decode: VMM KV pool exhausted");
             }
         }
-        if (!run_ngram_round(active_seq, masks) && !run_dflash2_batch(active_seq, masks) &&
-            !run_mtp_batch(active_seq, masks)) {
-            if (rows > 1 && !options.fast_paths.batched_decode) {
-                for (std::size_t i = 0; i < rows; ++i) {
-                    run_plain_decode_batch(active_seq.subspan(i, 1), i, masks, i);
+        const bool ran_ngram = run_ngram_round(active_seq, masks);
+        if (!ran_ngram) {
+            // Only advance adaptive decay when n-gram verification was actually eligible
+            // (single active lane); concurrent multi-lane rounds must not perturb per-lane state.
+            if (rows == 1U) {
+                lane_for(active_seq[0]).ngram_adaptive.on_non_ngram_round(ngram_draft_tokens);
+            }
+            if (!run_dflash2_batch(active_seq, masks) && !run_mtp_batch(active_seq, masks)) {
+                if (rows > 1 && !options.fast_paths.batched_decode) {
+                    for (std::size_t i = 0; i < rows; ++i) {
+                        run_plain_decode_batch(active_seq.subspan(i, 1), i, masks, i);
+                    }
+                } else {
+                    run_plain_decode_batch(active_seq, 0, masks, 0);
                 }
-            } else {
-                run_plain_decode_batch(active_seq, 0, masks, 0);
             }
         }
         const std::uint64_t decode_elapsed = static_cast<std::uint64_t>(
@@ -7325,7 +7572,7 @@ public:
             for (const TokenId tok : forced) {
                 increment_counts(idx, tok);
                 lane.history_tokens.push_back(tok);
-                if (lane.ngram) { lane.ngram->append(tok); }
+                on_committed_token_for_ngram(lane, tok);
             }
             lane.pos        = st.position;
             lane.generated += row_stride;
@@ -7348,6 +7595,7 @@ public:
             if (d.cancelled) {
                 row.disposition = runtime::CommitDisposition::CancelledReleased;
                 free_lane_vision(lane);
+                release_lane_ngram(lane);
                 release_lane_kv(idx);
                 lane.bound = false;
                 continue;
@@ -7355,6 +7603,7 @@ public:
             if (d.failed) {
                 row.disposition = runtime::CommitDisposition::FailedReleased;
                 free_lane_vision(lane);
+                release_lane_ngram(lane);
                 release_lane_kv(idx);
                 lane.bound = false;
                 continue;
@@ -7366,7 +7615,7 @@ public:
                     const TokenId tok = batch_tokens[i * batch_stride + j];
                     increment_counts(idx, tok);
                     lane.history_tokens.push_back(tok);
-                    if (lane.ngram) { lane.ngram->append(tok); }
+                    on_committed_token_for_ngram(lane, tok);
                 }
                 lane.generated += take;
                 lane.last = batch_tokens[i * batch_stride + take - 1];
@@ -7497,6 +7746,7 @@ public:
                 }
             }
             free_lane_vision(lane);
+            release_lane_ngram(lane);
             release_lane_kv(lane_index_of(lane));
             lane.bound = false;
             lane.terminal = true;
@@ -7512,6 +7762,7 @@ public:
             Lane& lane = lane_for(sequence);
             lane_timings(lane, out.timings);
             free_lane_vision(lane);
+            release_lane_ngram(lane);
             release_lane_kv(lane_index_of(lane));
             lane.bound = false;
             out.status = runtime::ConsumeStatus::Consumed;
@@ -7523,6 +7774,7 @@ public:
     void release_all() noexcept {
         for (Lane& lane : lanes) {
             free_lane_vision(lane);
+            release_lane_ngram(lane);
             lane.bound = false;
             lane.decode_ready = false;
             lane.replaying = false;
@@ -7981,6 +8233,9 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
                                                  options.fast_paths.fp8_indexer,
                                                  /*allocate_kv=*/false, allocate_mtp) *
                  concurrency;
+    if (options.ngram_draft_tokens > 15U) {
+        plan.state += detail::ProgramImpl::gdp_replay_record_bytes(text, 64);
+    }
     const std::uint32_t requested_kv_tokens =
         options.kv_capacity_tokens > 0U ? options.kv_capacity_tokens
                                         : (options.max_context * concurrency);
@@ -7994,19 +8249,30 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
     plan.kv_pool            = kv_geo.pool_bytes;
     plan.kv_tokens          = kv_geo.pool_tokens;
     plan.kv_bytes_per_token = kv_geo.paged_bytes_per_token;
-    const std::uint32_t workspace_columns = std::min(options.max_context,
-                                                     std::max<std::uint32_t>(1, options.prefill_chunk));
-    const std::uint32_t spec_max_k = std::min<std::uint32_t>(
-        15U, std::max<std::uint32_t>(
-                 7U, std::max({options.mtp_draft_tokens, options.ngram_draft_tokens,
-                               options.dflash2_draft_tokens})));
-    const std::uint64_t sample_bytes = std::max<std::uint64_t>(
-        ops::sampling_workspace_capacity_bytes(static_cast<std::int32_t>(text.vocab_size), 1,
-                                               static_cast<std::int32_t>(concurrency)),
+    const std::uint32_t workspace_columns = std::min(
+        options.max_context,
+        std::max<std::uint32_t>(std::max<std::uint32_t>(1, options.prefill_chunk),
+                                options.ngram_draft_tokens > 15U ? 64U : 1U));
+    const std::uint32_t batch_spec_max_k = std::min<std::uint32_t>(
+        15U, std::max<std::uint32_t>(7U, std::max(options.mtp_draft_tokens,
+                                                  options.dflash2_draft_tokens)));
+    const std::uint32_t ngram_spec_max_k = std::min<std::uint32_t>(63U, options.ngram_draft_tokens);
+    const std::uint64_t spec_batch_bytes =
         ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
             static_cast<std::int32_t>(text.vocab_size),
             ops::SpeculativeAcceptExecutionEnvelope{.block_verification = true}, 1,
-            static_cast<std::int32_t>(spec_max_k), 1, static_cast<std::int32_t>(concurrency)));
+            static_cast<std::int32_t>(batch_spec_max_k), 1, static_cast<std::int32_t>(concurrency));
+    const std::uint64_t spec_ngram_bytes =
+        ngram_spec_max_k > 0U
+            ? ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
+                  static_cast<std::int32_t>(text.vocab_size),
+                  ops::SpeculativeAcceptExecutionEnvelope{.block_verification = true}, 1,
+                  static_cast<std::int32_t>(ngram_spec_max_k), 1, 1)
+            : 0ULL;
+    const std::uint64_t sample_bytes = std::max({
+        ops::sampling_workspace_capacity_bytes(static_cast<std::int32_t>(text.vocab_size), 1,
+                                               static_cast<std::int32_t>(concurrency)),
+        spec_batch_bytes, spec_ngram_bytes});
     std::uint64_t forward_bytes =
         forward_workspace_bytes(config, workspace_columns, options.max_context);
     if (options.lossless) {

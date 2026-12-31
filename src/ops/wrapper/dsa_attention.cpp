@@ -153,10 +153,12 @@ void dsa_attention_batched(std::int32_t lanes, std::int32_t tokens_per_lane, con
                            float scale, bool fp8_kv, bool batch_split_attention,
                            WorkspaceArena& workspace, cudaStream_t stream) {
     if (lanes <= 0 || lanes > DsaBatchAttendDesc::kMaxLanes || tokens_per_lane <= 0 ||
-        tokens_per_lane > 16 || q.data == nullptr || out.data == nullptr ||
-        q.dtype != DType::BF16 || out.dtype != DType::BF16 || q.ne[0] != 256 || q.ne[1] != 16 ||
-        q.ne[2] != lanes * tokens_per_lane || out.ne[0] != 256 || out.ne[1] != 16 ||
-        out.ne[2] != lanes * tokens_per_lane || !std::isfinite(scale)) {
+        tokens_per_lane > 64 || lanes * tokens_per_lane > 64 || q.data == nullptr ||
+        out.data == nullptr || q.dtype != DType::BF16 || out.dtype != DType::BF16 ||
+        q.ne[0] != 256 || q.ne[1] != 16 || q.ne[2] != lanes * tokens_per_lane || out.ne[0] != 256 ||
+        out.ne[1] != 16 || out.ne[2] != lanes * tokens_per_lane || !std::isfinite(scale) ||
+        (idx != nullptr && (idx->data == nullptr || idx->dtype != DType::I32 || idx->ne[0] <= 0 ||
+                            idx->ne[1] != lanes * tokens_per_lane))) {
         throw std::invalid_argument("dsa_attention_batched: invalid arguments");
     }
     detail::dsa_attention_batched_launch(lanes, tokens_per_lane, q, desc, idx, out, scale, fp8_kv,
@@ -183,11 +185,15 @@ void dsa_attention_batched_device(std::int32_t lanes, std::int32_t tokens_per_la
                                   float scale, bool fp8_kv, bool batch_split_attention,
                                   std::int32_t splits, WorkspaceArena& workspace,
                                   cudaStream_t stream, const std::int32_t* tree_masks) {
+    const std::int32_t max_tpl = (tree_masks != nullptr) ? 16 : 64;
     if (lanes <= 0 || lanes > DsaGraphLayerDesc::kMaxLanes || tokens_per_lane <= 0 ||
-        tokens_per_lane > 16 || d_desc == nullptr || q.data == nullptr || out.data == nullptr ||
-        q.dtype != DType::BF16 || out.dtype != DType::BF16 || q.ne[0] != 256 || q.ne[1] != 16 ||
+        tokens_per_lane > max_tpl || lanes * tokens_per_lane > 64 || d_desc == nullptr ||
+        q.data == nullptr || out.data == nullptr || q.dtype != DType::BF16 ||
+        out.dtype != DType::BF16 || q.ne[0] != 256 || q.ne[1] != 16 ||
         q.ne[2] != lanes * tokens_per_lane || out.ne[0] != 256 || out.ne[1] != 16 ||
-        out.ne[2] != lanes * tokens_per_lane || !std::isfinite(scale)) {
+        out.ne[2] != lanes * tokens_per_lane || !std::isfinite(scale) ||
+        (idx != nullptr && (idx->data == nullptr || idx->dtype != DType::I32 || idx->ne[0] <= 0 ||
+                            idx->ne[1] != lanes * tokens_per_lane))) {
         throw std::invalid_argument("dsa_attention_batched_device: invalid arguments");
     }
     detail::dsa_attention_batched_device_launch(lanes, tokens_per_lane, q, d_desc, idx, out, scale,

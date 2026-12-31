@@ -242,10 +242,10 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
     }
     if (options.speculative.ngram_draft_tokens_auto) {
         options.speculative.ngram_draft_tokens_auto = false;
-        options.speculative.ngram_draft_tokens      = 15U;
-    } else if (options.speculative.ngram_draft_tokens > 15U) {
+        options.speculative.ngram_draft_tokens      = 63U;
+    } else if (options.speculative.ngram_draft_tokens > 63U) {
         throw std::invalid_argument(
-            "NemoChonk: --ngram-draft-tokens takes 1-15 drafts (verify forward holds up to 16 columns)");
+            "NemoChonk: --ngram-draft-tokens takes 1-63 drafts (verify forward holds up to 64 columns)");
     }
     program_options.ngram_draft_tokens    = options.speculative.ngram_draft_tokens;
     program_options.ngram_min_match       = std::clamp<std::uint32_t>(options.speculative.ngram_min_match, 4U, 64U);

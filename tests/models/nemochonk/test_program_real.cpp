@@ -616,6 +616,144 @@ int main() {
                         (diff_toks != cold_toks) ? "yes" : "no");
         }
 
+        // 8. Wide K<=63 plan_device accounting + preemption/resume reasoning-list ingestion
+        //    when `[THINK]` is the prompt's closing token (both mid-thinking and post-[/THINK]).
+        if (resources.tokenizer && resources.controls.begin_think >= 0 &&
+            resources.controls.end_think >= 0) {
+            ProgramOptions ng_opts;
+            ng_opts.max_context           = 512;
+            ng_opts.max_concurrency       = 1;
+            ng_opts.prefill_chunk         = 256;
+            ng_opts.ngram_draft_tokens    = 63;
+            ng_opts.ngram_min_match       = 4;
+            ng_opts.reproducible          = true;
+            ng_opts.context_cache_enabled = false;
+            ng_opts.fast_paths.preemption = true;
+            ng_opts.tokenizer             = resources.tokenizer;
+            ng_opts.controls              = resources.controls;
+
+            ProgramOptions ng15_opts = ng_opts;
+            ng15_opts.ngram_draft_tokens = 15;
+            constexpr std::size_t kVmmGran = 2ULL << 20;
+            const ProgramDevicePlan planned_63 =
+                Program::plan_device(ng_opts, plan.config(), kVmmGran);
+            const ProgramDevicePlan planned_15 =
+                Program::plan_device(ng15_opts, plan.config(), kVmmGran);
+            if (planned_63.state <= planned_15.state + (100ULL << 20)) {
+                throw std::runtime_error(
+                    "plan_device did not budget ngram_gdp_replay (~164 MiB) for K=63");
+            }
+
+            Program ng_prog(parameters, device, ng_opts);
+            const ProgramDevicePlan actual_63 = ng_prog.device_plan();
+            if (actual_63.state != planned_63.state) {
+                throw std::runtime_error(
+                    "plan_device.state (" + std::to_string(planned_63.state) +
+                    ") != device_plan.state (" + std::to_string(actual_63.state) + ")");
+            }
+
+            Frontend think_fe(resources, FrontendOptions{.max_context = 512});
+            PromptInput pi = user_input("Output the exact list verbatim.");
+            pi.options.enable_thinking = true;
+            const PreparedPrompt base_p = think_fe.prepare(std::move(pi));
+            std::vector<TokenId> ptoks(base_p.token_ids().begin(), base_p.token_ids().end());
+            if (ptoks.empty() || ptoks.back() != resources.controls.begin_think) {
+                ptoks.push_back(resources.controls.begin_think);
+            }
+            const PreparedPrompt think_prompt = think_fe.prepare_tokens(std::move(ptoks));
+
+            const std::string numbered_body =
+                " 1. alpha-x-one: 11111\n"
+                " 2. beta-y-two: 22222\n"
+                " 3. gamma-z-three: 33333\n"
+                " 4. delta-w-four: 44444\n";
+            const std::string unnumbered_prefix = "alpha-x-one: 11111\nbeta-y-two:";
+            const std::vector<TokenId> list_toks = think_fe.tokenize_text(numbered_body);
+            const std::vector<TokenId> ans_prefix_toks = think_fe.tokenize_text(unnumbered_prefix);
+
+            auto force_tokens = [&](SequenceHandle seq, std::span<const TokenId> toks) {
+                if (toks.empty()) { return; }
+                const std::optional<std::uint32_t> no_split = std::nullopt;
+                (void)ng_prog.append_forced_tokens(
+                    std::span<const SequenceHandle>(&seq, 1), toks,
+                    static_cast<std::uint32_t>(toks.size()),
+                    std::span<const std::optional<std::uint32_t>>(&no_split, 1));
+            };
+
+            auto run_resume_case = [&](bool pause_after_end_think, const char* label) {
+                auto ro = resolved_options(static_cast<std::uint32_t>(
+                    list_toks.size() + ans_prefix_toks.size() + 32U));
+                RequestBasePlan base = ng_prog.plan_request(clone_prompt(think_prompt), ro);
+                const auto srcs0     = ng_prog.hybrid_sources(base, nullptr);
+                if (!ng_prog.start_binding(base, runtime::LaneId{0}, srcs0.front()).reserved) {
+                    throw std::runtime_error(std::string(label) + ": initial bind failed");
+                }
+                SequenceHandle seq = *ng_prog.poll_context({}).sequence;
+                std::optional<PendingBatch> cur;
+                const std::vector<ExecutionUnit> pf_units = {{seq, ExecutionUnitKind::Prefill, 0}};
+                for (;;) {
+                    (void)ng_prog.reserve_units(pf_units);
+                    PrefillProgress step = ng_prog.advance_prefill(seq);
+                    if (step.complete) {
+                        cur.emplace(std::move(*step.pending));
+                        break;
+                    }
+                }
+                runtime::CommitDecision d0{.accepted_tokens = 1, .terminal = false};
+                (void)ng_prog.commit(std::move(*cur), std::span<const runtime::CommitDecision>(&d0, 1));
+                force_tokens(seq, list_toks);
+                if (pause_after_end_think) {
+                    const TokenId et = resources.controls.end_think;
+                    force_tokens(seq, std::span<const TokenId>(&et, 1));
+                }
+
+                if (!ng_prog.start_pause(seq)) {
+                    throw std::runtime_error(std::string(label) + ": start_pause failed");
+                }
+                ContextProgress paused = ng_prog.poll_context({});
+                if (!paused.complete || !paused.paused.has_value()) {
+                    throw std::runtime_error(std::string(label) + ": pause did not complete");
+                }
+                ResumeState rs = std::move(*paused.paused);
+                const auto srcs1 = ng_prog.hybrid_sources(base, &rs);
+                if (!ng_prog.start_binding(base, runtime::LaneId{0}, srcs1.front(), &rs).reserved) {
+                    throw std::runtime_error(std::string(label) + ": resume bind failed");
+                }
+                ContextProgress rebound = ng_prog.poll_context({});
+                seq = *rebound.sequence;
+                const std::vector<ExecutionUnit> rp_units = {{seq, ExecutionUnitKind::Replay, 0}};
+                while (rebound.replaying) {
+                    (void)ng_prog.reserve_units(rp_units);
+                    if (ng_prog.advance_replay(seq).complete) { break; }
+                }
+                if (!pause_after_end_think) {
+                    const TokenId et = resources.controls.end_think;
+                    force_tokens(seq, std::span<const TokenId>(&et, 1));
+                }
+                force_tokens(seq, ans_prefix_toks);
+                const runtime::RoundBudget bud{16};
+                PendingBatch batch = ng_prog.decode(
+                    std::span<const SequenceHandle>(&seq, 1),
+                    std::span<const runtime::RoundBudget>(&bud, 1));
+                runtime::CommitDecision df{.accepted_tokens = static_cast<std::uint32_t>(batch.row_counts()[0]),
+                                           .terminal = true};
+                (void)ng_prog.commit(std::move(batch), std::span<const runtime::CommitDecision>(&df, 1));
+                const FinishResult fin = ng_prog.finish(seq);
+                if (fin.speculative.ngram_rounds == 0U) {
+                    throw std::runtime_error(
+                        std::string(label) +
+                        ": expected ngram_rounds > 0 from prefix-stripped reasoning list after resume");
+                }
+                std::printf("nemochonk program [%s]: plan=%.1f MiB, ngram_rounds=%llu drafted=%llu OK\n",
+                            label, static_cast<double>(actual_63.state) / (1 << 20),
+                            static_cast<unsigned long long>(fin.speculative.ngram_rounds),
+                            static_cast<unsigned long long>(fin.speculative.ngram_drafted_tokens));
+            };
+
+            run_resume_case(/*pause_after_end_think=*/false, "resume mid-think reasoning list");
+            run_resume_case(/*pause_after_end_think=*/true, "resume post-think reasoning list");
+        }
+
         std::printf("nemochonk program: PASS\n");
         return 0;
     } catch (const std::exception& error) {
