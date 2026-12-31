@@ -35,10 +35,57 @@ function(infernix_op_oracle_options target)
   endif()
 endfunction()
 
+# Each process that launches a kernel from libinfernix_ops.a's monolithic -rdc=true fatbin
+# decompresses ~4.3 GiB of private dirty anonymous memory (~4.8 GiB UMA baseline per process).
+# Derive CTest PROCESSORS weights from the host's logical core count so `ctest --parallel "$(nproc)"`
+# runs at most 4 standard ops CUDA tests (or 2 heavy >= 9 GiB tests) concurrently regardless of
+# core count (~35 GiB worst-case UMA on GB10) while leaving CPU-only tests at full parallelism.
+cmake_host_system_information(RESULT _infernix_logical_cores QUERY NUMBER_OF_LOGICAL_CORES)
+if(NOT _infernix_logical_cores OR _infernix_logical_cores LESS 1)
+  set(_infernix_logical_cores 20)
+endif()
+math(EXPR INFERNIX_OPS_CUDA_TEST_PROCESSORS "(${_infernix_logical_cores} + 3) / 4")
+math(EXPR INFERNIX_OPS_HEAVY_TEST_PROCESSORS "(${_infernix_logical_cores} + 1) / 2")
+
+function(infernix_libraries_need_ops_cuda out_var)
+  set(_needs FALSE)
+  foreach(_lib IN LISTS ARGN)
+    if(_lib MATCHES "^infernix_(ops|linear.*_test_support)$")
+      set(_needs TRUE)
+    endif()
+  endforeach()
+  set(${out_var} ${_needs} PARENT_SCOPE)
+endfunction()
+
 function(infernix_add_op_test name)
+  cmake_parse_arguments(PARSE_ARGV 1 arg "NEEDS_SOURCE_DIR" "" "SOURCES;LIBRARIES;ARGS")
   infernix_add_test(${name} ${ARGN})
   set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
+  infernix_libraries_need_ops_cuda(_needs_ops_cuda ${arg_LIBRARIES})
+  if(_needs_ops_cuda)
+    set_tests_properties(${name} PROPERTIES PROCESSORS ${INFERNIX_OPS_CUDA_TEST_PROCESSORS})
+  endif()
   infernix_op_oracle_options(${name})
+endfunction()
+
+# Registers an extra CTest entry that invokes an existing family op executable (or Python wrapper
+# around one), applying SKIP_RETURN_CODE 77 and the ops CUDA PROCESSORS weight automatically.
+# Pass HEAVY for entries whose peak UMA exceeds ~9 GiB (e.g., wide/causal attention or large heads).
+function(infernix_add_family_op_variant name)
+  cmake_parse_arguments(PARSE_ARGV 1 arg "HEAVY" "" "COMMAND")
+  if(NOT arg_COMMAND)
+    message(FATAL_ERROR "${name}: infernix_add_family_op_variant needs COMMAND")
+  endif()
+  if(arg_UNPARSED_ARGUMENTS)
+    message(FATAL_ERROR "${name}: unexpected arguments to infernix_add_family_op_variant: ${arg_UNPARSED_ARGUMENTS}")
+  endif()
+  add_test(NAME ${name} COMMAND ${arg_COMMAND})
+  if(arg_HEAVY)
+    set(_procs ${INFERNIX_OPS_HEAVY_TEST_PROCESSORS})
+  else()
+    set(_procs ${INFERNIX_OPS_CUDA_TEST_PROCESSORS})
+  endif()
+  set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77 PROCESSORS ${_procs})
 endfunction()
 
 # The op tests under tests/ops link into one executable per family, infernix_ops_<family>_test
@@ -59,6 +106,10 @@ function(infernix_add_family_op_test name)
   if(NOT arg_NO_TEST)
     add_test(NAME ${name} COMMAND ${target} ${member} ${arg_ARGS})
     set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
+    infernix_libraries_need_ops_cuda(_needs_ops_cuda ${arg_LIBRARIES})
+    if(_needs_ops_cuda)
+      set_tests_properties(${name} PROPERTIES PROCESSORS ${INFERNIX_OPS_CUDA_TEST_PROCESSORS})
+    endif()
   endif()
   set(${name}_COMMAND ${target} ${member} PARENT_SCOPE)
 endfunction()

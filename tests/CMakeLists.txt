@@ -38,6 +38,10 @@ foreach(test_name IN LISTS infernix_registered_tests)
       set_tests_properties(${test_name} PROPERTIES TIMEOUT 900)
     endif()
   endif()
+  get_test_property(${test_name} RUN_SERIAL test_is_serial)
+  if(test_is_serial)
+    set_tests_properties(${test_name} PROPERTIES PROCESSORS 1)
+  endif()
 endforeach()
 
 # The server scenarios (tests/server, the layout llama.cpp uses in tools/server/tests): pytest

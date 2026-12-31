@@ -295,7 +295,7 @@ set_tests_properties(
   infernix_qwen3_5_state_image_test
   infernix_qwen3_5_context_store_test
   infernix_qwen3_5_visual_scatter_test
-  PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu")
+  PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu" PROCESSORS ${INFERNIX_OPS_CUDA_TEST_PROCESSORS})
 
 infernix_add_test(infernix_qwen3_5_tool_constraints_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tool_constraints.cpp"
@@ -312,4 +312,4 @@ infernix_add_test(infernix_qwen3_5_text_qk_norm_rope_test
 
 set_tests_properties(
   infernix_qwen3_5_text_qk_norm_rope_test
-  PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu")
+  PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu" PROCESSORS ${INFERNIX_OPS_CUDA_TEST_PROCESSORS})

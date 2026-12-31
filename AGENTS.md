@@ -279,13 +279,16 @@ For the full configured test suite, let CTest use the host's available workers:
 ctest --test-dir build-native --output-on-failure --parallel "$(nproc)"
 ```
 
-CTest honors each registration's `RUN_SERIAL` property, running those tests alone while allowing
-the other tests to overlap. In the current `build-native` configuration, 39 of 265 tests are
-marked `RUN_SERIAL` (including real-artifact integrations and selected wide/resource-heavy GPU
-tests). Real-artifact tests skip when their required artifact environment variables are unset.
-Other GPU tests may still compete for device resources; if that is observed, reduce only CTest's
-`--parallel` value and leave build parallelism unchanged. Inspect the active suite and scheduling
-properties with `ctest --test-dir build-native --show-only=json-v1`.
+CTest honors each registration's `RUN_SERIAL`, `RESOURCE_LOCK`, and `PROCESSORS` properties.
+Real-artifact integrations and selected wide/timing-sensitive GPU tests are marked `RUN_SERIAL`
+(and skip when their required artifact environment variables are unset). Parallel CUDA tests that
+link `libinfernix_ops.a`'s `-rdc=true` fatbin (~4.8 GiB private UMA per process) scale their
+`PROCESSORS` weight from the host logical core count (`ceil(cores / 4)` for standard entries,
+`ceil(cores / 2)` for >= 9 GiB entries), capping `--parallel "$(nproc)"` to at most 4 concurrent
+standard ops CUDA processes (~35 GiB worst-case UMA on the 20-core GB10 host) while letting
+CPU-only tests run at full host parallelism. If GPU resource contention is still observed, reduce
+only CTest's `--parallel` value and leave build parallelism unchanged. Inspect the active suite and
+scheduling properties with `ctest --test-dir build-native --show-only=json-v1`.
 
 Use a Python 3.11 interpreter explicitly (`python3` or the maintainer environment's
 interpreter); the default `python`/`python3` may be a different version. Use it only after
