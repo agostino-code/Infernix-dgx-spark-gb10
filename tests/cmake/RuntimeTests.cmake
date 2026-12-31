@@ -71,4 +71,5 @@ infernix_add_test(infernix_engine_options_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_engine_options.cpp"
   LIBRARIES infernix_engine infernix_core)
 
-set_tests_properties(infernix_engine_options_test PROPERTIES SKIP_RETURN_CODE 77)
+set_tests_properties(infernix_engine_options_test PROPERTIES
+  SKIP_RETURN_CODE 77 PROCESSORS ${INFERNIX_OPS_CUDA_TEST_PROCESSORS})
