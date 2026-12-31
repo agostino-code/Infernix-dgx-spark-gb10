@@ -257,8 +257,9 @@ void indexer_pool_q_blk8_batch_device_launch(std::int32_t lanes, std::int32_t to
                                              const DsaGraphLayerDesc* d_desc, cudaStream_t stream,
                                              Tensor* coarse_len_blk, std::int32_t coarse_group,
                                              Tensor* fine_len_blk, std::int32_t fine_cand) {
-    const std::int32_t d = q.ne[0], h = q.ne[1];
-    indexer_pool_q_blk8_batch_device_kernel<<<static_cast<std::uint32_t>(lanes), 128, 0, stream>>>(
+    const std::int32_t d        = q.ne[0], h = q.ne[1];
+    const std::int32_t num_blks = (lanes == 1 && tokens_per_lane > 8) ? ((tokens_per_lane + 7) / 8) : lanes;
+    indexer_pool_q_blk8_batch_device_kernel<<<static_cast<std::uint32_t>(num_blks), 128, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(q.data), static_cast<const __nv_bfloat16*>(wts.data),
         static_cast<__nv_bfloat16*>(q_blk.data), static_cast<__nv_bfloat16*>(wts_blk.data),
         static_cast<std::int32_t*>(len_blk.data),

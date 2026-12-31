@@ -8,6 +8,7 @@
 #include "ops/op_family.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -16,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -26,6 +28,11 @@ using infernix::WorkspaceArena;
 
 __nv_bfloat16 to_bf16(float x) { return __float2bfloat16_rn(x); }
 float from_bf16(__nv_bfloat16 x) { return __bfloat162float(x); }
+float from_fp8(std::uint8_t code) {
+    __nv_fp8_e4m3 f;
+    f.__x = code;
+    return static_cast<float>(f);
+}
 
 template <class T>
 T* dev_alloc(std::size_t count) {
@@ -605,6 +612,538 @@ int run_device_indexer_batch_case() {
     return 0;
 }
 
+int run_device_subblock_wide_case() {
+    using namespace infernix;
+    // Verify single-lane wide verify (T = 16, 21, 32, 64; BF16 and FP8 E4M3FN) across:
+    //   1. Mode 3 sub-block pool (q_blk + wts_blk + len_blk) + scores + topk + broadcast,
+    //   2. Mode 2 hierarchical coarse->fine gathered scoring + remapped broadcast (kRemap=true),
+    //   3. Mode 4 unpooled wide scoring (actual scores + causal masking + lens),
+    //   4. Batched device DSA attention against an independent CPU FP64 Flash-MQA oracle,
+    //   5. Negative wrapper shape-validation checks.
+    constexpr std::int32_t kDim        = 128;
+    constexpr std::int32_t kHeads      = 4;
+    constexpr std::int32_t kAttnD      = 256;
+    constexpr std::int32_t kAttnH      = 16;
+    constexpr std::int32_t kPos        = 261; // non-multiple of kCoarseGrp (261 % 8 == 5) to exercise Mode 2 tail remap
+    constexpr std::int32_t kCoarseGrp  = 8;
+    constexpr std::int32_t kCoarseTopK = 16;
+    constexpr std::int32_t kTopK       = 128;
+    constexpr std::int32_t kBucket     = 384;
+    const float wts_scale              = 1.0F / (std::sqrt(128.0F) * std::sqrt(4.0F));
+    const float attn_scale             = 1.0F / std::sqrt(256.0F);
+    std::mt19937 rng(9121);
+    std::uniform_real_distribution<float> dist(-0.8F, 0.8F);
+
+    for (const bool fp8 : {false, true}) {
+        for (const std::int32_t kT : {16, 21, 32, 64}) {
+            const std::int32_t kN       = kPos + kT;
+            const std::int32_t kBlocks  = (kT + 7) / 8;
+            const std::int32_t kPool    = kTopK - kT;
+            const std::int32_t kNCoarse = kPos / kCoarseGrp;
+            const std::int32_t kNCand   = kCoarseTopK * kCoarseGrp + kCoarseGrp;
+
+            std::vector<__nv_bfloat16> h_iq(kDim * kHeads * kT);
+            std::vector<__nv_bfloat16> h_iw(kHeads * kT);
+            std::vector<__nv_bfloat16> h_ik(kDim * kN);
+            std::vector<__nv_bfloat16> h_aq(kAttnD * kAttnH * kT);
+            std::vector<__nv_bfloat16> h_ak(kAttnD * kN);
+            std::vector<__nv_bfloat16> h_av(kAttnD * kN);
+            for (auto& v : h_iq) v = to_bf16(dist(rng));
+            for (auto& v : h_iw) v = to_bf16(dist(rng));
+            for (auto& v : h_ik) v = to_bf16(dist(rng));
+            for (auto& v : h_aq) v = to_bf16(dist(rng));
+            for (auto& v : h_ak) v = to_bf16(dist(rng));
+            for (auto& v : h_av) v = to_bf16(dist(rng));
+
+            auto* d_iq = dev_alloc<__nv_bfloat16>(h_iq.size());
+            auto* d_iw = dev_alloc<__nv_bfloat16>(h_iw.size());
+            auto* d_ik_bf16 = dev_alloc<__nv_bfloat16>(h_ik.size());
+            auto* d_aq = dev_alloc<__nv_bfloat16>(h_aq.size());
+            auto* d_ak_bf16 = dev_alloc<__nv_bfloat16>(h_ak.size());
+            auto* d_av_bf16 = dev_alloc<__nv_bfloat16>(h_av.size());
+            dev_upload(d_iq, h_iq);
+            dev_upload(d_iw, h_iw);
+            dev_upload(d_ik_bf16, h_ik);
+            dev_upload(d_aq, h_aq);
+            dev_upload(d_ak_bf16, h_ak);
+            dev_upload(d_av_bf16, h_av);
+
+            std::uint8_t* d_ik_fp8 = nullptr;
+            std::uint8_t* d_ak_fp8 = nullptr;
+            std::uint8_t* d_av_fp8 = nullptr;
+            float* d_iks = nullptr;
+            float* d_aks = nullptr;
+            float* d_avs = nullptr;
+            std::vector<double> oracle_ik(kDim * kN);
+            std::vector<double> oracle_ak(kAttnD * kN);
+            std::vector<double> oracle_av(kAttnD * kN);
+
+            if (fp8) {
+                d_ik_fp8 = dev_alloc<std::uint8_t>(h_ik.size());
+                d_ak_fp8 = dev_alloc<std::uint8_t>(h_ak.size());
+                d_av_fp8 = dev_alloc<std::uint8_t>(h_av.size());
+                d_iks    = dev_alloc<float>(kN);
+                d_aks    = dev_alloc<float>(kN);
+                d_avs    = dev_alloc<float>(kN);
+                Tensor tik_in(d_ik_bf16, DType::BF16, {kDim, kN});
+                Tensor tik_out(d_ik_fp8, DType::FP8_E4M3FN, {kDim, kN});
+                Tensor tik_sc(d_iks, DType::FP32, {kN});
+                Tensor tak_in(d_ak_bf16, DType::BF16, {kAttnD, kN});
+                Tensor tak_out(d_ak_fp8, DType::FP8_E4M3FN, {kAttnD, kN});
+                Tensor tak_sc(d_aks, DType::FP32, {kN});
+                Tensor tav_in(d_av_bf16, DType::BF16, {kAttnD, kN});
+                Tensor tav_out(d_av_fp8, DType::FP8_E4M3FN, {kAttnD, kN});
+                Tensor tav_sc(d_avs, DType::FP32, {kN});
+                ops::dsa_quantize_fp8_rows(tik_in, tik_out, tik_sc);
+                ops::dsa_quantize_fp8_rows(tak_in, tak_out, tak_sc);
+                ops::dsa_quantize_fp8_rows(tav_in, tav_out, tav_sc);
+                cudaDeviceSynchronize();
+                auto h_ik8 = dev_download(d_ik_fp8, h_ik.size());
+                auto h_ak8 = dev_download(d_ak_fp8, h_ak.size());
+                auto h_av8 = dev_download(d_av_fp8, h_av.size());
+                auto h_iks = dev_download(d_iks, kN);
+                auto h_aks = dev_download(d_aks, kN);
+                auto h_avs = dev_download(d_avs, kN);
+                for (std::int32_t j = 0; j < kN; ++j) {
+                    for (std::int32_t d = 0; d < kDim; ++d) {
+                        oracle_ik[j * kDim + d] =
+                            static_cast<double>(from_fp8(h_ik8[j * kDim + d])) *
+                            static_cast<double>(h_iks[j]);
+                    }
+                    for (std::int32_t d = 0; d < kAttnD; ++d) {
+                        oracle_ak[j * kAttnD + d] =
+                            static_cast<double>(from_fp8(h_ak8[j * kAttnD + d])) *
+                            static_cast<double>(h_aks[j]);
+                        oracle_av[j * kAttnD + d] =
+                            static_cast<double>(from_fp8(h_av8[j * kAttnD + d])) *
+                            static_cast<double>(h_avs[j]);
+                    }
+                }
+            } else {
+                for (std::size_t i = 0; i < h_ik.size(); ++i) oracle_ik[i] = from_bf16(h_ik[i]);
+                for (std::size_t i = 0; i < h_ak.size(); ++i) oracle_ak[i] = from_bf16(h_ak[i]);
+                for (std::size_t i = 0; i < h_av.size(); ++i) oracle_av[i] = from_bf16(h_av[i]);
+            }
+
+            // Build coarse keys for Mode 2 hierarchical path (covers aligned prefix kNCoarse * 8;
+            // remaining kPos % 8 tail tokens are scored & remapped via Mode 2's tail branch).
+            auto* d_ik_coarse = dev_alloc<__nv_bfloat16>(kDim * kNCoarse);
+            {
+                const std::int32_t kCoarseToks = kNCoarse * kCoarseGrp;
+                Tensor tik_hist(fp8 ? static_cast<void*>(d_ik_fp8) : static_cast<void*>(d_ik_bf16),
+                                fp8 ? DType::FP8_E4M3FN : DType::BF16, {kDim, kCoarseToks});
+                Tensor tik_sc_hist = fp8 ? Tensor(d_iks, DType::FP32, {kCoarseToks}) : Tensor{};
+                Tensor tik_c(d_ik_coarse, DType::BF16, {kDim, kNCoarse});
+                ops::indexer_pool_k_coarse(tik_hist, tik_c, kCoarseGrp, nullptr,
+                                           fp8 ? &tik_sc_hist : nullptr);
+            }
+
+            ops::DsaGraphLayerDesc h_desc{};
+            for (std::int32_t s = 0; s < kBlocks; ++s) {
+                h_desc.k_ptr[s]         = fp8 ? static_cast<void*>(d_ak_fp8) : static_cast<void*>(d_ak_bf16);
+                h_desc.v_ptr[s]         = fp8 ? static_cast<void*>(d_av_fp8) : static_cast<void*>(d_av_bf16);
+                h_desc.ik_ptr[s]        = fp8 ? static_cast<void*>(d_ik_fp8) : static_cast<void*>(d_ik_bf16);
+                h_desc.ik_coarse_ptr[s] = d_ik_coarse;
+                h_desc.ks_ptr[s]        = d_aks;
+                h_desc.vs_ptr[s]        = d_avs;
+                h_desc.iks_ptr[s]       = d_iks;
+                h_desc.start_pos[s]     = kPos;
+                h_desc.n[s]             = kN;
+                h_desc.n_coarse[s]      = kNCoarse;
+            }
+            auto* d_desc = dev_alloc<ops::DsaGraphLayerDesc>(1);
+            cudaMemcpy(d_desc, &h_desc, sizeof(h_desc), cudaMemcpyHostToDevice);
+
+            // 1. Mode 3 sub-block pool + scores + topk + broadcast.
+            auto* d_qb   = dev_alloc<__nv_bfloat16>(kDim * kHeads * kBlocks);
+            auto* d_wb   = dev_alloc<__nv_bfloat16>(kHeads * kBlocks);
+            auto* d_lb   = dev_alloc<std::int32_t>(kBlocks);
+            auto* d_clb  = dev_alloc<std::int32_t>(kBlocks);
+            auto* d_flb  = dev_alloc<std::int32_t>(kBlocks);
+            auto* d_sc   = dev_alloc<float>(kBucket * kBlocks);
+            auto* d_ib   = dev_alloc<std::int32_t>(kPool * kBlocks);
+            auto* d_idx  = dev_alloc<std::int32_t>(kTopK * kT);
+            cudaMemset(d_sc, 0, static_cast<std::size_t>(kBucket * kBlocks) * sizeof(float));
+
+            Tensor tiq(d_iq, DType::BF16, {kDim, kHeads, kT});
+            Tensor tiw(d_iw, DType::BF16, {kHeads, kT});
+            Tensor tqb(d_qb, DType::BF16, {kDim, kHeads, kBlocks});
+            Tensor twb(d_wb, DType::BF16, {kHeads, kBlocks});
+            Tensor tlb(d_lb, DType::I32, {kBlocks});
+            Tensor tclb(d_clb, DType::I32, {kBlocks});
+            Tensor tflb(d_flb, DType::I32, {kBlocks});
+            Tensor tsc(d_sc, DType::FP32, {kBucket, kBlocks});
+            Tensor tib(d_ib, DType::I32, {kPool, kBlocks});
+            Tensor tidx(d_idx, DType::I32, {kTopK, kT});
+
+            DeviceArena arena(32ULL << 20);
+            ops::indexer_pool_q_blk8_batch_device(1, kT, tiq, tiw, tqb, twb, tlb, d_desc, nullptr,
+                                                  &tclb, kCoarseGrp, &tflb, kNCand);
+            ops::indexer_scores_batch_device(kBlocks, tqb, d_desc, false, twb, tsc, kHeads, kDim,
+                                             wts_scale, fp8, kBucket);
+            ops::indexer_topk(tsc, tlb, nullptr, tib, kPool, 0, nullptr, &arena);
+            ops::indexer_broadcast_blk8_idx_batch_device(1, kT, tib, tidx, d_desc);
+
+            // 2. Mode 2 hierarchical coarse -> fine gathered scoring + remapped broadcast.
+            auto* d_csc      = dev_alloc<float>(kNCoarse * kBlocks);
+            auto* d_cidx     = dev_alloc<std::int32_t>(kCoarseTopK * kBlocks);
+            auto* d_fsc      = dev_alloc<float>(kNCand * kBlocks);
+            auto* d_ib_hier  = dev_alloc<std::int32_t>(kPool * kBlocks);
+            auto* d_idx_hier = dev_alloc<std::int32_t>(kTopK * kT);
+            Tensor tcsc(d_csc, DType::FP32, {kNCoarse, kBlocks});
+            Tensor tcidx(d_cidx, DType::I32, {kCoarseTopK, kBlocks});
+            Tensor tfsc(d_fsc, DType::FP32, {kNCand, kBlocks});
+            Tensor tib_hier(d_ib_hier, DType::I32, {kPool, kBlocks});
+            Tensor tidx_hier(d_idx_hier, DType::I32, {kTopK, kT});
+            ops::indexer_scores_batch_device(kBlocks, tqb, d_desc, /*use_coarse=*/true, twb, tcsc,
+                                             kHeads, kDim, wts_scale, /*fp8_k=*/false, kNCoarse);
+            ops::indexer_topk(tcsc, tclb, nullptr, tcidx, kCoarseTopK, 0, nullptr, &arena);
+            ops::indexer_scores_gathered_batch_device(kBlocks, tqb, d_desc, twb, tcidx, kCoarseGrp,
+                                                      tfsc, kHeads, kDim, wts_scale, fp8);
+            ops::indexer_topk(tfsc, tflb, nullptr, tib_hier, kPool, 0, nullptr, &arena);
+            ops::indexer_broadcast_blk8_idx_batch_device(1, kT, tib_hier, tidx_hier, d_desc,
+                                                         nullptr, &tcidx, kCoarseGrp);
+
+            // 3. Mode 4 unpooled wide scoring.
+            auto* d_su = dev_alloc<float>(kBucket * kT);
+            auto* d_lu = dev_alloc<std::int32_t>(kT);
+            Tensor tsu(d_su, DType::FP32, {kBucket, kT});
+            Tensor tlu(d_lu, DType::I32, {kT});
+            ops::indexer_scores_unpooled_batch_device(1, kT, tiq, d_desc, tiw, tsu, tlu, kHeads,
+                                                      kDim, wts_scale, fp8, kBucket, nullptr);
+
+            // 4. Batched device DSA attention using Mode 2 remapped indices.
+            auto* d_out_dev = dev_alloc<__nv_bfloat16>(kAttnD * kAttnH * kT);
+            Tensor taq(d_aq, DType::BF16, {kAttnD, kAttnH, kT});
+            Tensor tout_dev(d_out_dev, DType::BF16, {kAttnD, kAttnH, kT});
+            ops::dsa_attention_batched_device(1, kT, taq, d_desc, &tidx_hier, tout_dev, attn_scale,
+                                              fp8, true, 2, arena);
+            cudaDeviceSynchronize();
+            if (cudaGetLastError() != cudaSuccess) {
+                std::fprintf(stderr, "FAIL: CUDA error at T=%d fp8=%d\n", kT, fp8 ? 1 : 0);
+                return 1;
+            }
+
+            auto qb       = dev_download(d_qb, kDim * kHeads * kBlocks);
+            auto wb       = dev_download(d_wb, kHeads * kBlocks);
+            auto lb       = dev_download(d_lb, kBlocks);
+            auto clb      = dev_download(d_clb, kBlocks);
+            auto flb      = dev_download(d_flb, kBlocks);
+            auto ib       = dev_download(d_ib, kPool * kBlocks);
+            auto idx      = dev_download(d_idx, kTopK * kT);
+            auto cidx     = dev_download(d_cidx, kCoarseTopK * kBlocks);
+            auto fsc      = dev_download(d_fsc, kNCand * kBlocks);
+            auto ib_hier  = dev_download(d_ib_hier, kPool * kBlocks);
+            auto idx_hier = dev_download(d_idx_hier, kTopK * kT);
+            auto su       = dev_download(d_su, kBucket * kT);
+            auto lu       = dev_download(d_lu, kT);
+            auto out_dev  = dev_download(d_out_dev, kAttnD * kAttnH * kT);
+
+            // Check pooled q_blk, wts_blk, len_blk, coarse_len_blk, fine_len_blk vs CPU FP64 oracle.
+            for (std::int32_t s = 0; s < kBlocks; ++s) {
+                if (lb[s] != kPos || clb[s] != kNCoarse || flb[s] != kNCand) {
+                    std::fprintf(stderr,
+                                 "FAIL: T=%d fp8=%d lens[%d] got (%d,%d,%d) exp (%d,%d,%d)\n",
+                                 kT, fp8 ? 1 : 0, s, lb[s], clb[s], flb[s], kPos, kNCoarse, kNCand);
+                    return 1;
+                }
+                const std::int32_t t0 = s * 8;
+                const std::int32_t t1 = std::min(kT, t0 + 8);
+                const double inv = 1.0 / static_cast<double>(t1 - t0);
+                for (std::int32_t h = 0; h < kHeads; ++h) {
+                    double wsum = 0.0;
+                    for (std::int32_t t = t0; t < t1; ++t) { wsum += from_bf16(h_iw[h + kHeads * t]); }
+                    const float ref_w = from_bf16(to_bf16(static_cast<float>(wsum * inv)));
+                    const float got_w = from_bf16(wb[h + kHeads * s]);
+                    if (std::fabs(ref_w - got_w) > 2e-2F) {
+                        std::fprintf(stderr, "FAIL: T=%d wts_blk mismatch s=%d h=%d: %f vs %f\n",
+                                     kT, s, h, got_w, ref_w);
+                        return 1;
+                    }
+                    for (std::int32_t d = 0; d < kDim; ++d) {
+                        double qsum = 0.0;
+                        for (std::int32_t t = t0; t < t1; ++t) {
+                            qsum += from_bf16(h_iq[(t * kHeads + h) * kDim + d]);
+                        }
+                        const float ref_q = from_bf16(to_bf16(static_cast<float>(qsum * inv)));
+                        const float got_q = from_bf16(qb[(s * kHeads + h) * kDim + d]);
+                        if (std::fabs(ref_q - got_q) > 2e-2F) {
+                            std::fprintf(stderr,
+                                         "FAIL: T=%d q_blk mismatch s=%d h=%d d=%d: %f vs %f\n",
+                                         kT, s, h, d, got_q, ref_q);
+                            return 1;
+                        }
+                    }
+                }
+            }
+
+            // Check Mode 2 gathered fine scores vs CPU FP64 oracle over pooled q_blk/wts_blk.
+            for (std::int32_t s = 0; s < kBlocks; ++s) {
+                for (std::int32_t ci = 0; ci < kCoarseTopK; ++ci) {
+                    const std::int32_t blk = cidx[s * kCoarseTopK + ci];
+                    if (blk < 0 || blk >= kNCoarse) {
+                        std::fprintf(stderr, "FAIL: T=%d invalid coarse_idx[%d,%d]=%d\n",
+                                     kT, s, ci, blk);
+                        return 1;
+                    }
+                    for (std::int32_t g = 0; g < kCoarseGrp; ++g) {
+                        const std::int32_t cand = ci * kCoarseGrp + g;
+                        const std::int32_t kpos = blk * kCoarseGrp + g;
+                        double ref_sc = 0.0;
+                        for (std::int32_t h = 0; h < kHeads; ++h) {
+                            double dot = 0.0;
+                            for (std::int32_t d = 0; d < kDim; ++d) {
+                                dot += static_cast<double>(from_bf16(qb[(s * kHeads + h) * kDim + d])) *
+                                       oracle_ik[kpos * kDim + d];
+                            }
+                            const double w = static_cast<double>(
+                                from_bf16(to_bf16(from_bf16(wb[h + kHeads * s]) * wts_scale)));
+                            ref_sc += std::max(0.0, dot) * w;
+                        }
+                        const double got_sc = static_cast<double>(fsc[s * kNCand + cand]);
+                        const double tol    = 2e-2 * std::max(1.0, std::fabs(ref_sc));
+                        if (!std::isfinite(got_sc) || std::fabs(got_sc - ref_sc) > tol) {
+                            std::fprintf(stderr,
+                                         "FAIL: T=%d fp8=%d fine_score[s=%d,c=%d]=%f vs %f\n",
+                                         kT, fp8 ? 1 : 0, s, cand, got_sc, ref_sc);
+                            return 1;
+                        }
+                    }
+                }
+                // Verify Mode 2 tail-token fine scores [tail_base .. kPos) and padding [kPos ..).
+                const std::int32_t tbase = kPos & ~(kCoarseGrp - 1);
+                for (std::int32_t g = 0; g < kCoarseGrp; ++g) {
+                    const std::int32_t cand = kCoarseTopK * kCoarseGrp + g;
+                    const std::int32_t kpos = tbase + g;
+                    const float got_sc      = fsc[s * kNCand + cand];
+                    if (kpos < kPos) {
+                        double ref_sc = 0.0;
+                        for (std::int32_t h = 0; h < kHeads; ++h) {
+                            double dot = 0.0;
+                            for (std::int32_t d = 0; d < kDim; ++d) {
+                                dot += static_cast<double>(from_bf16(qb[(s * kHeads + h) * kDim + d])) *
+                                       oracle_ik[kpos * kDim + d];
+                            }
+                            const double w = static_cast<double>(
+                                from_bf16(to_bf16(from_bf16(wb[h + kHeads * s]) * wts_scale)));
+                            ref_sc += std::max(0.0, dot) * w;
+                        }
+                        const double tol = 2e-2 * std::max(1.0, std::fabs(ref_sc));
+                        if (!std::isfinite(got_sc) || std::fabs(static_cast<double>(got_sc) - ref_sc) > tol) {
+                            std::fprintf(stderr,
+                                         "FAIL: T=%d fp8=%d tail fine_score[s=%d,c=%d]=%f vs %f\n",
+                                         kT, fp8 ? 1 : 0, s, cand, got_sc, ref_sc);
+                            return 1;
+                        }
+                    } else if (!std::isnan(got_sc)) {
+                        std::fprintf(stderr,
+                                     "FAIL: T=%d fp8=%d out-of-range tail fine_score[s=%d,c=%d]=%f (expected NaN)\n",
+                                     kT, fp8 ? 1 : 0, s, cand, got_sc);
+                        return 1;
+                    }
+                }
+            }
+
+            // Check Mode 3 broadcast, Mode 2 remapped broadcast, and Mode 4 unpooled scores.
+            const std::int32_t tail_base = kPos & ~(kCoarseGrp - 1);
+            for (std::int32_t r = 0; r < kT; ++r) {
+                if (lu[r] != kPos + r + 1) {
+                    std::fprintf(stderr, "FAIL: T=%d unpooled lens[%d]=%d != %d\n", kT, r, lu[r],
+                                 kPos + r + 1);
+                    return 1;
+                }
+                // Verify Mode 4 unpooled scores for all causal positions j < kPos + r + 1
+                // (`indexer_topk` enforces causality via `lu[r] == kPos + r + 1` when tree_masks==nullptr).
+                for (std::int32_t j = 0; j < kPos + r + 1; ++j) {
+                    if (j % 17 != 0 && j < kPos - 2) { continue; }
+                    double ref_sc = 0.0;
+                    for (std::int32_t h = 0; h < kHeads; ++h) {
+                        double dot = 0.0;
+                        for (std::int32_t d = 0; d < kDim; ++d) {
+                            dot += static_cast<double>(from_bf16(h_iq[(r * kHeads + h) * kDim + d])) *
+                                   oracle_ik[j * kDim + d];
+                        }
+                        const double w = static_cast<double>(
+                            from_bf16(to_bf16(from_bf16(h_iw[h + kHeads * r]) * wts_scale)));
+                        ref_sc += std::max(0.0, dot) * w;
+                    }
+                    const double got_sc = static_cast<double>(su[r * kBucket + j]);
+                    const double tol    = 2e-2 * std::max(1.0, std::fabs(ref_sc));
+                    if (!std::isfinite(got_sc) || std::fabs(got_sc - ref_sc) > tol) {
+                        std::fprintf(stderr,
+                                     "FAIL: T=%d fp8=%d unpooled_score[r=%d,j=%d]=%f vs %f\n",
+                                     kT, fp8 ? 1 : 0, r, j, got_sc, ref_sc);
+                        return 1;
+                    }
+                }
+                const std::int32_t s = r >> 3;
+                for (std::int32_t j = 0; j < kTopK; ++j) {
+                    const std::int32_t got3 = idx[r * kTopK + j];
+                    const std::int32_t exp3 =
+                        (j < kPool) ? ib[s * kPool + j]
+                                    : ((j - kPool <= r) ? (kPos + (j - kPool)) : -1);
+                    if (got3 != exp3) {
+                        std::fprintf(stderr, "FAIL: T=%d Mode3 idx[r=%d,j=%d]=%d != %d\n",
+                                     kT, r, j, got3, exp3);
+                        return 1;
+                    }
+                    const std::int32_t got2 = idx_hier[r * kTopK + j];
+                    std::int32_t exp2 = -1;
+                    if (j < kPool) {
+                        const std::int32_t cand = ib_hier[s * kPool + j];
+                        if (cand >= 0 && cand < kCoarseTopK * kCoarseGrp) {
+                            const std::int32_t blk = cidx[s * kCoarseTopK + (cand / kCoarseGrp)];
+                            exp2 = (blk >= 0) ? (blk * kCoarseGrp + (cand % kCoarseGrp)) : -1;
+                        } else if (cand >= kCoarseTopK * kCoarseGrp && cand < kNCand) {
+                            const std::int32_t pos = tail_base + (cand - kCoarseTopK * kCoarseGrp);
+                            exp2 = (pos < kPos) ? pos : -1;
+                        }
+                    } else if (j - kPool <= r) {
+                        exp2 = kPos + (j - kPool);
+                    }
+                    if (got2 != exp2) {
+                        std::fprintf(stderr, "FAIL: T=%d Mode2 remapped idx[r=%d,j=%d]=%d != %d\n",
+                                     kT, r, j, got2, exp2);
+                        return 1;
+                    }
+                }
+            }
+
+            // Qualify dsa_attention_batched_device directly against independent CPU FP64 oracle
+            // across EVERY token r in [0, kT) (including the final token r = kT - 1 where all
+            // local causal keys [kPos .. kPos + kT - 1] are active).
+            double max_abs = 0.0;
+            double sq_err = 0.0, sq_ref = 0.0;
+            for (std::int32_t r = 0; r < kT; ++r) {
+                std::vector<double> scores(kTopK, -INFINITY);
+                for (std::int32_t h = 0; h < kAttnH; ++h) {
+                    const std::size_t q_off = (static_cast<std::size_t>(r) * kAttnH + h) * kAttnD;
+                    double m = -INFINITY;
+                    for (std::int32_t j = 0; j < kTopK; ++j) {
+                        const std::int32_t kid = idx_hier[r * kTopK + j];
+                        if (kid < 0 || kid >= kN) {
+                            scores[j] = -INFINITY;
+                            continue;
+                        }
+                        double dot = 0.0;
+                        const std::size_t k_off = static_cast<std::size_t>(kid) * kAttnD;
+                        for (std::int32_t d = 0; d < kAttnD; ++d) {
+                            dot += static_cast<double>(from_bf16(h_aq[q_off + d])) *
+                                   oracle_ak[k_off + d];
+                        }
+                        const double sc = dot * static_cast<double>(attn_scale);
+                        scores[j] = sc;
+                        if (sc > m) m = sc;
+                    }
+                    double l = 0.0;
+                    for (std::int32_t j = 0; j < kTopK; ++j) {
+                        if (std::isfinite(scores[j])) {
+                            scores[j] = std::exp(scores[j] - m);
+                            l += scores[j];
+                        } else {
+                            scores[j] = 0.0;
+                        }
+                    }
+                    const double inv = (l > 0.0) ? (1.0 / l) : 0.0;
+                    for (std::int32_t d = 0; d < kAttnD; ++d) {
+                        double acc = 0.0;
+                        for (std::int32_t j = 0; j < kTopK; ++j) {
+                            if (scores[j] == 0.0) continue;
+                            const std::int32_t kid = idx_hier[r * kTopK + j];
+                            acc += scores[j] * oracle_av[static_cast<std::size_t>(kid) * kAttnD + d];
+                        }
+                        const double ref = acc * inv;
+                        const double got = static_cast<double>(from_bf16(out_dev[q_off + d]));
+                        const double e   = got - ref;
+                        max_abs = std::max(max_abs, std::abs(e));
+                        sq_err += e * e;
+                        sq_ref += ref * ref;
+                    }
+                }
+            }
+            const double rel_l2 = std::sqrt(sq_err / std::max(sq_ref, 1e-12));
+            if (max_abs > 3e-2 || rel_l2 > 2e-2) {
+                std::fprintf(stderr,
+                             "FAIL: T=%d fp8=%d dsa_attention_batched_device vs FP64 oracle "
+                             "max_abs=%.4f rel_l2=%.4f\n",
+                             kT, fp8 ? 1 : 0, max_abs, rel_l2);
+                return 1;
+            }
+
+            // Negative wrapper shape checks (run once on T=64 BF16).
+            if (!fp8 && kT == 64) {
+                auto expect_throw = [](const char* label, auto&& fn) -> bool {
+                    try {
+                        fn();
+                    } catch (const std::invalid_argument&) {
+                        return true;
+                    }
+                    std::fprintf(stderr, "FAIL: expected std::invalid_argument for %s\n", label);
+                    return false;
+                };
+                Tensor bad_qb(d_qb, DType::BF16, {kDim, kHeads, 1});
+                Tensor bad_wb(d_wb, DType::BF16, {kHeads, 1});
+                Tensor bad_lb(d_lb, DType::I32, {1});
+                Tensor bad_ib(d_ib, DType::I32, {kPool, 1});
+                Tensor bad_idx(d_idx, DType::I32, {kTopK, 16});
+                Tensor bad_su(d_su, DType::FP32, {kBucket, 16});
+                if (!expect_throw("pool bad q_blk", [&] {
+                        ops::indexer_pool_q_blk8_batch_device(1, 64, tiq, tiw, bad_qb, twb, tlb,
+                                                              d_desc);
+                    }) ||
+                    !expect_throw("pool bad wts_blk", [&] {
+                        ops::indexer_pool_q_blk8_batch_device(1, 64, tiq, tiw, tqb, bad_wb, tlb,
+                                                              d_desc);
+                    }) ||
+                    !expect_throw("pool bad len_blk", [&] {
+                        ops::indexer_pool_q_blk8_batch_device(1, 64, tiq, tiw, tqb, twb, bad_lb,
+                                                              d_desc);
+                    }) ||
+                    !expect_throw("broadcast bad idx_blk", [&] {
+                        ops::indexer_broadcast_blk8_idx_batch_device(1, 64, bad_ib, tidx, d_desc);
+                    }) ||
+                    !expect_throw("broadcast bad out_idx", [&] {
+                        ops::indexer_broadcast_blk8_idx_batch_device(1, 64, tib, bad_idx, d_desc);
+                    }) ||
+                    !expect_throw("broadcast non-pow2 coarse_group", [&] {
+                        ops::indexer_broadcast_blk8_idx_batch_device(1, 64, tib_hier, tidx_hier,
+                                                                     d_desc, nullptr, &tcidx, 6);
+                    }) ||
+                    !expect_throw("pool non-pow2 coarse_group", [&] {
+                        ops::indexer_pool_q_blk8_batch_device(1, 64, tiq, tiw, tqb, twb, tlb,
+                                                              d_desc, nullptr, &tclb, 6);
+                    }) ||
+                    !expect_throw("unpooled bad out", [&] {
+                        ops::indexer_scores_unpooled_batch_device(1, 64, tiq, d_desc, tiw, bad_su,
+                                                                  tlu, kHeads, kDim, wts_scale,
+                                                                  false, kBucket, nullptr);
+                    }) ||
+                    !expect_throw("attend bad idx", [&] {
+                        ops::dsa_attention_batched_device(1, 64, taq, d_desc, &bad_idx, tout_dev,
+                                                          attn_scale, false, true, 2, arena);
+                    })) {
+                    return 1;
+                }
+            }
+
+            cudaFree(d_iq); cudaFree(d_iw); cudaFree(d_ik_bf16); cudaFree(d_aq);
+            cudaFree(d_ak_bf16); cudaFree(d_av_bf16); cudaFree(d_ik_coarse);
+            if (d_ik_fp8) cudaFree(d_ik_fp8);
+            if (d_ak_fp8) cudaFree(d_ak_fp8);
+            if (d_av_fp8) cudaFree(d_av_fp8);
+            if (d_iks) cudaFree(d_iks);
+            if (d_aks) cudaFree(d_aks);
+            if (d_avs) cudaFree(d_avs);
+            cudaFree(d_desc); cudaFree(d_qb); cudaFree(d_wb); cudaFree(d_lb);
+            cudaFree(d_clb); cudaFree(d_flb); cudaFree(d_sc); cudaFree(d_ib); cudaFree(d_idx);
+            cudaFree(d_csc); cudaFree(d_cidx); cudaFree(d_fsc); cudaFree(d_ib_hier);
+            cudaFree(d_idx_hier); cudaFree(d_su); cudaFree(d_lu); cudaFree(d_out_dev);
+        }
+    }
+    std::printf("dsa_attention [wide T=16,21,32,64 BF16+FP8 Mode2/3/4 & FP64 oracle]: PASS\n");
+    return 0;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(dsa_attention) {
@@ -617,5 +1156,6 @@ INFERNIX_OP_TEST(dsa_attention) {
     if (run_tree_case() != 0) return 1;
     if (run_split_topk_case() != 0) return 1;
     if (run_device_indexer_batch_case() != 0) return 1;
+    if (run_device_subblock_wide_case() != 0) return 1;
     return 0;
 }

@@ -231,9 +231,33 @@ void indexer_pool_q_blk8_batch_device(std::int32_t lanes, std::int32_t tokens_pe
                                       const DsaGraphLayerDesc* d_desc, cudaStream_t stream,
                                       Tensor* coarse_len_blk, std::int32_t coarse_group,
                                       Tensor* fine_len_blk, std::int32_t fine_cand) {
+    const std::int32_t max_tpl = (lanes == 1) ? 64 : 8;
     if (lanes <= 0 || lanes > DsaGraphLayerDesc::kMaxLanes || tokens_per_lane <= 0 ||
-        tokens_per_lane > 8 || d_desc == nullptr) {
+        tokens_per_lane > max_tpl || d_desc == nullptr) {
         throw std::invalid_argument("indexer_pool_q_blk8_batch_device: invalid arguments");
+    }
+    const std::int32_t total_tokens = lanes * tokens_per_lane;
+    const std::int32_t num_blks =
+        (lanes == 1 && tokens_per_lane > 8) ? ((tokens_per_lane + 7) / 8) : lanes;
+    if (q.data == nullptr || wts.data == nullptr || q_blk.data == nullptr ||
+        wts_blk.data == nullptr || len_blk.data == nullptr || q.dtype != DType::BF16 ||
+        wts.dtype != DType::BF16 || q_blk.dtype != DType::BF16 || wts_blk.dtype != DType::BF16 ||
+        len_blk.dtype != DType::I32 || q.ne[0] <= 0 || q.ne[1] <= 0 || q.ne[2] != total_tokens ||
+        wts.ne[0] != q.ne[1] || wts.ne[1] != total_tokens || q_blk.ne[0] != q.ne[0] ||
+        q_blk.ne[1] != q.ne[1] || q_blk.ne[2] != num_blks || wts_blk.ne[0] != q.ne[1] ||
+        wts_blk.ne[1] != num_blks || len_blk.ne[0] != num_blks) {
+        throw std::invalid_argument("indexer_pool_q_blk8_batch_device: tensor shape mismatch");
+    }
+    if (coarse_len_blk != nullptr &&
+        (coarse_len_blk->data == nullptr || coarse_len_blk->dtype != DType::I32 ||
+         coarse_len_blk->ne[0] != num_blks || coarse_group <= 0 ||
+         (coarse_group & (coarse_group - 1)) != 0)) {
+        throw std::invalid_argument("indexer_pool_q_blk8_batch_device: invalid coarse_len_blk");
+    }
+    if (fine_len_blk != nullptr &&
+        (fine_len_blk->data == nullptr || fine_len_blk->dtype != DType::I32 ||
+         fine_len_blk->ne[0] != num_blks || fine_cand <= 0)) {
+        throw std::invalid_argument("indexer_pool_q_blk8_batch_device: invalid fine_len_blk");
     }
     detail::indexer_pool_q_blk8_batch_device_launch(lanes, tokens_per_lane, q, wts, q_blk, wts_blk,
                                                     len_blk, d_desc, stream, coarse_len_blk,
@@ -272,9 +296,24 @@ void indexer_broadcast_blk8_idx_batch_device(std::int32_t lanes, std::int32_t to
                                              const Tensor& idx_blk, Tensor& out_idx,
                                              const DsaGraphLayerDesc* d_desc, cudaStream_t stream,
                                              const Tensor* coarse_idx, std::int32_t coarse_group) {
+    const std::int32_t max_tpl = (lanes == 1) ? 64 : 8;
     if (lanes <= 0 || lanes > DsaGraphLayerDesc::kMaxLanes || tokens_per_lane <= 0 ||
-        tokens_per_lane > 8 || d_desc == nullptr) {
+        tokens_per_lane > max_tpl || d_desc == nullptr) {
         throw std::invalid_argument("indexer_broadcast_blk8_idx_batch_device: invalid arguments");
+    }
+    const std::int32_t total_tokens = lanes * tokens_per_lane;
+    const std::int32_t num_blks =
+        (lanes == 1 && tokens_per_lane > 8) ? ((tokens_per_lane + 7) / 8) : lanes;
+    if (idx_blk.data == nullptr || out_idx.data == nullptr || idx_blk.dtype != DType::I32 ||
+        out_idx.dtype != DType::I32 || idx_blk.ne[0] <= 0 || idx_blk.ne[1] != num_blks ||
+        out_idx.ne[0] < idx_blk.ne[0] || out_idx.ne[1] != total_tokens) {
+        throw std::invalid_argument("indexer_broadcast_blk8_idx_batch_device: tensor shape mismatch");
+    }
+    if (coarse_idx != nullptr &&
+        (coarse_idx->data == nullptr || coarse_idx->dtype != DType::I32 || coarse_idx->ne[0] <= 0 ||
+         coarse_idx->ne[1] != num_blks || coarse_group <= 0 ||
+         (coarse_group & (coarse_group - 1)) != 0)) {
+        throw std::invalid_argument("indexer_broadcast_blk8_idx_batch_device: invalid coarse_idx");
     }
     detail::indexer_broadcast_blk8_idx_batch_device_launch(lanes, tokens_per_lane, idx_blk, out_idx,
                                                            d_desc, stream, coarse_idx,
@@ -287,9 +326,16 @@ void indexer_scores_unpooled_batch_device(std::int32_t lanes, std::int32_t token
                                           std::int32_t heads, std::int32_t head_dim,
                                           float wts_scale, bool fp8_k, std::int32_t bucket_n,
                                           const std::int32_t* tree_masks, cudaStream_t stream) {
+    const std::int32_t max_tpl = (tree_masks != nullptr) ? 16 : 64;
+    const std::int32_t total_tokens = lanes * tokens_per_lane;
     if (lanes <= 0 || lanes > DsaGraphLayerDesc::kMaxLanes || tokens_per_lane <= 0 ||
-        tokens_per_lane > 16 || d_desc == nullptr || head_dim != 128 || heads <= 0 || heads > 4 ||
-        bucket_n <= 0) {
+        tokens_per_lane > max_tpl || total_tokens > 64 || d_desc == nullptr ||
+        head_dim != 128 || heads <= 0 || heads > 4 || bucket_n <= 0 || q.data == nullptr ||
+        wts.data == nullptr || out.data == nullptr || out_lens.data == nullptr ||
+        q.dtype != DType::BF16 || wts.dtype != DType::BF16 || out.dtype != DType::FP32 ||
+        out_lens.dtype != DType::I32 || q.ne[0] != head_dim || q.ne[1] != heads ||
+        q.ne[2] != total_tokens || wts.ne[0] != heads || wts.ne[1] != total_tokens ||
+        out.ne[0] != bucket_n || out.ne[1] != total_tokens || out_lens.ne[0] != total_tokens) {
         throw std::invalid_argument("indexer_scores_unpooled_batch_device: invalid arguments");
     }
     detail::indexer_scores_unpooled_batch_device_launch(

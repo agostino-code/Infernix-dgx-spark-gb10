@@ -89,6 +89,105 @@ inline std::vector<std::string> ngram_numbered_sources(std::string_view text, st
     return sources;
 }
 
+// Extract copy sources from a completed reasoning block: consecutive runs (>= 3 lines) of numbered
+// (`1. `, `1) `, `1: `) or bulleted (`- `, `* `, `• `) list items with their list prefixes stripped.
+// Reasoning models frequently enumerate items in a list while thinking and then emit the same items
+// unnumbered in the final answer; indexing the prefix-stripped bodies lets n-gram drafting copy
+// across line boundaries without rewriting target output.
+inline std::vector<std::string> ngram_reasoning_list_sources(std::string_view text) {
+    struct Item {
+        bool numbered = false;
+        std::uint64_t number = 0;
+        std::string_view style; // indentation + bullet, or delimiter for numbered items
+        std::string_view body;
+    };
+
+    const auto parse = [](std::string_view line) -> std::optional<Item> {
+        if (!line.empty() && line.back() == '\r') { line.remove_suffix(1); }
+        std::size_t indent = 0;
+        while (indent < line.size() && (line[indent] == ' ' || line[indent] == '\t')) { ++indent; }
+        const std::string_view rest_raw = line.substr(indent);
+        if (rest_raw.empty()) { return std::nullopt; }
+        // Bulleted items: identical leading indentation + bullet marker ("- ", "* ", "• ").
+        for (std::string_view marker : {"- ", "* ", "\xe2\x80\xa2 "}) {
+            if (rest_raw.starts_with(marker)) {
+                const std::string_view body = rest_raw.substr(marker.size());
+                if (body.empty()) { return std::nullopt; }
+                return Item{false, 0, line.substr(0, indent + marker.size()), body};
+            }
+        }
+        // Consecutive numbered items: optional leading whitespace + integer + ". " / ") " / ": ".
+        std::uint64_t number = 0;
+        const auto parsed    = std::from_chars(rest_raw.data(), rest_raw.data() + rest_raw.size(), number);
+        if (parsed.ec != std::errc{} || parsed.ptr == rest_raw.data()) { return std::nullopt; }
+        const std::string_view after = rest_raw.substr(static_cast<std::size_t>(parsed.ptr - rest_raw.data()));
+        for (std::string_view delimiter : {". ", ") ", ": "}) {
+            if (after.starts_with(delimiter)) {
+                const std::string_view body = after.substr(delimiter.size());
+                if (body.empty()) { return std::nullopt; }
+                return Item{true, number, delimiter, body};
+            }
+        }
+        return std::nullopt;
+    };
+
+    std::vector<std::string> sources;
+    std::string run;
+    bool run_numbered      = false;
+    bool pending_blank     = false;
+    std::uint64_t previous = 0;
+    std::string_view style;
+    std::size_t count = 0;
+    const auto flush  = [&] {
+        if (count >= 3) { sources.push_back(std::move(run)); }
+        run.clear();
+        run_numbered  = false;
+        pending_blank = false;
+        previous      = 0;
+        style         = {};
+        count         = 0;
+    };
+    const auto is_blank_line = [](std::string_view line) noexcept {
+        for (char c : line) {
+            if (c != ' ' && c != '\t' && c != '\r') { return false; }
+        }
+        return true;
+    };
+    while (!text.empty()) {
+        auto length        = text.find('\n');
+        const bool newline = length != std::string_view::npos;
+        if (!newline) { length = text.size(); }
+        const std::string_view line = text.substr(0, length);
+        const auto parsed = parse(line);
+        if (!parsed) {
+            // Tolerate a single blank line between consecutive double-spaced list items
+            // (e.g. `1. a\n\n2. b\n\n3. c`), but flush on a second blank line or prose.
+            if (count > 0 && !pending_blank && is_blank_line(line)) {
+                pending_blank = true;
+            } else {
+                flush();
+            }
+        } else {
+            const bool continues =
+                count == 0 ||
+                (parsed->numbered == run_numbered && parsed->style == style &&
+                 (!run_numbered ||
+                  (previous != std::numeric_limits<std::uint64_t>::max() && parsed->number == previous + 1)));
+            if (!continues) { flush(); }
+            pending_blank = false;
+            run.append(parsed->body);
+            if (newline) { run.push_back('\n'); }
+            run_numbered = parsed->numbered;
+            previous     = parsed->number;
+            style        = parsed->style;
+            ++count;
+        }
+        text.remove_prefix(length + (newline ? 1 : 0));
+    }
+    flush();
+    return sources;
+}
+
 // How the model writes a tool call's text arguments, which the sources must spell alike.
 enum class ListingText : std::uint8_t { Raw, JsonString };
 

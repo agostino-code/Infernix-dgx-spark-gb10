@@ -273,6 +273,42 @@ int main() {
         require(ngram_numbered_sources(std::string("1: a") + '\0' + "b\n2: c\n3: d") ==
                     std::vector<std::string>{std::string("a") + '\0' + "b\nc\nd"},
                 "embedded NUL must not truncate a proposal source");
+        // Verify reasoning list-prefix stripping (`ngram_reasoning_list_sources`).
+        {
+            using infernix::runtime::speculative::ngram_reasoning_list_sources;
+            require(ngram_reasoning_list_sources(
+                        "Intro:\n\n 1. arch-x-chasm: 67767\n 2. umbra-m-run: 25315\n 3. tundra-r-rill: 10981\n\nDone.") ==
+                        std::vector<std::string>{"arch-x-chasm: 67767\numbra-m-run: 25315\ntundra-r-rill: 10981\n"},
+                    "leading-space numbered reasoning list stripped cleanly");
+            require(ngram_reasoning_list_sources("1) alpha\n2) beta\n3) gamma") ==
+                        std::vector<std::string>{"alpha\nbeta\ngamma"},
+                    "parenthesized numbered list preserves terminal newline absence");
+            require(ngram_reasoning_list_sources("  - one\r\n  - two\r\n  - three\r\n") ==
+                        std::vector<std::string>{"one\ntwo\nthree\n"},
+                    "bulleted list strips shared indent and CRLF");
+            require(ngram_reasoning_list_sources("* a\n* b\n* c\n\n\xe2\x80\xa2 x\n\xe2\x80\xa2 y\n\xe2\x80\xa2 z\n") ==
+                        std::vector<std::string>{"a\nb\nc\n", "x\ny\nz\n"},
+                    "asterisk and unicode bullet runs extracted independently");
+            require(ngram_reasoning_list_sources("1. a\n2. b\n").empty(),
+                    "short <3 line numbered run ignored");
+            require(ngram_reasoning_list_sources("1. a\n2. b\n4. d\n").empty(),
+                    "non-consecutive numbered run rejected");
+            require(ngram_reasoning_list_sources("1. a\n2) b\n3. c\n").empty(),
+                    "mixed numbered delimiters rejected");
+            require(ngram_reasoning_list_sources("- a\n  - b\n- c\n").empty(),
+                    "mixed bullet indentation rejected");
+            require(ngram_reasoning_list_sources("18446744073709551615. a\n0. b\n1. c\n").empty(),
+                    "uint64 wraparound rejected in reasoning lists");
+            require(ngram_reasoning_list_sources("1. alpha\n\n2. beta\n\n3. gamma\n") ==
+                        std::vector<std::string>{"alpha\nbeta\ngamma\n"},
+                    "double-spaced numbered list preserved across single blank lines");
+            require(ngram_reasoning_list_sources("- one\n   \n- two\n\t\n- three\n") ==
+                        std::vector<std::string>{"one\ntwo\nthree\n"},
+                    "double-spaced bulleted list preserved across whitespace-only blank lines");
+            require(ngram_reasoning_list_sources("1. a\n\n\n2. b\n3. c\n4. d\n") ==
+                        std::vector<std::string>{"b\nc\nd\n"},
+                    "double blank line splits reasoning list runs");
+        }
         // Verify Suffix Automaton recency and valid-continuation fallback directly.
         {
             NgramProposer recency(256, 1024);
