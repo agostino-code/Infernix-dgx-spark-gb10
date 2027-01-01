@@ -76,6 +76,7 @@ struct ResumeStateImpl {
 
 struct BasePlanImpl {
     std::vector<TokenId> tokens;
+    std::vector<std::vector<TokenId>> listings;
     std::vector<PreparedVisionImage> images;
     std::vector<ImageTag> image_tags;
     std::vector<std::uint32_t> tap_frontiers;
@@ -1848,6 +1849,7 @@ public:
         bool bound = false;
         std::uint64_t epoch = 0;
         std::vector<TokenId> prompt;
+        std::vector<std::vector<TokenId>> listings;
         std::vector<TokenId> history_tokens;
         std::vector<TokenId> dry_prompt_prefix;
         std::vector<PreparedVisionImage> images;
@@ -3263,6 +3265,7 @@ public:
         }
         auto base = std::make_unique<BasePlanImpl>();
         base->tokens        = std::move(data->token_ids);
+        base->listings      = std::move(data->listings);
         base->images        = std::move(data->images);
         base->image_tags    = build_image_tags(base->images);
         base->tap_frontiers = std::move(data->tap_frontiers);
@@ -3377,6 +3380,7 @@ public:
         lane.bound = true;
         lane.epoch = next_epoch;
         lane.prompt = b.tokens;
+        lane.listings = b.listings;
         lane.history_tokens = rs != nullptr ? rs->tokens : b.tokens;
         lane.images = rs != nullptr ? rs->images : b.images;
         lane.image_tags = rs != nullptr ? rs->image_tags : b.image_tags;

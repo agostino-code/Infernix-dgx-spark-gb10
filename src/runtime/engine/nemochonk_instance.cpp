@@ -157,7 +157,9 @@ NemoChonkInstance::NemoChonkInstance(std::unique_ptr<models::nemochonk::Model> s
                    }(),
                    .grammar_cache_bytes      = options.grammar_cache_bytes,
                    .media_cache_bytes        = options.media_cache_bytes,
-                   .media_preprocess_threads = options.media_preprocess_threads}),
+                   .media_preprocess_threads = options.media_preprocess_threads,
+                   .ngram_sources_enabled    = options.purpose == EnginePurpose::Generation && !options.lossless &&
+                                            !options.reference && options.speculative.ngram_draft_tokens != 0}),
       capacity(options.max_context) {}
 
 NemoChonkInstance::~NemoChonkInstance() = default;
