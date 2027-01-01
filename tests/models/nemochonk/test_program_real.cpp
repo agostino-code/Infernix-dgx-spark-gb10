@@ -754,6 +754,168 @@ int main() {
             run_resume_case(/*pause_after_end_think=*/true, "resume post-think reasoning list");
         }
 
+        // 9. Multi-token presence/frequency penalty commit parity: catches host write-after-pinned-H2D
+        //    races in `increment_counts()` when `take >= 2` tokens commit in one speculative round.
+        {
+            auto run_penalized = [&](std::uint32_t mtp_k, std::uint32_t& max_take) {
+                ProgramOptions popts;
+                popts.max_context           = 128;
+                popts.max_concurrency       = 1;
+                popts.prefill_chunk         = 32;
+                popts.mtp_draft_tokens              = mtp_k;
+                popts.fast_paths.sampled_mtp_drafts = (mtp_k > 0U);
+                popts.reproducible                  = true;
+                popts.context_cache_enabled = false;
+                Program prog(parameters, device, popts);
+
+                auto ro = resolved_options(16, 0.0F, 42);
+                ro.sampling.presence_penalty  = 0.8F;
+                ro.sampling.frequency_penalty = 0.6F;
+
+                std::vector<TokenId> out;
+                const SequenceHandle seq = bind_and_prefill_one(prog, prepared, ro, 0, out);
+                max_take = 1U;
+                while (out.size() < 16U) {
+                    const std::uint32_t rem = static_cast<std::uint32_t>(16U - out.size());
+                    const runtime::RoundBudget bud{std::min<std::uint32_t>(8U, rem)};
+                    PendingBatch batch = prog.decode(
+                        std::span<const SequenceHandle>(&seq, 1),
+                        std::span<const runtime::RoundBudget>(&bud, 1));
+                    const std::uint32_t cnt  = static_cast<std::uint32_t>(batch.row_counts()[0]);
+                    const std::uint32_t take = std::min(cnt, rem);
+                    max_take = std::max(max_take, take);
+                    for (std::uint32_t j = 0; j < take; ++j) { out.push_back(batch.tokens()[j]); }
+                    runtime::CommitDecision dec{.accepted_tokens = take,
+                                                .terminal        = (out.size() >= 16U)};
+                    (void)prog.commit(std::move(batch),
+                                      std::span<const runtime::CommitDecision>(&dec, 1));
+                }
+                (void)prog.finish(seq);
+                return out;
+            };
+
+            std::uint32_t solo_max_take = 0U;
+            std::uint32_t mtp_max_take  = 0U;
+            const std::vector<TokenId> solo_pen = run_penalized(0U, solo_max_take);
+            const std::vector<TokenId> mtp_pen  = run_penalized(4U, mtp_max_take);
+            if (mtp_max_take < 2U) {
+                throw std::runtime_error(
+                    "multi-token penalty commit: expected MTP max_take >= 2, got " +
+                    std::to_string(mtp_max_take));
+            }
+            verify_tokens_match("multi-token presence/frequency penalty commit parity", solo_pen,
+                                mtp_pen);
+            std::printf("nemochonk program [penalized multi-token commit]: %zu tokens identical "
+                        "(max_take=%u) OK\n",
+                        mtp_pen.size(), mtp_max_take);
+        }
+
+        // 10. Tight-budget prefix-cache eviction + stream-ordered mempool reuse parity:
+        //     forces `ensure_prefix_budget_for()` eviction and verifies surviving snapshot reuse.
+        {
+            ProgramOptions eopts;
+            eopts.max_context                   = 128;
+            eopts.max_concurrency               = 1;
+            eopts.prefill_chunk                 = 32;
+            eopts.mtp_draft_tokens              = 0;
+            eopts.reproducible                  = true;
+            eopts.context_cache_enabled         = true;
+            eopts.fast_paths.free_cache_resume  = true;
+            eopts.fast_paths.fp16_gdn_state     = true;
+            // Size budget to ~2.2x one lane's fixed GDP state so p_c's tap + terminal endpoint fit
+            // while p_a/p_b are guaranteed to trigger `ensure_prefix_budget_for()` eviction.
+            const std::size_t lane_state_b =
+                Program::plan_device(eopts, plan.config(), 2ULL << 20).state;
+            eopts.prefix_cache_budget_bytes = (lane_state_b * 11U) / 5U;
+            Program eprog(parameters, device, eopts);
+
+            const PreparedPrompt p_a = frontend.prepare(user_input("Alpha signal check one"));
+            const PreparedPrompt p_b = frontend.prepare(user_input("Bravo signal check two"));
+            const PreparedPrompt p_c = frontend.prepare(user_input("Charlie signal check three"));
+
+            auto run_prefill_and_decode = [&](const PreparedPrompt& pp, bool expect_hit,
+                                              std::uint32_t& reused_out) {
+                auto ro               = resolved_options(6, 0.0F, 777);
+                ro.allow_prefix_reuse = true;
+                RequestBasePlan base  = eprog.plan_request(clone_prompt(pp), ro);
+                const auto srcs      = eprog.hybrid_sources(base, nullptr);
+                reused_out           = srcs.front().reused_tokens;
+                if (expect_hit && reused_out != pp.token_ids().size()) {
+                    throw std::runtime_error("prefix eviction reuse: expected exact hit, got " +
+                                             std::to_string(reused_out) + "/" +
+                                             std::to_string(pp.token_ids().size()));
+                }
+                if (!eprog.start_binding(base, runtime::LaneId{0}, srcs.front()).reserved) {
+                    throw std::runtime_error("prefix eviction reuse: bind failed");
+                }
+                const SequenceHandle seq = *eprog.poll_context({}).sequence;
+                const std::vector<ExecutionUnit> units = {{seq, ExecutionUnitKind::Prefill, 0}};
+                std::optional<PendingBatch> cur;
+                for (;;) {
+                    (void)eprog.reserve_units(units);
+                    PrefillProgress step = eprog.advance_prefill(seq);
+                    if (step.complete) {
+                        cur.emplace(std::move(*step.pending));
+                        break;
+                    }
+                }
+                std::vector<TokenId> out;
+                out.push_back(cur->tokens()[0]);
+                runtime::CommitDecision d0{.accepted_tokens = 1, .terminal = false};
+                (void)eprog.commit(std::move(*cur), std::span<const runtime::CommitDecision>(&d0, 1));
+                while (out.size() < 6U) {
+                    const runtime::RoundBudget bud{1U};
+                    PendingBatch batch = eprog.decode(
+                        std::span<const SequenceHandle>(&seq, 1),
+                        std::span<const runtime::RoundBudget>(&bud, 1));
+                    out.push_back(batch.tokens()[0]);
+                    runtime::CommitDecision dec{.accepted_tokens = 1,
+                                                .terminal        = (out.size() >= 6U)};
+                    (void)eprog.commit(std::move(batch),
+                                       std::span<const runtime::CommitDecision>(&dec, 1));
+                }
+                (void)eprog.finish(seq);
+                return out;
+            };
+
+            std::uint32_t reused = 0U;
+            (void)run_prefill_and_decode(p_a, false, reused);
+            (void)run_prefill_and_decode(p_b, false, reused);
+            const std::vector<TokenId> c_cold = run_prefill_and_decode(p_c, false, reused);
+            // Under the ~2.2x lane-state budget, p_a must have been evicted by p_b/p_c while p_c survives.
+            {
+                auto ro_a               = resolved_options(6, 0.0F, 777);
+                ro_a.allow_prefix_reuse = true;
+                RequestBasePlan base_a  = eprog.plan_request(clone_prompt(p_a), ro_a);
+                const std::uint32_t a_reused = eprog.hybrid_sources(base_a, nullptr).front().reused_tokens;
+                if (a_reused == p_a.token_ids().size()) {
+                    throw std::runtime_error(
+                        "prefix eviction reuse: expected p_a to be evicted under tight budget");
+                }
+            }
+            const std::vector<TokenId> c_hit = run_prefill_and_decode(p_c, true, reused);
+            verify_tokens_match("prefix-cache pooled eviction surviving snapshot parity", c_cold, c_hit);
+            // Exercise explicit reclaim() -> evict_snapshot_index(..., free_buffers=true) ->
+            // cudaMemPoolTrimTo(0), verifying snapshots are reclaimed cleanly.
+            std::size_t reclaimed = 0U;
+            while (eprog.hybrid_reclaim(runtime::ContextResourceUsage{})) { ++reclaimed; }
+            if (reclaimed == 0U) {
+                throw std::runtime_error("prefix eviction reuse: expected hybrid_reclaim() to evict >= 1 snapshot");
+            }
+            {
+                auto ro_c               = resolved_options(6, 0.0F, 777);
+                ro_c.allow_prefix_reuse = true;
+                RequestBasePlan base_c  = eprog.plan_request(clone_prompt(p_c), ro_c);
+                if (eprog.hybrid_sources(base_c, nullptr).front().reused_tokens != 0U) {
+                    throw std::runtime_error(
+                        "prefix eviction reuse: expected 0 reused tokens after full hybrid_reclaim()");
+                }
+            }
+            std::printf("nemochonk program [prefix-cache pooled eviction]: %zu tokens identical "
+                        "(reused=%u/%zu, reclaimed=%zu) OK\n",
+                        c_hit.size(), reused, p_c.token_ids().size(), reclaimed);
+        }
+
         std::printf("nemochonk program: PASS\n");
         return 0;
     } catch (const std::exception& error) {
