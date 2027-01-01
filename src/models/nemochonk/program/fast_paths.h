@@ -36,6 +36,7 @@ struct FastPathConfiguration {
 struct FastPathSelection {
     FastPathConfiguration configuration;
     std::vector<FastPath> paths;
+    bool allow_env_fast_paths = false;
 
     [[nodiscard]] bool selected(FastPath path) const noexcept;
     [[nodiscard]] execution::ForwardFastPaths forward() const noexcept;

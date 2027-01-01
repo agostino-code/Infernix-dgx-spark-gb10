@@ -99,8 +99,8 @@ bool fast_path_qualified(FastPath path, const FastPathConfiguration& configurati
     case FastPath::ExpertA4Residual: return true;
     case FastPath::Fp16GdnState: return true;
     case FastPath::PromptPv8: return configuration.fp8_kv_config || configuration.fp8_indexer_config;
-    case FastPath::QsaBlk8Pool:
-    case FastPath::QsaHier64_16: return true;
+    case FastPath::QsaBlk8Pool: return true;
+    case FastPath::QsaHier64_16: return false; // opt-in candidate; coarse-8 pooling misses 262K needles
     case FastPath::GdnConvFused: return true;
     case FastPath::QsaPrepareFused: return true;
     case FastPath::HcI8Residual: return true;
@@ -165,12 +165,15 @@ execution::ForwardFastPaths FastPathSelection::forward() const noexcept {
         .adaptive_mtp          = selected(FastPath::AdaptiveMtp),
         .mtp_rows              = selected(FastPath::MtpRows),
         .univer_trees          = selected(FastPath::UniverTrees),
+        .allow_moe_mass_cap    = allow_env_fast_paths,
     };
 }
 
 FastPathSelection select_fast_paths(const FastPathConfiguration& configuration,
                                     const EngineOptions& options) {
-    FastPathSelection out{.configuration = configuration, .paths = {}};
+    FastPathSelection out{.configuration        = configuration,
+                          .paths                = {},
+                          .allow_env_fast_paths = options.fast_paths && !options.lossless};
     for (const FastPath path : options.fast_path_candidates) {
         if (!fast_path_applies(path, out.configuration, options)) {
             throw std::invalid_argument(std::string("fast path ") + fast_path_name(path) +

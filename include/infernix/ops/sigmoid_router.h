@@ -20,11 +20,16 @@ namespace infernix::ops {
  * contiguous); `bias` FP32 [N]; `idx` I32 [topk, T]; `wt` FP32 [topk, T]. The selection is exact
  * on the FP32 selectors. topk > 0, topk <= experts; route_scale finite.
  * `workspace` supplies the FP32 scores [experts, T].
+ * `mass_cap` (in [0, 0.85); default 0 = exact top-k) optionally drops lowest-score tail slots up
+ * to that fraction of total top-k score mass (renormalizing kept weights to `route_scale`).
+ * `out_topk` (0 = topk, else in [1, topk]) compacts surviving experts into `[out_topk, T]`.
  */
+inline constexpr float kSigmoidRouterMaxMassCap = 0.85F;
+
 void sigmoid_router(const Tensor& x, const Tensor& gate, const Tensor& bias, Tensor& idx,
                     Tensor& wt, std::int32_t experts, std::int32_t topk, float route_scale,
                     WorkspaceArena& workspace, cudaStream_t stream = nullptr,
-                    bool allow_mma = true, float mass_cap_override = -1.0F,
+                    bool allow_mma = true, float mass_cap = 0.0F,
                     std::int32_t out_topk = 0);
 
 } // namespace infernix::ops

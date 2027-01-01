@@ -28,6 +28,14 @@ struct LayerDecodeState {
     std::int32_t cached_idx_k   = 0;  // valid historical count in cached_idx[0..k-1]
     Tensor q_conv, k_conv, v_conv;    // GDP layers: [width, 3] BF16
     Tensor ssm;                       // GDP layers: [128, value_head_dim (64), value_heads] FP32/FP16/BF16
+
+    // Invalidate any cached coarse block covering `token_pos` or later (group size 8) so
+    // exact-boundary overwrites/rollbacks never retain stale rejected draft keys.
+    void invalidate_ik_coarse_from(std::int32_t token_pos) noexcept {
+        constexpr std::int32_t kCoarseGroup = 8;
+        const std::int32_t valid_blocks     = token_pos > 0 ? (token_pos / kCoarseGroup) : 0;
+        if (ik_coarse_count > valid_blocks) { ik_coarse_count = valid_blocks; }
+    }
 };
 
 struct SequenceState {

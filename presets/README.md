@@ -41,11 +41,11 @@ Multilingual-Fix LoRA. The Inkling 2 Mini and NemoChonk-Nano downloads include t
 contains its vision tower and drafter.
 
 `nemochonk-nano.sh` exports GB10 fast-path defaults (`INFERNIX_PREFILL_NVFP4_A4_TERMS=1`,
-`INFERNIX_PREFILL_MOE_MASS_CAP=0.20`, `INFERNIX_DECODE_MOE_MASS_CAP=0.20`,
+`INFERNIX_PREFILL_MOE_MASS_CAP=0`, `INFERNIX_DECODE_MOE_MASS_CAP=0.20`,
 `INFERNIX_DRAFT_EXPERT_PRUNE=0.12`, `INFERNIX_DRAFT_LEAD_EXPERTS=6`, `INFERNIX_TIERED_LM_HEAD=1`,
 `INFERNIX_DFLASH_DRAFT_SHORTLIST=65536`, `INFERNIX_MTP_MOE_TOPK=6`, `INFERNIX_MTP_MOE_MASS_CAP=0.28`,
 `INFERNIX_MTP_DRAFT_SHORTLIST=65536`). Set `INFERNIX_DRAFT_EXPERT_PRUNE=0` for unpruned verify,
-or also `INFERNIX_DECODE_MOE_MASS_CAP=0 INFERNIX_PREFILL_MOE_MASS_CAP=0` for full 10/10 routed experts.
+or also `INFERNIX_DECODE_MOE_MASS_CAP=0` for full 10/10 routed experts on both prefill and decode.
 Alternative NemoChonk-Nano recipes (`nemochonk-nano-mtp.toml`, `nemochonk-nano-fastest.toml`,
 `nemochonk-nano-5090.toml`) remain available in `../recipes/` via `RECIPE=... ./presets/nemochonk-nano.sh`
 or direct `--config`.

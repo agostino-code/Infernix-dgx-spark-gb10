@@ -49,8 +49,18 @@ int main() {
         const auto fwd = sel.forward();
         check(fwd.dense_routes == ops::LinearRoutes::Exact, "reproducible dense exact");
         check(fwd.prefill_routes == ops::LinearRoutes::Exact, "reproducible prefill exact");
-        check(!fwd.router_mma && !fwd.screened_lm_head && !fwd.expert_a4_prefill && !fwd.batched_decode,
+        check(!fwd.router_mma && !fwd.screened_lm_head && !fwd.expert_a4_prefill &&
+                  !fwd.batched_decode && !fwd.allow_moe_mass_cap,
               "reproducible forward flags all false");
+    }
+
+    // 1b. --lossless keeps allow_moe_mass_cap == false even if fast_paths is set.
+    {
+        EngineOptions opts;
+        opts.fast_paths = true;
+        opts.lossless   = true;
+        const auto sel  = select_fast_paths(nvfp4_screen, opts);
+        check(!sel.forward().allow_moe_mass_cap, "lossless must disable allow_moe_mass_cap");
     }
 
     // 2. Default fast_paths=true on NVFP4 + screened head selects all qualified paths.
@@ -67,7 +77,7 @@ int main() {
         check(!sel.selected(FastPath::Bf16GdnState), "default does not select Bf16GdnState");
         check(sel.selected(FastPath::PromptPv8), "default selects PromptPv8 on fp8-kv/indexer config");
         check(sel.selected(FastPath::QsaBlk8Pool), "default selects QsaBlk8Pool");
-        check(sel.selected(FastPath::QsaHier64_16), "default selects QsaHier64_16");
+        check(!sel.selected(FastPath::QsaHier64_16), "default does not select opt-in QsaHier64_16");
         check(sel.selected(FastPath::GdnConvFused), "default selects GdnConvFused");
         check(sel.selected(FastPath::QsaPrepareFused), "default selects QsaPrepareFused");
         check(sel.selected(FastPath::HcI8Residual), "default selects HcI8Residual");
@@ -80,11 +90,23 @@ int main() {
         check(ops::has_route(fwd.prefill_routes, ops::LinearRoutes::Nvfp4A4Pair), "prefill Nvfp4A4Pair");
         check(fwd.router_mma && fwd.screened_lm_head && fwd.expert_a4_prefill &&
                   fwd.batched_decode && fwd.fp16_gdn_state && !fwd.bf16_gdn_state &&
-                  fwd.fp8_kv_cache && fwd.fp8_indexer && fwd.qsa_blk8_pool && fwd.qsa_hier64_16 &&
+                  fwd.fp8_kv_cache && fwd.fp8_indexer && fwd.qsa_blk8_pool && !fwd.qsa_hier64_16 &&
                   fwd.gdn_conv_fused && fwd.qsa_prepare_fused && fwd.hc_i8_residual &&
                   fwd.batch_split_attention && fwd.idle_wide_prefill &&
-                  fwd.free_cache_resume && fwd.preemption,
+                  fwd.free_cache_resume && fwd.preemption && fwd.allow_moe_mass_cap,
               "default forward flags set");
+    }
+
+    // 2a. Explicit opt-in QsaHier64_16 candidate still selects QsaHier64_16.
+    {
+        EngineOptions opts;
+        opts.fast_paths           = false;
+        opts.fast_path_candidates = {FastPath::QsaHier64_16};
+        const auto sel            = select_fast_paths(nvfp4_screen, opts);
+        check(sel.selected(FastPath::QsaHier64_16) && sel.forward().qsa_hier64_16,
+              "explicit QsaHier64_16 candidate sets qsa_hier64_16");
+        check(!sel.forward().allow_moe_mass_cap,
+              "reproducible + explicit candidate keeps allow_moe_mass_cap false");
     }
 
     // 2b. Fp16GdnState alone on reproducible keeps request_invariant() == true; Fp16+Bf16 throws;
@@ -302,17 +324,35 @@ int main() {
         st1.capacity = 589824;
         std::array<execution::SequenceState*, 2> ptrs{&st0, &st1};
 
-        // At 262,144 exact boundary, bucket_n remains 262,144.
+        // Speculative verify T in [2, 8] routes to Mode 4 (unpooled exact per-token DSA, zero
+        // tok-0 draft contamination) and scales bucket_n dynamically past 262,144.
         st0.position = 262140;
         auto plan = execution::plan_batch_dsa_graph_mode(cfg, 1, 4, ptrs.data(), fast, false);
-        check(plan.mode == 3 && plan.param == 262144, "262144 exact stays in 262144 bucket");
+        check(plan.mode == 4 && plan.param == 262144,
+              "speculative T=4 routes to Mode 4 exact and stays in 262144 bucket");
+
+        // Explicit neural DFlash2 --draft-tokens 8..15 (allow_subblock_pool=false, T=9..16) MUST
+        // stay in Mode 4 unpooled exact (never pool tok 0 with neural drafts), even with QsaHier.
+        st0.position = 262128;
+        execution::ForwardFastPaths fast_hier = fast;
+        fast_hier.qsa_hier64_16               = true;
+        plan = execution::plan_batch_dsa_graph_mode(cfg, 1, 16, ptrs.data(), fast_hier, false, false);
+        check(plan.mode == 4 && plan.param == 262144,
+              "neural DFlash2 T=16 (allow_subblock_pool=false) stays in Mode 4 exact");
+
+        // Wide n-gram sub-block verify (lanes=1, T in (8, 64], allow_subblock_pool=true) enters
+        // Mode 3 sub-block pool (where tok 0 is isolated in blk 0 with full top_k).
+        st0.position = 262080;
+        plan = execution::plan_batch_dsa_graph_mode(cfg, 1, 64, ptrs.data(), fast, false, true);
+        check(plan.mode == 3 && plan.param == 262144,
+              "wide n-gram T=64 (allow_subblock_pool=true) enters Mode 3 sub-block pool at 262144");
 
         // Crossing 262,144 scales to next 65,536 multiple (327,680) for both Mode 3 and Mode 4.
         st0.position = 262144;
         st1.position = 10000;
         plan = execution::plan_batch_dsa_graph_mode(cfg, 2, 1, ptrs.data(), fast, false);
         check(plan.mode == 3 && plan.param == 327680 && plan.param >= 262145 && (plan.param % 64) == 0,
-              "Mode 3 scales bucket_n to 327680 past 262144");
+              "Mode 3 batched T=1 scales bucket_n to 327680 past 262144");
         plan = execution::plan_batch_dsa_graph_mode(cfg, 1, 4, ptrs.data(), fast, true);
         check(plan.mode == 4 && plan.param == 327680 && plan.param >= 262148 && (plan.param % 64) == 0,
               "Mode 4 tree scales bucket_n to 327680 past 262144");
@@ -320,10 +360,32 @@ int main() {
         // Full 524,288 context and beyond (524,289 -> 589,824).
         st0.position = 524280;
         plan = execution::plan_batch_dsa_graph_mode(cfg, 1, 8, ptrs.data(), fast, false);
-        check(plan.mode == 3 && plan.param == 524288, "Mode 3 at 524280+8 hits 524288 bucket");
+        check(plan.mode == 4 && plan.param == 524288,
+              "Mode 4 speculative T=8 at 524280+8 hits 524288 bucket");
         st0.position = 524288;
         plan = execution::plan_batch_dsa_graph_mode(cfg, 1, 1, ptrs.data(), fast, true);
         check(plan.mode == 4 && plan.param == 589824, "Mode 4 at 524288+1 scales to 589824");
+        st0.position = 524272;
+        plan = execution::plan_batch_dsa_graph_mode(cfg, 1, 16, ptrs.data(), fast, false, true);
+        check(plan.mode == 3 && plan.param == 524288,
+              "Mode 3 n-gram T=16 (allow_subblock_pool=true) hits 524288 bucket");
+    }
+
+    // 8. LayerDecodeState::invalidate_ik_coarse_from handles exact-boundary rollback.
+    {
+        execution::LayerDecodeState ls;
+        ls.ik_coarse_count = 100; // coarse blocks [0..99] covering tokens [0..799]
+        ls.invalidate_ik_coarse_from(800);
+        check(ls.ik_coarse_count == 100, "write at token 800 preserves blocks [0..99]");
+        ls.invalidate_ik_coarse_from(799);
+        check(ls.ik_coarse_count == 99,
+              "exact-boundary overwrite at token 799 invalidates block 99");
+        ls.invalidate_ik_coarse_from(792);
+        check(ls.ik_coarse_count == 99, "overwrite at token 792 keeps blocks [0..98]");
+        ls.invalidate_ik_coarse_from(791);
+        check(ls.ik_coarse_count == 98, "overwrite at token 791 invalidates block 98");
+        ls.invalidate_ik_coarse_from(0);
+        check(ls.ik_coarse_count == 0, "overwrite at token 0 invalidates all coarse blocks");
     }
 
     // 7. extract_assistant_dry_prefix isolates prior assistant reasoning/prose from non-assistant spans.
