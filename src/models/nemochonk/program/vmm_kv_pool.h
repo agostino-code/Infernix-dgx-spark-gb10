@@ -94,8 +94,14 @@ public:
     // and returns their physical handles to the shared freelist.
     void release_lane(std::uint32_t lane, cudaStream_t stream) noexcept;
 
+    // Unmaps all chunks of `lane` when the caller has already synchronized every stream using it.
+    void release_lane_synced(std::uint32_t lane) noexcept;
+
     // Releases every lane after synchronizing `stream`.
     void release_all(cudaStream_t stream) noexcept;
+
+    // Releases every lane when the caller has already synchronized every stream using the pool.
+    void release_all_synced() noexcept;
 
     [[nodiscard]] std::uint32_t max_context() const noexcept { return max_context_; }
     [[nodiscard]] std::uint32_t concurrency() const noexcept { return concurrency_; }
