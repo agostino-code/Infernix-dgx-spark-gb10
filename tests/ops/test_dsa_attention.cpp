@@ -637,7 +637,8 @@ int run_device_subblock_wide_case() {
     for (const bool fp8 : {false, true}) {
         for (const std::int32_t kT : {16, 21, 32, 64}) {
             const std::int32_t kN       = kPos + kT;
-            const std::int32_t kBlocks  = (kT + 7) / 8;
+            const std::int32_t kSubW    = ops::dsa_subblock_width(kT);
+            const std::int32_t kBlocks  = ops::dsa_subblock_count(1, kT);
             const std::int32_t kPool    = kTopK - kT;
             const std::int32_t kNCoarse = kPos / kCoarseGrp;
             const std::int32_t kNCand   = kCoarseTopK * kCoarseGrp + kCoarseGrp;
@@ -781,8 +782,17 @@ int run_device_subblock_wide_case() {
                                                   &tclb, kCoarseGrp, &tflb, kNCand);
             ops::indexer_scores_batch_device(kBlocks, tqb, d_desc, false, twb, tsc, kHeads, kDim,
                                              wts_scale, fp8, kBucket);
-            ops::indexer_topk(tsc, tlb, nullptr, tib, kPool, 0, nullptr, &arena);
-            ops::indexer_broadcast_blk8_idx_batch_device(1, kT, tib, tidx, d_desc);
+            // Exercise production Mode 3 exact tok-0 (blk 0 full top_k) + skip_tok0 draft broadcast.
+            Tensor tsc_t0  = tsc.slice(1, 0, 1);
+            Tensor tlb_t0  = tlb.slice(0, 0, 1);
+            Tensor tidx_t0 = tidx.slice(1, 0, 1);
+            ops::indexer_topk(tsc_t0, tlb_t0, nullptr, tidx_t0, kTopK, 0, nullptr, &arena);
+            Tensor tsc_d = tsc.slice(1, 1, kBlocks - 1);
+            Tensor tlb_d = tlb.slice(0, 1, kBlocks - 1);
+            Tensor tib_d = tib.slice(1, 1, kBlocks - 1);
+            ops::indexer_topk(tsc_d, tlb_d, nullptr, tib_d, kPool, 0, nullptr, &arena);
+            ops::indexer_broadcast_blk8_idx_batch_device(1, kT, tib, tidx, d_desc, nullptr,
+                                                         nullptr, 0, /*skip_tok0=*/true);
 
             // 2. Mode 2 hierarchical coarse -> fine gathered scoring + remapped broadcast.
             auto* d_csc      = dev_alloc<float>(kNCoarse * kBlocks);
@@ -804,13 +814,18 @@ int run_device_subblock_wide_case() {
             ops::indexer_broadcast_blk8_idx_batch_device(1, kT, tib_hier, tidx_hier, d_desc,
                                                          nullptr, &tcidx, kCoarseGrp);
 
-            // 3. Mode 4 unpooled wide scoring.
-            auto* d_su = dev_alloc<float>(kBucket * kT);
-            auto* d_lu = dev_alloc<std::int32_t>(kT);
+            // 3. Mode 4 unpooled wide scoring + tok-0 top-k reference.
+            auto* d_su      = dev_alloc<float>(kBucket * kT);
+            auto* d_lu      = dev_alloc<std::int32_t>(kT);
+            auto* d_idx_u0  = dev_alloc<std::int32_t>(kTopK);
             Tensor tsu(d_su, DType::FP32, {kBucket, kT});
             Tensor tlu(d_lu, DType::I32, {kT});
+            Tensor tidx_u0(d_idx_u0, DType::I32, {kTopK, 1});
             ops::indexer_scores_unpooled_batch_device(1, kT, tiq, d_desc, tiw, tsu, tlu, kHeads,
                                                       kDim, wts_scale, fp8, kBucket, nullptr);
+            Tensor tsu_0 = tsu.slice(1, 0, 1);
+            Tensor tlu_0 = tlu.slice(0, 0, 1);
+            ops::indexer_topk(tsu_0, tlu_0, nullptr, tidx_u0, kTopK, 0, nullptr, &arena);
 
             // 4. Batched device DSA attention using Mode 2 remapped indices.
             auto* d_out_dev = dev_alloc<__nv_bfloat16>(kAttnD * kAttnH * kT);
@@ -837,19 +852,21 @@ int run_device_subblock_wide_case() {
             auto idx_hier = dev_download(d_idx_hier, kTopK * kT);
             auto su       = dev_download(d_su, kBucket * kT);
             auto lu       = dev_download(d_lu, kT);
+            auto idx_u0   = dev_download(d_idx_u0, kTopK);
             auto out_dev  = dev_download(d_out_dev, kAttnD * kAttnH * kT);
 
             // Check pooled q_blk, wts_blk, len_blk, coarse_len_blk, fine_len_blk vs CPU FP64 oracle.
             for (std::int32_t s = 0; s < kBlocks; ++s) {
-                if (lb[s] != kPos || clb[s] != kNCoarse || flb[s] != kNCand) {
+                const std::int32_t exp_lb = (s == 0) ? (kPos + 1) : kPos;
+                if (lb[s] != exp_lb || clb[s] != kNCoarse || flb[s] != kNCand) {
                     std::fprintf(stderr,
                                  "FAIL: T=%d fp8=%d lens[%d] got (%d,%d,%d) exp (%d,%d,%d)\n",
-                                 kT, fp8 ? 1 : 0, s, lb[s], clb[s], flb[s], kPos, kNCoarse, kNCand);
+                                 kT, fp8 ? 1 : 0, s, lb[s], clb[s], flb[s], exp_lb, kNCoarse, kNCand);
                     return 1;
                 }
-                const std::int32_t t0 = s * 8;
-                const std::int32_t t1 = std::min(kT, t0 + 8);
-                const double inv = 1.0 / static_cast<double>(t1 - t0);
+                const std::int32_t t0 = (s == 0) ? 0 : (1 + (s - 1) * kSubW);
+                const std::int32_t t1 = (s == 0) ? 1 : std::min(kT, t0 + kSubW);
+                const double inv      = 1.0 / static_cast<double>(t1 - t0);
                 for (std::int32_t h = 0; h < kHeads; ++h) {
                     double wsum = 0.0;
                     for (std::int32_t t = t0; t < t1; ++t) { wsum += from_bf16(h_iw[h + kHeads * t]); }
@@ -976,16 +993,26 @@ int run_device_subblock_wide_case() {
                         return 1;
                     }
                 }
-                const std::int32_t s = r >> 3;
+                const std::int32_t s = (r == 0) ? 0 : (1 + (r - 1) / kSubW);
                 for (std::int32_t j = 0; j < kTopK; ++j) {
                     const std::int32_t got3 = idx[r * kTopK + j];
-                    const std::int32_t exp3 =
-                        (j < kPool) ? ib[s * kPool + j]
-                                    : ((j - kPool <= r) ? (kPos + (j - kPool)) : -1);
-                    if (got3 != exp3) {
-                        std::fprintf(stderr, "FAIL: T=%d Mode3 idx[r=%d,j=%d]=%d != %d\n",
-                                     kT, r, j, got3, exp3);
-                        return 1;
+                    if (r == 0) {
+                        // Isolated tok 0 in Mode 3 must match Mode 4 unpooled top-k bit-for-bit.
+                        if (got3 != idx_u0[j]) {
+                            std::fprintf(stderr,
+                                         "FAIL: T=%d Mode3 exact tok0 idx[j=%d]=%d != unpooled %d\n",
+                                         kT, j, got3, idx_u0[j]);
+                            return 1;
+                        }
+                    } else {
+                        const std::int32_t exp3 =
+                            (j < kPool) ? ib[s * kPool + j]
+                                        : ((j - kPool <= r) ? (kPos + (j - kPool)) : -1);
+                        if (got3 != exp3) {
+                            std::fprintf(stderr, "FAIL: T=%d Mode3 idx[r=%d,j=%d]=%d != %d\n",
+                                         kT, r, j, got3, exp3);
+                            return 1;
+                        }
                     }
                     const std::int32_t got2 = idx_hier[r * kTopK + j];
                     std::int32_t exp2 = -1;
@@ -1137,10 +1164,114 @@ int run_device_subblock_wide_case() {
             cudaFree(d_desc); cudaFree(d_qb); cudaFree(d_wb); cudaFree(d_lb);
             cudaFree(d_clb); cudaFree(d_flb); cudaFree(d_sc); cudaFree(d_ib); cudaFree(d_idx);
             cudaFree(d_csc); cudaFree(d_cidx); cudaFree(d_fsc); cudaFree(d_ib_hier);
-            cudaFree(d_idx_hier); cudaFree(d_su); cudaFree(d_lu); cudaFree(d_out_dev);
+            cudaFree(d_idx_hier); cudaFree(d_su); cudaFree(d_lu); cudaFree(d_idx_u0); cudaFree(d_out_dev);
         }
     }
     std::printf("dsa_attention [wide T=16,21,32,64 BF16+FP8 Mode2/3/4 & FP64 oracle]: PASS\n");
+    return 0;
+}
+
+// Verify DsaGraphLayerDesc::valid_tokens excludes padded tail slots [valid_tokens .. T_grid)
+// from indexer_pool_q_blk8_batch_device sub-block averaging (used by wide n-gram verify).
+int run_device_valid_tokens_mask_case() {
+    using namespace infernix;
+    constexpr std::int32_t kDim    = 128;
+    constexpr std::int32_t kHeads  = 4;
+    constexpr std::int32_t kValid  = 11; // blk 0: [0], blk 1: [1..8], blk 2: [9..10], blk 3..4: padding-only
+    constexpr std::int32_t kPos    = 256;
+    for (const std::int32_t kT : {16, 32}) {
+        const std::int32_t kSubW = ops::dsa_subblock_width(kT);
+        const std::int32_t kBlks = ops::dsa_subblock_count(1, kT);
+        std::vector<__nv_bfloat16> h_q(static_cast<std::size_t>(kDim) * kHeads * kT);
+        std::vector<__nv_bfloat16> h_w(static_cast<std::size_t>(kHeads) * kT);
+        std::mt19937 rng(0x51A7BEEFU + static_cast<std::uint32_t>(kT));
+        std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
+        for (std::int32_t t = 0; t < kT; ++t) {
+            const bool pad = (t >= kValid);
+            for (std::int32_t h = 0; h < kHeads; ++h) {
+                h_w[h + kHeads * t] = to_bf16(pad ? 100.0F : (0.1F * dist(rng)));
+                for (std::int32_t d = 0; d < kDim; ++d) {
+                    h_q[d + kDim * (h + kHeads * t)] =
+                        to_bf16(pad ? -100.0F : (0.25F * dist(rng)));
+                }
+            }
+        }
+        ops::DsaGraphLayerDesc h_desc{};
+        h_desc.start_pos[0]    = kPos;
+        h_desc.n[0]            = kPos + kT;
+        h_desc.valid_tokens[0] = kValid;
+        for (std::int32_t s = 1; s < kBlks; ++s) {
+            h_desc.start_pos[s]    = kPos;
+            h_desc.n[s]            = kPos + kT;
+            h_desc.valid_tokens[s] = kValid;
+        }
+        void *d_q = nullptr, *d_w = nullptr, *d_qb = nullptr, *d_wb = nullptr, *d_lb = nullptr;
+        ops::DsaGraphLayerDesc* d_desc = nullptr;
+        if (cudaMalloc(&d_q, h_q.size() * 2) != cudaSuccess ||
+            cudaMalloc(&d_w, h_w.size() * 2) != cudaSuccess ||
+            cudaMalloc(&d_qb, static_cast<std::size_t>(kDim) * kHeads * kBlks * 2) != cudaSuccess ||
+            cudaMalloc(&d_wb, static_cast<std::size_t>(kHeads) * kBlks * 2) != cudaSuccess ||
+            cudaMalloc(&d_lb, static_cast<std::size_t>(kBlks) * 4) != cudaSuccess ||
+            cudaMalloc(&d_desc, sizeof(ops::DsaGraphLayerDesc)) != cudaSuccess) {
+            std::fprintf(stderr, "FAIL: valid_tokens cudaMalloc\n");
+            return 1;
+        }
+        cudaMemcpy(d_q, h_q.data(), h_q.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_w, h_w.data(), h_w.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_desc, &h_desc, sizeof(h_desc), cudaMemcpyHostToDevice);
+
+        Tensor tq(d_q, DType::BF16, {kDim, kHeads, kT});
+        Tensor tw(d_w, DType::BF16, {kHeads, kT});
+        Tensor tqb(d_qb, DType::BF16, {kDim, kHeads, kBlks});
+        Tensor twb(d_wb, DType::BF16, {kHeads, kBlks});
+        Tensor tlb(d_lb, DType::I32, {kBlks});
+        ops::indexer_pool_q_blk8_batch_device(1, kT, tq, tw, tqb, twb, tlb, d_desc);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            std::fprintf(stderr, "FAIL: valid_tokens sync T=%d\n", kT);
+            return 1;
+        }
+        std::vector<__nv_bfloat16> qb(static_cast<std::size_t>(kDim) * kHeads * kBlks);
+        std::vector<__nv_bfloat16> wb(static_cast<std::size_t>(kHeads) * kBlks);
+        cudaMemcpy(qb.data(), d_qb, qb.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(wb.data(), d_wb, wb.size() * 2, cudaMemcpyDeviceToHost);
+
+        for (std::int32_t blk = 0; blk < 3; ++blk) {
+            const std::int32_t t0 = (blk == 0) ? 0 : (1 + (blk - 1) * kSubW);
+            const std::int32_t t1 = (blk == 0) ? 1 : std::min(kValid, t0 + kSubW);
+            const double inv      = 1.0 / static_cast<double>(t1 - t0);
+            for (std::int32_t h = 0; h < kHeads; ++h) {
+                double wsum = 0.0;
+                for (std::int32_t t = t0; t < t1; ++t) {
+                    wsum += static_cast<double>(from_bf16(h_w[h + kHeads * t]));
+                }
+                const float ref_w = from_bf16(to_bf16(static_cast<float>(wsum * inv)));
+                const float got_w = from_bf16(wb[h + kHeads * blk]);
+                if (std::fabs(got_w - ref_w) > 1e-2F) {
+                    std::fprintf(stderr,
+                                 "FAIL: valid_tokens T=%d blk=%d h=%d wts=%f != %f\n",
+                                 kT, blk, h, got_w, ref_w);
+                    return 1;
+                }
+                for (std::int32_t d = 0; d < kDim; ++d) {
+                    double qsum = 0.0;
+                    for (std::int32_t t = t0; t < t1; ++t) {
+                        qsum += static_cast<double>(from_bf16(h_q[d + kDim * (h + kHeads * t)]));
+                    }
+                    const float ref_q = from_bf16(to_bf16(static_cast<float>(qsum * inv)));
+                    const float got_q = from_bf16(qb[d + kDim * (h + kHeads * blk)]);
+                    if (std::fabs(got_q - ref_q) > 1e-2F) {
+                        std::fprintf(stderr,
+                                     "FAIL: valid_tokens T=%d blk=%d h=%d d=%d q=%f != %f\n",
+                                     kT, blk, h, d, got_q, ref_q);
+                        return 1;
+                    }
+                }
+            }
+        }
+        cudaFree(d_q); cudaFree(d_w); cudaFree(d_qb); cudaFree(d_wb); cudaFree(d_lb);
+        cudaFree(d_desc);
+    }
+    std::printf("dsa_attention [valid_tokens padding mask T=16,32]: PASS\n");
     return 0;
 }
 
@@ -1157,5 +1288,6 @@ INFERNIX_OP_TEST(dsa_attention) {
     if (run_split_topk_case() != 0) return 1;
     if (run_device_indexer_batch_case() != 0) return 1;
     if (run_device_subblock_wide_case() != 0) return 1;
+    if (run_device_valid_tokens_mask_case() != 0) return 1;
     return 0;
 }

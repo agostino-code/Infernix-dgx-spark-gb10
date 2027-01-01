@@ -18,14 +18,16 @@ MTP_RECIPE="${REPO_ROOT}/recipes/nemochonk-nano-mtp.toml"
 _recipe_explicit="${RECIPE:+1}"
 
 # Tuned GB10 fast-path env defaults (all env-overridable):
-# INFERNIX_DRAFT_EXPERT_PRUNE=0.12 + INFERNIX_DRAFT_LEAD_EXPERTS=6 (with all linear MTP verify
-# columns protected by lead_mask) matches unpruned verify quality on full 69-scenario
-# tool-eval-bench (96/100, 133/138, 0 safety warnings), keeps DFlash2 max_total_cols=32, and
-# reaches 114-120/186/260/359 t/s on MTP c=1/2/4/8 (177/247 t/s at 64k depth).
-# Set INFERNIX_DRAFT_EXPERT_PRUNE=0 for strictly unpruned verify (96/100), or also set
-# INFERNIX_DECODE_MOE_MASS_CAP=0 INFERNIX_PREFILL_MOE_MASS_CAP=0 for full 10/10 experts (98/100).
+# INFERNIX_PREFILL_MOE_MASS_CAP defaults to 0 (full 10/10 routed experts during prefill so deep
+# 262K multi-needle KV/GDP caches remain uncorrupted; set =0.20 for +8-9% shorter <=64K prefill).
+# INFERNIX_DECODE_MOE_MASS_CAP defaults to 0.20 for decode bandwidth (set =0 alongside prefill=0
+# for full 10/10 routed experts on both prefill and decode, previously measured 98/100 on full
+# tool-eval-bench).
+# INFERNIX_DRAFT_EXPERT_PRUNE=0.12 + INFERNIX_DRAFT_LEAD_EXPERTS=6 (protecting all MTP and
+# DFlash2 draft columns via lead_mask at c=1; scaled to 3 at c=2 and 2 at c>=3 for root-coalesced
+# multi-lane bandwidth) cuts draft MoE reads while avoiding k_floor=1 single-expert collapse.
 export INFERNIX_PREFILL_NVFP4_A4_TERMS="${INFERNIX_PREFILL_NVFP4_A4_TERMS:-1}"
-export INFERNIX_PREFILL_MOE_MASS_CAP="${INFERNIX_PREFILL_MOE_MASS_CAP:-0.20}"
+export INFERNIX_PREFILL_MOE_MASS_CAP="${INFERNIX_PREFILL_MOE_MASS_CAP:-0}"
 export INFERNIX_DECODE_MOE_MASS_CAP="${INFERNIX_DECODE_MOE_MASS_CAP:-0.20}"
 export INFERNIX_DRAFT_EXPERT_PRUNE="${INFERNIX_DRAFT_EXPERT_PRUNE:-0.12}"
 export INFERNIX_DRAFT_LEAD_EXPERTS="${INFERNIX_DRAFT_LEAD_EXPERTS:-6}"

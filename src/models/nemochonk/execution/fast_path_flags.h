@@ -54,6 +54,9 @@ struct ForwardFastPaths {
     bool adaptive_mtp       = false;
     bool mtp_rows           = false;
     bool univer_trees       = false;
+    // Allow env-configured MoE tail-mass pruning (INFERNIX_{PREFILL,DECODE}_MOE_MASS_CAP);
+    // always false on --reproducible and --lossless.
+    bool allow_moe_mass_cap = false;
 };
 
 } // namespace infernix::models::nemochonk::execution

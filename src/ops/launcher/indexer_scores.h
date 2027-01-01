@@ -84,7 +84,8 @@ void indexer_broadcast_blk8_idx_batch_device_launch(std::int32_t lanes, std::int
                                                     const Tensor& idx_blk, Tensor& out_idx,
                                                     const DsaGraphLayerDesc* d_desc,
                                                     cudaStream_t stream, const Tensor* coarse_idx,
-                                                    std::int32_t coarse_group);
+                                                    std::int32_t coarse_group,
+                                                    bool skip_tok0 = false);
 
 void indexer_scores_unpooled_batch_device_launch(std::int32_t lanes, std::int32_t tokens_per_lane,
                                                  const Tensor& q, const DsaGraphLayerDesc* d_desc,

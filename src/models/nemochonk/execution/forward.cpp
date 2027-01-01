@@ -444,6 +444,15 @@ void dsa_attention_params(const Config& c, const DsaParameters& dsa, const Index
     const bool fp8_ik_all                  = cached_all && (state->ik_cache.dtype == DType::FP8_E4M3FN);
     constexpr std::int32_t kPrefillHierMinN = 49152;
     constexpr std::int32_t kCoarseWarmMinN  = 32768;
+    // Above 64K causal depth (top-k selectivity < 3.1%), 8-token query averaging blurs isolated
+    // needles and the final prompt query; keep qsa_blk8_pool fast up to 64K (where 64K 256-needle
+    // passes 100%) and switch to exact per-token indexing above 64K unless opt-in qsa_hier64_16
+    // is explicitly requested.
+    static const std::int32_t kPrefillBlk8MaxN = []() -> std::int32_t {
+        const char* env = std::getenv("INFERNIX_DSA_PREFILL_BLK8_MAX_N");
+        if (env == nullptr || env[0] == '\0') { return 65536; }
+        return std::max(0, std::atoi(env));
+    }();
     Tensor ik_coarse;
     if (need_indexer && fast.qsa_blk8_pool && fast.qsa_hier64_16 && n_total >= kCoarseWarmMinN &&
         static_cast<std::int32_t>(ix.top_k) > 16) {
@@ -477,8 +486,10 @@ void dsa_attention_params(const Config& c, const DsaParameters& dsa, const Index
         }
     }
     for (std::int32_t begin = 0; begin < tokens; ) {
-        const std::int32_t n_est = position + begin + 1;
-        const std::int64_t pool_mult = fast.qsa_blk8_pool ? 8LL : 1LL;
+        const std::int32_t n_est     = position + begin + 1;
+        const bool allow_blk8_here   = fast.qsa_blk8_pool &&
+                                       (n_est <= kPrefillBlk8MaxN || fast.qsa_hier64_16);
+        const std::int64_t pool_mult = allow_blk8_here ? 8LL : 1LL;
         const std::int32_t max_len_for_scores =
             need_indexer
                 ? static_cast<std::int32_t>(std::max<std::int64_t>(1, (kScoreCapFloats / n_est) * pool_mult))
@@ -512,7 +523,8 @@ void dsa_attention_params(const Config& c, const DsaParameters& dsa, const Index
             Tensor iks_c      = fp8_ik ? state->ik_scales.slice(0, 0, n) : Tensor{};
             const Tensor* iks_p = fp8_ik ? &iks_c : nullptr;
             const std::int32_t k_eff = std::min<std::int32_t>(top_k, n);
-            if (fast.qsa_blk8_pool && len >= 16 && top_k > 16) {
+            if (fast.qsa_blk8_pool && (n <= kPrefillBlk8MaxN || fast.qsa_hier64_16) &&
+                len >= 16 && top_k > 16) {
                 const std::int32_t n_blk  = (len + 7) / 8;
                 const std::int32_t k_pool = top_k - 8;
                 Tensor iq_blk  = arena.alloc(DType::BF16, {id, ih, n_blk});
@@ -587,6 +599,13 @@ void dense_ffn(const Config& c, const LayerParameters& lp, const Tensor& x, Tens
 }
 
 // Routed MoE branch only (runs either on main stream or forked onto MoeSideStream).
+float parse_env_mass_cap(const char* name) noexcept {
+    const char* s = std::getenv(name);
+    if (s == nullptr || s[0] == '\0') { return 0.0F; }
+    const float v = std::strtof(s, nullptr);
+    return (v > 0.0F && v < ops::kSigmoidRouterMaxMassCap) ? v : 0.0F;
+}
+
 void moe_routed_into(const Config& c, const MoeParameters& m, const Tensor& shortcut,
                      Tensor& routed_out, WorkspaceArena& arena, cudaStream_t stream,
                      bool allow_draft_prune = false, std::uint64_t base_token_mask = ~0ULL,
@@ -608,10 +627,18 @@ void moe_routed_into(const Config& c, const MoeParameters& m, const Tensor& shor
     const float clamp = t.activation_tanh_clamp_scale;
     auto scope        = arena.scope();
 
+    static const float s_prefill_mass_cap = parse_env_mass_cap("INFERNIX_PREFILL_MOE_MASS_CAP");
+    static const float s_decode_mass_cap  = parse_env_mass_cap("INFERNIX_DECODE_MOE_MASS_CAP");
+    const float eff_mass_cap =
+        (mass_cap_override >= 0.0F)
+            ? mass_cap_override
+            : (fast.allow_moe_mass_cap ? ((tokens > 64) ? s_prefill_mass_cap : s_decode_mass_cap)
+                                       : 0.0F);
+
     Tensor idx = arena.alloc(DType::I32, {eff_k, tokens});
     Tensor wt  = arena.alloc(DType::FP32, {eff_k, tokens});
     ops::sigmoid_router(shortcut, m.gate, m.router_biases, idx, wt, experts, top_k,
-                        t.moe.routed_scale, arena, stream, fast.router_mma, mass_cap_override,
+                        t.moe.routed_scale, arena, stream, fast.router_mma, eff_mass_cap,
                         eff_k);
     if (expert_cache != nullptr && m.offloaded) {
         expert_cache->prepare_layer_experts(m, idx, tokens, stream);
@@ -645,7 +672,7 @@ void moe_routed_into(const Config& c, const MoeParameters& m, const Tensor& shor
         }
     } else {
         Tensor acc = arena.alloc(DType::FP32, {latent, tokens});
-        ops::mxfp4_moe_prefill(routed_in, idx, wt, m.expert_table, experts, top_k, latent, inter,
+        ops::mxfp4_moe_prefill(routed_in, idx, wt, m.expert_table, experts, eff_k, latent, inter,
                                clamp, arena, acc, stream, fast.expert_a4_prefill && (tokens > 32),
                                allow_draft_prune, base_token_mask, t.moe.routed_scale,
                                causal_decay, lead_token_mask);
@@ -1091,14 +1118,12 @@ void dsa_batch_cache_and_attend(const Config& c, std::int32_t lanes, std::int32_
         }
     }
 
-    // Fast batched multi-lane path for lanes > 1: hierarchical QsaHier64_16 at deep context
-    // (n >= kHierMinN) or batched exact blk8-pool / T=1 unpooled at mid context (2048 < n < kHierMinN).
+    // Fast batched multi-lane path for lanes > 1 at T == 1 (exact unpooled per-lane indexing or
+    // opt-in QsaHier64_16). Speculative verify (tokens_per_lane >= 2) never pools tok 0 with drafts.
     bool all_need_index = batch_geom_ok && (reuse_win_all == 0);
-    bool all_hier       = all_need_index && qsa_hier64_16 && tokens_per_lane <= 8 && top_k_cfg > 16;
-    bool all_blk8_pool  = all_need_index && amortize_indexer && tokens_per_lane >= 2 &&
-                          tokens_per_lane <= 8 && top_k_cfg > 16;
+    bool all_hier       = all_need_index && qsa_hier64_16 && (tokens_per_lane == 1) && top_k_cfg > 16;
     bool all_unpooled_1 = all_need_index && (tokens_per_lane == 1);
-    if (all_hier || all_blk8_pool || all_unpooled_1) {
+    if (all_hier || all_unpooled_1) {
         for (std::int32_t b = 0; b < lanes; ++b) {
             const std::int32_t pos = positions[b];
             const std::int32_t n   = pos + tokens_per_lane;
@@ -1106,20 +1131,18 @@ void dsa_batch_cache_and_attend(const Config& c, std::int32_t lanes, std::int32_
             if (pos < 0 || n > cap) {
                 throw std::invalid_argument("nemochonk decode: DSA cache overflow");
             }
-            if (n <= top_k_cfg || (all_blk8_pool && pos < (top_k_cfg - 8))) {
+            if (n <= top_k_cfg) {
                 all_hier       = false;
-                all_blk8_pool  = false;
                 all_unpooled_1 = false;
                 break;
             }
             if (all_hier && (n < kHierMinN || pos < k_coarse_cfg * kCoarseGroup ||
-                             layer_states[b]->ik_coarse.data == nullptr ||
-                             (!amortize_indexer && tokens_per_lane > 1))) {
+                             layer_states[b]->ik_coarse.data == nullptr)) {
                 all_hier = false;
             }
         }
     }
-    if (all_hier || all_blk8_pool || all_unpooled_1) {
+    if (all_hier || all_unpooled_1) {
         if (!qsa_prepare_fused) {
             for (std::int32_t b = 0; b < lanes; ++b) {
                 LayerDecodeState& ls   = *layer_states[b];
@@ -1168,7 +1191,7 @@ void dsa_batch_cache_and_attend(const Config& c, std::int32_t lanes, std::int32_
                 fdesc.n[b]            = pos + tokens_per_lane;
                 fdesc.start_pos[b]    = pos;
             }
-            const std::int32_t k_pool = (tokens_per_lane == 1) ? (top_k_cfg - 1) : (top_k_cfg - 8);
+            const std::int32_t k_pool = top_k_cfg - 1;
             const std::int32_t n_cand = k_coarse_cfg * kCoarseGroup + kCoarseGroup;
             Tensor iq_blk_all         = dsa_arena.alloc(DType::BF16, {id, ih, lanes});
             Tensor iw_blk_all         = dsa_arena.alloc(DType::BF16, {ih, lanes});
@@ -1200,9 +1223,7 @@ void dsa_batch_cache_and_attend(const Config& c, std::int32_t lanes, std::int32_
             return;
         }
 
-        const std::int32_t k_sel = all_blk8_pool ? (top_k_cfg - 8) : top_k_cfg;
-        Tensor idx_blk_all = all_blk8_pool ? dsa_arena.alloc(DType::I32, {k_sel, lanes})
-                                           : Tensor(d_idx, DType::I32, {k_sel, lanes});
+        Tensor idx_blk_all(d_idx, DType::I32, {top_k_cfg, lanes});
         Tensor iq_blk_all  = dsa_arena.alloc(DType::BF16, {id, ih, lanes});
         Tensor iw_blk_all  = dsa_arena.alloc(DType::BF16, {ih, lanes});
         Tensor lens_all(d_lens, DType::I32, {lanes});
@@ -1220,19 +1241,10 @@ void dsa_batch_cache_and_attend(const Config& c, std::int32_t lanes, std::int32_
         Tensor scores_all(d_scores, DType::FP32, {max_n, lanes});
         ops::indexer_scores_batch(lanes, iq_blk_all, idesc, iw_blk_all, scores_all, ih, id,
                                   wts_scale, fp8_ik, max_n, stream);
-        ops::indexer_topk(scores_all, lens_all, nullptr, idx_blk_all, k_sel, 0, stream, &dsa_arena);
-        if (all_blk8_pool) {
-            Tensor idx_all(d_idx, DType::I32, {top_k_cfg, lanes * tokens_per_lane});
-            ops::indexer_broadcast_blk8_idx_batch(lanes, tokens_per_lane, idx_blk_all, idx_all,
-                                                  idesc, stream);
-            ops::dsa_attention_batched(lanes, tokens_per_lane, q3_all, adesc, &idx_all, out3_all,
-                                       attn_scale, fp8_kv, batch_split_attention, dsa_arena,
-                                       stream);
-        } else {
-            ops::dsa_attention_batched(lanes, tokens_per_lane, q3_all, adesc, &idx_blk_all,
-                                       out3_all, attn_scale, fp8_kv, batch_split_attention,
-                                       dsa_arena, stream);
-        }
+        ops::indexer_topk(scores_all, lens_all, nullptr, idx_blk_all, top_k_cfg, 0, stream,
+                          &dsa_arena);
+        ops::dsa_attention_batched(lanes, tokens_per_lane, q3_all, adesc, &idx_blk_all, out3_all,
+                                   attn_scale, fp8_kv, batch_split_attention, dsa_arena, stream);
         return;
     }
 
@@ -1289,12 +1301,8 @@ void dsa_batch_cache_and_attend(const Config& c, std::int32_t lanes, std::int32_
                 tokens_per_lane <= reuse_win && pos >= (top_k - reuse_win);
             const bool can_hier =
                 lane_tree_masks == nullptr && qsa_hier64_16 && ls.ik_coarse.data != nullptr &&
-                n >= kHierMinN && pos >= k_coarse_cfg * kCoarseGroup && tokens_per_lane <= 8 &&
-                top_k > 16 && (tokens_per_lane == 1 || amortize_indexer);
-            const bool can_blk8_pool =
-                lane_tree_masks == nullptr && amortize_indexer &&
-                tokens_per_lane >= 2 && tokens_per_lane <= 8 &&
-                top_k > 16 && pos >= (top_k - 8);
+                n >= kHierMinN && pos >= k_coarse_cfg * kCoarseGroup &&
+                (tokens_per_lane == 1) && top_k > 16;
             if (can_reuse) {
                 const bool hit =
                     ls.cached_idx_pos >= 0 && pos >= ls.cached_idx_pos && ls.cached_idx_k > 0 &&
@@ -1327,7 +1335,7 @@ void dsa_batch_cache_and_attend(const Config& c, std::int32_t lanes, std::int32_
                 ensure_decode_ik_coarse(ls, pos);
                 const std::int32_t n_coarse = pos / kCoarseGroup;
                 const std::int32_t n_cand   = k_coarse_cfg * kCoarseGroup + kCoarseGroup;
-                const std::int32_t k_pool   = (tokens_per_lane == 1) ? (top_k - 1) : (top_k - 8);
+                const std::int32_t k_pool   = top_k - 1;
                 Tensor iq3  = rec.iq.slice(1, off, tokens_per_lane).view({id, ih, tokens_per_lane});
                 Tensor iw_b = rec.iw.slice(1, off, tokens_per_lane);
                 Tensor ik_c = ls.ik_cache.slice(1, 0, n);
@@ -1356,28 +1364,6 @@ void dsa_batch_cache_and_attend(const Config& c, std::int32_t lanes, std::int32_
                 Tensor idx(lane_idx, DType::I32, {top_k, tokens_per_lane});
                 ops::indexer_broadcast_blk8_idx(idx_blk, idx, pos, stream, &coarse_idx,
                                                 kCoarseGroup);
-                ops::dsa_attention_maybe_sparse(q3, k_c, v_c, &idx, pos, out3, attn_scale, stream,
-                                                &dsa_arena, ks_p, vs_p, batch_split_attention,
-                                                lane_tree_masks);
-            } else if (can_blk8_pool) {
-                auto pscope = dsa_arena.scope();
-                const std::int32_t k_pool = top_k - 8;
-                Tensor iq3  = rec.iq.slice(1, off, tokens_per_lane).view({id, ih, tokens_per_lane});
-                Tensor iw_b = rec.iw.slice(1, off, tokens_per_lane);
-                Tensor ik_c = ls.ik_cache.slice(1, 0, n);
-                const bool fp8_ik = (ls.ik_cache.dtype == DType::FP8_E4M3FN);
-                Tensor iks_c      = fp8_ik ? ls.ik_scales.slice(0, 0, n) : Tensor{};
-                Tensor iq_blk  = dsa_arena.alloc(DType::BF16, {id, ih, 1});
-                Tensor iw_blk  = dsa_arena.alloc(DType::BF16, {ih, 1});
-                Tensor len_blk(lane_lens, DType::I32, {1});
-                Tensor idx_blk = dsa_arena.alloc(DType::I32, {k_pool, 1});
-                ops::indexer_pool_q_blk8(iq3, iw_b, iq_blk, iw_blk, len_blk, pos, stream);
-                Tensor scores(lane_scores, DType::FP32, {n, 1});
-                ops::indexer_scores(iq_blk, ik_c, iw_blk, scores, ih, id, wts_scale, stream,
-                                    fp8_ik ? &iks_c : nullptr);
-                ops::indexer_topk(scores, len_blk, nullptr, idx_blk, k_pool, 0, stream, &dsa_arena);
-                Tensor idx(lane_idx, DType::I32, {top_k, tokens_per_lane});
-                ops::indexer_broadcast_blk8_idx(idx_blk, idx, pos, stream);
                 ops::dsa_attention_maybe_sparse(q3, k_c, v_c, &idx, pos, out3, attn_scale, stream,
                                                 &dsa_arena, ks_p, vs_p, batch_split_attention,
                                                 lane_tree_masks);
@@ -1474,7 +1460,8 @@ void build_gdp_ptr_table(const Config& c, std::int32_t lanes, SequenceState* con
 void build_dsa_desc_table(const Config& c, std::int32_t lanes, std::int32_t tokens_per_lane,
                           SequenceState* const* states, std::int32_t dsa_layers,
                           ops::DsaGraphLayerDesc* d_descs, cudaStream_t stream,
-                          ops::DsaGraphLayerDesc* h_pinned, bool ensure_coarse = false) {
+                          ops::DsaGraphLayerDesc* h_pinned, bool ensure_coarse = false,
+                          std::int32_t valid_tokens_per_lane = 0, bool replicate_subblocks = false) {
     if (dsa_layers <= 0 || d_descs == nullptr || h_pinned == nullptr) return;
     const auto& t = c.text;
     constexpr std::int32_t kCoarseGroup = 8;
@@ -1513,10 +1500,10 @@ void build_dsa_desc_table(const Config& c, std::int32_t lanes, std::int32_t toke
             desc.start_pos[b]     = pos;
             desc.n[b]             = pos + tokens_per_lane;
             desc.n_coarse[b]      = pos / kCoarseGroup;
+            desc.valid_tokens[b]  = valid_tokens_per_lane;
         }
-        if (lanes == 1 && tokens_per_lane > 8) {
-            const std::int32_t sub_blocks =
-                std::min<std::int32_t>(ops::DsaGraphLayerDesc::kMaxLanes, (tokens_per_lane + 7) / 8);
+        if (replicate_subblocks && lanes == 1 && tokens_per_lane > 8) {
+            const std::int32_t sub_blocks = ops::dsa_subblock_count(lanes, tokens_per_lane);
             for (std::int32_t s = 1; s < sub_blocks; ++s) {
                 desc.k_ptr[s]         = desc.k_ptr[0];
                 desc.v_ptr[s]         = desc.v_ptr[0];
@@ -1528,6 +1515,7 @@ void build_dsa_desc_table(const Config& c, std::int32_t lanes, std::int32_t toke
                 desc.start_pos[s]     = desc.start_pos[0];
                 desc.n[s]             = desc.n[0];
                 desc.n_coarse[s]      = desc.n_coarse[0];
+                desc.valid_tokens[s]  = desc.valid_tokens[0];
             }
         }
     }
@@ -1684,7 +1672,8 @@ BatchDsaGraphPlan plan_batch_dsa_graph_mode(const Config& c, std::int32_t lanes,
                                             std::int32_t tokens_per_lane,
                                             SequenceState* const* states,
                                             const ForwardFastPaths& fast,
-                                            bool has_tree_masks) noexcept {
+                                            bool has_tree_masks,
+                                            bool allow_subblock_pool) noexcept {
     const auto& t = c.text;
     const std::int32_t max_tpl = has_tree_masks ? 16 : 64;
     if (!fast.qsa_prepare_fused || lanes <= 0 || lanes > ops::DsaGraphLayerDesc::kMaxLanes ||
@@ -1733,11 +1722,13 @@ BatchDsaGraphPlan plan_batch_dsa_graph_mode(const Config& c, std::int32_t lanes,
                                               ((static_cast<std::int64_t>(max_n) + 65535) / 65536) *
                                               65536))))));
 
-    const bool can_subblock_pool  = (lanes == 1 && tokens_per_lane > 8 && tokens_per_lane <= 64);
+    const bool can_subblock_pool =
+        allow_subblock_pool && (lanes == 1 && tokens_per_lane > 8 && tokens_per_lane <= 64);
     const std::int32_t local_tail = can_subblock_pool ? tokens_per_lane : 8;
 
-    // Mode 2: Hierarchical QsaHier64_16
-    if (!has_tree_masks && fast.qsa_hier64_16 && (tokens_per_lane <= 8 || can_subblock_pool) &&
+    // Mode 2: Opt-in Hierarchical QsaHier64_16 (only T == 1 or explicit wide n-gram sub-block
+    // verify where tok 0 is isolated in blk 0; neural drafts never enter Mode 2).
+    if (!has_tree_masks && fast.qsa_hier64_16 && (tokens_per_lane == 1 || can_subblock_pool) &&
         top_k > local_tail && (tokens_per_lane == 1 || fast.qsa_blk8_pool)) {
         constexpr std::int32_t kCoarseGroup = 8;
         const std::int32_t kHierMinN        = dsa_decode_hier_min_n();
@@ -1768,14 +1759,15 @@ BatchDsaGraphPlan plan_batch_dsa_graph_mode(const Config& c, std::int32_t lanes,
         }
     }
 
-    // Mode 3: Pooled QsaBlk8Pool (tokens_per_lane in [2, 8] or single-lane 8-token sub-blocks up
-    // to 64) or batched unpooled T == 1 (lanes > 1)
+    // Mode 3: Batched unpooled T == 1 (lanes > 1) or single-lane wide n-gram sub-block pool
+    // (lanes == 1, tokens_per_lane in (8, 64] with valid_tokens padding mask). Speculative
+    // verify with tokens_per_lane in [2, 8] falls through to Mode 4 (exact per-token unpooled
+    // indexing) so rejected drafts never contaminate tok 0's key selection.
     if (!has_tree_masks &&
         ((lanes > 1 && tokens_per_lane == 1) ||
-         (fast.qsa_blk8_pool && tokens_per_lane >= 2 &&
-          (tokens_per_lane <= 8 || can_subblock_pool) && top_k > local_tail))) {
+         (fast.qsa_blk8_pool && can_subblock_pool && top_k > local_tail))) {
         bool pool_ok = true;
-        if (tokens_per_lane >= 2) {
+        if (can_subblock_pool) {
             for (std::int32_t b = 0; b < lanes; ++b) {
                 if (states[b]->position < top_k - local_tail) {
                     pool_ok = false;
@@ -1786,7 +1778,8 @@ BatchDsaGraphPlan plan_batch_dsa_graph_mode(const Config& c, std::int32_t lanes,
         if (pool_ok) { return {.mode = 3, .param = bucket_n}; }
     }
 
-    // Mode 4: Unpooled per-token sparse DSA (including Tree-DFlash2 tree_masks != nullptr)
+    // Mode 4: Unpooled per-token exact sparse DSA (speculative verify T in [2, 8], single-lane
+    // T == 1, and Tree-DFlash2 with tree_masks != nullptr).
     return {.mode = 4, .param = bucket_n};
 }
 
@@ -1799,7 +1792,8 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
                          BatchDecodeGraph* graph, const ForwardFastPaths& fast,
                          const DFlashFeatureSink* features, CompactHeadOutput* compact_out,
                          const Tensor* tree_rows, const Tensor* tree_masks,
-                         std::uint64_t lead_token_mask, NemoChonkExpertCache* expert_cache) {
+                         std::uint64_t lead_token_mask, NemoChonkExpertCache* expert_cache,
+                         std::int32_t valid_tokens_per_lane, bool allow_subblock_pool) {
     if (p.has_offloaded_experts && expert_cache == nullptr) {
         throw std::invalid_argument("nemochonk batch_trunk_forward: offloaded experts require an expert cache");
     }
@@ -1862,19 +1856,20 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
     }
 
     const bool has_tree_masks = (tree_masks != nullptr && tree_masks->data != nullptr);
-    const BatchDsaGraphPlan dsa_plan =
-        plan_batch_dsa_graph_mode(c, lanes, tokens_per_lane, states, fast, has_tree_masks);
-    const bool subblock_pool     = (lanes == 1 && tokens_per_lane > 8);
-    const std::int32_t q_blocks  = subblock_pool ? ((tokens_per_lane + 7) / 8) : lanes;
+    const BatchDsaGraphPlan dsa_plan = plan_batch_dsa_graph_mode(
+        c, lanes, tokens_per_lane, states, fast, has_tree_masks, allow_subblock_pool);
+    const bool subblock_pool =
+        allow_subblock_pool && (lanes == 1 && tokens_per_lane > 8) &&
+        (dsa_plan.mode == 2 || dsa_plan.mode == 3);
+    const std::int32_t q_blocks =
+        subblock_pool ? ops::dsa_subblock_count(lanes, tokens_per_lane) : lanes;
     // Modes 1 and 2 never touch d_scores.
     const std::int32_t score_cols =
         (dsa_plan.mode == 1 || dsa_plan.mode == 2) ? 1
                                                    : ((dsa_plan.mode == 3) ? q_blocks : tokens);
     const std::int32_t scratch_cap = [&]() -> std::int32_t {
         if (dsa_plan.mode == 1 || dsa_plan.mode == 2) { return 1; }
-        if (dsa_plan.mode == 3 || (dsa_plan.mode == 4 && tokens <= 16)) {
-            return std::max(max_cap, dsa_plan.param);
-        }
+        if (dsa_plan.mode == 3) { return std::max(max_cap, dsa_plan.param); }
         if (dsa_plan.mode == 4) { return dsa_plan.param; }
         // Mode 0 (segmented fallback / --reproducible): scale in 16K chunks instead of jumping
         // straight to max_cap * 64 (~128 MiB at 512K context).
@@ -1895,8 +1890,12 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
         auto& g_dsa    = g.shared != nullptr ? *g.shared->dsa_arena : *g.dsa_arena;
         build_gdp_ptr_table(c, lanes, states, replays, gdp_layers, g_gdp, stream, h_gdp);
         if (g.dsa_graph_mode >= 1) {
+            const bool g_subblock =
+                allow_subblock_pool && (lanes == 1 && tokens_per_lane > 8) &&
+                (g.dsa_graph_mode == 2 || g.dsa_graph_mode == 3);
             build_dsa_desc_table(c, lanes, tokens_per_lane, states, dsa_layers, d_dsa, stream,
-                                 h_dsa, /*ensure_coarse=*/(g.dsa_graph_mode == 2));
+                                 h_dsa, /*ensure_coarse=*/(g.dsa_graph_mode == 2),
+                                 valid_tokens_per_lane, g_subblock);
             if (cudaGraphLaunch(g.segments[0], stream) != cudaSuccess) {
                 throw std::runtime_error("nemochonk batch graph: monolithic launch failed");
             }
@@ -1978,7 +1977,8 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
         build_gdp_ptr_table(c, lanes, states, replays, gdp_layers, g_gdp, stream, h_gdp);
         if (dsa_plan.mode >= 1) {
             build_dsa_desc_table(c, lanes, tokens_per_lane, states, dsa_layers, d_dsa, stream,
-                                 h_dsa, /*ensure_coarse=*/(dsa_plan.mode == 2));
+                                 h_dsa, /*ensure_coarse=*/(dsa_plan.mode == 2),
+                                 valid_tokens_per_lane, subblock_pool);
         }
 
         graph->params                 = &p;
@@ -2152,22 +2152,42 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
                                 ops::indexer_scores_gathered_batch_device(
                                     q_blocks, iq_blk_all, d_layer_desc, iw_blk_all, coarse_idx,
                                     kCoarseGroup, fine_scores, ih, id, wts_scale, fp8_ik, stream);
-                                Tensor idx_blk_all = ga.alloc(DType::I32, {k_pool, q_blocks});
-                                ops::indexer_topk(fine_scores, fine_lens, nullptr, idx_blk_all,
-                                                  k_pool, 0, stream, &ga);
                                 Tensor idx_all(g_idx, DType::I32, {top_k_cfg, tokens});
-                                ops::indexer_broadcast_blk8_idx_batch_device(
-                                    lanes, tokens_per_lane, idx_blk_all, idx_all, d_layer_desc,
-                                    stream, &coarse_idx, kCoarseGroup);
+                                if (subblock_pool) {
+                                    // Isolate tok 0 (blk 0) with full top_k - 1 historical keys + pos0.
+                                    Tensor fine_scores_t0 = fine_scores.slice(1, 0, 1);
+                                    Tensor fine_lens_t0   = fine_lens.slice(0, 0, 1);
+                                    Tensor coarse_idx_t0  = coarse_idx.slice(1, 0, 1);
+                                    Tensor idx_blk_t0     = ga.alloc(DType::I32, {top_k_cfg - 1, 1});
+                                    Tensor idx_t0         = idx_all.slice(1, 0, 1);
+                                    ops::indexer_topk(fine_scores_t0, fine_lens_t0, nullptr,
+                                                      idx_blk_t0, top_k_cfg - 1, 0, stream, &ga);
+                                    ops::indexer_broadcast_blk8_idx_batch_device(
+                                        1, 1, idx_blk_t0, idx_t0, d_layer_desc, stream,
+                                        &coarse_idx_t0, kCoarseGroup);
+                                    Tensor fine_scores_d = fine_scores.slice(1, 1, q_blocks - 1);
+                                    Tensor fine_lens_d   = fine_lens.slice(0, 1, q_blocks - 1);
+                                    Tensor idx_blk_all   = ga.alloc(DType::I32, {k_pool, q_blocks});
+                                    Tensor idx_blk_d     = idx_blk_all.slice(1, 1, q_blocks - 1);
+                                    ops::indexer_topk(fine_scores_d, fine_lens_d, nullptr,
+                                                      idx_blk_d, k_pool, 0, stream, &ga);
+                                    ops::indexer_broadcast_blk8_idx_batch_device(
+                                        lanes, tokens_per_lane, idx_blk_all, idx_all, d_layer_desc,
+                                        stream, &coarse_idx, kCoarseGroup, /*skip_tok0=*/true);
+                                } else {
+                                    Tensor idx_blk_all = ga.alloc(DType::I32, {k_pool, q_blocks});
+                                    ops::indexer_topk(fine_scores, fine_lens, nullptr, idx_blk_all,
+                                                      k_pool, 0, stream, &ga);
+                                    ops::indexer_broadcast_blk8_idx_batch_device(
+                                        lanes, tokens_per_lane, idx_blk_all, idx_all, d_layer_desc,
+                                        stream, &coarse_idx, kCoarseGroup);
+                                }
                                 ops::dsa_attention_batched_device(
                                     lanes, tokens_per_lane, q3_all, d_layer_desc, &idx_all,
                                     out3_all, attn_scale, fp8_kv, fast.batch_split_attention,
                                     sparse_splits, ga, stream, tm_dev);
                             } else if (dsa_plan.mode == 3) {
                                 const std::int32_t bucket_n = dsa_plan.param;
-                                const bool blk8_pool        = (tokens_per_lane >= 2);
-                                const std::int32_t k_sel =
-                                    blk8_pool ? (top_k_cfg - local_tail) : top_k_cfg;
                                 Tensor iq_blk_all  = ga.alloc(DType::BF16, {id, ih, q_blocks});
                                 Tensor iw_blk_all  = ga.alloc(DType::BF16, {ih, q_blocks});
                                 Tensor lens_all(g_lens, DType::I32, {q_blocks});
@@ -2179,21 +2199,33 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
                                     q_blocks, iq_blk_all, d_layer_desc, /*use_coarse=*/false,
                                     iw_blk_all, scores_all, ih, id, wts_scale, fp8_ik, bucket_n,
                                     stream);
-                                Tensor idx_blk_all =
-                                    blk8_pool ? ga.alloc(DType::I32, {k_sel, q_blocks})
-                                              : Tensor(g_idx, DType::I32, {k_sel, q_blocks});
-                                ops::indexer_topk(scores_all, lens_all, nullptr, idx_blk_all, k_sel,
-                                                  0, stream, &ga);
-                                if (blk8_pool) {
+                                if (subblock_pool) {
+                                    // Exact full top_k (2048/2048) for isolated tok 0 (blk 0),
+                                    // sub-block pooled top-k for wide n-gram drafts (blk 1..q-1).
+                                    const std::int32_t k_sel = top_k_cfg - local_tail;
                                     Tensor idx_all(g_idx, DType::I32, {top_k_cfg, tokens});
+                                    Tensor scores_t0   = scores_all.slice(1, 0, 1);
+                                    Tensor lens_t0     = lens_all.slice(0, 0, 1);
+                                    Tensor idx_t0      = idx_all.slice(1, 0, 1);
+                                    ops::indexer_topk(scores_t0, lens_t0, nullptr, idx_t0,
+                                                      top_k_cfg, 0, stream, &ga);
+                                    Tensor scores_d    = scores_all.slice(1, 1, q_blocks - 1);
+                                    Tensor lens_d      = lens_all.slice(0, 1, q_blocks - 1);
+                                    Tensor idx_blk_all = ga.alloc(DType::I32, {k_sel, q_blocks});
+                                    Tensor idx_blk_d   = idx_blk_all.slice(1, 1, q_blocks - 1);
+                                    ops::indexer_topk(scores_d, lens_d, nullptr, idx_blk_d, k_sel,
+                                                      0, stream, &ga);
                                     ops::indexer_broadcast_blk8_idx_batch_device(
                                         lanes, tokens_per_lane, idx_blk_all, idx_all, d_layer_desc,
-                                        stream);
+                                        stream, nullptr, 0, /*skip_tok0=*/true);
                                     ops::dsa_attention_batched_device(
                                         lanes, tokens_per_lane, q3_all, d_layer_desc, &idx_all,
                                         out3_all, attn_scale, fp8_kv, fast.batch_split_attention,
                                         sparse_splits, ga, stream, tm_dev);
                                 } else {
+                                    Tensor idx_blk_all(g_idx, DType::I32, {top_k_cfg, q_blocks});
+                                    ops::indexer_topk(scores_all, lens_all, nullptr, idx_blk_all,
+                                                      top_k_cfg, 0, stream, &ga);
                                     ops::dsa_attention_batched_device(
                                         lanes, tokens_per_lane, q3_all, d_layer_desc, &idx_blk_all,
                                         out3_all, attn_scale, fp8_kv, fast.batch_split_attention,
@@ -2598,6 +2630,7 @@ void compact_dsa_tree_kv(const Config& c, SequenceState& state, std::int32_t sta
             throw std::invalid_argument("nemochonk compact_dsa_tree_kv: too many DSA layers");
         }
         auto& ls               = state.layers[layer];
+        ls.invalidate_ik_coarse_from(start_pos);
         fp8_kv                 = (ls.k_cache.dtype == DType::FP8_E4M3FN);
         fp8_ik                 = (ls.ik_cache.dtype == DType::FP8_E4M3FN);
         targets.k_base[dsa_count]   = ls.k_cache.data;
@@ -2654,6 +2687,7 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
         if (positions[b] < 0 || positions[b] >= states[b]->capacity) {
             throw std::invalid_argument("nemochonk mtp_step_batch: position outside capacity");
         }
+        states[b]->mtp.invalidate_ik_coarse_from(positions[b]);
     }
     const bool use_side  = (moe_side != nullptr && moe_side->enabled && moe_side->stream != nullptr &&
                             moe_side->arena != nullptr);
@@ -2683,7 +2717,7 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
         return (v >= 0 && v <= 1048576) ? v : 65536;
     }();
     const std::int32_t mtp_eff_topk = fast.screened_lm_head ? s_mtp_moe_topk : 0;
-    const float mtp_eff_mass_cap    = fast.screened_lm_head ? s_mtp_moe_mass_cap : -1.0F;
+    const float mtp_eff_mass_cap    = fast.screened_lm_head ? s_mtp_moe_mass_cap : 0.0F;
     const std::int32_t mtp_scan_rows =
         (fast.screened_lm_head && use_tiered_mtp) ? s_mtp_shortlist_rows : 0;
 
@@ -3123,6 +3157,7 @@ void mtp_append_history(const Parameters& p, const Config& c, const Tensor& next
     Tensor k = project(ml.attention.wk, attn_in, tokens, arena, stream, fast);
     Tensor v = project(ml.attention.wv, attn_in, tokens, arena, stream, fast);
     Tensor ik_raw = project(ml.indexer.wk, attn_in, tokens, arena, stream, fast);
+    state.mtp.invalidate_ik_coarse_from(start_pos);
     if (fast.qsa_prepare_fused) {
         Tensor k_dst  = state.mtp.k_cache.slice(1, start_pos, tokens);
         Tensor v_dst  = state.mtp.v_cache.slice(1, start_pos, tokens);
@@ -3217,6 +3252,7 @@ void mtp_append_history_batch(const Parameters& p, const Config& c, std::int32_t
         if (pos < 0 || pos + cnt > cap) {
             throw std::invalid_argument("nemochonk mtp_append_history_batch: cache overflow");
         }
+        st.mtp.invalidate_ik_coarse_from(pos);
         Tensor k_s  = k.slice(1, col_off, cnt);
         Tensor v_s  = v.slice(1, col_off, cnt);
         Tensor ik_s = ik_raw.slice(1, col_off, cnt);

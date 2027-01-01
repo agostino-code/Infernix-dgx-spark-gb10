@@ -110,6 +110,23 @@ void indexer_broadcast_blk8_idx_batch(std::int32_t lanes, std::int32_t tokens_pe
                                       const Tensor* coarse_idx = nullptr,
                                       std::int32_t coarse_group = 0);
 
+// Sub-block layout for single-lane wide verify (lanes == 1, tokens_per_lane in (8, 64]):
+// block 0 holds tok 0 alone (uncontaminated exact query), and blocks 1..num_blks-1 partition
+// draft tokens [1..tokens_per_lane-1] into width-8 (T <= 57) or width-9 (T in [58, 64]) blocks,
+// fitting within DsaGraphLayerDesc::kMaxLanes == 8 for all T <= 64.
+[[nodiscard]] constexpr std::int32_t dsa_subblock_width(std::int32_t tokens_per_lane) noexcept {
+    return (tokens_per_lane <= 57) ? 8 : 9;
+}
+
+[[nodiscard]] constexpr std::int32_t dsa_subblock_count(std::int32_t lanes,
+                                                        std::int32_t tokens_per_lane) noexcept {
+    if (lanes == 1 && tokens_per_lane > 8) {
+        const std::int32_t sub_w = dsa_subblock_width(tokens_per_lane);
+        return 1 + (tokens_per_lane - 1 + sub_w - 1) / sub_w;
+    }
+    return lanes;
+}
+
 // Device-descriptor variants for monolithic CUDA-Graph-captured sparse/hierarchical/tree DSA.
 void indexer_pool_q_blk8_batch_device(std::int32_t lanes, std::int32_t tokens_per_lane,
                                       const Tensor& q, const Tensor& wts, Tensor& q_blk,
@@ -139,7 +156,8 @@ void indexer_broadcast_blk8_idx_batch_device(std::int32_t lanes, std::int32_t to
                                              const DsaGraphLayerDesc* d_desc,
                                              cudaStream_t stream = nullptr,
                                              const Tensor* coarse_idx = nullptr,
-                                             std::int32_t coarse_group = 0);
+                                             std::int32_t coarse_group = 0,
+                                             bool skip_tok0 = false);
 
 void indexer_scores_unpooled_batch_device(std::int32_t lanes, std::int32_t tokens_per_lane,
                                           const Tensor& q, const DsaGraphLayerDesc* d_desc,

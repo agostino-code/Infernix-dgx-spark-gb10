@@ -97,7 +97,8 @@ struct BatchDsaGraphPlan {
                                                           std::int32_t tokens_per_lane,
                                                           SequenceState* const* states,
                                                           const ForwardFastPaths& fast,
-                                                          bool has_tree_masks = false) noexcept;
+                                                          bool has_tree_masks = false,
+                                                          bool allow_subblock_pool = false) noexcept;
 
 void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lanes,
                          std::int32_t tokens_per_lane, const Tensor& ids, Tensor& hidden,
@@ -112,7 +113,9 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
                          const Tensor* tree_rows = nullptr,
                          const Tensor* tree_masks = nullptr,
                          std::uint64_t lead_token_mask = 0ULL,
-                         NemoChonkExpertCache* expert_cache = nullptr);
+                         NemoChonkExpertCache* expert_cache = nullptr,
+                         std::int32_t valid_tokens_per_lane = 0,
+                         bool allow_subblock_pool = false);
 
 // Commit `kept` verified tokens from `*replay` onto all GDP layers' live states in one batch.
 void commit_gdp_replay(const GdpReplayRecord& replay, std::int32_t kept, cudaStream_t stream);

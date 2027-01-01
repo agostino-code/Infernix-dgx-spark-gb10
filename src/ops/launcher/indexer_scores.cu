@@ -258,7 +258,7 @@ void indexer_pool_q_blk8_batch_device_launch(std::int32_t lanes, std::int32_t to
                                              Tensor* coarse_len_blk, std::int32_t coarse_group,
                                              Tensor* fine_len_blk, std::int32_t fine_cand) {
     const std::int32_t d        = q.ne[0], h = q.ne[1];
-    const std::int32_t num_blks = (lanes == 1 && tokens_per_lane > 8) ? ((tokens_per_lane + 7) / 8) : lanes;
+    const std::int32_t num_blks = dsa_subblock_count(lanes, tokens_per_lane);
     indexer_pool_q_blk8_batch_device_kernel<<<static_cast<std::uint32_t>(num_blks), 128, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(q.data), static_cast<const __nv_bfloat16*>(wts.data),
         static_cast<__nv_bfloat16*>(q_blk.data), static_cast<__nv_bfloat16*>(wts_blk.data),
@@ -314,7 +314,7 @@ void indexer_broadcast_blk8_idx_batch_device_launch(std::int32_t lanes, std::int
                                                     const Tensor& idx_blk, Tensor& out_idx,
                                                     const DsaGraphLayerDesc* d_desc,
                                                     cudaStream_t stream, const Tensor* coarse_idx,
-                                                    std::int32_t coarse_group) {
+                                                    std::int32_t coarse_group, bool skip_tok0) {
     const std::int32_t k_pool = idx_blk.ne[0];
     const std::int32_t top_k  = out_idx.ne[0];
     const dim3 grid(static_cast<std::uint32_t>(tokens_per_lane),
@@ -324,12 +324,12 @@ void indexer_broadcast_blk8_idx_batch_device_launch(std::int32_t lanes, std::int
             static_cast<const std::int32_t*>(idx_blk.data),
             static_cast<const std::int32_t*>(coarse_idx->data), coarse_idx->ne[0], coarse_group,
             static_cast<std::int32_t*>(out_idx.data), d_desc, top_k, k_pool, tokens_per_lane,
-            lanes);
+            lanes, skip_tok0);
     } else {
         indexer_broadcast_blk8_idx_batch_device_kernel<false><<<grid, 256, 0, stream>>>(
             static_cast<const std::int32_t*>(idx_blk.data), nullptr, 0, 0,
             static_cast<std::int32_t*>(out_idx.data), d_desc, top_k, k_pool, tokens_per_lane,
-            lanes);
+            lanes, skip_tok0);
     }
     CUDA_CHECK(cudaGetLastError());
 }

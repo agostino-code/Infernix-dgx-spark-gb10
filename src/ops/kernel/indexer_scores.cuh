@@ -1028,18 +1028,36 @@ static __global__ void __launch_bounds__(128)
                                             const DsaGraphLayerDesc* __restrict__ d_desc,
                                             std::int32_t head_dim, std::int32_t heads,
                                             std::int32_t tokens_per_lane, std::int32_t lanes) {
-    const bool subblock_mode = (lanes == 1 && tokens_per_lane > 8);
-    const std::int32_t num_blks = subblock_mode ? ((tokens_per_lane + 7) >> 3) : lanes;
+    const bool subblock_mode    = (lanes == 1 && tokens_per_lane > 8);
+    const std::int32_t sub_w    = (tokens_per_lane <= 57) ? 8 : 9;
+    const std::int32_t num_blks =
+        subblock_mode ? (1 + (tokens_per_lane - 1 + sub_w - 1) / sub_w) : lanes;
     const std::int32_t blk      = static_cast<std::int32_t>(blockIdx.x);
     if (blk >= num_blks) return;
-    const std::int32_t t0  = subblock_mode ? (blk * 8) : (blk * tokens_per_lane);
-    const std::int32_t t1  = subblock_mode ? min(tokens_per_lane, t0 + 8) : (t0 + tokens_per_lane);
+    const std::int32_t desc_valid = d_desc->valid_tokens[subblock_mode ? 0 : blk];
+    const std::int32_t valid_lim =
+        (desc_valid > 0 && desc_valid < tokens_per_lane) ? desc_valid : tokens_per_lane;
+    std::int32_t t0 = 0;
+    std::int32_t t1 = 1;
+    if (subblock_mode) {
+        if (blk == 0) {
+            // Isolate tok 0 in its own block so draft/padding tokens never contaminate tok 0.
+            t0 = 0;
+            t1 = 1;
+        } else {
+            t0 = 1 + (blk - 1) * sub_w;
+            t1 = max(t0 + 1, min(valid_lim, t0 + sub_w));
+        }
+    } else {
+        t0 = blk * tokens_per_lane;
+        t1 = t0 + valid_lim;
+    }
     const float inv_cnt    = 1.0F / static_cast<float>(t1 - t0);
     const std::int32_t tid = static_cast<std::int32_t>(threadIdx.x);
     const std::int32_t pos = d_desc->start_pos[subblock_mode ? 0 : blk];
 
     if (tid == 0) {
-        len_blk[blk] = (tokens_per_lane == 1) ? (pos + 1) : pos;
+        len_blk[blk] = (tokens_per_lane == 1 || (subblock_mode && blk == 0)) ? (pos + 1) : pos;
         if (coarse_len_blk != nullptr && coarse_group > 0) {
             coarse_len_blk[blk] = pos / coarse_group;
         }
@@ -1347,10 +1365,10 @@ __global__ void __launch_bounds__(256)
                                                    const DsaGraphLayerDesc* __restrict__ d_desc,
                                                    std::int32_t top_k, std::int32_t k_pool,
                                                    std::int32_t tokens_per_lane,
-                                                   std::int32_t lanes) {
+                                                   std::int32_t lanes, bool skip_tok0 = false) {
     const std::int32_t r = static_cast<std::int32_t>(blockIdx.x);
     const std::int32_t b = static_cast<std::int32_t>(blockIdx.y);
-    if (r >= tokens_per_lane || b >= lanes) return;
+    if (r >= tokens_per_lane || b >= lanes || (skip_tok0 && r == 0)) return;
     const std::int32_t pos0       = d_desc->start_pos[b];
     const std::int32_t causal_len = pos0 + r + 1;
     std::int32_t* dst =
@@ -1363,7 +1381,9 @@ __global__ void __launch_bounds__(256)
         return;
     }
 
-    const std::int32_t blk_idx = (lanes == 1 && tokens_per_lane > 8) ? (r >> 3) : b;
+    const std::int32_t sub_w = (tokens_per_lane <= 57) ? 8 : 9;
+    const std::int32_t blk_idx =
+        (lanes == 1 && tokens_per_lane > 8) ? ((r == 0) ? 0 : (1 + (r - 1) / sub_w)) : b;
     const std::int32_t* src   = idx_blk + static_cast<std::int64_t>(k_pool) * blk_idx;
     const std::int32_t* c_col = kRemap ? (coarse_idx + static_cast<std::int64_t>(k_coarse) * blk_idx) : nullptr;
     const std::int32_t gmask  = kRemap ? (coarse_group - 1) : 0;

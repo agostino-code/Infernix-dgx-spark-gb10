@@ -13,6 +13,7 @@
 #include "infernix/ops/linear.h"
 #include "infernix/ops/sampling.h"
 #include "infernix/ops/screened_head.h"
+#include "infernix/ops/sigmoid_router.h"
 #include "infernix/ops/speculative_round.h"
 #include "infernix/ops/speculative_tree.h"
 #include "infernix/ops/target_logprobs.h"
@@ -2711,12 +2712,12 @@ public:
         void* feature_sink_ptr = nullptr, void* compact_ids_ptr = nullptr,
         void* compact_logits_ptr = nullptr, void* compact_counts_ptr = nullptr,
         const void* tree_rows_ptr = nullptr, const void* tree_masks_ptr = nullptr,
-        std::uint64_t lead_mask = 0ULL) {
+        std::uint64_t lead_mask = 0ULL, bool allow_subblock_pool = false) {
         (void)st_ptrs;
         const bool use_side = moe_side.enabled && moe_side.stream != nullptr;
         const auto dsa_plan = execution::plan_batch_dsa_graph_mode(
             config, rows, tokens_per_lane, st_ptrs.data(), options.fast_paths,
-            tree_masks_ptr != nullptr);
+            tree_masks_ptr != nullptr, allow_subblock_pool);
         const std::uint64_t cur_epoch = batch_graph_scratch.scratch_epoch;
         execution::BatchDecodeGraph* lru = &batch_graphs[0];
         for (auto& g : batch_graphs) {
@@ -3941,8 +3942,12 @@ public:
             const long parsed = std::strtol(raw, &end, 10);
             return (end != raw && parsed >= 0 && parsed <= 1024) ? static_cast<std::int32_t>(parsed) : -1;
         }();
-        static const float s_decode_cap  = parse_env_float_nonneg("INFERNIX_DECODE_MOE_MASS_CAP");
-        static const float s_prefill_cap = parse_env_float_nonneg("INFERNIX_PREFILL_MOE_MASS_CAP");
+        auto parse_env_mass_cap = [](const char* name) -> float {
+            const float v = parse_env_float_nonneg(name);
+            return (v > 0.0F && v < ops::kSigmoidRouterMaxMassCap) ? v : 0.0F;
+        };
+        static const float s_decode_cap  = parse_env_mass_cap("INFERNIX_DECODE_MOE_MASS_CAP");
+        static const float s_prefill_cap = parse_env_mass_cap("INFERNIX_PREFILL_MOE_MASS_CAP");
         const bool allow_draft_prune     = !options.reproducible;
         const bool draft_prune_active    = allow_draft_prune && (s_draft_prune > 0.0F || s_draft_budget >= 0);
 
@@ -4353,12 +4358,11 @@ public:
                     for (std::int32_t b = 0; b < B; ++b) {
                         const std::uint32_t r0 = static_cast<std::uint32_t>(b * W_tree);
                         base_mask |= (1ULL << r0);
-                        if (W_tree >= 2) {
-                            lead_mask |= (1ULL << (r0 + 1U));
-                            if (W_tree > D_main + 1) {
-                                lead_mask |=
-                                    (1ULL << (r0 + static_cast<std::uint32_t>(D_main + 1)));
-                            }
+                        // Protect every tree draft column with `lead_experts` so accepted
+                        // tok 2..W_tree-1 columns never collapse to k_floor=1 single expert.
+                        for (std::int32_t t = 1;
+                             t < W_tree && (r0 + static_cast<std::uint32_t>(t)) < 64U; ++t) {
+                            lead_mask |= (1ULL << (r0 + static_cast<std::uint32_t>(t)));
                         }
                     }
 
@@ -4510,7 +4514,9 @@ public:
         // + 8-token MoE dedup + causally-discounted budgeted draft expert pruning).
         auto cost_ms = [&](std::uint32_t cand_k) -> double {
             const std::uint32_t total_cols = static_cast<std::uint32_t>(B) * (cand_k + 1U);
-            const float cap = (total_cols > 64U) ? s_prefill_cap : s_decode_cap;
+            const float cap = options.fast_paths.allow_moe_mass_cap
+                                  ? ((total_cols > 64U) ? s_prefill_cap : s_decode_cap)
+                                  : 0.0F;
             const double m_fac = std::max(0.45, 1.0 - 1.5 * static_cast<double>(std::min(cap, 0.30F)));
             const double base_moe = 3.0 * m_fac * std::pow(static_cast<double>(B), 0.88);
             if (cand_k == 0U) {
@@ -4815,7 +4821,10 @@ public:
         for (std::int32_t b = 0; b < B; ++b) {
             const std::uint32_t r0 = static_cast<std::uint32_t>(b * T_per);
             base_mask |= (1ULL << r0);
-            if (T_per >= 2) { lead_mask |= (1ULL << (r0 + 1U)); }
+            // Protect every linear DFlash2 draft column with `lead_experts` (matching MTP).
+            for (std::int32_t t = 1; t < T_per && (r0 + static_cast<std::uint32_t>(t)) < 64U; ++t) {
+                lead_mask |= (1ULL << (r0 + static_cast<std::uint32_t>(t)));
+            }
         }
 
         // 3. Assemble target verify input ids [T_per, B] into d_batch_ids.
@@ -5754,7 +5763,10 @@ public:
                 static_cast<std::int32_t>(K), C, seed0, start_pos[0] + 1, stream);
 
             const std::uint64_t base_mask = 1ULL;
-            const std::uint64_t lead_mask = (1ULL << 1U) | (1ULL << (K + 1U));
+            std::uint64_t lead_mask       = 0ULL;
+            for (std::int32_t t = 1; t < W_tree && t < 64; ++t) {
+                lead_mask |= (1ULL << static_cast<std::uint32_t>(t));
+            }
             const bool allow_draft_prune  = !options.reproducible;
             Tensor ids_t(d_batch_ids, DType::I32, {W_tree});
             Tensor hid_t(d_batch_hidden, DType::BF16, {H, W_tree});
@@ -6593,6 +6605,8 @@ public:
         std::uint32_t accepted  = 1U;
         std::int32_t dry_extent = static_cast<std::int32_t>(K_run);
 
+        const std::int32_t valid_ngram_tokens = static_cast<std::int32_t>(K_run + 1U);
+        const bool ngram_subblock_pool        = (T_grid > 8);
         if (greedy_plain) {
             Tensor argmax_t(d_batch_argmax, DType::I32, {T_grid});
             if (use_screened) {
@@ -6600,28 +6614,32 @@ public:
                     options.use_cuda_graph
                         ? select_batch_graph(1, T_grid, true, false, base_mask, ids_t.data,
                                              hid_t.data, nullptr, argmax_t.data, st_ptrs, rep_ptrs,
-                                             dflash_features)
+                                             dflash_features, nullptr, nullptr, nullptr, nullptr,
+                                             nullptr, 0ULL, ngram_subblock_pool)
                         : nullptr;
                 execution::batch_trunk_forward(params, config, 1, T_grid, ids_t, hid_t, nullptr,
                                                &argmax_t, *arena, execution, st_ptrs.data(),
                                                rep_ptrs.data(), /*allow_draft_prune=*/false,
                                                base_mask, &moe_side, bg, options.fast_paths,
                                                dflash_sink_ptr(), nullptr, nullptr, nullptr, 0ULL,
-                                               expert_cache.get());
+                                               expert_cache.get(), valid_ngram_tokens,
+                                               ngram_subblock_pool);
             } else {
                 Tensor lg_t(d_verify_logits, logit_dtype(), {vocab, T_grid});
                 execution::BatchDecodeGraph* bg =
                     options.use_cuda_graph
                         ? select_batch_graph(1, T_grid, true, false, base_mask, ids_t.data,
                                              hid_t.data, lg_t.data, nullptr, st_ptrs, rep_ptrs,
-                                             dflash_features)
+                                             dflash_features, nullptr, nullptr, nullptr, nullptr,
+                                             nullptr, 0ULL, ngram_subblock_pool)
                         : nullptr;
                 execution::batch_trunk_forward(params, config, 1, T_grid, ids_t, hid_t, &lg_t,
                                                nullptr, *arena, execution, st_ptrs.data(),
                                                rep_ptrs.data(), /*allow_draft_prune=*/false,
                                                base_mask, &moe_side, bg, options.fast_paths,
                                                dflash_sink_ptr(), nullptr, nullptr, nullptr, 0ULL,
-                                               expert_cache.get());
+                                               expert_cache.get(), valid_ngram_tokens,
+                                               ngram_subblock_pool);
                 ops::argmax(lg_t, argmax_t, vocab, stream);
             }
             TokenId* h_targets = mtp_io_host->h_targets;
@@ -6683,28 +6701,32 @@ public:
                         ? select_batch_graph(1, T_grid, true, false, base_mask, ids_t.data,
                                              hid_t.data, nullptr, nullptr, st_ptrs, rep_ptrs,
                                              dflash_features, compact_out.ids.data,
-                                             compact_out.logits.data, compact_out.counts.data)
+                                             compact_out.logits.data, compact_out.counts.data,
+                                             nullptr, nullptr, 0ULL, ngram_subblock_pool)
                         : nullptr;
                 execution::batch_trunk_forward(params, config, 1, T_grid, ids_t, hid_t, nullptr,
                                                nullptr, *arena, execution, st_ptrs.data(),
                                                rep_ptrs.data(), /*allow_draft_prune=*/false,
                                                base_mask, &moe_side, bg, options.fast_paths,
                                                dflash_sink_ptr(), &compact_out, nullptr, nullptr,
-                                               0ULL, expert_cache.get());
+                                               0ULL, expert_cache.get(), valid_ngram_tokens,
+                                               ngram_subblock_pool);
             } else {
                 lg_t = Tensor(d_verify_logits, logit_dtype(), {vocab, T_grid});
                 execution::BatchDecodeGraph* bg =
                     options.use_cuda_graph
                         ? select_batch_graph(1, T_grid, true, false, base_mask, ids_t.data,
                                              hid_t.data, lg_t.data, nullptr, st_ptrs, rep_ptrs,
-                                             dflash_features)
+                                             dflash_features, nullptr, nullptr, nullptr, nullptr,
+                                             nullptr, 0ULL, ngram_subblock_pool)
                         : nullptr;
                 execution::batch_trunk_forward(params, config, 1, T_grid, ids_t, hid_t, &lg_t,
                                                nullptr, *arena, execution, st_ptrs.data(),
                                                rep_ptrs.data(), /*allow_draft_prune=*/false,
                                                base_mask, &moe_side, bg, options.fast_paths,
                                                dflash_sink_ptr(), nullptr, nullptr, nullptr, 0ULL,
-                                               expert_cache.get());
+                                               expert_cache.get(), valid_ngram_tokens,
+                                               ngram_subblock_pool);
             }
             std::uint64_t dead_bits = 0ULL;
             if (row_constrained) {
