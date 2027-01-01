@@ -510,9 +510,19 @@ void VmmKvPool::release_lane(std::uint32_t lane, cudaStream_t stream) noexcept {
     release_lane_locked(lane);
 }
 
+void VmmKvPool::release_lane_synced(std::uint32_t lane) noexcept {
+    if (lane >= lanes_.size() || lanes_[lane].total_chunks == 0U) { return; }
+    release_lane_locked(lane);
+}
+
 void VmmKvPool::release_all(cudaStream_t stream) noexcept {
     if (mapped_chunks_ == 0U) { return; }
     (void)cudaStreamSynchronize(stream);
+    release_all_synced();
+}
+
+void VmmKvPool::release_all_synced() noexcept {
+    if (mapped_chunks_ == 0U) { return; }
     for (std::uint32_t lane = 0; lane < lanes_.size(); ++lane) { release_lane_locked(lane); }
 }
 
