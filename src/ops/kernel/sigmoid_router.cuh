@@ -380,8 +380,8 @@ __global__ void __launch_bounds__(128)
     const std::int32_t eff_out = (out_topk > 0 && out_topk <= topk) ? out_topk : topk;
     std::int32_t* dst_idx      = idx + static_cast<std::int64_t>(t) * eff_out;
     float* dst_wt              = wt + static_cast<std::int64_t>(t) * eff_out;
-    std::int32_t picked_id[10];
-    float raw_sc[10];
+    __shared__ std::int32_t picked_id[10];
+    __shared__ float raw_sc[10];
     float sum = 0.0F;
 
     for (std::int32_t j = 0; j < topk; ++j) {
@@ -416,16 +416,15 @@ __global__ void __launch_bounds__(128)
     }
 
     if (lane == 0) {
-        if (topk == 10 && (mass_cap > 0.0F || eff_out < 10) && sum > 0.0F) {
+        if ((mass_cap > 0.0F || eff_out < topk) && sum > 0.0F) {
             const float cap    = mass_cap * sum;
             float dropped      = 0.0F;
-            int live           = 10;
-            const int min_live = (eff_out < 4) ? eff_out : 4;
+            int live           = topk;
+            const int min_live = min(eff_out, min(4, topk));
             while (live > eff_out || (mass_cap > 0.0F && live > min_live)) {
                 int min_j   = -1;
                 float min_s = 3.402823466e38F;
-#pragma unroll
-                for (int j = 0; j < 10; ++j) {
+                for (int j = 0; j < topk; ++j) {
                     if (picked_id[j] >= 0 && raw_sc[j] < min_s) {
                         min_s = raw_sc[j];
                         min_j = j;
@@ -439,10 +438,9 @@ __global__ void __launch_bounds__(128)
             }
             const float kept   = (renorm_kept && dropped > 0.0F) ? (sum - dropped) : sum;
             const float rscale = kept > 0.0F ? (route_scale / kept) : 0.0F;
-            if (eff_out < 10) {
+            if (eff_out < topk) {
                 int out_i = 0;
-#pragma unroll
-                for (int j = 0; j < 10; ++j) {
+                for (int j = 0; j < topk; ++j) {
                     if (picked_id[j] >= 0 && out_i < eff_out) {
                         dst_idx[out_i] = picked_id[j];
                         dst_wt[out_i]  = raw_sc[j] * rscale;
@@ -454,8 +452,7 @@ __global__ void __launch_bounds__(128)
                     dst_wt[out_i]  = 0.0F;
                 }
             } else {
-#pragma unroll
-                for (int j = 0; j < 10; ++j) {
+                for (int j = 0; j < topk; ++j) {
                     dst_idx[j] = picked_id[j];
                     dst_wt[j]  = (picked_id[j] >= 0) ? (raw_sc[j] * rscale) : 0.0F;
                 }
@@ -482,7 +479,8 @@ __global__ void __launch_bounds__(256)
     extern __shared__ float selector[];
     __shared__ float w_val[8];
     __shared__ std::int32_t w_idx[8];
-    __shared__ float raw_sc[10];
+    __shared__ std::int32_t s_picked_id[64];
+    __shared__ float s_raw_sc[64];
     const std::int32_t t    = static_cast<std::int32_t>(blockIdx.x);
     const std::int32_t tid  = static_cast<std::int32_t>(threadIdx.x);
     const std::int32_t lane = tid & 31;
@@ -492,9 +490,10 @@ __global__ void __launch_bounds__(256)
     }
     __syncthreads();
     const std::int32_t eff_out = (out_topk > 0 && out_topk <= topk) ? out_topk : topk;
+    const bool use_staged      = (topk <= 64);
     std::int32_t* dst_idx      = idx + static_cast<std::int64_t>(t) * eff_out;
     float* dst_wt              = wt + static_cast<std::int64_t>(t) * eff_out;
-    float sum             = 0.0F;
+    float sum                  = 0.0F;
     for (std::int32_t j = 0; j < topk; ++j) {
         float best_val       = -3.402823e38F;
         std::int32_t best_id = -1;
@@ -533,47 +532,72 @@ __global__ void __launch_bounds__(256)
                 reinterpret_cast<std::int32_t*>(&selector[bi])[0] = -0x7F000000;
             }
             const float sc = bi >= 0 ? scores[bi + static_cast<std::int64_t>(t) * experts] : 0.0F;
-            dst_idx[j]     = bi;
-            dst_wt[j]      = sc;
+            if (use_staged) {
+                s_picked_id[j] = bi;
+                s_raw_sc[j]    = sc;
+            } else if (j < eff_out) {
+                dst_idx[j] = bi;
+                dst_wt[j]  = sc;
+            }
             sum += sc;
         }
         __syncthreads();
     }
     if (tid == 0) {
-        if (mass_cap > 0.0F && topk == 10 && sum > 0.0F) {
-            for (int j = 0; j < 10; ++j) raw_sc[j] = dst_wt[j];
-            const float inv = route_scale / sum;
-            for (int j = 0; j < 10; ++j) dst_wt[j] = raw_sc[j] * inv;
-            const float cap = mass_cap * sum;
-            float dropped   = 0.0F;
-            int live        = 10;
-            while (live > 4) {
+        if (use_staged && (mass_cap > 0.0F || eff_out < topk) && sum > 0.0F) {
+            const float cap    = mass_cap * sum;
+            float dropped      = 0.0F;
+            int live           = topk;
+            const int min_live = min(eff_out, min(4, topk));
+            while (live > eff_out || (mass_cap > 0.0F && live > min_live)) {
                 int min_j   = -1;
-                float min_s = 3.402823e38F;
-                for (int j = 0; j < 10; ++j) {
-                    if (dst_idx[j] >= 0 && raw_sc[j] < min_s) {
-                        min_s = raw_sc[j];
+                float min_s = 3.402823466e38F;
+                for (int j = 0; j < topk; ++j) {
+                    if (s_picked_id[j] >= 0 && s_raw_sc[j] < min_s) {
+                        min_s = s_raw_sc[j];
                         min_j = j;
                     }
                 }
-                if (min_j < 0 || dropped + min_s > cap) break;
+                if (min_j < 0) break;
+                if (live <= eff_out && dropped + min_s > cap) break;
                 dropped += min_s;
-                dst_idx[min_j] = -1;
-                dst_wt[min_j]  = 0.0F;
+                s_picked_id[min_j] = -1;
                 --live;
             }
-            if (renorm_kept && dropped > 0.0F) {
-                const float kept = sum - dropped;
-                if (kept > 0.0F) {
-                    const float rscale = route_scale / kept;
-                    for (int j = 0; j < 10; ++j) {
-                        if (dst_idx[j] >= 0) dst_wt[j] = raw_sc[j] * rscale;
+            const float kept   = (renorm_kept && dropped > 0.0F) ? (sum - dropped) : sum;
+            const float rscale = kept > 0.0F ? (route_scale / kept) : 0.0F;
+            if (eff_out < topk) {
+                int out_i = 0;
+                for (int j = 0; j < topk; ++j) {
+                    if (s_picked_id[j] >= 0 && out_i < eff_out) {
+                        dst_idx[out_i] = s_picked_id[j];
+                        dst_wt[out_i]  = s_raw_sc[j] * rscale;
+                        ++out_i;
                     }
+                }
+                for (; out_i < eff_out; ++out_i) {
+                    dst_idx[out_i] = -1;
+                    dst_wt[out_i]  = 0.0F;
+                }
+            } else {
+                for (int j = 0; j < topk; ++j) {
+                    dst_idx[j] = s_picked_id[j];
+                    dst_wt[j]  = (s_picked_id[j] >= 0) ? (s_raw_sc[j] * rscale) : 0.0F;
                 }
             }
         } else {
-            const float inv = sum > 0.0F ? route_scale / sum : 0.0F;
-            for (std::int32_t j = 0; j < topk; ++j) dst_wt[j] *= inv;
+            if (use_staged) {
+                const float inv = sum > 0.0F ? route_scale / sum : 0.0F;
+                for (std::int32_t j = 0; j < eff_out; ++j) {
+                    dst_idx[j] = s_picked_id[j];
+                    dst_wt[j]  = s_raw_sc[j] * inv;
+                }
+            } else {
+                float written_sum = 0.0F;
+                for (std::int32_t j = 0; j < eff_out; ++j) { written_sum += dst_wt[j]; }
+                const float inv = written_sum > 0.0F ? route_scale / written_sum : 0.0F;
+                for (std::int32_t j = 0; j < eff_out; ++j) dst_wt[j] *= inv;
+            }
         }
     }
 }

@@ -120,12 +120,12 @@ HOST=0.0.0.0 PORT=8080 ./presets/nemochonk-nano-mtp.sh
 Resolves `models/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix.infernix`
 (and `models/NemoChonk-Nano-95B-A7B-DFlash2-Infernix/NemoChonk-Nano-95B-A7B-DFlash2-Infernix.infernix`
 when present) and exports the GB10 fast-path defaults (`INFERNIX_PREFILL_NVFP4_A4_TERMS=1`,
-`INFERNIX_PREFILL_MOE_MASS_CAP=0.20`, `INFERNIX_DECODE_MOE_MASS_CAP=0.20`,
+`INFERNIX_PREFILL_MOE_MASS_CAP=0`, `INFERNIX_DECODE_MOE_MASS_CAP=0.20`,
 `INFERNIX_DRAFT_EXPERT_PRUNE=0.12`, `INFERNIX_DRAFT_LEAD_EXPERTS=6`, `INFERNIX_TIERED_LM_HEAD=1`,
 `INFERNIX_DFLASH_DRAFT_SHORTLIST=65536`, `INFERNIX_MTP_MOE_TOPK=6`, `INFERNIX_MTP_MOE_MASS_CAP=0.28`,
-`INFERNIX_MTP_DRAFT_SHORTLIST=65536`). Set `INFERNIX_DRAFT_EXPERT_PRUNE=0` for unpruned verify
-(`96/100`), or also `INFERNIX_DECODE_MOE_MASS_CAP=0 INFERNIX_PREFILL_MOE_MASS_CAP=0` for full 10/10
-routed experts (`98/100` on full `tool-eval-bench`), or set `MODELS_DIR`/`MODEL_DIR`/`MODEL`/`DRAFT_MODEL`/`RECIPE`/`BINARY`/`HOST`/`PORT` to override.
+`INFERNIX_MTP_DRAFT_SHORTLIST=65536`). Set `INFERNIX_DRAFT_EXPERT_PRUNE=0` for unpruned verify,
+or also `INFERNIX_DECODE_MOE_MASS_CAP=0` for full 10/10 routed experts on both prefill and decode
+(`98/100` on full `tool-eval-bench`), or set `MODELS_DIR`/`MODEL_DIR`/`MODEL`/`DRAFT_MODEL`/`RECIPE`/`BINARY`/`HOST`/`PORT` to override.
 
 ## Environment
 

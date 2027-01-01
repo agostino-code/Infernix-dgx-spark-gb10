@@ -237,8 +237,7 @@ void indexer_pool_q_blk8_batch_device(std::int32_t lanes, std::int32_t tokens_pe
         throw std::invalid_argument("indexer_pool_q_blk8_batch_device: invalid arguments");
     }
     const std::int32_t total_tokens = lanes * tokens_per_lane;
-    const std::int32_t num_blks =
-        (lanes == 1 && tokens_per_lane > 8) ? ((tokens_per_lane + 7) / 8) : lanes;
+    const std::int32_t num_blks     = dsa_subblock_count(lanes, tokens_per_lane);
     if (q.data == nullptr || wts.data == nullptr || q_blk.data == nullptr ||
         wts_blk.data == nullptr || len_blk.data == nullptr || q.dtype != DType::BF16 ||
         wts.dtype != DType::BF16 || q_blk.dtype != DType::BF16 || wts_blk.dtype != DType::BF16 ||
@@ -295,15 +294,15 @@ void indexer_scores_gathered_batch_device(std::int32_t lanes, const Tensor& q,
 void indexer_broadcast_blk8_idx_batch_device(std::int32_t lanes, std::int32_t tokens_per_lane,
                                              const Tensor& idx_blk, Tensor& out_idx,
                                              const DsaGraphLayerDesc* d_desc, cudaStream_t stream,
-                                             const Tensor* coarse_idx, std::int32_t coarse_group) {
+                                             const Tensor* coarse_idx, std::int32_t coarse_group,
+                                             bool skip_tok0) {
     const std::int32_t max_tpl = (lanes == 1) ? 64 : 8;
     if (lanes <= 0 || lanes > DsaGraphLayerDesc::kMaxLanes || tokens_per_lane <= 0 ||
         tokens_per_lane > max_tpl || d_desc == nullptr) {
         throw std::invalid_argument("indexer_broadcast_blk8_idx_batch_device: invalid arguments");
     }
     const std::int32_t total_tokens = lanes * tokens_per_lane;
-    const std::int32_t num_blks =
-        (lanes == 1 && tokens_per_lane > 8) ? ((tokens_per_lane + 7) / 8) : lanes;
+    const std::int32_t num_blks     = dsa_subblock_count(lanes, tokens_per_lane);
     if (idx_blk.data == nullptr || out_idx.data == nullptr || idx_blk.dtype != DType::I32 ||
         out_idx.dtype != DType::I32 || idx_blk.ne[0] <= 0 || idx_blk.ne[1] != num_blks ||
         out_idx.ne[0] < idx_blk.ne[0] || out_idx.ne[1] != total_tokens) {
@@ -317,7 +316,7 @@ void indexer_broadcast_blk8_idx_batch_device(std::int32_t lanes, std::int32_t to
     }
     detail::indexer_broadcast_blk8_idx_batch_device_launch(lanes, tokens_per_lane, idx_blk, out_idx,
                                                            d_desc, stream, coarse_idx,
-                                                           coarse_group);
+                                                           coarse_group, skip_tok0);
 }
 
 void indexer_scores_unpooled_batch_device(std::int32_t lanes, std::int32_t tokens_per_lane,

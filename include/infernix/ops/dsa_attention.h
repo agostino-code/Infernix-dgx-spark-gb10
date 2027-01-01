@@ -130,6 +130,9 @@ struct DsaGraphLayerDesc {
     std::int32_t start_pos[kMaxLanes]{};
     std::int32_t n[kMaxLanes]{};
     std::int32_t n_coarse[kMaxLanes]{};
+    // Optional valid-token count per lane (0 = all tokens_per_lane valid; < tokens_per_lane masks
+    // padded tail slots out of query pooling in `indexer_pool_q_blk8_batch_device`).
+    std::int32_t valid_tokens[kMaxLanes]{};
 };
 
 /**
